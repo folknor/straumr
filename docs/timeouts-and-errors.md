@@ -40,9 +40,11 @@ There are two exceptions to keep in mind:
   rejected. What an SSH process does cannot be told from a hang without them, and so none can
   be turned off. (`Sftp::set_deadline(Timeout::Off)` does remove a session's overall
   deadline, which is an addition to them.)
-- **Retry pauses in `straumr-server`.** A backoff delay such as
-  `Admission::accept_retry` is a pause, not a timeout: it always ends, after one
-  day at most.
+- **Retry pauses in `straumr-server`.** Each listener that fails to accept and each
+  blocking poll loop starts with its own configured pause, limited to one day.
+  Repeated failures double that pause up to one second. A longer initial pause
+  stays fixed. A successful accept or poll resets its own delay. Shutdown and
+  earlier deadlines still take precedence over a poll pause.
 
 ## Timeouts and limits by crate
 
@@ -205,11 +207,11 @@ These intervals control how often the server checks or retries something.
 | Interval | Default | What it controls |
 | --- | --- | --- |
 | `TransportConfig::read_slice` | 100 ms | Interval at which a blocking read looks for what cannot end its wait (capped at one day): a stop of your own on a connection that you drive yourself, the calls of a stream that was taken over, and a clock that does not keep the system's time. |
-| `Admission::accept_retry` | 25 ms | Pause on the affected listener after an accept that failed for want of a resource of the host or for an unknown reason. A connection that was aborted before it was accepted causes none. Other listeners can progress. Zero is rejected. |
-| `blocking::HostRetries::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
+| `Admission::accept_retry` | 25 ms | First pause on the affected listener after an accept that failed for want of a resource of the host or for an unknown reason. A connection that was aborted before it was accepted causes none. Other listeners can progress. Zero is rejected. |
+| `blocking::HostRetries::listener_poll_retry` | 25 ms | First pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
 | `blocking::HostRetries::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
 | `blocking::Disconnect::poll_interval` | 5 ms | With `Monitoring::Disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
-| `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
+| `web::blocking::Server::poll_retry` | 25 ms | First pause after a failed poll. Deferred dispatch and checks of connections the poller cannot watch keep the fixed interval. |
 
 A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,
 and an abort or the end of the drain time does the same with a handler in `blocking::Context::wait`. A read that has to look for a stop hears of it only at the next
@@ -1074,11 +1076,16 @@ For example, `event.get::<straumr_sftp::telemetry::Event>()` selects the SFTP
 reports. Timer, thread and process reports come from `straumr_host::telemetry::Event`.
 
 `Event` values carry typed fields only (numbers of connections and sessions, stages, counts, numeric
-protocol codes, `io::ErrorKind`) and no peer-provided text, credentials, URLs,
+protocol codes, `straumr_base::IoCode`) and no peer-provided text, credentials, URLs,
 paths, message bodies, or raw errors. The one exception is `HttpInvariant`, which
 names the place in straumr's source where the HTTP client broke an invariant of its
 own. That is a bug here. The error of the request, `LocalKind::Invariant`, has the
 place as its source, or what the protocol engine said.
+
+For example, the `kind` field of `ServerAcceptRetry` and `ServerAcceptFailed` is a
+`straumr_base::IoCode`. Its `kind` is the operation's `io::ErrorKind`. Its `raw` is the
+optional system code, including through host socket operation labels. A synthetic
+failure has no system code. Interpret codes on the platform that produced them.
 
 The parsers and engines of `straumr-http-core` report nothing. They return their errors, and
 whoever drives them decides about that. A server reports what a client got wrong as
@@ -1195,7 +1202,7 @@ inspect exit and stderr collection separately. A lost interrupt callback
 produces `SftpWorkerLost`. A failed copy of the retained tail to a caller's
 sink produces `SftpPipeFailed` with `PipeOp::WriteDiagnostics`.
 
-`SftpPipeFailed` gives the operation and the I/O error kind for each read, write, flush or shutdown
+`SftpPipeFailed` gives the operation, I/O error kind and optional system code for each read, write, flush or shutdown
 of a pipe, and for each failed look at whether the process has ended while the session lives. It is a
 warning if it is about the process or its standard error, and otherwise at debug, since a server that
 goes away shows like that. The operation is a
@@ -1318,7 +1325,7 @@ Some events say what no error does:
   Its `directory` counts from zero among the absolute entries in the helper's `PATH`.
 - `ProxyHelperMissing` and `ProxyHelperFailed`: `gsettings` or `nmcli` was not found, or ended
   with that exit `code`, and counts as having nothing to say about what was asked (`helper.query`).
-- `ProxyPacShortage`: a PAC script in Boa had to do without something, such as a name that was not
+- `ProxyPacShortage`: a portable PAC script had to do without something, such as a name that was not
   looked up in time, and can have given [other routes](proxy-discovery.md#names-that-a-script-asks-for)
   for it.
 - `ThreadStartFailed`: the system refused a thread. `role` says which. Its `thread_name()` is the
@@ -1361,10 +1368,11 @@ Some events say what no error does:
   wanted one is `Error::WorkerCapacity` in straumr-sftp and `WorkerFailure::Capacity` in straumr-proxy.
 - `ReportsOmitted` from `process` counts the reports for which there was no room, and refusals of the system to
   start the thread that tells them. The latest of those comes as `ThreadStartFailed` and takes no room.
-- `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
-  the lock that keeps two servers from doing so at the same moment. `WouldBlock` means that
-  somebody has held the lock for too long, any other kind that there is none to be had in that
-  directory. The server goes on.
+- `ServerPathLockUnavailable` means a Unix socket bind or cleanup could not lock the path.
+  `WouldBlock` indicates that the one-second wait ran out. Without the lock, bind can
+  claim only a free name and cleanup leaves the socket in place. A restart then gets
+  `AddrInUse` while the lock remains unavailable. Once the lock is available, bind can
+  check for a stale socket and replace it.
 - `ServerSocketCleanupFailed`: the file of a Unix socket is still there although its server
   has ended.
 
@@ -1506,8 +1514,9 @@ per listener until the next successful registration there. A wait failure is rep
 a wait succeeds. A contained panic of the poller produces `PollPanicked` once until it makes progress.
 Each listener reports the first `AcceptRetry` until it accepts again. If the connection was aborted, reset or
 refused before it was accepted, only that peer is concerned, and the listener goes on with the next one at once. After
-any other error that a listener can recover from it pauses for `Admission::accept_retry`: the host is short of
-descriptors or memory, its network is down, or the reason is not known. Both belong to the same streak.
+any other recoverable error the listener backs off, starting at `Admission::accept_retry`. The host may
+lack descriptors or memory, its network may be down, or the reason may be unknown. Both kinds of
+failure belong to the same reporting streak. Only failures that pause the listener grow its delay.
 
 `Recovered` identifies the streak that ended, including a pool that can start workers again,
 a handler wait that has its wake descriptor again (`Streak::HandlerWait`, after `HandlerSampling`) and

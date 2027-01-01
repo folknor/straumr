@@ -38,14 +38,11 @@ What follows from this for the two reports:
 
 - A2.8 and A2.9 are deletions. The tables called UNSURE in A2.9 are generated if a wrong number would hurt
   someone, else the check goes.
-- B2.1 and B2.2 propose tests that hold docs or spellings. That part of them falls under 1.
 - A7: 79 of the 122 includes do not pass the proposed rule by their form.
 
 ## What goes wrong today
 
 - B1.1: SFTP can take `ssh` from the working directory and give it the password.
-- B6.1: a relative `SSL_CERT_FILE` is resolved when the roots load, not when the setting is taken.
-- B3.2, B5.1: a server without free file handles logs no cause, and tries again 40 times a second.
 - B11.1: SFTP prefers `/usr/bin/ssh` to the PATH that a caller has set, and passwords need a `printenv` in
   one of two fixed places.
 - A2.8, A2.9: unit tests of published crates do not compile from the package.
@@ -85,11 +82,6 @@ There is no other way to doctest a file.
 `family-tests/src/lib.rs:9,11` (`docs/timeouts-and-errors.md`, `docs/tls-trust.md`), under
 `cfg(doctest)`. Same reason and same requirement as 2.1. Only an unpublished crate may leave its
 directory like this.
-
-#### A2.3 Embedded data that ships - 1, shipped, JUSTIFIED
-
-`proxy/src/pac/script.rs:40` (`prelude.js`). JavaScript evaluated by the PAC engine. A Rust string
-literal would only lose highlighting and tooling. Packaged.
 
 #### A2.9 Docs and README read as text by tests - 16
 
@@ -183,19 +175,12 @@ Add to the textlint cases in `scripts/tests/test_checks.py` (rejected unless not
 `#[cfg_attr(unix, path = "a.rs")]`; accepted: the README attribute and
 `include_str!("../testdata/a.pem")`.
 
-#### Writing an exception
-
-```rust
-// embedded: the JavaScript that every PAC script runs after
-const PRELUDE: &str = include_str!("prelude.js");
-```
-
 #### How many
 
 - Passing by form: 44 (13 README, 24 own testdata, 6 `pem.rs`, 1 `SHA256SUMS`).
-- Markers that are certain: 8 (`family-tests/src/lib.rs` 2, prelude 1, test-compiler 4,
+- Markers that are certain: 7 (`family-tests/src/lib.rs` 2, test-compiler 4,
   `node.mjs` 1).
-- Up to 9 more if the UNSURE sites of 2.10 and 2.11 stay: 18 in all.
+- Up to 9 more if the UNSURE sites of 2.10 and 2.11 stay: 16 in all.
 - `#[path]`: three CPU module selections in crypto, each with its reason at the site.
 
 #### What the rules cannot see
@@ -244,32 +229,16 @@ On Unix, `crates/straumr-sftp/src/ssh/resolution.rs` accepts empty and relative 
 Where the fixed executable is unavailable this can select an ssh in the child's working
 directory and give it the askpass secret. Ends with straumr#251.
 
-#### B1.6 Redaction of header names in `Debug` (diverged in form)
-- `crates/straumr-http-core/src/redact.rs:20,31-54` (8 items, names up to 64 and tokens, shows the length otherwise).
-- `crates/straumr-http/src/request.rs:66-68` (8, 64, shows `..`, hides names of sensitive values).
-- `crates/straumr-ws/src/opening/client/request.rs:527-531` (8, 64, shows `..`, no sensitivity test). `h2/frame/settings.rs:281` has its own `take(8)`.
-- Consequence: the same header set prints differently, and a rule tightened in one place misses the others. Shape: a public `redact::Headers` in http-core that all use. Enforce: textlint on `.take(8)` inside `fmt::Debug` is weak; better is that `Debug` of a header list is only possible through the type.
-
 Not findings: wpad test literals pin `HostFile::path` on purpose; the proxy helper and SFTP environment allowlists serve different programs.
 
 ### B2. Values nobody can find, change or trust
 
 What works: per-crate `tuning.rs`/`limits.rs` with textlint owners, and guide tests that hold docs tables to constants (proxy, http, host, family `settings.rs`).
 
-#### B2.1 The process-wide child limit sits outside tuning
-- `crates/straumr-host/src/process/supervision.rs:51` `static CHILDREN: Capacity = Capacity::new(256)`. `tuning.rs:121` has another 256 (`Policy::capacity`, the report queue), which is a different thing and is held to docs by `supervision.rs:970-983`.
-- The child limit cannot be configured, and I found no docs row for it (grep of docs/ and reference/ for 256). An application with many SFTP sessions meets `ReaperRefused::Full` and can only read the source.
-- Shape: `Policy::children` in `tuning.rs`, a row in docs/timeouts-and-errors.md held by a test; better, a `Reaper` capacity the application may set. Enforce: extend the host tuning textlint to `Capacity::new(`.
-
-#### B2.2 No one place answers "what are the tunables of this process"
-- Process-wide values: dial `socket/tuning.rs:7` (16 lookups; in the `DnsPool` doc and docs/proxy-discovery.md, not in docs/timeouts-and-errors.md), `:10` (1024 waiters), host children (2.1), pki `RootPool::PROCESS_LIMIT`, TLS signer threads. Documented piecemeal.
-- Shape: one table of process-wide limits in docs/timeouts-and-errors.md with a family test that names each constant. A test can hold listed rows; it cannot prove none is missing, short of a textlint over `static .*(Capacity|Places)::new`.
-
-#### B2.3 `bind` of a Unix socket has no injected patience
-- `crates/straumr-server/src/local.rs:118-165` `take_with` takes elapsed and pause; the caller binds with real time and `tuning.rs:216,219` (1 s, 2 ms). Configurable by nobody. Small, and `take_with` is what tests use. No change needed unless a user needs the knob; not mechanically holdable.
-
-#### B2.4 Environment read per call
-- `crates/straumr-pki/src/system/mod.rs:133` `from_extras` calls `RootPlan::from_env()` each time, while `roots.rs:50-52` captures once. Two loads of the "same" trust can see different variables. Shape: the constructor takes a `RootPlan`; only the outermost convenience reads the environment. Enforce: textlint on `from_env()` outside named entry points.
+#### B2.2 Process limits table
+- Brief 16 generates the table in docs/timeouts-and-errors.md. Use host `process::Reaper::{CHILD_LIMIT, REPORT_CAPACITY, WARN_AFTER}` (feature `process`), dial `socket::DnsPool::{DEFAULT_CAPACITY, WAITER_LIMIT}` and `tls::RootPool::{PROCESS_LIMIT, WAITER_LIMIT}`, and TLS `VerifierStats::current()` with either async driver.
+- Child reservations and queued reports are independent fixed limits. The last reporter start failure and omission counts are kept separately. The default DNS pool is shared. `DialOptions::dns` can select an independent pool. Waiters are bounded per pool. Dial configured root loads have one fixed process ceiling and optional additional group limits via `TlsPolicy::lazy`. The fixed waiter bound applies separately to each admission queue and each shared load. Direct PKI calls are outside these pools.
+- TLS verifier checks and signer descriptor waits share one fixed crew. Use `thread_limit`, `guaranteed` per purpose, `at_once_limit`, `signer_limit`, `abandoned_limit` (threshold for refusing new checks), `idle_limit` and `idle_timeout`.
 
 ### B3. One channel, one implementation
 
@@ -281,12 +250,8 @@ Production output is clean. What matched is test, probe or generator code (`cryp
 - `docs/lints.md:37` lists `print_stdout`/`print_stderr` as left out; only `crates/straumr-crypto/src/lib.rs:17` denies one, in tests. `diagnostic-facade-owner` covers `log`/`tracing` only.
 - Shape: deny both (and `dbg_macro`) in `[workspace.lints]`, with `expect` at the probe and bench sites. Enforce: Cargo.toml lints.
 
-#### B3.2 Failure events drop the OS code
-- `kind: std::io::ErrorKind` without a code: `straumr-server/src/telemetry.rs:52,59` (accept failed, accept retry) and the other `kind` fields there, `straumr-host/src/telemetry.rs:51,63`, `straumr-dial/src/telemetry.rs:85`, `straumr-sftp/src/telemetry.rs:93`, `straumr-ws/src/telemetry.rs:70`. Only sftp (`:75`) and proxy (`:92`) have a `code` in places.
-- Inferred from std: EMFILE and ENFILE have no stable kind, so the most common accept failure is logged as `Uncategorized`.
-- Shape: one `straumr_base` value `IoCode { kind, raw: Option<i32> }`, made `From<&io::Error>`, used by every event. Enforce: textlint refusing `ErrorKind` fields in `telemetry.rs`.
-
-I did not audit every failure path for a missing event.
+#### B3.2 Proxy summaries
+- In `crates/straumr-proxy/src/model.rs`, four variants of `ProxySettingsFailure` and six of `ProxyRouteFailure` still carry a bare I/O kind. Change these to `straumr_base::IoCode` with the projections in `error/discovery.rs` and `error/stage.rs`. Keep the existing grouping by kind in `resolver/changes.rs` so distinct raw codes do not consume extra slots. Test settings and route delivery with system and synthetic failures.
 
 ### B4. Errors
 
@@ -300,22 +265,12 @@ Searched: retry constants and loops, `Interrupted`, backoff, each crate's config
 
 Shared and good: `straumr_base::time::Backoff`, `straumr_host` pacing and `Budget`, zero semantics documented per setting in docs/timeouts-and-errors.md.
 
-#### B5.1 Retry pauses
-- Host `tuning.rs:28` 100 ms (thread refused), server `tuning.rs:45` and `:155` 25 ms each (accept, poll). `AcceptBackoff` (`server/src/admission.rs:41-55`) does not back off: it is a constant pause. Under a lasting EMFILE that is 40 attempts a second for good (inferred).
-- Shape: accept and poll use `Backoff` with a ceiling, or the type is renamed to what it does. Enforce: review; a textlint cannot tell a retry from a pause.
-
 #### B5.2 Five validation shapes
 - http `Config::validate -> Result`, server `InvalidSetting`, proxy `Vec<ConfigIssue>`, sftp `InvalidConfig`, tls `ConfigError`. Each is typed and refuses unknowns; the difference is when and how many problems are reported. Recorded as a finding, but I do not propose unifying them: the shapes follow what each can check. Not mechanically holdable.
 
 ### B6. Ambient dependencies
 
 Searched: `SystemTime::now`, `Instant::now` (marked `// real-time:` and held by textlints), randomness (`_with_rng`, sources injectable), IDs (`base/src/ids.rs` owns), `env::`, `current_dir`.
-
-#### B6.1 Root locations resolve against the cwd at load time
-- `crates/straumr-pki/src/roots.rs:48-52`: "Capture the sources of `configured` now"; the returned loader runs later.
-- `roots/installed/plan.rs:159-166` `pinned()` calls `std::env::current_dir()`, from `installed/load.rs:251`, at load.
-- Consequence (read): with a relative `SSL_CERT_FILE`, a `chdir` between capture and a lazy load changes which roots are trusted. docs/tls-trust.md:89 offers `relative_to`, which a caller of `configured_loader` cannot reach.
-- Shape: `from_env` and `with_overrides` return absolute paths (take the base there, fail there); delete `pinned`. Enforce: a type for the stored path (absolute by construction), plus the test that changes directory between capture and load.
 
 #### B6.2 SFTP reads the process environment and cwd inside validation
 - `crates/straumr-sftp/src/ssh.rs:825-828` (`vars_os` unless `.environment()` was given), `ssh/resolution.rs:16,130` and `local/path.rs:72` (cwd on demand).
@@ -335,10 +290,6 @@ Searched: maps, queues and vectors keyed by peer or host input in proxy, http po
 
 Bounded: proxy down list (1024), nonces (16), logins (`proxy/src/logins.rs:179-189`, hard cap with `LoginCapacity`), PAC name cache (256), http pool path memory, diagnostics queues, sftp gates (removed on drop). The http pool's route map of `Weak` entries is pruned; I did not verify its bound.
 
-#### B8.1 PAC script memory
-- `crates/straumr-proxy/src/pac/script/program.rs:104-117` limits loop iterations and recursion, not memory; documented in docs/proxy-discovery.md and docs/security.md; known as straumr#241, which has the engines that were looked at. A WPAD-served script can exhaust the application.
-- Shape (rewrite, worth it): an engine of our own for the PAC subset with an allocation budget, or a child process with a memory limit. Enforce: a test script that allocates without end must be refused.
-
 ### B9. Secrets in diagnostics
 
 Searched: hand-written and derived `Debug` on configuration, credential and request types; event fields; error `Display`.
@@ -347,7 +298,6 @@ Solid: http request and response `Debug` hide values and URL, proxy credentials 
 
 #### B9.1 SFTP password in the child environment
 - `crates/straumr-sftp` askpass (README "Credential handling"): readable by the same user and root, and inherited by `ssh` descendants. Documented. With 1.1 it reaches a program taken from the working directory. Shape: fix 1.1; longer term hand the answer over a descriptor or socket to an askpass of our own. Not mechanically holdable beyond tests.
-- Header names printed by two of the three redactors ignore `is_sensitive` (see 1.6); I did not check what http-core's `list` is given.
 
 ### B10. Code no longer load-bearing
 
@@ -363,10 +313,6 @@ Searched: absolute path literals, `cfg!(unix|windows|target_os)` sites that pick
 - `crates/straumr-sftp/tests/suite/openssh.rs:45` repeats `/usr/bin/ssh`.
 - Shape: our own askpass answer mechanism (no external program), and let an explicit `environment` PATH beat the fixed path. Enforce: tests with a relocated layout; textlint on `"/usr/` in production with named owners.
 
-#### B11.4 PAC time zone
-- `crates/straumr-proxy/src/pac/script/program.rs:111-117` installs the crate's clock and offset only when `PacInputs::dates` was given; otherwise Boa's own default decides what `timeRange` and `weekdayRange` mean locally. docs/ says nothing of time zones (grep). Which zone Boa uses on each system I did not read.
-- Shape: always install our clock and an offset from straumr-host; document it. Enforce: a test with an injected zone, and no `None` branch.
-
 #### B11.5 Known root locations and other fixed Unix paths (deliberate)
 - `crates/straumr-pki/src/roots/installed/plan.rs:12-60` (none on Windows, with the reason), `proxy/src/system/posix/desktop.rs:64` (`/etc/xdg`), `proxy/src/error/script.rs:323-325` (hostname and resolv.conf). Each follows a convention and fails visibly. `devtools/bench` is Linux only and fuzzing x86_64 Linux only, as are `fcntl` in `fuzz_runner.py:313` and `notes_entries.py:21` (module import there, so it does not load on Windows; inferred).
 
@@ -379,9 +325,6 @@ Searched: absolute path literals, `cfg!(unix|windows|target_os)` sites that pick
 
 #### BL.1 The SFTP program search reports a cwd-relative hit like any other
 `ResolvedProgram` from a relative PATH entry is indistinguishable from a system one, and no event says which `ssh` was chosen (no such variant seen in `sftp/src/telemetry.rs`; not read exhaustively). Useful even after 1.1.
-
-#### BL.2 Bind without the path lock
-`crates/straumr-server/src/local.rs` goes on to bind a free name when the lock cannot be had, and skips removal at cleanup (`ServerPathLockUnavailable`, telemetry.rs). It is documented and reported; noted only because the socket file then stays behind, so the next start finds the name taken (inferred).
 
 ### Not done
 
@@ -449,10 +392,7 @@ says so here.
 | straumr#26 | all, 24 | All three CI workflows failed to build on 2026-12-31. Best fixed before the briefs move test targets, or old failures and new ones cannot be told apart. |
 | straumr#33 | none | Threads that stay behind on Windows while a descendant holds the pipes. Ends with straumr#251. |
 | straumr#95 | 24 | What the next macOS run has to show of the server. It names tests and files. |
-| straumr#227, straumr#228 | 17 | Extra roots on Windows and macOS. #228 changes the same constructor of `SystemTrust`. |
-| straumr#239 | 23 | The script cache hashes an inline script whole for each lookup. Another engine would change it. |
 | straumr#240 | none | Its second half, how the messages of `ssh` are collected, ends with straumr#251. |
-| straumr#241 | 23 | The same work as B8.1. The brief closes it. |
 | straumr#245 | 02, 10, 24 | The run against OpenSSH 10.7 belongs in the live run. |
 | straumr#246 | 24 | What the changelog misses. Include the proxy event `ProxyHelperSelected` and `HelperDirectoryIndex`, and API changes by 17-23. |
 | straumr#251 | 10, 22 | Our own SSH client in place of the system's `ssh`. Takes out most of 10 and all of 22. |
@@ -465,10 +405,10 @@ From the review of both plans on 2027-01-01 (Codex, write-l4), attached to strau
 | Phase | Side by side | Before the next one |
 |---|---|---|
 | A. Baseline | 24 takes stock of targets, peers, gate and release rules, and makes a release without straumr-sftp possible. #26. 01-04 settle their interfaces. | One writer named for each shared manifest, script, gate file and guide |
-| B. Contracts | SSH 1 with 10 and 21. 19 agrees with the owner of #222 how errors are kept. 02 designs the recorder with SSH. 03, 04. 13-15 begin | Write and read accounting, waits, signer wake, test entry, recording format |
+| B. Contracts | SSH 1 with 10 and 21. 02 designs the recorder with SSH. 03, 04. 13-15 begin | Write and read accounting, waits, signer wake, test entry, recording format |
 | C. Parts | SSH 2. 06-12 as soon as their fixtures, CPU work and helpers are there. | SSH's work in crypto goes in turn with 06, in the fuzzers with 04. The new crate is in the gate from its first commit |
-| D. Transport | SSH 3, then 4. 18. 19 after #222. 23 after 11, on its own. 13-15 end | The recording with RSA and GCM. The clock changes of 21 |
-| E. Services | SSH 5. 17 after 18 and 07. 20 after 19. The rest of 21. 16 prepares | |
+| D. Transport | SSH 3, then 4. 18. 23 after 11, on its own. 13-15 end | The recording with RSA and GCM. The clock changes of 21 |
+| E. Services | SSH 5. 17 after 18 and 07. The rest of 21. 16 prepares | |
 | F. Preparation | SSH 6. 10 ends. 13, 15 and 24 prepare what replaces the SFTP benches, family tests and CI rules | Both drivers and every behaviour that survives are shown to work |
 | G. Switch | SSH 7, with one owner for everything that it touches | Old constructors, process code, fixtures and required tests go together |
 | H. End | 16 ends against the final constants. 24 retires HostTool and ends. SSH 8 and 02 finish the live runs | |
@@ -484,10 +424,8 @@ From the same review. **They win over the briefs below**, so read the row of you
 | 02 | Three things are kept apart: replay of bytes, decoding by an independent reader, and the behaviour of a running peer. A recording cannot show that OpenSSL accepts a key that we made just now. Such cases stay live. List what each replaced test showed |
 | 13, 14, 24 | One writer for each file, `test_checks.py` and `check_workspace.py` above all |
 | 16 | 16 waits for the last SFTP constants |
-| 17 | Keep `relative_to`, and ask for no working directory where all paths are absolute. Two separate calls that see two environments are no fault by themselves |
-| 18-21 | 18 before 16, 17 and 21. 19 before 20. An error keeps its kind and the system's cause where host wraps it |
+| 18-21 | 18 before 16, 17 and 21. An error keeps its kind and the system's cause where host wraps it |
 | 22 | Stays dropped. The choice of an askpass mechanism named under "Production behaviour" is gone too |
-| 23 | A project of its own with its own acceptance. Nothing of SSH waits for it |
 | 24 | The draft rule in A7 misses spaces before `!` and some aliases, and does not show that a path stays in its crate. Package checks are not in `brokkr check`: name the gate, the package checks and the release checks apart |
 
 ### Dispatch and ownership
@@ -568,7 +506,7 @@ The portable proxy comparisons are `PORTABLE` in `crates/straumr-family-tests/te
 Keep the Unix-only simultaneous spellings separate. Proxy timeout and limit defaults come from
 `ProxyConnector::settings`, `ResolverBuilder::times` and `PacTuning::default` with PAC enabled.
 Generate consequential tables directly from owning constants, including the process limits
-from 18. Verify reproducible generation without parsing prose. Check published unit-test
+in B2.2. Verify reproducible generation without parsing prose. Check published unit-test
 sources no longer require checkout-only docs, tools or sibling data. Report any packaging
 limitations separately.
 
@@ -578,36 +516,9 @@ These are proposed work packages. The decisions at the top do not settle the cho
 askpass mechanism, a PAC engine or a new public API. Keep those choices separate from the
 test conversions so they can be reviewed on their own merits.
 
-**17. Trust capture - pki roots and system loaders (B2.4, B6.1).** Capture the environment
-and the base for relative overrides at the outer boundary. Pass the resulting plan through
-lazy and repeated loads. In an isolated child change cwd and environment after capture and
-prove the original trust inputs win. Cover failure to resolve the base and explicit overrides.
-
-**18. Process limits - host tuning and supervision, dial, pki and TLS limit owners
-(B2.1-2).** Distinguish the child ceiling from report capacity. Establish where limits are
-configured and which are fixed. Exercise exhaustion, refusal and recovery without exhausting
-the machine. Give 16 the actual constants and scope of each limit, including DNS waiters,
-root work and signing threads. Finish before 16 renders the table.
-
-**19. Diagnostics - base, telemetry producers and observers, http-core, http and ws
-(B1.6, B3.2, B9; not beside straumr#222).** Preserve error kind and optional OS code through event delivery. Test
-both OS and synthetic errors. Share header formatting and exercise sensitive names, invalid
-tokens, lengths and truncation across callers. Check whether H2 settings share any policy
-before coupling them. Hand the event representation to 20.
-
-**20. Server retries and local sockets - server admission, polling and local binding
-(B2.3, B5.1, BL.2).** Reproduce persistent resource refusal with injected failures. Verify
-bounded pacing, reset on recovery, shutdown responsiveness and reported cause. Exercise lock
-unavailability, cleanup and the next bind in isolated scratch. Record whether the documented
-fallback needs a policy decision. Keep existing patience injection where sufficient.
+**19. Proxy diagnostic summaries (B3.2).** Finish the two nested failure types after 23.
 
 **22. Password delivery - dropped (B9.1, B11.1).** straumr#251 logs in by itself and needs no askpass.
-
-**23. PAC execution - proxy PAC runtime and host time inputs (B8.1, B11.4, straumr#241).** Verify the
-engine's allocation and date behaviour. Establish a hard memory bound for script execution
-and a defined clock and zone for both default and supplied inputs. Demonstrate refusal under
-a small controlled budget, recovery, existing PAC compatibility and local versus GMT boundary
-cases. Keep resource tests bounded. Report any required change to supported script semantics.
 
 ### Integration and acceptance
 

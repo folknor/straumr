@@ -169,8 +169,8 @@ packages = [
     "straumr-test-http1",
     "straumr-test-pki",
     "straumr-test-proxy",
-    "straumr-test-support",
     "straumr-test-server",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -185,8 +185,9 @@ features = [
     "straumr-diagnostics/observer", "straumr-dial/blocking", "straumr-dial/native-roots",
     "straumr-dial/public-suffix", "straumr-dial/system-trust", "straumr-dial/tokio",
     "straumr-dial/webpki-roots", "straumr-host/async-io-socket", "straumr-host/blocking",
-    "straumr-host/dns", "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
-    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
+    "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
+    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
     "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
     "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
@@ -374,8 +375,8 @@ packages = [
     "straumr-test-http1",
     "straumr-test-pki",
     "straumr-test-proxy",
-    "straumr-test-support",
     "straumr-test-server",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -390,8 +391,9 @@ features = [
     "straumr-diagnostics/observer", "straumr-dial/blocking", "straumr-dial/native-roots",
     "straumr-dial/public-suffix", "straumr-dial/system-trust", "straumr-dial/tokio",
     "straumr-dial/webpki-roots", "straumr-host/async-io-socket", "straumr-host/blocking",
-    "straumr-host/dns", "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
-    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
+    "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
+    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
     "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
     "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
@@ -1240,7 +1242,7 @@ packages = [
 ]
 features = [
     "async-io-socket", "blocking", "compression", "dial", "dns", "entropy", "extract", "failure", "files", "form", "futures-io",
-    "h2", "http-connector", "json", "legacy-digests", "log",
+    "h2", "http-connector", "json", "legacy-digests", "local-time", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "shortage", "socket", "stream", "stub",
     "system-trust", "tcp", "test-support", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
 ]
@@ -1311,8 +1313,8 @@ packages = [
     "straumr-test-http1",
     "straumr-test-pki",
     "straumr-test-proxy",
-    "straumr-test-support",
     "straumr-test-server",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -1327,8 +1329,9 @@ features = [
     "straumr-diagnostics/observer", "straumr-dial/blocking", "straumr-dial/native-roots",
     "straumr-dial/public-suffix", "straumr-dial/system-trust", "straumr-dial/tokio",
     "straumr-dial/webpki-roots", "straumr-host/async-io-socket", "straumr-host/blocking",
-    "straumr-host/dns", "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
-    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
+    "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
+    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
     "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
     "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
@@ -1395,8 +1398,8 @@ packages = [
     "straumr-test-http1",
     "straumr-test-pki",
     "straumr-test-proxy",
-    "straumr-test-support",
     "straumr-test-server",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -1411,8 +1414,9 @@ features = [
     "straumr-diagnostics/observer", "straumr-dial/blocking", "straumr-dial/native-roots",
     "straumr-dial/public-suffix", "straumr-dial/system-trust", "straumr-dial/tokio",
     "straumr-dial/webpki-roots", "straumr-host/async-io-socket", "straumr-host/blocking",
-    "straumr-host/dns", "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
-    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
+    "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
+    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
     "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
     "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
@@ -1584,6 +1588,14 @@ paths = ["crates/straumr-server/tests/suite/stub.rs"]
 region = "code"
 multiline = true
 message = "use support::connect to bound stub connection setup, reads and writes"
+
+[[textlint]]
+name = "diagnostic-io-code"
+pattern = '\bErrorKind\b'
+paths = ["crates/*/src/**/telemetry.rs"]
+require_live_paths = true
+region = "code"
+message = "keep the system code with the kind in straumr_base::IoCode"
 
 [[textlint]]
 name = "diagnostic-facade-owner"
@@ -1861,7 +1873,7 @@ allow_marker_above = 1
 message = "take join_woken! of straumr_test_wait, or say with // shared wakes: on the line above why one branch may poll the other"
 
 # Clock callbacks belong behind the lock check. The other now methods belong to
-# drivers, transports, the server's Clocks, retry policies and Boa. The unix
+# drivers, transports, the server's Clocks and retry policies. The unix
 # methods below read a TLS timestamp or add a listener.
 [[textlint]]
 name = "checked-clock"
@@ -1932,12 +1944,10 @@ multiline = true
 test_code = "skip"
 message = "use Timeout for an optional limit and Option<Timeout> for inheritance"
 
-# One clock of the system for the family, with one timer thread. A clock of Boa is not one of
-# ours, and is only a face of the one it is given.
+# One clock of the system for the family, with one timer thread.
 [[textlint]]
 name = "clock-owner"
 pattern = '\bimpl\b[^{;]*\b(?:Clock|WallClock)\s+for\b'
-except = ['\bboa_engine::context::Clock for\b']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**", "crates/straumr-host/src/system.rs", "crates/straumr-host/src/clock.rs"]

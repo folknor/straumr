@@ -97,6 +97,8 @@ the commit to be released (`gh workflow run FILE --ref main`), and release only
 when all have passed. They see only what has been pushed. The whole procedure is in
 `reference/releasing.md`.
 
+Clippy sweeps for other targets and CI are run before a release, per `reference/releasing.md`. Do not report them as not run.
+
 ## Document folders
 
 The standing layout, across every project.
