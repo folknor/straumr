@@ -29,6 +29,10 @@ pub fn decode<'a, T>(
 }
 
 impl<'a> Reader<'a> {
+    /// Consume the opaque, type-specific fields of an unsupported request.
+    pub fn rest(&mut self) -> &'a [u8] {
+        std::mem::take(&mut self.0)
+    }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -72,6 +76,19 @@ impl<'a> Reader<'a> {
     pub fn name(&mut self) -> Result<&'a str> {
         name(self.string()?)
     }
+    /// RFC 8308. Unknown extension values are arbitrary binary strings.
+    pub fn extensions(&mut self) -> Result<Option<&'a str>> {
+        let mut algorithms = None;
+        for _ in 0..self.uint32()? {
+            let key = self.name()?;
+            let value = self.string()?;
+            if key == "server-sig-algs" && algorithms.replace(names(value)?).is_some() {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(algorithms)
+    }
+
     pub fn names(&mut self) -> Result<&'a str> {
         names(self.string()?)
     }

@@ -65,6 +65,13 @@ the intended server and an absolute connection deadline. It uses OS entropy.
 or at a caller deadline, and `next_deadline` gives the next required wake while parked.
 The client retains the exchange and read-ahead and lends the evidence.
 
+With the optional `tokio` feature, `tokio::Client::start` takes a connected
+`AsyncRead + AsyncWrite + Unpin` stream, a shared clock, frozen trust, server and
+connection deadline. Use the runtime's `TokioClock` for runtime deadlines.
+`maintain` and `handshake` are futures. Dropping either cancels its alarm and
+parks the client with all settled output and read-ahead intact. A new poll
+registers the current waker. A busy handshake yields after a bounded turn.
+
 Keep `pump::Pump` across the service transition. Its `Core` supplies deadlines, advances
 with a reading and task context, and signals when input may cross pending output.
 Its `Port` supplies raw read marks, receives the possible and settled counts and
@@ -183,12 +190,21 @@ Rules on the wire that an implementer would otherwise have to guess:
 **Decided 2027-01-01: X25519 is allowed inside the ML-KEM hybrid**, as in TLS, and never alone. `docs/crypto-transition.md` has the reasons. The one machine that straumr
 has to reach today is nas, with OpenSSH 10.6p2, which has the hybrid. The order of the ciphers follows straumr-tls and OpenSSH.
 
-The initial exchange runs in `exchange::Exchange`. Start with frozen trust, the intended server
-and the initial reading. Advance time on entry and after waits. `turn` gives one write offer, asks
+The initial exchange and renewal run in `exchange::Exchange`. Start with frozen trust, the intended server
+and the initial reading. Call `advance(now, rng)` before each turn, including after a write or wait. `turn` gives one write offer, asks
 for input or lends the evidence of service acceptance. Settle each offer before calling again.
 `input` borrows a marked read and consumes at most one identification or packet. Keep its suffix
 with its mark, including across the outbound NEWKEYS. An accepted exchange owns the authenticated
 transport, session ID and verified host. The evidence alone cannot start a service on another connection.
+
+The private `Client` in src/client.rs keeps `Running` inside `Rekey`. Its service currently
+stops at acceptance. Join login and channel there. Dispatch service input only through the
+receive gate in `Client::action` and take new output only through `Client::sender`, with the
+wire slot empty and the reply FIFO drained. An already sealed packet keeps its place.
+Queue required replies in order. Keep reading when full and fail if another reply cannot fit.
+Renewal offers only schemes for the first host key. The key age starts at the outbound
+switch. At 64 remaining sequence or invocation increments start renewal early, and fail
+on exhaustion even during renewal.
 
 ## Trust
 
@@ -269,6 +285,21 @@ enum Credential<I> {
 - A password that has to be changed is an error of its own. Nothing is changed.
 - Passwords, keys and answers are wiped, with the packets that carried them.
 
+After encrypted service acceptance the connection supplies its own `login::Destination`
+to `login::Machine::start`. Use `Identity::local` with the decoded key or `Identity::external`
+with a canonical public key, permitted schemes and a signer. After a failure, intersect the
+remaining plan in order with the latest methods. An explicit `NoCredentials` can never be
+advertised. Skip a subject already credited by partial success. Refusal uses original
+zero-based plan slots and exposes the latest methods separately from Debug.
+
+Call `advance` before taking output and while `signing`. Take each payload once with the
+send gate open and call `sent` only when the whole packet settles. Capture `read_mark`
+at each raw read (default before login), then pass the first byte's mark to `input`.
+A banner borrows its text for that event. Its whole payload counts toward the budget.
+While `requires_success` holds, dispatch the next packet to login before ordinary transport
+handling or terminate. Only `Event::Authenticated` starts the channel, with the final
+extension list replacing the earlier one. Drop the machine on cancellation.
+
 Key files: a decoder for bytes in OpenSSH's format, plain and with a passphrase. The latter needs bcrypt-pbkdf and AES-CTR. Its
 errors never quote the key.
 
@@ -282,6 +313,17 @@ One `session` channel, one request for `sftp`, and data only after the server ag
 - Half-closes, the exit status and the close are recorded apart. A peer may send them in several orders.
 - The server's error output goes into a limited tail and takes part in the same window.
 - Reading goes on while a write waits. Control messages move without credit.
+
+After login, start with `channel::Channel::<M>::default()`. Give `input` the authenticated payload
+and its original mark. Drain `data` with `consume_data` before admitting more ordinary data.
+Enqueue each `Event::Reply` immediately in the bounded connection FIFO. Drain replies before
+calling `control`, then `send`, only with the send gate open and an empty write slot.
+A `send` result of `None` consumes nothing. Pass `Data::accepted` to the packet ledger.
+Call `written` once when a control or data packet finishes, never for a FIFO reply.
+Only then can an open or subsystem answer be accepted or advertised credit reused.
+Batch released credit once the receive deficit exceeds three maximum data packets.
+Keep up to 4 KiB of the open failure description or exit signal message.
+`Event::Refused` schedules close. `finished` requires both closes and drained input.
 
 **What straumr-sftp needs beyond a stream.** After a lost connection it says whether a change may have reached the server. Its
 `OutputLog` and `Arrival` do that today and keep their meaning:
@@ -403,9 +445,9 @@ control packets in between, retries, cancelling and an early end.
 
 The two hybrid fixtures have other host keys or ciphers. The additional OpenSSH 10.6p2 recordings in
 devtools/live/testdata cover RSA-SHA-512 with AES-128-GCM, RSA-SHA-256 with AES-256-GCM and
-P-384 with AES-128-GCM through acceptance of ssh-userauth. Only the manual live runner starts sshd. It exercises the blocking driver with OS
+P-384 with AES-128-GCM through acceptance of ssh-userauth. Only the manual live runner starts sshd. It exercises both drivers with OS
 entropy separately from recording. The gate replays each recording through the
-core and the blocking client with three fragment sizes. The ssh_exchange fuzz target drives
+core and both clients with three fragment sizes. The ssh_exchange fuzz target drives
 server wire input through the same core.
 
 ## Order of work
@@ -415,7 +457,7 @@ construction and in all four workspace sweeps. Switch to the published library l
 family integration. Remaining steps keep their numbers. Each is done when its tests pass.
 
 5. Side by side: renewed keys with traffic that crosses, login, and the channel.
-6. The Tokio driver, and recordings of whole sessions for both.
+6. Recordings of whole sessions for both drivers.
 7. straumr-sftp over it. The process code goes in the same change.
 8. Live runs, README, `docs/security.md`, CHANGELOG.
 

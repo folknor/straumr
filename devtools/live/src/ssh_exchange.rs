@@ -13,7 +13,9 @@ use straumr_host::BlockingClock;
 #[cfg(any(unix, test))]
 use straumr_live::ssh::{self, Fixture};
 #[cfg(any(unix, test))]
-use straumr_ssh::{blocking::Client, trust::HostTrust, wait::Blocking};
+use straumr_ssh::{
+    blocking::Client, tokio::Client as AsyncClient, trust::HostTrust, wait::Blocking,
+};
 use straumr_ssh::{exchange::Cipher, settings::Scheme};
 #[cfg(any(unix, test))]
 use straumr_ssh::{
@@ -107,7 +109,9 @@ fn drive(
     let mut mark = 0;
     let mut wrote = false;
     loop {
-        exchange.advance(fixture.now()).map_err(failed)?;
+        exchange
+            .advance(fixture.now(), &mut fixture.entropy)
+            .map_err(failed)?;
         let turn = exchange.turn(NonZeroUsize::MAX).map_err(failed)?;
         if wrote && !matches!(turn, Turn::Write(_)) {
             fixture.completed();
@@ -180,7 +184,12 @@ fn run(case: Case) -> io::Result<Evidence> {
         .write_all(case.key())?;
     // Exercise the production clock and entropy independently of capture.
     let mut recording = None;
-    for capture in [false, true] {
+    enum Driver {
+        Blocking,
+        Tokio,
+        Capture,
+    }
+    for driver in [Driver::Blocking, Driver::Tokio, Driver::Capture] {
         let (stream, peer) = UnixStream::pair()?;
         let interrupt = stream.try_clone()?;
         let guard = straumr_test_wait::Guard::new(patience(), move || {
@@ -208,7 +217,7 @@ fn run(case: Case) -> io::Result<Evidence> {
             ])
             .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(peer)));
-        let fixture = capture
+        let fixture = matches!(driver, Driver::Capture)
             .then(|| ssh::capture(case.0, version, &cmd))
             .transpose()?;
         let mut child = child::Running::spawn(&mut cmd)?;
@@ -216,6 +225,22 @@ fn run(case: Case) -> io::Result<Evidence> {
         if let Some((fixture, mut recorder)) = fixture {
             drive(case, fixture, &mut recorder.tap(stream), 8192)?;
             recording = Some(recorder.finish()?);
+        } else if matches!(driver, Driver::Tokio) {
+            stream.set_nonblocking(true)?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async move {
+                    let (server, trust) = destination(case)?;
+                    let socket = tokio::net::UnixStream::from_std(stream)?;
+                    let clock = std::sync::Arc::new(
+                        straumr_host::TokioClock::try_current().map_err(failed)?,
+                    );
+                    let mut client =
+                        AsyncClient::start(socket, clock, &trust, &server, Deadline::Never)
+                            .map_err(failed)?;
+                    verify(case, &client.handshake().await.map_err(failed)?)
+                })?;
         } else {
             let (server, trust) = destination(case)?;
             let socket = straumr_host::socket::TimedSocket::new(stream)?;
@@ -254,27 +279,41 @@ fn check_replay(case: Case, recording: &[u8]) -> io::Result<()> {
         let result = drive(case, fixture, &mut stream, fragment);
         stream.finish()?;
         result?;
-        let (fixture, mut stream) = ssh::replay(case.0, recording)?;
         let (server, trust) = destination(case)?;
-        let mut pending = std::collections::VecDeque::new();
-        let result = (|| {
-            let io = Blocking::new(
-                Fragments {
-                    stream: &mut stream,
-                    fragment,
-                    pending: &mut pending,
-                },
-                BlockingClock::system(),
-            )
-            .map_err(failed)?;
-            let mut client =
-                Client::with_rng(io, &trust, &server, Deadline::Never, fixture.entropy)
+        for asynchronous in [false, true] {
+            let (fixture, mut stream) = ssh::replay(case.0, recording)?;
+            let mut pending = std::collections::VecDeque::new();
+            let io = Fragments {
+                stream: &mut stream,
+                fragment,
+                pending: &mut pending,
+            };
+            let result = if asynchronous {
+                futures_lite::future::block_on(async {
+                    let mut client = AsyncClient::with_rng(
+                        io,
+                        straumr_host::SystemClock::shared().clone(),
+                        &trust,
+                        &server,
+                        Deadline::Never,
+                        fixture.entropy,
+                    )
                     .map_err(failed)?;
-            verify(case, &client.handshake().map_err(failed)?)
-        })();
-        stream.finish()?;
-        result?;
-        assert!(pending.is_empty());
+                    verify(case, &client.handshake().await.map_err(failed)?)
+                })
+            } else {
+                (|| {
+                    let io = Blocking::new(io, BlockingClock::system()).map_err(failed)?;
+                    let mut client =
+                        Client::with_rng(io, &trust, &server, Deadline::Never, fixture.entropy)
+                            .map_err(failed)?;
+                    verify(case, &client.handshake().map_err(failed)?)
+                })()
+            };
+            stream.finish()?;
+            result?;
+            assert!(pending.is_empty());
+        }
     }
     Ok(())
 }
@@ -321,5 +360,43 @@ impl Write for Fragments<'_, '_> {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod asynchronous {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    impl AsyncRead for Fragments<'_, '_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = self.read(buf.initialize_unfilled())?;
+            buf.advance(n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Fragments<'_, '_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(self.write(bytes))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(self.flush())
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
     }
 }
