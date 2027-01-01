@@ -6,7 +6,7 @@ struct TimerId(u64);
 use super::*;
 use crate::locks::QueueTimeLock;
 use std::task::{Wake, Waker};
-use straumr_base::time::Reading;
+use straumr_base::{time::Reading, wakers::wake_all};
 
 pub(super) type Registration = Box<dyn Send>;
 
@@ -89,7 +89,7 @@ impl Wake for Due {
         // after expiry then has no timer and must not wait indefinitely.
         if let Some(waiter) = line.waiting.remove(&self.1) {
             let _settled = waiter.outcome.set(Outcome::Stopped);
-            wakes.push(waiter.waker);
+            wakes.extend(line.wakers.remove(&self.1));
             line.retired.extend(waiter.timer);
         }
         shared.tell(line, wakes);

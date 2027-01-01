@@ -874,6 +874,8 @@ pub(crate) struct Reservation {
     last_word: Arc<LastWord>,
 }
 pub(crate) struct Head {
+    /// Fixed HTTP/1 body on a connection that could be reused after EOF.
+    pub drain: Option<std::num::NonZeroU64>,
     pub status: straumr_http_core::Status,
     pub headers: HeaderMap,
     pub protocol: HttpProtocol,

@@ -1,4 +1,20 @@
-use super::*;
+use super::head;
+use futures_lite::{AsyncReadExt, future::block_on};
+use straumr_server::web::*;
+fn at(
+    h: straumr_server::RequestMessage<'_>,
+    now: Option<straumr_base::time::UnixTime>,
+) -> conditional::Conditions<'_> {
+    let wall = straumr_test_support::HandClock::undated();
+    wall.date(now);
+    conditional::Conditions::new(
+        h,
+        &straumr_server::Clocks {
+            wall,
+            ..Default::default()
+        },
+    )
+}
 
 #[cfg(feature = "files")]
 #[test]
@@ -15,11 +31,17 @@ fn embedded_rejects_invalid_or_ambiguous_metadata() {
     };
     for mime in ["", "  ", "text", "text/plain\r\nx: y"] {
         assert_eq!(
-            Embedded::new(mime, [plain.clone()]).err(),
-            Some(InvalidContentType)
+            MediaType::new(mime).err(),
+            Some(straumr_server::FieldError::Malformed)
         );
     }
-    let duplicate = |other| Embedded::new("text/plain", [plain.clone(), other]).err();
+    let duplicate = |other| {
+        Embedded::new(
+            straumr_server::web::MediaType::new("text/plain").unwrap(),
+            [plain.clone(), other],
+        )
+        .err()
+    };
     assert_eq!(
         duplicate(Asset {
             etag: StrongTag::parse(b"\"other\"").unwrap(),
@@ -44,7 +66,7 @@ fn validators_before_ranges() {
     use files::*;
     let get = |fields: &str| {
         Embedded::new(
-            "text/plain",
+            straumr_server::web::MediaType::new("text/plain").unwrap(),
             [Asset {
                 data: b"abcdef",
                 encoding: straumr_http_core::ContentCoding::Identity,
@@ -52,7 +74,7 @@ fn validators_before_ranges() {
             }],
         )
         .unwrap()
-        .serve(&head(fields).view())
+        .serve(at(head(fields).view(), NOW))
     };
     for (span, status, data) in [
         ("bytes=1-3", 206, "bcd"),
@@ -114,9 +136,12 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
     };
     let get = |fields: &str, stored: &[ContentCoding]| {
         let variants: Vec<_> = stored.iter().copied().map(asset).collect();
-        Embedded::new("text/plain", variants)
-            .unwrap()
-            .serve(&head(fields).view())
+        Embedded::new(
+            straumr_server::web::MediaType::new("text/plain").unwrap(),
+            variants,
+        )
+        .unwrap()
+        .serve(at(head(fields).view(), NOW))
     };
     for (stored, sent) in [
         (&[Zstd, Br, Gzip][..], "gzip"),
@@ -171,8 +196,8 @@ const NOW: Option<straumr_base::time::UnixTime> =
     straumr_base::time::UnixTime::new(straumr_base::time::UnixSecond::EPOCH, 0);
 
 #[cfg(all(feature = "files", any(unix, windows)))]
-fn text() -> files::ContentType<'static> {
-    files::ContentType::new("text/plain").unwrap()
+fn text() -> MediaType<'static> {
+    MediaType::new("text/plain").unwrap()
 }
 
 #[cfg(all(feature = "files", any(unix, windows)))]
@@ -235,7 +260,7 @@ fn disk_variants_and_traversal() {
     let dir = Directory::open(&root).unwrap();
     let expected = if root.join("A").exists() { 200 } else { 404 };
     assert_eq!(
-        dir.serve(&head("").view(), RawPath::new("A"), text(), NOW)
+        dir.serve(at(head("").view(), NOW), RawPath::new("A"), text())
             .response()
             .status(),
         expected
@@ -256,7 +281,7 @@ fn disk_variants_and_traversal() {
     .chain(linked_paths)
     {
         assert_eq!(
-            dir.serve(&head("").view(), RawPath::new(path), text(), NOW)
+            dir.serve(at(head("").view(), NOW), RawPath::new(path), text())
                 .response()
                 .status(),
             404
@@ -264,10 +289,9 @@ fn disk_variants_and_traversal() {
     }
     let release = Directory::open_release(&root, straumr_server::web::files::Revision(42)).unwrap();
     let published = release.serve(
-        &head("Accept-Encoding: br\r\n").view(),
+        at(head("Accept-Encoding: br\r\n").view(), NOW),
         RawPath::new("a"),
         text(),
-        NOW,
     );
     assert_eq!(
         published.response().header_value("etag"),
@@ -282,7 +306,7 @@ fn disk_variants_and_traversal() {
             .unwrap()
             .into(),
     );
-    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), text(), now);
+    let serve = |s: &str| dir.serve(at(head(s).view(), now), RawPath::new("a"), text());
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
     assert_eq!(reply.response().status(), 206);
     assert_eq!(
@@ -318,7 +342,7 @@ fn disk_ranges_resume_only_the_selected_representation() {
     std::fs::write(root.path().join("a"), b"original").unwrap();
     std::fs::write(root.path().join("a.br"), b"brotli").unwrap();
     let serve = |dir: &Directory, fields: &str| {
-        dir.serve(&head(fields).view(), RawPath::new("a"), text(), NOW)
+        dir.serve(at(head(fields).view(), NOW), RawPath::new("a"), text())
     };
     let tag = |reply: &Reply| {
         let value = reply.response().header_value("etag").unwrap();
@@ -379,7 +403,7 @@ fn replacement_leaves_an_open_range_on_the_bytes_that_were_hashed() {
     std::fs::write(&path, b"old bytes").unwrap();
     std::fs::write(&next, b"new bytes").unwrap();
     let dir = files::Directory::open(root.path()).unwrap();
-    let serve = |fields: &str| dir.serve(&head(fields).view(), RawPath::new("a"), text(), NOW);
+    let serve = |fields: &str| dir.serve(at(head(fields).view(), NOW), RawPath::new("a"), text());
     let first = serve("");
     let tag = std::str::from_utf8(first.response().header_value("etag").unwrap()).unwrap();
     let fields = format!("Range: bytes=1-\r\nIf-Range: {tag}\r\n");
@@ -403,7 +427,7 @@ fn file_date_and_preconditions_follow_the_driver_clock() {
     let root = straumr_test_support::Scratch::new("file-date");
     std::fs::write(root.path().join("a"), b"original").unwrap();
     let dir = files::Directory::open(root.path()).unwrap();
-    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), text(), NOW);
+    let serve = |s: &str| dir.serve(at(head(s).view(), NOW), RawPath::new("a"), text());
     let date = "Thu, 01 Jan 1970 00:00:00 GMT";
     for (fields, status) in [
         (String::new(), 200),
@@ -423,12 +447,11 @@ fn file_date_and_preconditions_follow_the_driver_clock() {
 #[cfg(feature = "files")]
 #[test]
 fn web_contract_file_method_precedes_negotiation() {
-    let mut conn = ServerConn::new();
-    let wire = b"POST / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *;q=0\r\n\r\n";
-    assert_eq!(conn.feed(wire), wire.len());
-    let ServerEvent::Request(h) = conn.poll().unwrap() else {
-        panic!("expected a request")
-    };
+    let req = Request::build(straumr_server::Method::POST, "/")
+        .header("host", "a")
+        .header("accept-encoding", "*;q=0")
+        .body("")
+        .unwrap();
     let check = |reply: Reply| {
         assert_eq!(reply.response().status(), 405);
         assert_eq!(
@@ -438,7 +461,7 @@ fn web_contract_file_method_precedes_negotiation() {
     };
     check(
         files::Embedded::new(
-            "text/plain",
+            straumr_server::web::MediaType::new("text/plain").unwrap(),
             [files::Asset {
                 data: b"file",
                 encoding: straumr_http_core::ContentCoding::Identity,
@@ -446,14 +469,14 @@ fn web_contract_file_method_precedes_negotiation() {
             }],
         )
         .unwrap()
-        .serve(&h),
+        .serve(req.conditions()),
     );
     #[cfg(any(unix, windows))]
     {
         let root = straumr_test_support::Scratch::new("file-method");
         std::fs::write(root.path().join("item"), b"file").unwrap();
         let dir = files::Directory::open(root.path()).unwrap();
-        check(dir.serve(&h, RawPath::new("item"), text(), NOW));
+        check(dir.serve(req.conditions(), RawPath::new("item"), text()));
     }
 }
 
@@ -464,7 +487,7 @@ fn short_names_and_what_is_no_file_are_not_found() {
     let root = straumr_test_support::Scratch::new("short");
     let dir = files::Directory::open(root.path()).unwrap();
     let status = |name: &str| {
-        let reply = dir.serve(&head("").view(), RawPath::new(name), text(), NOW);
+        let reply = dir.serve(at(head("").view(), NOW), RawPath::new(name), text());
         assert!(reply.error().is_none(), "{name}: {:?}", reply.error());
         reply.response().status().as_u16()
     };
@@ -522,13 +545,13 @@ fn no_other_spelling_opens_a_hidden_name() {
         ("wait\u{2026}.txt", "wait%E2%80%A6.txt", 200),
     ] {
         std::fs::write(root.path().join(name), b"x").unwrap();
-        let reply = dir.serve(&head("").view(), RawPath::new(encoded), text(), NOW);
+        let reply = dir.serve(at(head("").view(), NOW), RawPath::new(encoded), text());
         assert_eq!(reply.response().status(), expected, "{encoded}");
     }
     std::fs::create_dir(root.path().join("\u{200C}.dir")).unwrap();
     std::fs::write(root.path().join("\u{200C}.dir/item"), b"x").unwrap();
     let path = RawPath::new("%E2%80%8C.dir/item");
-    let reply = dir.serve(&head("").view(), path, text(), NOW);
+    let reply = dir.serve(at(head("").view(), NOW), path, text());
     assert_eq!(reply.response().status(), 404);
 }
 
@@ -575,7 +598,7 @@ fn web_contract_file_names_at_the_filesystem_limit() {
     let dir = files::Directory::open(root.path()).unwrap();
     for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 406)] {
         let h = head(&format!("Accept-Encoding: {offer}\r\n"));
-        let reply = dir.serve(&h.view(), RawPath::new(&name), text(), NOW);
+        let reply = dir.serve(at(h.view(), NOW), RawPath::new(&name), text());
         assert_eq!(reply.response().status(), expected, "{:?}", reply.error());
     }
 }
@@ -608,7 +631,11 @@ fn representation_selection_ignores_storage_order() {
     ];
     for _ in 0..assets.len() {
         assets.rotate_left(1);
-        let files = Embedded::new("text/plain", assets.clone()).unwrap();
+        let files = Embedded::new(
+            straumr_server::web::MediaType::new("text/plain").unwrap(),
+            assets.clone(),
+        )
+        .unwrap();
         for (offers, bytes, tag) in [
             ("", "plain", "p"),
             ("*", "zstd", "z"),
@@ -616,7 +643,7 @@ fn representation_selection_ignores_storage_order() {
             ("br, gzip;q=0.1", "br", "b"),
         ] {
             let request = head(&format!("Accept-Encoding: {offers}\r\n"));
-            let reply = files.serve(&request.view());
+            let reply = files.serve(at(request.view(), NOW));
             assert_eq!(reply.body_bytes(), Some(bytes.as_bytes()));
             assert_eq!(
                 reply.response().header_value("etag"),

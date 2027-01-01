@@ -52,7 +52,7 @@ limits.
 
 - **`straumr-http-core` and `straumr-http`:** sans-IO HTTP/1.1 and HTTP/2
   engines and a pooled client. A request is made again by the client only if
-  `Config::replay` or `Request::replay` asks for it, and then once at most, as is
+  `Config::replay` or `RequestBuilder::replay` asks for it, and then once at most, as is
   each redirect that it follows. `straumr-http` does not read proxy settings on
   its own (pair with `straumr-proxy` when proxies are needed).
 - **`straumr-server`:** HTTP/1.1 server and optional web layer, whose servers
@@ -107,18 +107,18 @@ limits.
   request into a `GET` is followed. `SchemePolicy` can
   [restrict cleartext](#known-trade-offs). The client limits response body bytes before content
   decoding (`Config::wire_limit`) and after it (`Config::decoded_limit`) to
-  2 GiB each by default. `Request::decoded_limit` overrides the latter.
+  2 GiB each by default. `RequestBuilder::decoded_limit` overrides the latter.
   Helpers that buffer a body collect no more than
   `ClientLimits::buffered_body` (32 MiB default). Errors
   and `Debug` output omit URLs, header values, and bodies.
 - **HTTP server (`straumr-server`):** listeners share `Admission` limits (256
   concurrent connections, 16 queued, 10 s handshake timeout, 5 s admission
   timeout, 2 s head grace, 30 s drain timeout by default), and routes declare a
-  `BodyLimit`. The layers of a set of routes or of a single route run only for a
+  `BodyLimit`. The layers of a mounted set of routes or of a single route run only for a
   request that matches one of these. An unknown path is answered with 404 and a
   known one without the method with 405, ahead of any check in such a layer, so a client
   without credentials can find out which paths there are. A check that is to come
-  before that belongs in `App::layer`. The server gives a few answers without any
+  before that belongs in `app.routes.layer(..)`. The server gives a few answers without any
   layer, such as that to a malformed head, and tells its listener of them.
   The server decodes no request, and content in a coding, such as gzip, does not reach a
   handler: behind the layers of its route it is answered with 415. A handler that is to
@@ -270,8 +270,8 @@ defaults for the others.
   Lower `ClientLimits::connections` to reduce the aggregate window budget.
 - **Uploads that wait for a place** under a `web::Concurrency` limit leave the
   connection's window to those that have one. Each can take up to its
-  `stream_window` in a `sync_route` and up to the `BodyLimit` of the route in a
-  `collected_route`, and there are never more of them, across all connections,
+  `stream_window` in a `Handler::limited` and up to the `BodyLimit` of the route with
+  `Handler::collected` or `Handler::collected_bytes`, and there are never more of them, across all connections,
   than the limit has places and lets wait. There is no such bound for an async
   handler that collects its upload (`Body::collect`, `Request::json` or an argument
   such as `extract::Json`): that can take the
@@ -562,6 +562,7 @@ These stay as they are:
   returns it. A faulty RSA private operation can expose the private key. TLS
   also verifies its own RSA handshake signatures. ECDSA derives its nonce from
   the private key and the message digest (RFC 6979) and draws no randomness.
+  If all 128 deterministic candidates fail, signing returns `NonceExhausted`.
   ML-DSA mixes fresh randomness into every signature. Neither verifies the
   signature that it has just computed, so a fault in the computation can make
   either return an invalid one, and faulty signatures can put the private key

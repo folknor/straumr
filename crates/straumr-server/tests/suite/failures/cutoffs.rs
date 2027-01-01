@@ -12,25 +12,40 @@ fn a_tokio_server_says_what_it_has_cut_off() {
         let (entered, mut running) = tokio::sync::mpsc::unbounded_channel();
         let handling = entered.clone();
         let mut app = App::default();
-        app.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
-        app.route(Method::GET, "/wait", BodyLimit(0), move |_| {
-            let handling = handling.clone();
-            async move {
-                handling.send(()).unwrap();
-                std::future::pending::<Response>().await
-            }
-        });
-        app.route(Method::GET, "/up", BodyLimit(0), move |_| {
-            let entered = entered.clone();
-            async {
-                let head = Response::switching_protocols("demo");
-                Reply::takeover_tokio(head, |up| async move {
-                    let _held = up;
-                    entered.send(()).unwrap();
-                    std::future::pending::<io::Result<()>>().await
-                })
-            }
-        });
+        app.routes.add(
+            Method::GET,
+            "/ok",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async { ok() }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/wait",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let handling = handling.clone();
+                async move {
+                    handling.send(()).unwrap();
+                    std::future::pending::<Response>().await
+                }
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/up",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let entered = entered.clone();
+                async {
+                    let head = Response::switching_protocols("demo");
+                    Reply::takeover_tokio(head, |up| async move {
+                        let _held = up;
+                        entered.send(()).unwrap();
+                        std::future::pending::<io::Result<()>>().await
+                    })
+                }
+            }),
+        );
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
         server.admission.drain_timeout = Timeout::After(SHORT);
@@ -113,27 +128,37 @@ fn a_refused_handoff_says_why() {
         ] {
             let mut app = App::default();
             // No route has a `CONNECT`.
-            app.layer(|req, next| async {
+            app.routes.layer(|req, next| async {
                 if req.head().method() == Method::CONNECT {
                     return ok().into();
                 }
                 next.run(req).await
             });
             let demo = || Response::switching_protocols("demo");
-            app.route(Method::GET, "/other", BodyLimit(0), move |_| async move {
-                if tokio {
-                    Reply::takeover(demo(), |_| panic!("wrong driver"))
-                } else {
-                    Reply::takeover_tokio(demo(), |_| async { panic!("wrong driver") })
-                }
-            });
-            app.route(Method::POST, "/unread", BodyLimit(1), move |_| async move {
-                if tokio {
-                    Reply::takeover_tokio(demo(), |_| async { panic!("unread body") })
-                } else {
-                    Reply::takeover(demo(), |_| panic!("unread body"))
-                }
-            });
+            app.routes.add(
+                Method::GET,
+                "/other",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| async move {
+                    if tokio {
+                        Reply::takeover(demo(), |_| panic!("wrong driver"))
+                    } else {
+                        Reply::takeover_tokio(demo(), |_| async { panic!("wrong driver") })
+                    }
+                }),
+            );
+            app.routes.add(
+                Method::POST,
+                "/unread",
+                BodyLimit(1),
+                straumr_server::web::Handler::future(move |_| async move {
+                    if tokio {
+                        Reply::takeover_tokio(demo(), |_| async { panic!("unread body") })
+                    } else {
+                        Reply::takeover(demo(), |_| panic!("unread body"))
+                    }
+                }),
+            );
             let (out, events) = serve(
                 tokio,
                 app,
@@ -172,20 +197,25 @@ fn a_bad_head_is_refused_before_its_handoff() {
             ("GET /other HTTP/1.1\r\nHost: a\r\n\r\n", None),
         ] {
             let mut app = App::default();
-            app.layer(|req, next| async {
+            app.routes.layer(|req, next| async {
                 if req.head().method() == Method::CONNECT {
                     return Response::text(FinalStatus::OK, "no tunnel").into();
                 }
                 next.run(req).await
             });
             let demo = || Response::switching_protocols("demo");
-            app.route(Method::GET, "/other", BodyLimit(0), move |_| async move {
-                if tokio {
-                    Reply::takeover(demo(), |_| panic!("wrong driver"))
-                } else {
-                    Reply::takeover_tokio(demo(), |_| async { panic!("wrong driver") })
-                }
-            });
+            app.routes.add(
+                Method::GET,
+                "/other",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| async move {
+                    if tokio {
+                        Reply::takeover(demo(), |_| panic!("wrong driver"))
+                    } else {
+                        Reply::takeover_tokio(demo(), |_| async { panic!("wrong driver") })
+                    }
+                }),
+            );
             let (out, events) = serve(
                 tokio,
                 app,
@@ -217,10 +247,15 @@ fn a_tokio_server_that_is_dropped_says_that_it_ends() {
     for draining in [false, true] {
         let (entered, mut running) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            entered.send(()).unwrap();
-            std::future::pending::<Response>()
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                entered.send(()).unwrap();
+                std::future::pending::<Response>()
+            }),
+        );
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
         server.admission.drain_timeout = Timeout::After(BEYOND);
@@ -360,58 +395,83 @@ fn waiting(marks: &Marks) -> App {
     use futures_lite::{AsyncReadExt, future};
     let mut app = App::default();
     let begun = marks.clone();
-    app.layer(move |req, next| {
+    app.routes.layer(move |req, next| {
         begun.mark(Mark::Begun);
         next.run(req)
     });
-    app.route(Method::POST, "/async", BodyLimit(9), |req| async {
-        req.body().collect(BodyLimit(9)).await.map(|_| ok())
-    });
-    app.blocking_route(Method::POST, "/sync", BodyLimit(9), |req| {
-        req.body().blocking().collect(BodyLimit(9)).map(|_| ok())
-    });
+    app.routes.add(
+        Method::POST,
+        "/async",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(|req| async {
+            req.body().collect(BodyLimit(9)).await.map(|_| ok())
+        }),
+    );
+    app.routes.add(
+        Method::POST,
+        "/sync",
+        BodyLimit(9),
+        straumr_server::web::Handler::blocking(|req| {
+            req.body().blocking().collect(BodyLimit(9)).map(|_| ok())
+        }),
+    );
     // It has got what it asked for, and asks for no more.
     let own = marks.clone();
-    app.route(Method::POST, "/work", BodyLimit(9), move |mut req| {
-        let own = own.clone();
-        async move {
-            req.reader().read_exact(&mut [0; 4]).await.unwrap();
-            own.mark(Mark::Handler);
-            future::pending::<Response>().await
-        }
-    });
+    app.routes.add(
+        Method::POST,
+        "/work",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(move |mut req| {
+            let own = own.clone();
+            async move {
+                req.reader().read_exact(&mut [0; 4]).await.unwrap();
+                own.mark(Mark::Handler);
+                future::pending::<Response>().await
+            }
+        }),
+    );
     // It lets go of the body while the server waits for what it asked for.
     let own = marks.clone();
-    app.route(Method::POST, "/drop", BodyLimit(9), move |mut req| {
-        let own = own.clone();
-        async move {
-            assert!(
-                future::poll_once(req.reader().read(&mut [0; 9]))
-                    .await
-                    .is_none()
-            );
-            own.reads.notified().await;
-            drop(req);
-            own.mark(Mark::Handler);
-            future::pending::<Response>().await
-        }
-    });
-    let own = marks.clone();
-    app.route(Method::POST, "/panic", BodyLimit(9), move |req| {
-        let own = own.clone();
-        async move {
-            let read = async {
-                drop(req.body().collect(BodyLimit(9)).await);
-                ok()
-            };
-            let panics = async {
+    app.routes.add(
+        Method::POST,
+        "/drop",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(move |mut req| {
+            let own = own.clone();
+            async move {
+                assert!(
+                    future::poll_once(req.reader().read(&mut [0; 9]))
+                        .await
+                        .is_none()
+                );
                 own.reads.notified().await;
+                drop(req);
                 own.mark(Mark::Handler);
-                panic!("test handler panic")
-            };
-            future::or(read, panics).await
-        }
-    });
+                future::pending::<Response>().await
+            }
+        }),
+    );
+    let own = marks.clone();
+    app.routes.add(
+        Method::POST,
+        "/panic",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(move |req| {
+            let own = own.clone();
+            async move {
+                let read = async {
+                    drop(req.body().collect(BodyLimit(9)).await);
+                    ok()
+                };
+                let panics = async {
+                    own.reads.notified().await;
+                    own.mark(Mark::Handler);
+                    panic!("test handler panic")
+                };
+                future::or(read, panics).await
+            }
+        }),
+    );
     app
 }
 
@@ -581,13 +641,18 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         };
         let (stop, serving) = if web {
             let mut app = App::default();
-            app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-                let hold = hold.clone();
-                Reply::takeover(Response::switching_protocols("demo"), move |mut up| {
-                    hold();
-                    up.stream.read(&mut [0; 8]).map(drop)
-                })
-            });
+            app.routes.add(
+                Method::GET,
+                "/",
+                BodyLimit(0),
+                straumr_server::web::Handler::blocking(move |_| {
+                    let hold = hold.clone();
+                    Reply::takeover(Response::switching_protocols("demo"), move |mut up| {
+                        hold();
+                        up.stream.read(&mut [0; 8]).map(drop)
+                    })
+                }),
+            );
             let mut server = web::blocking::Server::new(app)
                 .tcp(listener)
                 .with_events(tx);

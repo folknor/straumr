@@ -128,21 +128,26 @@ fn head(line: &str) -> OwnedRequestHead {
 }
 fn uploads(answer: fn(BodyError) -> Reply) -> App {
     let mut app = App::default();
-    app.route(Method::POST, "/", BodyLimit(9), move |mut req| async move {
-        let mut out = Vec::new();
-        // As an adapter would: the error is an ordinary one then.
-        let read = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut out).await;
-        match read {
-            Ok(_) => ok().into(),
-            Err(error) => {
-                let body = BodyError::of(&error).expect("the body's own");
-                // It says so again.
-                let again = req.body().collect(BodyLimit(1)).await.unwrap_err();
-                assert_eq!(again.to_string(), body.to_string());
-                answer(again)
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(move |mut req| async move {
+            let mut out = Vec::new();
+            // As an adapter would: the error is an ordinary one then.
+            let read = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut out).await;
+            match read {
+                Ok(_) => ok().into(),
+                Err(error) => {
+                    let body = BodyError::of(&error).expect("the body's own");
+                    // It says so again.
+                    let again = req.body().collect(BodyLimit(1)).await.unwrap_err();
+                    assert_eq!(again.to_string(), body.to_string());
+                    answer(again)
+                }
             }
-        }
-    });
+        }),
+    );
     app
 }
 /// Ten bytes to a route that takes nine.
@@ -178,7 +183,7 @@ fn a_layer_sees_the_status_that_goes_out() {
         let (tx, seen) = mpsc::channel();
         for layer in ["outer", "inner"] {
             let tx = tx.clone();
-            app.layer(move |req, next| {
+            app.routes.layer(move |req, next| {
                 let tx = tx.clone();
                 async move {
                     let reply = next.run(req).await;
@@ -219,16 +224,21 @@ fn an_upload_answers_for_itself_alone() {
         let inner = size > 1;
         // The layer's request gets a 413, and the client a 400.
         let mut app = App::default();
-        app.route(Method::POST, "/", BodyLimit(9), |req| async {
-            match req.body().collect(BodyLimit(1)).await {
-                Ok(_) => Ok(ok()),
-                Err(_) => Err(io::Error::other("the handler's")),
-            }
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            straumr_server::web::Handler::future(|req| async {
+                match req.body().collect(BodyLimit(1)).await {
+                    Ok(_) => Ok(ok()),
+                    Err(_) => Err(io::Error::other("the handler's")),
+                }
+            }),
+        );
         let (tx, seen) = mpsc::channel();
         // Further out, it sees the upload of the client.
         let looks = tx.clone();
-        app.layer(move |req, next| {
+        app.routes.layer(move |req, next| {
             let tx = looks.clone();
             async move {
                 let reply = next.run(req).await;
@@ -236,7 +246,7 @@ fn an_upload_answers_for_itself_alone() {
                 reply
             }
         });
-        app.layer(move |mut req, next| {
+        app.routes.layer(move |mut req, next| {
             let tx = tx.clone();
             async move {
                 let mut out = Vec::new();
@@ -276,7 +286,7 @@ fn a_filter_around_a_settled_answer_is_done_before_the_head() {
         let ran = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&ran);
         let (tx, seen) = mpsc::channel();
-        app.layer(move |req, next| {
+        app.routes.layer(move |req, next| {
             let tx = tx.clone();
             async move {
                 let reply = next.run(req).await;
@@ -288,7 +298,7 @@ fn a_filter_around_a_settled_answer_is_done_before_the_head() {
                 reply
             }
         });
-        app.layer(move |req, next| {
+        app.routes.layer(move |req, next| {
             let tail = if fails {
                 Err(ErrorKind::InvalidData.into())
             } else {
@@ -337,7 +347,7 @@ fn a_filter_around_a_settled_answer_is_done_before_the_head() {
 fn a_late_timeout_and_a_failed_upload_are_both_known() {
     let mut app = App::default();
     let (tx, seen) = mpsc::channel();
-    app.layer(move |req, next| {
+    app.routes.layer(move |req, next| {
         let tx = tx.clone();
         async move {
             let reply = next.run(req).await;
@@ -348,10 +358,15 @@ fn a_late_timeout_and_a_failed_upload_are_both_known() {
         }
     });
     app.request_timeout(straumr_base::time::Timeout::After(SHORT));
-    app.route(Method::POST, "/", BodyLimit(9), |req| async {
-        assert!(req.body().collect(BodyLimit(9)).await.is_err());
-        std::future::pending::<Response>().await
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(|req| async {
+            assert!(req.body().collect(BodyLimit(9)).await.is_err());
+            std::future::pending::<Response>().await
+        }),
+    );
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -459,11 +474,11 @@ fn a_source_that_fails_is_the_applications() {
     for tokio in [false, true] {
         for (nth, (reply, phase, kind)) in cases.into_iter().enumerate() {
             let mut app = App::default();
-            app.route(
+            app.routes.add(
                 Method::GET,
                 "/ok",
                 BodyLimit(0),
-                move |_| async move { reply() },
+                straumr_server::web::Handler::future(move |_| async move { reply() }),
             );
             let set =
                 |config: &mut Config| config.silence = straumr_base::time::Timeout::After(SHORT);
@@ -534,16 +549,21 @@ fn a_producer_does_not_hide_that_the_client_left() {
     for filtered in [false, true] {
         for made in made {
             let mut app = App::default();
-            app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-                let reply = Reply::writer(FinalStatus::OK, None, move |out| {
-                    made((0..1 << 16).try_for_each(|_| out.write_all(&[b'x'; 1024])))
-                });
-                if filtered {
-                    reply.filter_body(Tail(Ok(b""), Arc::default()))
-                } else {
-                    reply
-                }
-            });
+            app.routes.add(
+                Method::GET,
+                "/",
+                BodyLimit(0),
+                straumr_server::web::Handler::blocking(move |_| {
+                    let reply = Reply::writer(FinalStatus::OK, None, move |out| {
+                        made((0..1 << 16).try_for_each(|_| out.write_all(&[b'x'; 1024])))
+                    });
+                    if filtered {
+                        reply.filter_body(Tail(Ok(b""), Arc::default()))
+                    } else {
+                        reply
+                    }
+                }),
+            );
             let listener = TcpListener::loopback();
             let addr = listener.local_addr().unwrap();
             let (tx, events) = mpsc::sync_channel(8);
@@ -583,9 +603,14 @@ fn a_producer_does_not_hide_that_the_client_left() {
 fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
     let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Err::<Response, _>(io::Error::other("test failure"))
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Err::<Response, _>(io::Error::other("test failure"))
+        }),
+    );
     let (tx, events) = mpsc::sync_channel(8);
     let sink = EventSink::new(tx);
     let mut stream = crate::script::Wire(Memory::new(wire));
@@ -648,10 +673,15 @@ fn nothing_an_application_keeps_holds_the_channel_open() {
         let kept = Arc::new(Mutex::new(Vec::new()));
         let keep = Arc::clone(&kept);
         let mut app = App::default();
-        app.route(Method::GET, "/ok", BodyLimit(0), move |req| {
-            keep.lock().unwrap().push(req);
-            async { ok() }
-        });
+        app.routes.add(
+            Method::GET,
+            "/ok",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |req| {
+                keep.lock().unwrap().push(req);
+                async { ok() }
+            }),
+        );
         let (out, events) = serve(tokio, app, |_| {}, |addr| ask(addr, GET.as_bytes(), false));
         assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
         assert!(events.is_empty(), "{events:?}");
@@ -666,11 +696,16 @@ fn a_late_panic_of_a_worker_still_reaches_the_channel() {
     let (release, gate) = mpsc::channel::<()>();
     let gate = Arc::new(Mutex::new(gate));
     let mut app = App::default();
-    app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| -> Response {
-        entered.send(()).unwrap();
-        gate.lock().unwrap().recv().unwrap();
-        panic!("test handler panic")
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| -> Response {
+            entered.send(()).unwrap();
+            gate.lock().unwrap().recv().unwrap();
+            panic!("test handler panic")
+        }),
+    );
     let (tx, events) = mpsc::sync_channel(8);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -717,21 +752,26 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
     for parked in [false, true] {
         let (lend, lent) = mpsc::channel();
         let mut app = App::default();
-        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-            let lend = lend.clone();
-            let head = Response::switching_protocols("demo");
-            if parked {
-                Reply::session(head, move |up, _| {
-                    lend.send(up.stream).unwrap();
-                    Ok(|_: web::blocking::Event| panic!("test session panic"))
-                })
-            } else {
-                Reply::takeover(head, move |up| {
-                    lend.send(up.stream).unwrap();
-                    panic!("test session panic")
-                })
-            }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(move |_| {
+                let lend = lend.clone();
+                let head = Response::switching_protocols("demo");
+                if parked {
+                    Reply::session(head, move |up, _| {
+                        lend.send(up.stream).unwrap();
+                        Ok(|_: web::blocking::Event| panic!("test session panic"))
+                    })
+                } else {
+                    Reply::takeover(head, move |up| {
+                        lend.send(up.stream).unwrap();
+                        panic!("test session panic")
+                    })
+                }
+            }),
+        );
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (tx, events) = mpsc::sync_channel(8);
@@ -774,11 +814,16 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
         let (finish, finished) = mpsc::channel::<()>();
         let finished = Mutex::new(finished);
         let mut app = App::default();
-        app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-            started.send(()).unwrap();
-            finished.lock().unwrap().recv_timeout(patience()).unwrap();
-            ok()
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(move |_| {
+                started.send(()).unwrap();
+                finished.lock().unwrap().recv_timeout(patience()).unwrap();
+                ok()
+            }),
+        );
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let handle = listener.try_clone().unwrap();
@@ -835,7 +880,12 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
 fn a_broken_listener_leaves_the_others_serving() {
     for tokio in [false, true] {
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async { ok() });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async { ok() }),
+        );
         let listeners = [(); 2].map(|()| TcpListener::loopback());
         let handles = [0, 1].map(|i: usize| listeners[i].try_clone().unwrap());
         let addr = listeners[1].local_addr().unwrap();
@@ -924,10 +974,15 @@ fn what_ends_an_upload_names_its_phase() {
         let (tx, events) = mpsc::sync_channel(8);
         let (entered, reading) = mpsc::channel();
         let mut app = App::default();
-        app.blocking_route(Method::POST, "/", BodyLimit(9), move |req| {
-            entered.send(()).unwrap();
-            req.body().blocking().collect(BodyLimit(9)).map(|_| ok())
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            straumr_server::web::Handler::blocking(move |req| {
+                entered.send(()).unwrap();
+                req.body().blocking().collect(BodyLimit(9)).map(|_| ok())
+            }),
+        );
         let failed = if total != straumr_base::time::Timeout::Off {
             // The standalone driver has nobody to stop it.
             let mut config = Config::default();
@@ -978,19 +1033,24 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
     let mut inner = App::default();
     let (entered, running) = mpsc::channel();
     // As much as the head of the request says there is.
-    inner.route(Method::GET, "/ok", BodyLimit(9), move |_| {
-        let entered = entered.clone();
-        async move {
-            Reply::writer(FinalStatus::OK, None, move |_| {
-                entered.send(()).unwrap();
-                panic!("test producer panic")
-            })
-        }
-    });
+    inner.routes.add(
+        Method::GET,
+        "/ok",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(move |_| {
+            let entered = entered.clone();
+            async move {
+                Reply::writer(FinalStatus::OK, None, move |_| {
+                    entered.send(()).unwrap();
+                    panic!("test producer panic")
+                })
+            }
+        }),
+    );
     let inner = Arc::new(inner);
     let mut app = App::default();
     let (tx, kept) = mpsc::channel();
-    app.layer(move |req, next| {
+    app.routes.layer(move |req, next| {
         let tx = tx.clone();
         async move {
             let reader = next.run(req).await.into_reader();
@@ -999,13 +1059,18 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
             ok()
         }
     });
-    app.route(Method::GET, "/ok", BodyLimit(0), move |_| {
-        let inner = Arc::clone(&inner);
-        async move {
-            let head = head("GET /ok");
-            inner.call(Request::new(head, Vec::new()).unwrap()).await
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/ok",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let inner = Arc::clone(&inner);
+            async move {
+                let head = head("GET /ok");
+                inner.call(Request::new(head, Vec::new()).unwrap()).await
+            }
+        }),
+    );
     let (events, reports) = mpsc::sync_channel(8);
     let id = straumr_server::ConnectionId::next();
     let info = ContextInfo {
@@ -1053,10 +1118,15 @@ fn writes(length: usize) -> [Vec<usize>; 2] {
     };
     let mut app = App::default();
     let reply = ok().body(body.clone());
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let reply = reply.clone();
-        async { reply }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let reply = reply.clone();
+            async { reply }
+        }),
+    );
     let info = ContextInfo::default();
     web::serve_connection(wire, &app, Config::default(), info, Default::default()).unwrap();
     let web = sizes(&out);
@@ -1104,9 +1174,14 @@ fn a_buffered_reply_takes_no_write_for_its_head_alone() {
 #[test]
 fn what_finds_no_room_is_counted_on_tokio_too() {
     let mut app = App::default();
-    app.route(Method::GET, "/ok", BodyLimit(0), |_| async {
-        Err::<Response, _>(io::Error::other("test failure"))
-    });
+    app.routes.add(
+        Method::GET,
+        "/ok",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Err::<Response, _>(io::Error::other("test failure"))
+        }),
+    );
     let (tx, events) = mpsc::sync_channel(1);
     let server = runtime::Server::new(app).with_events(tx);
     let stats = server.stats();
@@ -1160,19 +1235,24 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     let listener = TcpListener::loopback();
     let address = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-        let (gone, opened) = (gone.clone(), opened.clone());
-        Reply::session(Response::switching_protocols("demo"), move |mut up, _| {
-            let gone = Gone(gone);
-            Ok(Box::new(move |_| {
-                let _held = &gone;
-                let read = up.stream.read(&mut [0; 8]);
-                assert_eq!(read.unwrap_err().kind(), ErrorKind::WouldBlock);
-                opened.send(()).unwrap();
-                Ok(web::blocking::Next::Wait)
-            }))
-        })
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            let (gone, opened) = (gone.clone(), opened.clone());
+            Reply::session(Response::switching_protocols("demo"), move |mut up, _| {
+                let gone = Gone(gone);
+                Ok(Box::new(move |_| {
+                    let _held = &gone;
+                    let read = up.stream.read(&mut [0; 8]);
+                    assert_eq!(read.unwrap_err().kind(), ErrorKind::WouldBlock);
+                    opened.send(()).unwrap();
+                    Ok(web::blocking::Next::Wait)
+                }))
+            })
+        }),
+    );
     let mut server = web::blocking::Server::new(app)
         .tcp(listener)
         .with_events(tx);

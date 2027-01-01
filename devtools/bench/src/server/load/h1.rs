@@ -12,20 +12,14 @@ pub struct H1 {
     input: Input,
 }
 
-/// How a reply says where its body ends.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Framing {
-    Length(usize),
-    Chunked,
-}
-
+use straumr_bench::wire::{Fields, Framing, status};
 struct Head {
     status: u16,
     framing: Framing,
 }
 
 fn ended(e: &std::io::Error) -> Failure {
-    format!("reading a reply: {e}")
+    format!("reading a reply: {e}").into()
 }
 
 impl H1 {
@@ -48,7 +42,7 @@ impl H1 {
         {
             Ok(())
         } else {
-            Err("the connection ended before a reply did".to_owned())
+            Err("the connection ended before a reply did".to_owned().into())
         }
     }
 
@@ -60,10 +54,10 @@ impl H1 {
                 return at
                     .checked_sub(1)
                     .filter(|&n| rest.get(n) == Some(&b'\r'))
-                    .ok_or_else(|| "a line does not end in CRLF".to_owned());
+                    .ok_or_else(|| "a line does not end in CRLF".into());
             }
             if rest.len() > 16 * 1024 {
-                return Err("a line is too long".to_owned());
+                return Err("a line is too long".to_owned().into());
             }
             self.more().await?;
         }
@@ -72,36 +66,21 @@ impl H1 {
     async fn head(&mut self) -> Result<Head, Failure> {
         let n = self.line().await?;
         let line = self.input.rest().get(..n).unwrap_or_default();
-        let status = line
-            .strip_prefix(b"HTTP/1.1 ")
-            .and_then(|rest| std::str::from_utf8(rest.get(..3)?).ok()?.parse().ok())
-            .ok_or_else(|| format!("no status line: {}", line.escape_ascii()))?;
+        let status = status(line)?;
         self.input.take(n + 2);
-        let mut framing = None;
+        let mut framing = Fields::default();
         loop {
             let n = self.line().await?;
             let line = self.input.rest().get(..n).unwrap_or_default();
-            let mut found = None;
-            if let Some(value) = field(line, b"content-length") {
-                let length = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
-                found = Some(Framing::Length(length.ok_or("no length")?));
-            } else if let Some(value) = field(line, b"transfer-encoding") {
-                if value != b"chunked" {
-                    return Err("a coding other than chunked".to_owned());
-                }
-                found = Some(Framing::Chunked);
-            }
-            if let Some(found) = found
-                && framing.replace(found).is_some()
-            {
-                return Err("a reply is framed twice".to_owned());
+            if n != 0 {
+                framing.add(line)?;
             }
             self.input.take(n + 2);
             if n == 0 {
                 break;
             }
         }
-        let framing = framing.ok_or("a reply has no framing")?;
+        let framing = framing.get().ok_or("a reply has no framing")?;
         Ok(Head { status, framing })
     }
 
@@ -119,7 +98,7 @@ impl H1 {
             let rest = self.input.rest();
             let part = rest.get(..n.min(rest.len())).unwrap_or_default();
             if expected.is_some_and(|expected| !expected.holds(at, part)) {
-                return Err("a reply has other content".to_owned());
+                return Err("a reply has other content".to_owned().into());
             }
             let len = part.len();
             self.input.take(len);
@@ -135,13 +114,13 @@ impl H1 {
         let ok = head.status == 200;
         let judge = ok.then_some(expected);
         if ok && (head.framing != Framing::Chunked) != expected.sized {
-            return Err("a reply has other framing".to_owned());
+            return Err("a reply has other framing".to_owned().into());
         }
         let mut total = 0;
         match head.framing {
             Framing::Length(length) => {
                 if ok && length != expected.len {
-                    return Err(format!("a reply of {length} bytes"));
+                    return Err(format!("a reply of {length} bytes").into());
                 }
                 self.content(judge, 0, length).await?;
                 total = length;
@@ -156,7 +135,7 @@ impl H1 {
                 self.input.take(n + 2);
                 self.content(judge, total, size).await?;
                 if self.line().await? != 0 {
-                    return Err("a chunk does not end".to_owned());
+                    return Err("a chunk does not end".to_owned().into());
                 }
                 self.input.take(2);
                 total += size;
@@ -166,7 +145,7 @@ impl H1 {
             },
         }
         if ok && total != expected.len {
-            return Err(format!("a reply of {total} bytes"));
+            return Err(format!("a reply of {total} bytes").into());
         }
         Ok(head.status)
     }
@@ -203,7 +182,7 @@ impl H1 {
             while let Some(since) = waiting.pop_front() {
                 let status = self.reply(&what.expected).await?;
                 if status != 200 {
-                    return Err(format!("the server answered {status}"));
+                    return Err(format!("the server answered {status}").into());
                 }
                 let now = Instant::now();
                 got.times.record(now - since);
@@ -265,29 +244,24 @@ impl H1 {
                 _ = held.release.changed(), if !open => continue,
             };
             if read.map_err(|e| ended(&e))? == 0 {
-                return Err("the connection ended before a reply came".to_owned());
+                return Err("the connection ended before a reply came".to_owned().into());
             }
         }
         let status = self.reply(&what.expected).await?;
         if progress.over(status) {
             Ok(())
         } else {
-            Err(format!("the server answered {status}"))
+            Err(format!("the server answered {status}").into())
         }
     }
 
     pub async fn ended(&mut self) -> Result<(), Failure> {
         // A reset is an end as well.
         if matches!(self.input.more(&mut *self.io).await, Ok(true)) {
-            return Err("the server sent something after its last reply".to_owned());
+            return Err("the server sent something after its last reply"
+                .to_owned()
+                .into());
         }
         Ok(())
     }
-}
-
-/// The value, if the line has that name.
-fn field<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let (own, value) = line.split_at_checked(name.len())?;
-    let value = value.strip_prefix(b":")?;
-    own.eq_ignore_ascii_case(name).then(|| value.trim_ascii())
 }

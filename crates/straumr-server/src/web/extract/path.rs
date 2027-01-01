@@ -31,7 +31,7 @@ use std::{any::type_name, fmt, io};
 /// let row = |Path((table, row)): Path<(String, u32)>| async move {
 ///     Response::text(FinalStatus::OK, &format!("{row} of {table}"))
 /// };
-/// app.route(Method::GET, "/tables/:table/:row", BodyLimit(0), typed(&(), row));
+/// app.routes.add(Method::GET, "/tables/:table/:row", BodyLimit(0), straumr_server::web::Handler::future(typed(&(), row)));
 ///
 /// let get = |path| {
 ///     let request = Request::build(Method::GET, path).header("host", "localhost");
@@ -42,6 +42,10 @@ use std::{any::type_name, fmt, io};
 /// assert_eq!(get("/tables/a/-7").response().status(), 400);
 /// ```
 #[derive(Clone, Copy)]
+// Deserialize is executable user code. It may have side effects or choose
+// the expected shape at runtime. Probing with invented values at registration
+// can reject a valid handler. Check the actual captures after mounting, where
+// prefix captures and the deserializer's actual choice are both available.
 pub struct Path<T>(pub T);
 impl<S: Sync, T: DeserializeOwned> FromRequestParts<S> for Path<T> {
     type Rejection = PathError;

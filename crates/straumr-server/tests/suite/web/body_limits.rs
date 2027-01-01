@@ -1,14 +1,17 @@
-use super::*;
+use super::{fails, head, wire};
+use futures_lite::future::block_on;
+use std::sync::Arc;
+use straumr_server::{BodyLimit, Response, web::*};
 
 #[test]
 fn collection_cap_only_tightens_the_remaining_route_budget() {
     use futures_lite::AsyncReadExt;
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(3),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             let mut first = [0];
             req.reader().read_exact(&mut first).await.unwrap();
             let limit = if first[0] == b'a' { 1 } else { u64::MAX };
@@ -18,7 +21,7 @@ fn collection_cap_only_tightens_the_remaining_route_budget() {
                 .await
                 .unwrap_or_default();
             Response::new(straumr_server::FinalStatus::OK).body(bytes)
-        },
+        }),
     );
     for (data, code) in [("ab", 200), ("abc", 413), ("xyz", 200), ("xyzw", 413)] {
         let request = format!(
@@ -38,22 +41,32 @@ fn collection_cap_only_tightens_the_remaining_route_budget() {
 fn nested(outer: &[(u64, usize)], innermost: u64) -> App {
     let mut app = App::default();
     let post = straumr_server::Method::POST;
-    app.route(post, "/", BodyLimit(innermost), |req| async {
-        let rest = req.body().collect(BodyLimit(u64::MAX)).await?;
-        let ok = straumr_server::FinalStatus::OK;
-        Ok::<_, straumr_server::BodyError>(Response::text(ok, &rest.len().to_string()))
-    });
+    app.routes.add(
+        post,
+        "/",
+        BodyLimit(innermost),
+        straumr_server::web::Handler::future(|req| async {
+            let rest = req.body().collect(BodyLimit(u64::MAX)).await?;
+            let ok = straumr_server::FinalStatus::OK;
+            Ok::<_, straumr_server::BodyError>(Response::text(ok, &rest.len().to_string()))
+        }),
+    );
     for &(limit, takes) in outer.iter().rev() {
         let inner = Arc::new(std::mem::take(&mut app));
         let post = straumr_server::Method::POST;
-        app.route(post, "/", BodyLimit(limit), move |mut req| {
-            let inner = Arc::clone(&inner);
-            async move {
-                let mut taken = vec![0; takes];
-                futures_lite::AsyncReadExt::read_exact(req.reader(), &mut taken).await?;
-                Ok::<_, std::io::Error>(inner.call(req).await)
-            }
-        });
+        app.routes.add(
+            post,
+            "/",
+            BodyLimit(limit),
+            straumr_server::web::Handler::future(move |mut req| {
+                let inner = Arc::clone(&inner);
+                async move {
+                    let mut taken = vec![0; takes];
+                    futures_lite::AsyncReadExt::read_exact(req.reader(), &mut taken).await?;
+                    Ok::<_, std::io::Error>(inner.call(req).await)
+                }
+            }),
+        );
     }
     app
 }
@@ -107,27 +120,42 @@ fn a_refused_upload_is_refused_everywhere() {
         let ran = Arc::new(AtomicUsize::new(0));
         let runs = Arc::clone(&ran);
         let mut last = App::default();
-        last.route(Method::POST, "/", BodyLimit(20), move |_| {
-            runs.fetch_add(1, Ordering::SeqCst);
-            async { Response::new(FinalStatus::NO_CONTENT) }
-        });
+        last.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(20),
+            straumr_server::web::Handler::future(move |_| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async { Response::new(FinalStatus::NO_CONTENT) }
+            }),
+        );
         let last = Arc::new(last);
         let mut second = App::default();
-        second.route(Method::POST, "/", BodyLimit(9), |_| async { fails() });
-        second.layer(move |req, _| {
+        second.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            straumr_server::web::Handler::future(|_| async { fails() }),
+        );
+        second.routes.layer(move |req, _| {
             let last = Arc::clone(&last);
             async move { last.call(req).await }
         });
         let second = Arc::new(second);
         let mut app = App::default();
-        app.route(Method::POST, "/", BodyLimit(20), move |mut req| {
-            let second = Arc::clone(&second);
-            async move {
-                let mut taken = vec![0; takes];
-                futures_lite::AsyncReadExt::read_exact(req.reader(), &mut taken).await?;
-                Ok::<_, std::io::Error>(second.call(req).await)
-            }
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(20),
+            straumr_server::web::Handler::future(move |mut req| {
+                let second = Arc::clone(&second);
+                async move {
+                    let mut taken = vec![0; takes];
+                    futures_lite::AsyncReadExt::read_exact(req.reader(), &mut taken).await?;
+                    Ok::<_, std::io::Error>(second.call(req).await)
+                }
+            }),
+        );
         let app = Arc::new(app);
         let declared = "Content-Length: 10\r\n\r\n0123456789";
         let chunked = "Transfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n";
@@ -151,9 +179,14 @@ fn the_length_of_a_body_is_not_what_the_head_says() {
     let get = straumr_server::Method::GET;
     let mut inner = App::default();
     // It never looks, so nothing but its limit can refuse.
-    inner.route(get, "/path", BodyLimit(9), |_| async {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT)
-    });
+    inner.routes.add(
+        get,
+        "/path",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        }),
+    );
     let inner = Arc::new(inner);
     let stale = Request::new(head("Content-Length: 100\r\n"), vec![0; 9]).unwrap();
     assert_eq!(block_on(inner.call(stale)).response().status(), 204);
@@ -162,14 +195,19 @@ fn the_length_of_a_body_is_not_what_the_head_says() {
 
     let mut app = App::default();
     let post = straumr_server::Method::POST;
-    app.route(post, "/", BodyLimit(20), move |req| {
-        let inner = Arc::clone(&inner);
-        async move {
-            let mut moved = req;
-            moved.replace_head(head("")).unwrap();
-            inner.call(moved).await
-        }
-    });
+    app.routes.add(
+        post,
+        "/",
+        BodyLimit(20),
+        straumr_server::web::Handler::future(move |req| {
+            let inner = Arc::clone(&inner);
+            async move {
+                let mut moved = req;
+                moved.replace_head(head("")).unwrap();
+                inner.call(moved).await
+            }
+        }),
+    );
     let app = Arc::new(app);
     for (size, status) in [(9, 204), (10, 413)] {
         let data = "x".repeat(size);
@@ -198,12 +236,13 @@ fn a_route_gets_no_body_over_its_limit_from_a_layer_either() {
             let mut app = App::default();
             let made = |size| Request::new(head(""), vec![0; size]).unwrap();
             if sync {
-                app.sync_layer(move |_, next| next.run(made(first)));
+                app.routes.sync_layer(move |_, next| next.run(made(first)));
             } else {
-                app.layer(move |_, next| next.run(made(first)));
+                app.routes.layer(move |_, next| next.run(made(first)));
             }
-            app.layer(move |req, next| next.run(second.map_or(req, made)));
-            app.layer(move |mut req, next| async move {
+            app.routes
+                .layer(move |req, next| next.run(second.map_or(req, made)));
+            app.routes.layer(move |mut req, next| async move {
                 let mut data = Vec::new();
                 let done = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut data).await;
                 assert_eq!(done.ok(), read);
@@ -211,14 +250,14 @@ fn a_route_gets_no_body_over_its_limit_from_a_layer_either() {
             });
             let ran = Arc::new(AtomicUsize::new(0));
             let runs = Arc::clone(&ran);
-            app.route(
+            app.routes.add(
                 straumr_server::Method::GET,
                 "/path",
                 BodyLimit(9),
-                move |_| {
+                straumr_server::web::Handler::future(move |_| {
                     runs.fetch_add(1, Ordering::SeqCst);
                     async { Response::new(straumr_server::FinalStatus::NO_CONTENT) }
-                },
+                }),
             );
             let reply = block_on(app.call(made(0)));
             assert_eq!(reply.response().status(), status, "{first} {second:?}");
@@ -231,22 +270,27 @@ fn a_route_gets_no_body_over_its_limit_from_a_layer_either() {
 fn web_contract_route_limit_keeps_the_probe_byte_private() {
     use straumr_server::{BodyError, FinalStatus, Method};
     let mut app = App::default();
-    app.route(Method::POST, "/", BodyLimit(2), |mut req| async move {
-        let mut out = [0; 4];
-        let mut used = 0;
-        loop {
-            match futures_lite::AsyncReadExt::read(req.reader(), &mut out[used..]).await {
-                Ok(0) => panic!("expected an upload error"),
-                Ok(n) => used += n,
-                Err(error) => {
-                    assert!(matches!(BodyError::of(&error), Some(BodyError::TooLarge)));
-                    assert_eq!(&out[2..], &[0, 0]);
-                    break;
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(2),
+        straumr_server::web::Handler::future(|mut req| async move {
+            let mut out = [0; 4];
+            let mut used = 0;
+            loop {
+                match futures_lite::AsyncReadExt::read(req.reader(), &mut out[used..]).await {
+                    Ok(0) => panic!("expected an upload error"),
+                    Ok(n) => used += n,
+                    Err(error) => {
+                        assert!(matches!(BodyError::of(&error), Some(BodyError::TooLarge)));
+                        assert_eq!(&out[2..], &[0, 0]);
+                        break;
+                    }
                 }
             }
-        }
-        Response::new(FinalStatus::OK)
-    });
+            Response::new(FinalStatus::OK)
+        }),
+    );
     let request =
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
     let out = block_on(app.exchange(request, Config::default())).unwrap();

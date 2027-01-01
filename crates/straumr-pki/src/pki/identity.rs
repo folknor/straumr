@@ -1,7 +1,8 @@
 //! TLS reference identities and SAN matching.
 
-use crate::ident::{DnsName, PresentedDns, ReferenceName};
+use crate::ident::{DnsName, ReferenceName};
 use crate::x509::extension::SubjectAltNames;
+use crate::x509::presented::PresentedDns;
 
 use super::error::{CertificateReason, Fault};
 

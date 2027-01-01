@@ -214,9 +214,9 @@ lookup can still wait for:
 - A lookup of the logger's tells its own events, most of them before it returns and on its thread. The logger must
   not hold a lock then that it takes for each event.
 - On the thread of an async runtime a lookup keeps other tasks waiting, and can itself need
-  one of them. A script that comes over TLS needs the roots of its policy, and a single task that cannot run
-  can hold up their load. Name lookups run out of places if tasks that cannot run have been given all of them. The
-  lookup can spend all its time on that, or wait for ever without a limit. Hand such an event to another thread.
+  one of them. Hand such an event to another thread. Waiting tasks reserve no places for
+  name lookups or root loads. Once a worker starts, it keeps its place until the system call
+  returns, even if the task that asked stops running.
 - `ProxyConnector::connect_blocking` gathers diagnostics on its calling thread until the route
   search has released its claims on root loads and name lookups. A synchronous observer there
   can start another lookup without waiting on a competing route in the same call.
@@ -1199,7 +1199,10 @@ across routes and how `ConnectError` reports the other routes that failed.
 Under an HTTP client, a failure of this side is `ErrorKind::Local` and not `ErrorKind::Proxy`, since
 neither the proxy nor its settings are at fault:
 
-- `LocalKind::TlsWorker` means TLS to the proxy or to the origin lacked a worker or its result.
+- `LocalKind::Tls` means this host could not prepare or run TLS, for example because its
+  verifier could not check the certificate. This also ends the search without marking the proxy down.
+- `LocalKind::TlsWorker` means TLS to the proxy or to the origin lacked a worker or its result,
+  including for a load of trust roots.
   For `RouteError::ProxyTls(source)`, `straumr_dial::TlsFault::of(&source)` gives `Worker` in this case.
   That ends the search without marking the proxy down.
 - `LocalKind::LoginProvider`: a `LoginProvider` failed for a reason of its own (`HandshakeError::LoginProvider`).
@@ -1210,7 +1213,7 @@ neither the proxy nor its settings are at fault:
 - `LocalKind::ProxyLookup`: this host could not do its part of a lookup, at whichever step. The system refused a thread,
   or one ended without a result (`LookupError::SettingsThread`, `WorkerFailure::Start` and `Stopped`). It was
   out of descriptors or memory, or a Unix process limit kept a settings program from starting. The request for a PAC script failed with an `ErrorKind::Local` of its own, including
-  a TLS worker that failed. A worker limit goes under `ProxyCapacity` above. The exception that a script got for a name that could not be looked up for such a reason ended it. Or
+  a TLS worker that failed or a verifier that could not check. A worker limit goes under `ProxyCapacity` above. The exception that a script got for a name that could not be looked up for such a reason ended it. Or
   an engine failed by itself: `ScriptFailure::Engine`, a WinHTTP that did not start, or the callback of WinHTTP or CFNetwork
   that was lost. Or a text could not be copied to or from Core Foundation (`CoreFoundationCopy`). These are examples, and the source has the failure.
 

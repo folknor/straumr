@@ -39,7 +39,9 @@ fn request_deadline_uses_supplied_clock_and_wakeup() {
         ..Config::default()
     };
     let client = Client::new(cfg, Driver::Blocking).unwrap();
-    let request = Request::new(Method::GET, "http://127.0.0.1/").unwrap();
+    let request = Request::builder(Method::GET, "http://127.0.0.1/")
+        .build()
+        .unwrap();
     assert!(matches!(
         block_on(client.send(request)),
         Err(e) if e.kind() == ErrorKind::TotalTimeout
@@ -88,8 +90,9 @@ fn total_keeps_the_failure_of_a_late_upload_probe() {
     })
     .unwrap();
     let request = Request::get("http://a.test/")
-        .unwrap()
-        .body(Body::stream(LateFailure(clock), Some(0)));
+        .body(Body::stream(LateFailure(clock), Some(0)))
+        .build()
+        .unwrap();
     let error = client.send(request).err().unwrap();
     assert_late(&error, ErrorKind::RequestBody);
     assert!(error.unprocessed());
@@ -171,8 +174,10 @@ fn a_request_within_a_cutoff_ends_with_it() {
     })
     .unwrap();
     let send = |timeout, cutoff: &Cutoff| {
-        let mut request = Request::get("http://a.test/").unwrap();
-        request.timeout = Some(timeout);
+        let request = Request::get("http://a.test/")
+            .timeout(timeout)
+            .build()
+            .unwrap();
         client.send_within(request, cutoff).err().unwrap().kind()
     };
     let cutoff = Cutoff::after(clock.handle(), secs(5));
@@ -193,7 +198,7 @@ fn a_request_within_a_cutoff_ends_with_it() {
         straumr_host::SystemClock::shared()
     ));
     let spent = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::ZERO);
-    let mut request = Request::get("http://127.0.0.1/").unwrap();
+    let mut request = Request::get("http://127.0.0.1/").build().unwrap();
     request.body = Body::stream(Unread, Some(0));
     let error = client.send_within(request, &spent).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);

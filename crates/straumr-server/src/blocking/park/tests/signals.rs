@@ -9,6 +9,7 @@ fn each_wait_accepts_only_its_signals() {
         (Room, true, false, false),
         (Later, false, false, false),
         (Called, false, false, true),
+        (Retry, false, false, true),
         (
             Duplex {
                 input: false,

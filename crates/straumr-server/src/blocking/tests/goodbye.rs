@@ -249,9 +249,14 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
     use crate::web::{App, Config, ContextInfo, Reply};
     let mut app = App::default();
     for method in [crate::Method::GET, crate::Method::POST] {
-        app.route(method, "/", crate::BodyLimit(9), |_| async {
-            Reply::reader(crate::FinalStatus::OK, None, &b"all of it"[..])
-        });
+        app.routes.add(
+            method,
+            "/",
+            crate::BodyLimit(9),
+            crate::web::Handler::future(|_| async {
+                Reply::reader(crate::FinalStatus::OK, None, &b"all of it"[..])
+            }),
+        );
     }
     let mut config = Config::default();
     config.transport.linger_timeout = straumr_base::time::Timeout::After(ms(1000));

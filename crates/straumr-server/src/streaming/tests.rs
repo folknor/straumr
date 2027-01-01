@@ -73,7 +73,7 @@ fn run_web_diagnostics_reach_the_observer() {
     #[cfg(feature = "tokio")]
     {
         let mut app = App::default();
-        app.layer(|_, next| async move {
+        app.routes.layer(|_, next| async move {
             let replacement = crate::web::Request::build(crate::Method::GET, "/")
                 .header("host", "a")
                 .body("")

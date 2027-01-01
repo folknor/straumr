@@ -38,7 +38,7 @@ impl ResponseScan {
                     budget,
                     straumr_http_core::h1::ResponseContext::origin(Method::GET),
                 )
-                .map_err(head::response_error)?
+                .map_err(head::response_scan)?
             else {
                 return Ok(None);
             };

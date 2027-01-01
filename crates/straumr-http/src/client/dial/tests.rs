@@ -320,8 +320,10 @@ async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
             .await
             .unwrap(),
     );
-    let mut request = Request::get("http://a.test/").unwrap();
-    request.timeout = Some(Timeout::After(Duration::from_secs(1)));
+    let request = Request::get("http://a.test/")
+        .timeout(Timeout::After(Duration::from_secs(1)))
+        .build()
+        .unwrap();
     let mut first = Box::pin(scene.client.send(request));
     assert!(poll_once(&mut first).await.is_none());
     let mut second = scene.parked().await;

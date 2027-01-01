@@ -2,7 +2,7 @@
 use super::error::{CertificateReason, NameForm};
 #[cfg(test)]
 use crate::CertificateError as Error;
-use crate::ident::{ComparableHost, Mailbox, PresentedDns, UriAuthority};
+use crate::x509::presented::{ComparableHost, Mailbox, PresentedDns, UriAuthority};
 use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, cert::CertFields};
 #[cfg(test)]
 use crate::x509::{NameValue, name::canonical::*};

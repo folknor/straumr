@@ -152,7 +152,7 @@ fn a_lost_pump_answers_every_queued_request() {
         ..
     } = w;
     drop(work);
-    let request = Request::get("http://example.test/").unwrap();
+    let request = Request::get("http://example.test/").build().unwrap();
     let host = OriginHost::from_url(request.url.clone()).unwrap();
     let pipe = first.pipe();
     let mut late: Sending = Box::pin(first.start(
@@ -615,7 +615,7 @@ fn idle_expiry_never_retires_a_reserved_connection() {
     let reservation = entry.reserve_at(just, Claim::Any).unwrap();
     assert_eq!(s.tick(late).unwrap(), never);
     let mut send = std::pin::pin!(reservation.start(
-        Request::get("http://example.test/").unwrap(),
+        Request::get("http://example.test/").build().unwrap(),
         OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
         Deadlines {
             connect: Deadline::Never,

@@ -15,7 +15,7 @@
 
 use super::transport::{Adapter, Counted, Counts, End, Pace, Reactor, Waiting, loopback, pair};
 use super::{Identity, Options, client_config, failed, handshake, server_config};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Args, Failure, Report, millis};
 use crate::common::{Origin, Unit};
 use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, Read, Write};
@@ -41,7 +41,11 @@ const ROOM: usize = 64 * 1024;
 /// by whole periods does.
 const PERIOD: usize = 65_537;
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = args.string("driver")?;
     let transport = args.string("transport")?;
     let flow = args.string("flow")?;
@@ -50,7 +54,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             "upload" => Flow::Upload,
             "download" => Flow::Download,
             "echo" => Flow::Echo,
-            _ => Flow::Duplex,
+            "duplex" => Flow::Duplex,
+            _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
         },
         write: size(args, "write-bytes")?,
         read: size(args, "read-bytes")?,
@@ -58,7 +63,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let identity = Identity::from_args(args)?;
     args.finish()?;
-    let mut phases = Phases::start(markers);
+
     let options = Options {
         versions: &[ProtocolVersion::TLSv1_3],
         suites: &[SUITE],
@@ -73,10 +78,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     handshake(&mut sessions.0, &mut sessions.1)?;
     for session in [&sessions.0, &sessions.1] {
         if session.negotiated_cipher_suite() != Some(SUITE) {
-            return Err(format!(
-                "negotiated {:?}",
-                session.negotiated_cipher_suite_name()
-            ));
+            return Err(format!("negotiated {:?}", session.negotiated_cipher_suite_name()).into());
         }
     }
     let text = Text::new(work.write.max(work.read));
@@ -86,13 +88,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         sessions,
     };
     let done = match (driver.as_str(), transport.as_str()) {
-        ("blocking", "tcp") => run.threads(&mut phases)?,
-        ("blocking", _) => run.turns(&mut phases, &transport, open_blocking)?,
-        ("tokio-io", "tcp") => run.tasks(&mut phases, open_tokio)?,
-        ("tokio-io", _) if flow == "duplex" => run.duplex_in_memory(&mut phases)?,
-        ("tokio-io", _) => run.turns(&mut phases, &transport, open_tokio)?,
-        (_, "tcp") => run.tasks(&mut phases, open_futures)?,
-        _ => run.turns(&mut phases, &transport, open_futures)?,
+        ("blocking", "tcp") => run.threads(setup)?,
+        ("blocking", "memory" | "choppy") => run.turns(setup, &transport, open_blocking)?,
+        ("tokio-io", "tcp") => run.tasks(setup, open_tokio)?,
+        ("tokio-io", "memory" | "choppy") if flow == "duplex" => run.duplex_in_memory(setup)?,
+        ("tokio-io", "memory" | "choppy") => run.turns(setup, &transport, open_tokio)?,
+        ("futures-io", "tcp") => run.tasks(setup, open_futures)?,
+        ("futures-io", "memory" | "choppy") => run.turns(setup, &transport, open_futures)?,
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     report.describe(field::DRIVER, driver);
     report.describe(field::TRANSPORT, transport);
@@ -103,13 +106,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::READ_BYTES, work.read);
     report.measure(field::ASKED_BYTES, work.bytes);
     done.put(report);
-    phases.finish(report);
-    Ok(())
+    let finished = done.measured.finish(report);
+    Ok(finished)
 }
 
 fn size(args: &mut Args, name: &str) -> Result<usize, Failure> {
     let value = args.u64(name)?;
-    usize::try_from(value).map_err(|e| e.to_string())
+    usize::try_from(value).map_err(|e| e.to_string().into())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -464,6 +467,7 @@ async fn one_end(
 
 /// What came of a run.
 struct Done {
+    measured: straumr_bench::window::Closed,
     client: Ended,
     server: Ended,
     /// The writer's turns and the reader's, where they take turns in one
@@ -530,7 +534,7 @@ impl Ended {
 }
 
 impl Done {
-    fn put(self, report: &mut Report) {
+    fn put(&self, report: &mut Report) {
         self.client.put(report, "client");
         self.server.put(report, "server");
         if let Some((writer, reader)) = self.turns {
@@ -581,7 +585,7 @@ impl Run {
     /// Both ends in turn on this thread.
     fn turns<S, F>(
         self,
-        phases: &mut Phases<'_>,
+        setup: straumr_bench::window::Setup,
         transport: &str,
         open: impl Fn(End, Connection) -> F,
     ) -> Result<Done, Failure>
@@ -612,7 +616,7 @@ impl Run {
         let mut calls = (Calls::default(), Calls::default());
         let mut out = vec![0; work.read];
         let mut turns = None;
-        phases.open_window();
+        let measuring = setup.open();
         let result = match work.flow {
             Flow::Upload | Flow::Download => {
                 let (writer, reader) = if work.flow == Flow::Upload {
@@ -630,9 +634,10 @@ impl Run {
                 &mut out,
             )),
         };
-        phases.close_window();
+        let measured = measuring.close();
         result.map_err(failed)?;
         Ok(Done {
+            measured,
             client: Ended::of(calls.0, before.0, client.tls()),
             server: Ended::of(calls.1, before.1, server.tls()),
             turns,
@@ -640,7 +645,7 @@ impl Run {
     }
 
     /// Two blocking streams over loopback, with a thread each.
-    fn threads(self, phases: &mut Phases<'_>) -> Result<Done, Failure> {
+    fn threads(self, setup: straumr_bench::window::Setup) -> Result<Done, Failure> {
         let (near, far) = loopback().map_err(failed)?;
         let Self {
             work,
@@ -670,16 +675,17 @@ impl Run {
             }
             result.map(|()| calls)
         };
-        phases.open_window();
+        let measuring = setup.open();
         let (near, far) = std::thread::scope(|scope| {
             let far = scope.spawn(|| end(&mut server, false));
             let near = end(&mut client, true);
             (near, far.join())
         });
-        phases.close_window();
+        let measured = measuring.close();
         let far = far.map_err(|_| "the server's thread panicked".to_owned())?;
         let (near, far) = both(near, far)?;
         Ok(Done {
+            measured,
             client: Ended::of(near, before.0, client.tls()),
             server: Ended::of(far, before.1, server.tls()),
             turns: None,
@@ -690,7 +696,7 @@ impl Run {
     /// duplex run.
     fn tasks<S, F>(
         self,
-        phases: &mut Phases<'_>,
+        setup: straumr_bench::window::Setup,
         open: impl Fn(Reactor, Connection) -> F,
     ) -> Result<Done, Failure>
     where
@@ -715,7 +721,7 @@ impl Run {
                 let server = open_tokio(Reactor::new(far).map_err(failed)?, sessions.1);
                 let server = server.await.map_err(failed)?;
                 let before = (client.0.get_ref().0.counts, server.0.get_ref().0.counts);
-                phases.open_window();
+                let measuring = setup.open();
                 let tasks = [client, server].map(|stream| {
                     let (reader, writer) = tokio::io::split(stream.0);
                     (
@@ -723,7 +729,7 @@ impl Run {
                         tokio::spawn(write_half(writer, Arc::clone(&text), work)),
                     )
                 });
-                return join_halves(tasks, before, phases).await;
+                return join_halves(tasks, before, measuring).await;
             }
             let client = open(Reactor::new(near).map_err(failed)?, sessions.0);
             let mut client = client.await.map_err(failed)?;
@@ -733,7 +739,7 @@ impl Run {
                 client.tls().get_ref().0.counts,
                 server.tls().get_ref().0.counts,
             );
-            phases.open_window();
+            let measuring = setup.open();
             let [near, far] = [(client, true), (server, false)].map(|(mut stream, client)| {
                 let text = Arc::clone(&text);
                 tokio::spawn(async move {
@@ -744,9 +750,10 @@ impl Run {
             });
             let near = near.await.map_err(|e| e.to_string())?;
             let far = far.await.map_err(|e| e.to_string())?;
-            phases.close_window();
+            let measured = measuring.close();
             let ((mut client, near), (mut server, far)) = both(near, far)?;
             Ok(Done {
+                measured,
                 client: Ended::of(near, before.0, client.tls()),
                 server: Ended::of(far, before.1, server.tls()),
                 turns: None,
@@ -755,7 +762,7 @@ impl Run {
     }
 
     /// Four tasks on this thread over pipes that fill up.
-    fn duplex_in_memory(self, phases: &mut Phases<'_>) -> Result<Done, Failure> {
+    fn duplex_in_memory(self, setup: straumr_bench::window::Setup) -> Result<Done, Failure> {
         let (near, far) = pair(Pace::Bounded(ROOM));
         let client = drive(open_tokio(near, self.sessions.0)).map_err(failed)?;
         let server = drive(open_tokio(far, self.sessions.1)).map_err(failed)?;
@@ -763,7 +770,7 @@ impl Run {
         let (work, text) = (self.work, Arc::new(self.text));
         let runtime = crate::runtime::current().build().map_err(failed)?;
         tokio::task::LocalSet::new().block_on(&runtime, async {
-            phases.open_window();
+            let measuring = setup.open();
             let tasks = [client, server].map(|stream| {
                 let (reader, writer) = tokio::io::split(stream.0);
                 (
@@ -771,7 +778,7 @@ impl Run {
                     tokio::task::spawn_local(write_half(writer, Arc::clone(&text), work)),
                 )
             });
-            join_halves(tasks, before, phases).await
+            join_halves(tasks, before, measuring).await
         })
     }
 }
@@ -781,9 +788,11 @@ impl Run {
 fn both<A, B>(near: io::Result<A>, far: io::Result<B>) -> Result<(A, B), Failure> {
     match (near, far) {
         (Ok(near), Ok(far)) => Ok((near, far)),
-        (Err(near), Err(far)) => Err(format!("client: {}; server: {}", failed(near), failed(far))),
-        (Err(near), Ok(_)) => Err(format!("client: {}", failed(near))),
-        (Ok(_), Err(far)) => Err(format!("server: {}", failed(far))),
+        (Err(near), Err(far)) => {
+            Err(format!("client: {}; server: {}", failed(near), failed(far)).into())
+        }
+        (Err(near), Ok(_)) => Err(format!("client: {}", failed(near)).into()),
+        (Ok(_), Err(far)) => Err(format!("server: {}", failed(far)).into()),
     }
 }
 
@@ -817,7 +826,7 @@ async fn write_half<R: super::transport::Raw + Unpin>(
 async fn join_halves<R: Unpin>(
     tasks: [Halves<R>; 2],
     before: (Counts, Counts),
-    phases: &mut Phases<'_>,
+    measuring: straumr_bench::window::Open,
 ) -> Result<Done, Failure> {
     let mut halves = Vec::with_capacity(2);
     for (reader, writer) in tasks {
@@ -825,18 +834,19 @@ async fn join_halves<R: Unpin>(
         let (writer, writes) = writer.await.map_err(|e| e.to_string())?.map_err(failed)?;
         halves.push((reader, writer, reads.plus(writes)));
     }
-    phases.close_window();
+    let measured = measuring.close();
     let mut ended = halves
         .into_iter()
         .zip([before.0, before.1])
         .map(|((reader, writer, calls), before)| Ended::of(calls, before, &reader.unsplit(writer)));
     match (ended.next(), ended.next()) {
         (Some(client), Some(server)) => Ok(Done {
+            measured,
             client,
             server,
             turns: None,
         }),
-        _ => Err("two ends".to_owned()),
+        _ => Err("two ends".to_owned().into()),
     }
 }
 

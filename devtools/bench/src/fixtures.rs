@@ -75,6 +75,8 @@ use straumr_pki::x509::{
     Validity, extension, oid,
 };
 
+#[path = "generated/layout.rs"]
+mod layout;
 pub mod web;
 
 /// The crate's committed RSA test keys, the only RSA keys the fixtures use
@@ -116,7 +118,7 @@ fn build(out: &Path, original: &Path) -> Result<u64, Failure> {
     }
     for depth in [4u32, 8] {
         for kind in [Kind::Ecdsa, Kind::Rsa] {
-            let dir = out.join(format!("pki/chain-linear-{depth}-{}", kind.name()));
+            let dir = out.join(format!("pki/chain-linear-{depth}-{}", kind.legacy_token()));
             written += linear_fixture(&dir, depth, kind)?;
         }
     }
@@ -131,6 +133,11 @@ fn build(out: &Path, original: &Path) -> Result<u64, Failure> {
     written += json_fixture(&out.join("json"))?;
     // After the TLS identities, whose keys it encrypts.
     written += web::generate(out)?;
+    for required in layout::REQUIRED {
+        if !out.join(required).is_file() {
+            return Err(format!("missing generated fixture {required}").into());
+        }
+    }
     Ok(written)
 }
 
@@ -147,7 +154,7 @@ enum Kind {
 
 impl Kind {
     /// Part of the seeds, so a name that changes makes other keys.
-    fn name(self) -> &'static str {
+    fn legacy_token(self) -> &'static str {
         match self {
             Self::Ecdsa => "ecdsa",
             Self::EcdsaP384 => "ecdsa-p384",
@@ -269,7 +276,7 @@ struct Ca {
 }
 
 fn failed<E: Debug>(what: &'static str) -> impl Fn(E) -> Failure {
-    move |e| format!("{what}: {e:?}")
+    move |e| format!("{what}: {e:?}").into()
 }
 
 fn time(year: u64, month: u8, day: u8) -> Time {
@@ -403,7 +410,8 @@ fn crl(issuer: &Ca, number: u64, serials: impl Iterator<Item = u64>) -> Result<V
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<u64, Failure> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(name);
-    crate::common::write_new(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    straumr_bench::scratch::write_new(&path, bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(1)
 }
 
@@ -441,13 +449,19 @@ fn crl_fixture(dir: &Path, size: &str, entries: u64) -> Result<u64, Failure> {
 }
 
 /// Writes a chain fixture's four files.
+#[derive(Clone, Copy)]
+struct Checks {
+    certificates: u32,
+    crls: u32,
+    hits: u32,
+}
 fn chain_files(
     dir: &Path,
     roots: &[&Certificate],
     chain: &[&Certificate],
     crls: &[Vec<u8>],
     fixture: String,
-    counts: [u32; 3],
+    counts: Checks,
 ) -> Result<u64, Failure> {
     let mut n = 0;
     n += write(
@@ -461,11 +475,11 @@ fn chain_files(
         &concat(chain.iter().copied().map(Certificate::to_der)),
     )?;
     n += write(dir, "crls.der", &concat(crls.iter().map(Vec::as_slice)))?;
-    let [
-        cert_signatures_per_verify,
-        crl_signatures_per_verify,
-        memo_hits_per_verify,
-    ] = counts;
+    let Checks {
+        certificates: cert_signatures_per_verify,
+        crls: crl_signatures_per_verify,
+        hits: memo_hits_per_verify,
+    } = counts;
     let text = Manifest::Chain {
         verification_time: VERIFY_AT.into(),
         hostname: HOST.into(),
@@ -486,7 +500,7 @@ fn chain_files(
 /// A root, `depth` intermediates in a line, and a leaf; the peer sends
 /// leaf first, then the intermediates from the leaf's issuer upwards.
 fn linear_fixture(dir: &Path, depth: u32, kind: Kind) -> Result<u64, Failure> {
-    let name = format!("linear-{depth}-{}", kind.name());
+    let name = format!("linear-{depth}-{}", kind.legacy_token());
     let mut keys = Keys::new(&format!("straumr-bench/pki/chain-{name}"), kind);
     let (root_ca, root_cert) = root("bench linear root", keys.draw()?, &pki_validity(), 1)?;
     let mut issuer = root_ca;
@@ -511,7 +525,11 @@ fn linear_fixture(dir: &Path, depth: u32, kind: Kind) -> Result<u64, Failure> {
         &chain,
         &[],
         format!("chain-{name}"),
-        [depth + 1, 0, 0],
+        Checks {
+            certificates: depth + 1,
+            crls: 0,
+            hits: 0,
+        },
     )
 }
 
@@ -553,7 +571,11 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
         &[&leaf_cert, &int_a_cert, &int_b_cert],
         &[],
         "chain-alternate".to_owned(),
-        [3, 0, 1],
+        Checks {
+            certificates: 3,
+            crls: 0,
+            hits: 1,
+        },
     )
 }
 
@@ -585,7 +607,11 @@ fn crl_covered_fixture(dir: &Path) -> Result<u64, Failure> {
         &[&leaf_cert, &int2_cert, &int1_cert],
         &crls,
         "chain-crl-covered".to_owned(),
-        [3, 3, 0],
+        Checks {
+            certificates: 3,
+            crls: 3,
+            hits: 0,
+        },
     )
 }
 
@@ -593,7 +619,7 @@ fn crl_covered_fixture(dir: &Path) -> Result<u64, Failure> {
 /// certificate that a client has for the same key, all valid 2020 to 2100.
 fn tls_fixture(dir: &Path, kind: Kind) -> Result<u64, Failure> {
     let validity = Validity::new(time(2020, 1, 1), time(2100, 1, 1)).map_err(failed("validity"))?;
-    let mut keys = Keys::new(&format!("straumr-bench/tls/{}", kind.name()), kind);
+    let mut keys = Keys::new(&format!("straumr-bench/tls/{}", kind.legacy_token()), kind);
     let (root_ca, root_cert) = root("bench tls root", keys.draw()?, &validity, 1)?;
     let leaf_key = keys.draw()?;
     let leaf_cert = leaf(&root_ca, &leaf_key, &validity, 2)?;
@@ -696,6 +722,10 @@ fn json_fixture(dir: &Path) -> Result<u64, Failure> {
         text.push_str("]}");
     }
     text.push_str("]}");
+    use straumr_crypto::hash::Digest as _;
+    if Sha256::digest(text.as_bytes()) != layout::ROADS {
+        return Err("regenerate and verify the encoded roads with the plain fixture".into());
+    }
     write(dir, "roads.json", text.as_bytes())
 }
 
@@ -704,15 +734,15 @@ fn rsa_fixtures(dir: &Path, original: &Path) -> Result<u64, Failure> {
     let n = write(dir, "rsa2048.pem", RSA_A.as_bytes())?;
     for bits in [3072usize, 4096] {
         let path = original.join(format!("rsa{bits}.pem"));
-        let pem =
-            String::from_utf8(crate::common::read_fixture(&path)?).map_err(failed("RSA PEM"))?;
+        let pem = String::from_utf8(straumr_bench::fixture::Fixture::Object.read(&path)?)
+            .map_err(failed("RSA PEM"))?;
         let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
             .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
             .read_pem_as::<RsaPrivateKey>(&pem)
             .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
         let found = key.modulus().bit_len();
         if found != bits {
-            return Err(format!("{}: {found} bits, expected {bits}", path.display()));
+            return Err(format!("{}: {found} bits, expected {bits}", path.display()).into());
         }
     }
     Ok(n)
@@ -730,7 +760,7 @@ fn stage(
         .canonicalize()
         .map_err(failed("fixture directory"))?;
     let parent = destination.parent().ok_or("fixture output has no parent")?;
-    let staging = crate::common::Iteration::create(parent)?;
+    let staging = straumr_bench::scratch::Iteration::create(parent)?;
     let generated = staging.0.join("new");
     fs::create_dir(&generated).map_err(failed("staging"))?;
     let written = generate(&generated, &destination)?;
@@ -746,16 +776,16 @@ fn stage(
             let existing = match target.symlink_metadata() {
                 Ok(info) => Some(info.file_type()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("{}: {e}", target.display())),
+                Err(e) => return Err(format!("{}: {e}", target.display()).into()),
             };
             if path.is_dir() {
                 if existing.is_some_and(|kind| !kind.is_dir()) {
-                    return Err(format!("expected directory {}", target.display()));
+                    return Err(format!("expected directory {}", target.display()).into());
                 }
                 pending.push(path);
             } else {
                 if existing.is_some_and(|kind| !kind.is_file()) {
-                    return Err(format!("expected regular file {}", target.display()));
+                    return Err(format!("expected regular file {}", target.display()).into());
                 }
                 if path.file_name().is_some_and(|n| n == "manifest.json") {
                     Manifest::read(&path)?;
@@ -787,17 +817,17 @@ fn stage(
                         staging.0.display()
                     );
                     std::mem::forget(staging);
-                    return Err(message);
+                    return Err(message.into());
                 }
             }
-            return Err(format!("installing {}: {error}", target.display()));
+            return Err(format!("installing {}: {error}", target.display()).into());
         }
     }
     Ok(written)
 }
 
 #[test]
-fn peer_fixture_failure_preserves_originals() {
+fn fixture_failure_preserves_originals() {
     let root = straumr_test_support::Scratch::new("staging");
     let out = root.path().join("output");
     write(&out, "a", b"old").unwrap();
@@ -813,7 +843,7 @@ fn peer_fixture_failure_preserves_originals() {
 }
 
 #[test]
-fn peer_fixture_usage_preserves_originals() {
+fn fixture_usage_preserves_originals() {
     let root = straumr_test_support::Scratch::new("fixture-usage");
     let file = root.path().join("existing");
     std::fs::write(&file, b"original").unwrap();

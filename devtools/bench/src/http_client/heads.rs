@@ -2,6 +2,8 @@
 //! HTTP/2 every field is a literal that names no entry of the dynamic table, so
 //! a block means the same on any stream and as often as it is sent.
 
+use straumr_bench::wire::Version;
+
 use super::peer::Script;
 use crate::hpack::{integer, string};
 
@@ -51,7 +53,7 @@ impl Heads {
     pub fn new(script: &Script) -> Self {
         let heads = if script.fields.is_some() { HEADS } else { 1 };
         let make = |head| {
-            if script.h2 {
+            if script.version == Version::H2 {
                 h2(script, head)
             } else {
                 h1(script, head, 0)

@@ -1,8 +1,8 @@
 //! `subjectAltName` (RFC 5280 §4.2.1.6), by the form of its names.
 use super::{Extension, Kind, Processing};
-use crate::ident::PresentedDns;
 use crate::x509::fault::NameField;
 use crate::x509::general_name::{DecodedName, GeneralName, GeneralNameForms, walk_general_names};
+use crate::x509::presented::PresentedDns;
 use crate::x509::{DnsPattern, Error, Mailbox, Name, Uri};
 use alloc::vec::Vec;
 use core::net::IpAddr;

@@ -28,6 +28,7 @@ use crate::{
 };
 use futures_lite::future::{block_on, or, poll_fn};
 use futures_lite::{AsyncReadExt, FutureExt as _};
+use std::num::NonZeroUsize;
 use std::{
     any::Any,
     cell::Cell,
@@ -39,7 +40,6 @@ use std::{
     task::{self, Poll},
     thread,
 };
-use std::{num::NonZeroUsize, time::Instant};
 use straumr_base::time::Clock;
 use straumr_base::time::Timeout;
 use straumr_host::Sleeper;
@@ -425,28 +425,32 @@ impl<S> Link<S> {
                 return read;
             }
             // The body of the request is nobody's any more.
-            let more = self.on_disconnect.watches(super::drive::WorkPhase::Source)
-                && self.look(Some(0), left, arrived)? == Found::More;
+            let found = if self.on_disconnect.watches(WorkPhase::Source) {
+                self.look(Some(0), left, arrived)?
+            } else {
+                Found::Quiet
+            };
             let QuietWait::Until(until) = quiet.wait() else {
                 continue;
             };
-            if !more {
+            if let Some(look) = self.glance_at(found) {
                 let end = crate::time::first(self.io.end()?, until);
                 // Whose time is up is found above.
-                let _late = sleeper.sleep(
-                    end,
-                    Some(straumr_host::SystemWake::at(self.glance_at())),
-                    |()| true,
-                );
+                let _late = sleeper.sleep(end, Some(look), |()| true);
             }
         }
     }
 }
 impl<S> Link<S> {
     /// When a thread that waits for something else looks at the peer, or for a stop.
-    fn glance_at(&self) -> Instant {
+    fn glance_at(&self, found: Found) -> Option<straumr_host::SystemWake> {
+        let delay = match found {
+            Found::More => return None,
+            Found::Interrupted => crate::tuning::PACE,
+            Found::Quiet | Found::Full => self.io.read_slice(),
+        };
         // real-time: nothing tells of either, and a clock may stand still.
-        Instant::now() + self.io.read_slice()
+        Some(straumr_host::SystemWake::after(delay))
     }
 }
 pub(super) use crate::exchange::Found;
@@ -546,16 +550,16 @@ impl<S: Stream> Wire for &mut Link<S> {
             if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
                 return Ok(done);
             }
-            let more = ends && self.look(owes(&cx), left, glance)? == Found::More;
-            if !more {
-                let look = ends.then(|| self.glance_at());
-                // As in `pull`.
-                let _late = sleeper.sleep(
-                    self.io.end()?,
-                    look.map(straumr_host::SystemWake::at),
-                    |()| true,
-                );
-            }
+            let look = if ends {
+                let found = self.look(owes(&cx), left, glance)?;
+                let Some(look) = self.glance_at(found) else {
+                    continue;
+                };
+                Some(look)
+            } else {
+                None
+            };
+            let _late = sleeper.sleep(self.io.end()?, look, |()| true);
         }
     }
     async fn read(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
@@ -646,8 +650,6 @@ struct UploadRelay {
     send: async_channel::Sender<Packet>,
     state: Arc<UploadState>,
     pump: UploadPump,
-    /// What the parser has not delivered yet of a body with a length.
-    left: Option<u64>,
 }
 impl Config {
     pub(super) fn pump(&self, state: &UploadState) -> Result<UploadPump, Failed> {
@@ -655,7 +657,8 @@ impl Config {
             state.timer()?,
             self.upload_timeout,
             self.transport.write_timeout,
-        ))
+        )
+        .expecting(state.left()))
     }
 }
 impl UploadRelay {
@@ -669,7 +672,6 @@ impl UploadRelay {
                 spare: Vec::new(),
                 send,
                 pump: cfg.pump(&state)?,
-                left: state.left(),
                 state,
             },
             body,
@@ -691,15 +693,9 @@ impl UploadRelay {
         &self,
         w: &mut impl Wire,
         c: &ServerConn,
-        parsed: bool,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let buffered = c.remaining_input().len() as u64;
-        let owes = if parsed {
-            Some(0)
-        } else {
-            self.left.map(|left| left.saturating_sub(buffered))
-        };
+        let owes = self.pump.owes(c);
         // Whatever else follows, nobody will ask for the rest then.
         let owes = |cx: &task::Context<'_>| match self.state.poll_unwanted(cx) {
             Poll::Ready(()) => Some(0),
@@ -733,7 +729,7 @@ impl UploadRelay {
     /// A connection that fails here ends the exchange at once, though there is data that the
     /// handler has not seen. All of the body can never come, and nothing may read
     /// this connection again, neither a look at the peer nor the goodbye.
-    async fn gather(&self, w: &mut impl Wire, c: &mut ServerConn) -> Result<bool, Failed> {
+    async fn gather(&mut self, w: &mut impl Wire, c: &mut ServerConn) -> Result<bool, Failed> {
         let buf = c.read_buf();
         if buf.is_empty() {
             return Ok(false);
@@ -742,16 +738,19 @@ impl UploadRelay {
             None => return Ok(false),
             Some(read) => Input::checked(buf.len(), read),
         };
-        match UploadPump::feed(c, read) {
+        match self
+            .pump
+            .received(ReadOrigin::Gather, UploadPump::feed(c, read))
+        {
             Ok(()) => Ok(true),
             Err(e) => {
-                self.read_failure(e, ReadOrigin::Gather)?;
+                self.read_failure(e)?;
                 Ok(false)
             }
         }
     }
-    fn read_failure(&self, e: Failed, origin: ReadOrigin) -> Result<(), Failed> {
-        match UploadPump::failed(origin, e) {
+    fn read_failure(&self, failure: ReadFailure) -> Result<(), Failed> {
+        match failure {
             ReadFailure::Fault(failed) => Err(self.astray(failed.at(Phase::Body))),
             ReadFailure::Wire(failed) => Err(self.state.lose_wire(Phase::Body, failed)),
             ReadFailure::Body(error) => {
@@ -778,7 +777,7 @@ impl UploadRelay {
             let demand = or(async { Err(task.as_mut().await) }, async {
                 Ok(self.demand.recv().await.ok())
             });
-            let demand = self.attend(w, c, terminal.is_some(), demand).await?;
+            let demand = self.attend(w, c, demand).await?;
             let mut most = BLOCK;
             match demand {
                 Err(reply) => return Ok(reply),
@@ -807,11 +806,11 @@ impl UploadRelay {
                 // found out ahead of the reader is not held against the
                 // request then.
                 if self.state.closed() {
-                    return self.attend(w, c, false, task.as_mut()).await;
+                    return self.attend(w, c, task.as_mut()).await;
                 }
                 if let Some(error) = terminal.take() {
                     self.fail(error);
-                    return self.attend(w, c, true, task.as_mut()).await;
+                    return self.attend(w, c, task.as_mut()).await;
                 }
                 let start = cfg.transport.clocks.now();
                 match self.pump.poll(c, start) {
@@ -825,9 +824,6 @@ impl UploadRelay {
                         // Join decoded fragments already in the parser buffer.
                         // This amortizes the task wakeup over a block of data.
                         self.spare.extend_from_slice(bytes);
-                        if let Some(left) = &mut self.left {
-                            *left = left.saturating_sub(bytes.len() as u64);
-                        }
                         if self.spare.len() >= most {
                             break;
                         }
@@ -839,14 +835,14 @@ impl UploadRelay {
                         };
                         // Nobody may be left to read it.
                         drop(self.send.try_send(Ok(last)));
-                        return self.attend(w, c, true, task.as_mut()).await;
+                        return self.attend(w, c, task.as_mut()).await;
                     }
                     Ok(UploadStep::Need(UploadNeed::Continue(d))) => {
                         w.life().phase(Phase::Continue);
                         let sent = self.interim(w, c, d).await;
                         w.life().phase(Phase::Handler);
                         if !sent? {
-                            return self.attend(w, c, false, task.as_mut()).await;
+                            return self.attend(w, c, task.as_mut()).await;
                         }
                     }
                     Ok(UploadStep::Need(UploadNeed::Read(d, limit))) => {
@@ -896,13 +892,14 @@ impl UploadRelay {
                                 // panic: the one of the handler.
                                 return Ok(done.unwrap_or_else(|panic| resume_unwind(panic)));
                             }
-                            Waited::Closed => return self.attend(w, c, false, task.as_mut()).await,
-                            Waited::Received(Ok(())) => {
-                                self.pump.waited(start, cfg.transport.clocks.now());
-                            }
-                            Waited::Received(Err(e)) => {
-                                self.read_failure(e, ReadOrigin::Waited)?;
-                                return self.attend(w, c, false, task.as_mut()).await;
+                            Waited::Closed => return self.attend(w, c, task.as_mut()).await,
+                            Waited::Received(result) => {
+                                if let Err(failure) =
+                                    self.pump.received(ReadOrigin::Waited(start), result)
+                                {
+                                    self.read_failure(failure)?;
+                                    return self.attend(w, c, task.as_mut()).await;
+                                }
                             }
                         }
                     }
@@ -913,7 +910,7 @@ impl UploadRelay {
                 last: false,
             };
             if self.send.try_send(Ok(packet)).is_err() {
-                return self.attend(w, c, terminal.is_some(), task.as_mut()).await;
+                return self.attend(w, c, task.as_mut()).await;
             }
         }
     }
@@ -1675,7 +1672,11 @@ fn request<W: Wire>(
         };
         tell(&whose, &mut reply);
         // What was dropped behind the request was not read either.
-        let unread = !state.finished() || lost(&mut w);
+        let dropped = lost(&mut w);
+        if dropped {
+            c.set_keep_alive(false);
+        }
+        let unread = !state.finished();
         let unread = Exchange::before_reply(
             c,
             if unread {
@@ -1684,7 +1685,7 @@ fn request<W: Wire>(
                 crate::exchange::UploadDisposition::Complete
             },
             w.life(),
-        );
+        ) || dropped;
         let mut outgoing = Outgoing::default();
         let settle = Settle::new(&state, &whose, w.life().limits().clone());
         let sent = answer(&mut w, c, &site, &mut reply, unread, &mut outgoing, bufs);

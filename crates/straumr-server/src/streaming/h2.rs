@@ -67,7 +67,7 @@ use stream::{Outlived, Request, Retention, Running, SendFailure, Sent, Stream};
 ///   long as the reply is being sent. The connection's window is shared by all its
 ///   requests, so whoever keeps a body without reading it holds up the others.
 ///   Drop it instead. One that waits for its place in a
-///   [`sync_route`](crate::web::App::sync_route) does not.
+///   [`Handler::limited`](crate::web::Handler::limited) does not.
 /// - There are no upgrades. A 101, and a 2xx to `CONNECT`, gives a 500 with
 ///   [`HandoffRefused`](crate::HandoffRefused).
 /// - [`Response::close`](crate::Response::close) and an error that would end an

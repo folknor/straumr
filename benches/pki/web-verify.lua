@@ -39,8 +39,7 @@ local DEFAULT_COUNT = {
     p384 = { none = 27000, issuer = 18000, delegated = 17000 },
     rsa = { none = 130000, issuer = 95000, delegated = 82000 },
 }
-local DNS_NAMES = { few = 3, many = 100 }
-local ISSUER_KEY = { p384 = "ecdsa-p384", rsa = "rsa3072" }
+local web = require("web")
 
 function validate(params, keys)
     contract.check(params, keys)
@@ -64,10 +63,10 @@ function bench(params, keys)
         fail("the instrument had staple " .. tostring(child.staple) .. " of "
             .. tostring(child.staple_bytes) .. " bytes, not " .. keys.staple)
     end
-    if child.dns_names ~= DNS_NAMES[keys.names] then
+    if child.dns_names ~= web[keys.kind][keys.names] then
         fail("the leaf has " .. tostring(child.dns_names) .. " names")
     end
-    if child.issuer_key ~= ISSUER_KEY[keys.kind] then
+    if child.issuer_key ~= web[keys.kind].issuer then
         fail("the issuer has a key of kind " .. tostring(child.issuer_key))
     end
     record.child = child

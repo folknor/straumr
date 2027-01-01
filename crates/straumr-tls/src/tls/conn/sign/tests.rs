@@ -712,7 +712,7 @@ fn verifiers_refuse_by_cause() {
                 (b"other", signature, &wrong),
             ] {
                 let error = judge(message, signature).unwrap_err();
-                assert_eq!(error, Error::PeerSignatureInvalid(*cause), "{what}");
+                assert_eq!(error, Error::PeerSignatureInvalid(cause.clone()), "{what}");
                 assert_eq!(error.alert(), crate::tls::AlertDescription::DecryptError);
                 let source = core::error::Error::source(&error).unwrap();
                 let source = source.downcast_ref::<X509Error>().unwrap();

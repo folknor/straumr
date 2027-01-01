@@ -19,7 +19,9 @@ use straumr_tls::tls;
 
 mod client;
 use client::CallRecord;
-pub use client::RequestBodyFailure;
+mod invariant;
+mod request_body;
+pub use request_body::RequestBodyFailure;
 mod wire;
 pub(crate) use client::{Evidence, Phase, Unbuilt};
 pub use wire::WireFailure;
@@ -50,7 +52,9 @@ pub enum PoolLimit {
 pub enum LocalKind {
     /// No worker was free for TLS or the driver could not get its result.
     TlsWorker(straumr_tls::TlsWorkerFault),
-    /// The system gave no random numbers.
+    /// This host could not prepare or run TLS.
+    Tls,
+    /// The system gave no random numbers outside TLS.
     Random,
     /// No thread could be started for the connection.
     Thread,
@@ -274,6 +278,9 @@ impl ErrorKind {
         use HttpFailure as F;
         use io::ErrorKind as Io;
         let (event, terminal) = match self {
+            // Like worker admission, pool and body budgets are quotas.
+            // WouldBlock suggests retrying a terminal failure. Only the
+            // payload distinguishes a response quota from a writer's quota.
             Self::Limit(limit) => (Fixed(F::Limit(limit)), Some(Io::QuotaExceeded)),
             Self::Truncated => (Fixed(F::Truncated), Some(Io::UnexpectedEof)),
             Self::TlsSetup => (Fixed(F::TlsSetup), Some(Io::InvalidInput)),
@@ -287,7 +294,8 @@ impl ErrorKind {
                     LocalKind::TlsWorker(why) => Some(why.io_kind()),
                     LocalKind::Socket | LocalKind::ReaderAdmission => None,
                     LocalKind::ProxyCapacity => Some(Io::QuotaExceeded),
-                    LocalKind::Random
+                    LocalKind::Tls
+                    | LocalKind::Random
                     | LocalKind::Thread
                     | LocalKind::ReaderThread
                     | LocalKind::Task
@@ -623,6 +631,7 @@ impl Error {
                 LocalKind::Thread => HttpFailure::WorkerRefused(io.map(io::Error::kind)),
                 LocalKind::Task => HttpFailure::TaskCancelled,
                 LocalKind::Random
+                | LocalKind::Tls
                 | LocalKind::TlsWorker(_)
                 | LocalKind::ReaderAdmission
                 | LocalKind::ReaderThread
@@ -705,6 +714,7 @@ impl fmt::Display for ErrorKind {
             Self::Invalid => "the request or the client's configuration cannot be used",
             Self::Limit(limit) => return limit.fmt(f),
             Self::Local(LocalKind::TlsWorker(why)) => return why.fmt(f),
+            Self::Local(LocalKind::Tls) => "this host could not run TLS",
             Self::Local(LocalKind::Random) => "the system gave no random numbers",
             Self::Local(LocalKind::Thread) => "no thread could be started for the connection",
             Self::Local(LocalKind::ReaderAdmission) => {

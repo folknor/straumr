@@ -192,13 +192,13 @@ pub fn policy_constraints(counters: PolicyCounters) -> Result<Extension, Error> 
     // INTEGER body is carried under the primitive context tag 0x80.
     if let Some(n) = require_explicit {
         body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
-            tag::context_primitive::<0>(),
+            tag::IntegerTag::implicit::<0>(),
             &n.0.to_be_bytes(),
         ));
     }
     if let Some(n) = inhibit_mapping {
         body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
-            tag::context_primitive::<1>(),
+            tag::IntegerTag::implicit::<1>(),
             &n.0.to_be_bytes(),
         ));
     }

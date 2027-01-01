@@ -23,7 +23,7 @@ straumr-http-core: EntityTag::parse
 
 = resume: tag
 straumr-http-core: StrongTag::parse
-straumr-http: download download_sized
+straumr-http/src/resume/download.rs
 
 = changed_head: fields
 straumr-http-core: validate_field Authority::parse RequestPath::parse PathAndQuery::parse check_target_chars OwnedRequestHead::build
@@ -47,10 +47,12 @@ straumr-http-core: PriorityParams::parse PriorityParams::try_parse
 
 = not: what the application says of its own request or reply, checked before it is sent
 straumr-http-core: validate_trailer ReservedHeader::for_name OriginForm::parse WebAuthority::parse_owned TunnelAuthority::parse Scheme::parse WebScheme::parse
-straumr-http: Request::get Request::new probe upload
+straumr-http/src/request.rs
 straumr-dial: OriginHost::from_parts known_addresses known_host
 straumr-http/src/client/config.rs
 straumr-http/src/body.rs
+straumr-http/src/decode/negotiation.rs
+straumr-http/src/body/multipart.rs
 
 = not: writes a frame
 straumr-http-core: h2/frame/mod.rs::encode settings_frame
@@ -58,6 +60,9 @@ straumr-http-core: h2/frame/mod.rs::encode settings_frame
 = bodies: gzip
 straumr-http/src/decode.rs
 straumr-http/src/session/
+
+= resume: content range
+straumr-http-core: ContentRange::parse
 
 = resume: acknowledged
 straumr-http: parse_acknowledgement
@@ -80,6 +85,7 @@ straumr-server/src/
 straumr-server/src/web/multipart.rs
 
 = media_type: parameters
+straumr-server: MediaType::new
 straumr-server/src/web/media.rs
 
 = urlencoded: form
@@ -89,6 +95,8 @@ straumr-server/src/web/decode.rs
 straumr-server/src/web/forwarded.rs
 
 = conditional: range
+straumr-http-core: resolve byte_set
+straumr-http-core/src/range.rs
 straumr-server: unique
 straumr-server/src/web/conditional.rs
 
@@ -112,7 +120,7 @@ straumr-dial/src/transport/negotiation.rs
 straumr-server: Selected::of
 
 = not: what the application says of its own routes, files and cookies
-straumr-server: ContentType::new Embedded::new SessionCookie::new Request::new Request::with_info
+straumr-server: Routes::add Routes::try_add SessionCookie::new Request::new Request::with_info
 straumr-server/src/router.rs
 straumr-server/src/tls.rs
 
@@ -248,7 +256,6 @@ straumr-ws: CloseFrame::new OwnedCloseFrame::new ControlPayload::new ControlRef:
 straumr-tls: Connection::feed
 straumr-pki: Verifier::verify CertificatePolicy::verify_server_chain
 straumr-pki/src/pki/
-straumr-pki/src/ident.rs
 straumr-tls/src/
 
 = tls13_server: mutual
@@ -400,7 +407,6 @@ straumr-crypto: encrypt encrypt_pem
 = pbes2: opened
 straumr-crypto: decrypt_with_limits
 straumr-crypto/src/keys/pbes2.rs
-straumr-crypto/src/keys/pbes2/
 
 = pbes2: default
 straumr-crypto: decrypt decrypt_pem decrypt_pem_with_limits

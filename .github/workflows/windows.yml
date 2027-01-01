@@ -123,7 +123,7 @@ jobs:
         # This exercises WinHTTP settings discovery. Native PAC and SSPI exchanges lack a fixture.
         # The filter names one test, and nextest fails if it matches none.
         run: |
-          cargo nextest run --profile ci --locked --workspace --all-features --run-ignored only --no-tests=fail -E 'binary_id(=straumr-proxy::tunnel) & test(=this_machine_can_be_read)' 2>&1 |
+          cargo nextest run --profile ci --locked --workspace --all-features --run-ignored only --no-tests=fail -E 'binary_id(=straumr-proxy::suite) & test(=tunnel::this_machine_can_be_read)' 2>&1 |
             Tee-Object windows-logs/proxy-settings.txt
           exit $LASTEXITCODE
       - name: Documentation tests

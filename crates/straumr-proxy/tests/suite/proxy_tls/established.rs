@@ -211,7 +211,7 @@ fn the_proxy_and_the_origin_are_told_apart() {
             ..Config::default()
         })
         .unwrap();
-        let (response, mut told) = observed(|| client.send(Request::get(&url).unwrap()));
+        let (response, mut told) = observed(|| client.send(Request::get(&url).build().unwrap()));
         assert_eq!(response.unwrap().text().unwrap(), "origin");
         told.retain(|event| event.fact::<Negotiated>().is_some());
         told

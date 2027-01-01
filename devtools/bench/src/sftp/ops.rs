@@ -24,7 +24,7 @@ use straumr_sftp::{StatusCode, proto::kinds};
 
 use super::open::{Driver, Opener, Transport, put_live, runtime, say};
 use super::server::{Plan, Server, entry_name};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Work {
@@ -65,7 +65,7 @@ impl Place {
         if !opener.is_io() {
             std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             for name in &names {
-                crate::common::write_new(name, b"x").map_err(say)?;
+                straumr_bench::scratch::write_new(name, b"x").map_err(say)?;
             }
         }
         let used = if matches!(work, Work::List { .. }) {
@@ -101,7 +101,7 @@ impl Place {
             _ => true,
         };
         if !right {
-            return Err("the last change is not on the disk".to_owned());
+            return Err("the last change is not on the disk".to_owned().into());
         }
         Ok(())
     }
@@ -139,14 +139,19 @@ fn check_names(listing: &[straumr_sftp::DirEntry], entries: u64) -> Outcome {
             .copied()
             .eq(wanted.iter().map(String::as_bytes))
     {
-        return Err("the listing does not have the names of the directory".to_owned());
+        return Err("the listing does not have the names of the directory"
+            .to_owned()
+            .into());
     }
     Ok(())
 }
 
 /// Runs `sftp-ops`.
-pub fn ops(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let phases = Phases::start(markers);
+pub fn ops(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let opener = Opener::take(args, report)?;
     let op = args.string("op")?;
     let count = args.u64("count")?;
@@ -155,7 +160,8 @@ pub fn ops(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let work = match op.as_str() {
         "stat" => Work::Stat { count },
         "chmod" => Work::Chmod { count },
-        _ => Work::Rename { count },
+        "rename" => Work::Rename { count },
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     let kind = match work {
         Work::Stat { .. } => kinds::STAT,
@@ -164,12 +170,15 @@ pub fn ops(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     // The renames are requests of an extension, and so is one for the limits.
     let wanted = count + u64::from(kind == kinds::EXTENDED);
-    go(args, opener, work, &[(kind, wanted)], report, phases)
+    go(args, opener, work, &[(kind, wanted)], report, setup)
 }
 
 /// Runs `sftp-list`.
-pub fn list(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let phases = Phases::start(markers);
+pub fn list(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let mut opener = Opener::take(args, report)?;
     let entries = args.u64("entries")?;
     let lists = args.u64("lists")?;
@@ -183,13 +192,16 @@ pub fn list(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
         Work::List { lists, entries },
         &wanted,
         report,
-        phases,
+        setup,
     )
 }
 
 /// Runs `sftp-release`.
-pub fn release(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let phases = Phases::start(markers);
+pub fn release(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let opener = Opener::take(args, report)?;
     let how = args.string("how")?;
     let held = args.u64("held")?;
@@ -210,7 +222,7 @@ pub fn release(args: &mut Args, report: &mut Report, markers: &Markers) -> Outco
         (kinds::CLOSE, files),
         (kinds::STAT, batches),
     ];
-    go(args, opener, work, &wanted, report, phases)
+    go(args, opener, work, &wanted, report, setup)
 }
 
 /// Runs `work`, and checks that the in-process server was asked `wanted` times
@@ -221,13 +233,13 @@ fn go(
     work: Work,
     wanted: &[(u8, u64)],
     report: &mut Report,
-    mut phases: Phases<'_>,
-) -> Outcome {
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let root = args.scratch()?;
     args.finish()?;
     opener.start_clock()?;
     let iteration = (!opener.is_io())
-        .then(|| crate::common::Iteration::create(root))
+        .then(|| straumr_bench::scratch::Iteration::create(root))
         .transpose()?;
     let base = iteration
         .as_ref()
@@ -235,33 +247,35 @@ fn go(
     let place = Place::new(work, &opener, base)?;
     opener.plan.targets = place.files.clone().into();
     let runtime = (opener.driver == Driver::Tokio).then(runtime).transpose()?;
-    let server = match &runtime {
+    let (server, measured) = match &runtime {
         None => {
             let (sftp, server) = opener.blocking()?;
-            blocking::run(sftp, &opener, work, &place, report, &mut phases)?;
-            server
+            let measured = blocking::run(sftp, &opener, work, &place, report, setup)?;
+            (server, measured)
         }
         Some(runtime) => runtime.block_on(async {
             let (sftp, server) = opener.tokio().await?;
-            tokio::run(sftp, &opener, work, &place, report, &mut phases).await?;
-            Ok::<_, Failure>(server)
+            let measured = tokio::run(sftp, &opener, work, &place, report, setup).await?;
+            Ok::<_, Failure>((server, measured))
         })?,
     };
     if let Some(server) = server {
         let served = server.join()?;
         served.put(report);
+        report.measure(field::KNOB_PAGE, super::server::PAGE);
         report.measure(field::SERVER_LISTING_PAGES, served.count(kinds::READDIR));
         // Only the closes of those can be missed.
         let releases = matches!(work, Work::Close { .. } | Work::Drop { .. });
         if releases && served.write_opens != served.count(kinds::OPEN) {
-            return Err("files were not open for writing".to_owned());
+            return Err("files were not open for writing".to_owned().into());
         }
         for &(kind, wanted) in wanted {
             let count = served.count(kind);
             if count != wanted {
                 return Err(format!(
                     "the server counted {count} requests of kind {kind}, not {wanted}"
-                ));
+                )
+                .into());
             }
         }
     } else {
@@ -288,8 +302,8 @@ fn go(
             refused_close(result, &place.files[0])?,
         );
     }
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 /// What a session made of a dropped file whose close the server refused.
@@ -299,7 +313,9 @@ fn refused_close(
 ) -> Result<&'static str, Failure> {
     let served = server.ok_or("no server")?.join()?;
     if served.refused_closes != 1 {
-        return Err("the dropped file was not closed, or that was not refused".to_owned());
+        return Err("the dropped file was not closed, or that was not refused"
+            .to_owned()
+            .into());
     }
     let refused = |outcome: &straumr_sftp::Outcome| {
         matches!(
@@ -325,7 +341,7 @@ fn refused_close(
         {
             Ok("reported")
         }
-        Err(e) => Err(format!("the refused close came out as: {e}")),
+        Err(e) => Err(format!("the refused close came out as: {e}").into()),
     }
 }
 
@@ -341,12 +357,12 @@ macro_rules! loops {
             work: Work,
             place: &Place,
             report: &mut Report,
-            phases: &mut Phases<'_>,
-        ) -> Outcome {
+            setup: straumr_bench::window::Setup,
+        ) -> Result<straumr_bench::window::Closed,Failure> {
             let none = AttrPatch::default();
             let mut told = Told::default();
             let mut listing = Vec::new();
-            phases.open_window();
+            let measuring = setup.open();
             match work {
                 Work::Stat { count } => {
                     for _ in 0..count {
@@ -370,7 +386,7 @@ macro_rules! loops {
                     for n in 0..lists {
                         listing = sftp.read_dir(&place.remote_dir) $($wait)* .map_err(say)?;
                         if listing.len() as u64 != entries {
-                            return Err(format!("listing {n} has {} entries", listing.len()));
+                            return Err(format!("listing {n} has {} entries", listing.len()).into());
                         }
                     }
                 }
@@ -393,7 +409,7 @@ macro_rules! loops {
                     }
                 }
             }
-            phases.close_window();
+            let measured=measuring.close();
             put_live(opener, report)?;
             if let Work::List { entries, .. } = work {
                 check_names(&listing, entries)?;
@@ -403,7 +419,8 @@ macro_rules! loops {
                 report.measure(field::LISTED_OTHER, told.other);
                 report.measure(field::LISTED_FORGOTTEN, told.forgotten);
             }
-            sftp.close() $($wait)* .map_err(say)
+            sftp.close() $($wait)* .map_err(say)?;
+            Ok(measured)
         }
 
         /// Drops a file that was opened for writing, and closes the session.
@@ -427,7 +444,7 @@ mod tokio {
 }
 
 #[test]
-fn peer_operation_ranges_bound_the_work_products() {
+fn operation_ranges_bound_the_work_products() {
     for (name, max) in [
         ("entries", 1_000_000),
         ("held", 512),

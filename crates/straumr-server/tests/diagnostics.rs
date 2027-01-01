@@ -35,20 +35,30 @@ fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
 /// Says which connection and which listener it was.
 fn app() -> App {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |req| async move {
-        let body = format!(
-            "{} {}",
-            req.info().connection.id.unwrap(),
-            req.info().connection.listener
-        );
-        Response::text(FinalStatus::OK, &body)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|req| async move {
+            let body = format!(
+                "{} {}",
+                req.info().connection.id.unwrap(),
+                req.info().connection.listener
+            );
+            Response::text(FinalStatus::OK, &body)
+        }),
+    );
     let inner = Arc::new(app);
     let mut outer = App::default();
-    outer.route(Method::GET, "/", BodyLimit(0), move |req| {
-        let inner = Arc::clone(&inner);
-        async move { inner.call(req).await }
-    });
+    outer.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |req| {
+            let inner = Arc::clone(&inner);
+            async move { inner.call(req).await }
+        }),
+    );
     outer
 }
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";

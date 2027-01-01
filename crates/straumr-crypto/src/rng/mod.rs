@@ -18,7 +18,7 @@ pub(crate) mod nist_kat;
 use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
 
 pub(crate) use hmac_drbg::rfc6979;
-pub use hmac_drbg::{DrbgInput, HmacDrbg, SecureDrbg, TrustedSeed};
+pub use hmac_drbg::{DrbgInput, HmacDrbg, NonceExhausted, SecureDrbg, TrustedSeed};
 
 pub use sample::DrawError;
 

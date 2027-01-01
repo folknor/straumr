@@ -50,6 +50,29 @@ pub enum Cue {
     Over,
 }
 
+// Decode on demand to keep even large cycles at one byte per call.
+const fn cyclic(byte: u8) -> Cue {
+    match byte {
+        0..=19 => Cue::Yielded,
+        20..=39 => Cue::PutOff,
+        40..=59 => Cue::Interrupted,
+        60..=159 => Cue::Take(1 + (byte % 16) as usize),
+        _ => Cue::Take(usize::MAX),
+    }
+}
+
+/// Keep seed spellings (including aliases) and check their meaning at compile time.
+pub const fn code(byte: u8, expected: Cue) -> u8 {
+    assert!(match (cyclic(byte), expected) {
+        (Cue::Yielded, Cue::Yielded)
+        | (Cue::PutOff, Cue::PutOff)
+        | (Cue::Interrupted, Cue::Interrupted) => true,
+        (Cue::Take(n), Cue::Take(m)) => n == m,
+        _ => false,
+    });
+    byte
+}
+
 /// How often in a row an operation is held off that could go on. Without a limit nothing would
 /// ever end. It is far below the number of looks after which a driver may give up.
 pub const HELD: u8 = 3;
@@ -147,6 +170,7 @@ pub struct Counts {
 pub struct Wire {
     /// One byte for each call, round and round.
     answers: Vec<u8>,
+    without_yields: bool,
     calls: usize,
     held: [u8; 4],
     input: VecDeque<(Duration, Vec<u8>)>,
@@ -182,6 +206,12 @@ impl Wire {
             answers: answers.to_vec(),
             ..Self::default()
         }
+    }
+
+    /// Substitute an explicit deferral for a silent wake, even in later scripts.
+    pub fn without_yields(mut self) -> Self {
+        self.without_yields = true;
+        self
     }
 
     /// Input that is there from `at` on. Parts come in this order, whatever their times.
@@ -257,21 +287,26 @@ impl Wire {
         self.after_loss
     }
 
-    /// The first time after `now` at which a call can come to something that it did not before.
-    pub fn next(&self, now: Duration) -> Option<Duration> {
-        let input = match self.input.front() {
-            Some((at, _)) => Some(*at),
-            None => self.end.map(|(at, _)| at),
-        };
-        let room = self.full.and_then(|full| match full.until {
-            straumr_base::time::Timeout::After(t) => Some(t),
-            straumr_base::time::Timeout::Off => None,
-        });
-        [input, room]
-            .into_iter()
-            .flatten()
-            .filter(|&at| at > now)
-            .min()
+    /// Whether reads announce an output loss. The listener knows whether
+    /// it was listening and whether a read error took precedence.
+    pub fn reads_report_loss(&self) -> bool {
+        self.lost.is_some() && self.breaks.is_some_and(|b| b.found == Found::Reading)
+    }
+
+    /// Next change on this side, even before the output fills up.
+    pub fn next(&self, way: Way, now: Duration) -> Option<Duration> {
+        match way {
+            Way::Read => self
+                .input
+                .front()
+                .map(|(at, _)| *at)
+                .or_else(|| self.end.map(|(at, _)| at)),
+            Way::Write | Way::Flush | Way::Close => self.full.and_then(|full| match full.until {
+                straumr_base::time::Timeout::After(t) => Some(t),
+                straumr_base::time::Timeout::Off => None,
+            }),
+        }
+        .filter(|&at| at > now)
     }
 
     /// `None` is for an answer that is no plain one, and otherwise says how many of `size` bytes
@@ -301,23 +336,16 @@ impl Wire {
         };
         self.calls += 1;
         let held = &mut self.held[way as usize];
-        if byte < 60 && *held < HELD {
+        let cue = cyclic(byte);
+        if matches!(cue, Cue::Take(_)) {
+            *held = 0;
+        } else if *held < HELD {
             *held += 1;
-            let (count, answer) = match byte {
-                0..=19 => (&mut self.counts.yielded, Answer::Yielded),
-                20..=39 => (&mut self.counts.put_off, Answer::PutOff),
-                _ => (&mut self.counts.interrupted, Answer::Interrupted),
-            };
-            *count += 1;
-            return Err(answer);
+        } else {
+            *held = 0;
+            return Ok(size);
         }
-        *held = 0;
-        let short = 1 + usize::from(byte % 16);
-        if (60..160).contains(&byte) && short < size {
-            self.counts.short += 1;
-            return Ok(short);
-        }
-        Ok(size)
+        self.follow(now, way, size, cue)
     }
 
     /// [`answer`](Self::answer) by a script.
@@ -328,6 +356,11 @@ impl Wire {
         size: usize,
         cue: Cue,
     ) -> Result<usize, Answer<T>> {
+        let cue = if self.without_yields && cue == Cue::Yielded {
+            Cue::PutOff
+        } else {
+            cue
+        };
         let failure = match cue {
             Cue::Take(most) => {
                 let most = most.max(1);
@@ -546,7 +579,7 @@ mod tests {
                 match read(&mut wire, now) {
                     Answer::Ready(part) if part.is_empty() => break,
                     Answer::Ready(part) => heard.extend(part),
-                    Answer::Nothing => now = wire.next(now).unwrap(),
+                    Answer::Nothing => now = wire.next(Way::Read, now).unwrap(),
                     Answer::Failed(error) => panic!("{error}"),
                     _ => {}
                 }
@@ -697,6 +730,39 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_answers_and_silent_wakes() {
+        for byte in 0..=255 {
+            for silent in [true, false] {
+                let mut wire = Wire::new(&[byte]);
+                if !silent {
+                    wire = wire.without_yields();
+                }
+                for call in 0..=HELD {
+                    let result = wire.write(Duration::ZERO, &[0; 20]);
+                    match byte {
+                        0..=19 if silent && call < HELD => {
+                            assert!(matches!(result, Answer::Yielded));
+                        }
+                        0..=39 if call < HELD => assert!(matches!(result, Answer::PutOff)),
+                        40..=59 if call < HELD => assert!(matches!(result, Answer::Interrupted)),
+                        60..=159 => {
+                            assert!(
+                                matches!(result, Answer::Ready(n) if n == 1 + usize::from(byte % 16))
+                            );
+                        }
+                        _ => assert!(matches!(result, Answer::Ready(20))),
+                    }
+                }
+                wire.script(Side::Output, [(1, Cue::Yielded)]);
+                assert_eq!(
+                    matches!(wire.flush(Duration::ZERO), Answer::Yielded),
+                    silent
+                );
+            }
+        }
+    }
+
+    #[test]
     fn output_waits_for_room() {
         let mut wire = Wire::new(&[]);
         wire.full = Some(Full {
@@ -709,7 +775,7 @@ mod tests {
         ));
         assert!(matches!(wire.write(Duration::ZERO, b"c"), Answer::Nothing));
         assert!(matches!(wire.flush(Duration::ZERO), Answer::Nothing));
-        assert_eq!(wire.next(Duration::ZERO), Some(SECOND));
+        assert_eq!(wire.next(Way::Write, Duration::ZERO), Some(SECOND));
         assert!(matches!(wire.write(SECOND, b"c"), Answer::Ready(1)));
         assert_eq!(wire.take_output(), b"abc");
         assert_eq!(wire.take_output(), b"");

@@ -1,27 +1,14 @@
 //! Preconditions and single byte ranges for an existing representation.
 
 use super::field::unique;
-use crate::{Method, RequestMessage};
+use crate::RequestMessage;
 use straumr_base::time::{UnixSecond, UnixTime};
 use straumr_http_core::{EntityTag, HttpDate};
 
-/// A satisfiable byte range in the selected representation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ByteRange {
-    start: u64,
-    count: u64,
-}
-impl ByteRange {
-    pub fn start(self) -> u64 {
-        self.start
-    }
-    pub fn count(self) -> u64 {
-        self.count
-    }
-    pub fn end_inclusive(self) -> u64 {
-        self.start + (self.count - 1)
-    }
-}
+use straumr_http_core::{
+    Retrieval,
+    range::{self, ByteRange, Selection},
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent(pub u64);
 /// Metadata of one selected representation.
@@ -43,15 +30,41 @@ pub enum Plan {
     Unsatisfiable,
 }
 
-/// Evaluate preconditions and, when a length is supplied, a single GET range.
+/// The request and one reading of its wall clock. The same reading bounds
+/// Last-Modified and resolves the century of obsolete HTTP dates.
+#[derive(Clone, Copy)]
+pub struct Conditions<'a> {
+    pub(super) head: RequestMessage<'a>,
+    pub(super) now: Option<UnixTime>,
+}
+impl<'a> Conditions<'a> {
+    /// For independently built heads. In handlers use [super::Request::conditions].
+    pub fn new(head: RequestMessage<'a>, clocks: &crate::Clocks) -> Self {
+        Self {
+            head,
+            now: clocks.time(),
+        }
+    }
+}
+impl super::Request {
+    pub fn conditions(&self) -> Conditions<'_> {
+        Conditions::new(self.head(), &self.info().clocks)
+    }
+}
+#[cfg(feature = "extract")]
+impl super::extract::Parts<'_> {
+    pub fn conditions(&self) -> Conditions<'_> {
+        Conditions::new(self.head.view(), &self.info.clocks)
+    }
+}
+/// Evaluate preconditions and, when a length is supplied, a single GET or QUERY range.
+/// For QUERY, validators must describe the result for the supplied content and metadata.
 /// If-Range requires a strong entity tag.
-/// `now` is the wall time of the driver, from
-/// [`Clocks::time`](crate::Clocks::time) of [`ContextInfo::clocks`](super::ContextInfo::clocks):
-/// the oldest form of a date has a year of two digits, and it says which century. Without it
-/// that form is no date.
 /// A malformed tag list cannot authorize a change or validate a cached copy.
 /// Callers handle routing, representation selection, and response headers.
-pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<UnixTime>) -> Plan {
+pub fn plan(conditions: Conditions<'_>, selected: Selected<'_>) -> Plan {
+    let h = &conditions.head;
+    let now = conditions.now;
     let Selected {
         tag,
         modified,
@@ -75,14 +88,14 @@ pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<UnixTime
         return Plan::PreconditionFailed;
     }
 
-    let retrieval = matches!(h.method(), Method::GET | Method::HEAD);
+    let retrieval = Retrieval::for_method(&h.method());
     if h.header("if-none-match").is_some() {
         match tags(h, Condition::NoneMatch, tag) {
-            Some(true) if retrieval => return Plan::NotModified,
-            Some(true) | None if !retrieval => return Plan::PreconditionFailed,
+            Some(true) if retrieval.is_some() => return Plan::NotModified,
+            Some(true) | None if retrieval.is_none() => return Plan::PreconditionFailed,
             _ => {}
         }
-    } else if retrieval
+    } else if retrieval.is_some()
         && modified
             .and_then(|m| Some((m, date("if-modified-since")?)))
             .is_some_and(|(a, b)| a <= b)
@@ -90,7 +103,7 @@ pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<UnixTime
         return Plan::NotModified;
     }
 
-    let Some(len) = len.filter(|_| h.method() == Method::GET) else {
+    let Some(len) = len.filter(|_| retrieval == Some(Retrieval::WithRanges)) else {
         return Plan::Full;
     };
     let mut if_range = h.header_all("if-range");
@@ -111,50 +124,10 @@ pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<UnixTime
         .unwrap_or(Plan::Full)
 }
 
-fn number(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(s.bytes().fold(0u64, |n, b| {
-        n.saturating_mul(10).saturating_add(u64::from(b - b'0'))
-    }))
-}
 fn range(value: &str, len: u64) -> Option<Plan> {
-    let (unit, span) = value.split_once('=')?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return None;
-    }
-    // A range-set is a list. Empty members at either end do not turn
-    // one range into several (RFC 9110 sections 14.1 and 5.6.1.2).
-    let span = span.trim_matches([',', ' ', '\t']);
-    let (a, b) = span.split_once('-')?;
-    let last = len.saturating_sub(1);
-    let (start, end) = if a.is_empty() {
-        (len.saturating_sub(number(b)?), last)
-    } else {
-        let n = number(a)?;
-        let m = if b.is_empty() {
-            last
-        } else {
-            let m = number(b)?;
-            // Both numbers are valid decimals. Compare significant digits
-            // before saturation can hide a reversed range.
-            let a = a.trim_start_matches('0');
-            let b = b.trim_start_matches('0');
-            if (b.len(), b) < (a.len(), a) {
-                return None;
-            }
-            m.min(last)
-        };
-        (n, m)
-    };
-    Some(if start >= len {
-        Plan::Unsatisfiable
-    } else {
-        Plan::Partial(ByteRange {
-            start,
-            count: end - start + 1,
-        })
+    Some(match range::resolve(value, len)? {
+        Selection::Partial(span) => Plan::Partial(span),
+        Selection::Unsatisfiable => Plan::Unsatisfiable,
     })
 }
 
@@ -208,7 +181,7 @@ fn tags(h: &RequestMessage<'_>, condition: Condition, tag: Option<&EntityTag<'_>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_http_core::h1::{ServerConn, ServerEvent};
+    use crate::web::test_head;
 
     #[test]
     fn compares_range_bounds_at_full_precision() {
@@ -231,7 +204,7 @@ mod tests {
             ),
             (
                 "bytes=0002-18446744073709551616",
-                Some(Plan::Partial(ByteRange { start: 2, count: 8 })),
+                Some(Plan::Partial(ByteRange::new(2, 8).unwrap())),
             ),
         ] {
             assert_eq!(range(value, 10), expected, "{value}");
@@ -241,7 +214,7 @@ mod tests {
     #[test]
     fn evaluates_conditions_before_ranges() {
         let tag = EntityTag::parse(b"\"a,b\"");
-        let span = Plan::Partial(ByteRange { start: 1, count: 2 });
+        let span = Plan::Partial(ByteRange::new(1, 2).unwrap());
         for (method, fields, expected) in [
             (
                 "GET",
@@ -272,26 +245,26 @@ mod tests {
                 Plan::Full,
             ),
             ("GET", "If-Range: \"a,b\"\r\n", span),
+            ("QUERY", "If-None-Match: *\r\n", Plan::NotModified),
+            ("QUERY", "", span),
             ("HEAD", "", Plan::Full),
             ("GET", "", span),
         ] {
-            let mut conn = ServerConn::new();
-            let wire =
-                format!("{method} / HTTP/1.1\r\nHost: a\r\nRange: bytes=1-2\r\n{fields}\r\n");
-            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
-            let ServerEvent::Request(req) = conn.poll().unwrap() else {
-                panic!("expected a request");
-            };
+            let method = method.parse().unwrap();
+            let wire = format!("Range: bytes=1-2\r\n{fields}");
+            let req = test_head(&method, &wire);
             let now = Some(UnixSecond::EPOCH.into());
             assert_eq!(
                 plan(
-                    &req,
+                    Conditions {
+                        head: req.view(),
+                        now
+                    },
                     Selected {
                         tag: tag.as_ref(),
                         modified: None,
                         extent: Some(Extent(3))
                     },
-                    now
                 ),
                 expected,
                 "{wire:?}"
@@ -301,29 +274,28 @@ mod tests {
 
     #[test]
     fn the_clock_given_decides_the_century() {
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\
-            If-Modified-Since: Sunday, 06-Nov-94 08:49:37 GMT\r\n\r\n";
+        let req = test_head(
+            &crate::Method::GET,
+            "If-Modified-Since: Sunday, 06-Nov-94 08:49:37 GMT",
+        );
         // In 2050 that is 2094, when the day is no Sunday.
         for (now, expected) in [
             (Some(1_800_000_000), Plan::NotModified),
             (Some(2_524_608_000), Plan::Full),
             (None, Plan::Full),
         ] {
-            let mut conn = ServerConn::new();
-            assert_eq!(conn.feed(wire), wire.len());
-            let ServerEvent::Request(req) = conn.poll().unwrap() else {
-                panic!("expected a request");
-            };
             let now = now.map(|now| UnixSecond::new(now).into());
             assert_eq!(
                 plan(
-                    &req,
+                    Conditions {
+                        head: req.view(),
+                        now
+                    },
                     Selected {
                         tag: None,
                         modified: Some(UnixSecond::new(784_111_777)),
                         extent: None
                     },
-                    now
                 ),
                 expected
             );

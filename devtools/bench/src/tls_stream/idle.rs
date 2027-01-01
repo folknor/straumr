@@ -9,7 +9,7 @@
 
 use super::transport::{Adapter, Raw};
 use super::{Identity, Options, client_config, failed, server_config};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use crate::common::{Origin, Unit};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::cell::RefCell;
@@ -25,7 +25,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use straumr_bench::alloc;
 use straumr_bench::figure::field;
-use straumr_bench::procfs::{cpu_ticks, threads_with_prefix};
+use straumr_bench::procfs::{cpu_ticks, threads};
 use straumr_tls::TlsStream;
 use straumr_tls::tls::{ClientTarget, Connection, ProtocolVersion, ServerConfig};
 
@@ -63,7 +63,8 @@ impl Shared {
         let client = args.string("side")? == "client";
         let protocol = match args.string("protocol")?.as_str() {
             "tls13" => ProtocolVersion::TLSv1_3,
-            _ => ProtocolVersion::TLSv1_2,
+            "tls12" => ProtocolVersion::TLSv1_2,
+            _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
         };
         let client_auth = args.string("client-auth")? == "yes";
         let history = match args.string("history")?.as_str() {
@@ -71,7 +72,8 @@ impl Shared {
             "sent" => History::Sent,
             "received" => History::Received,
             "both" => History::Both,
-            _ => History::Unread,
+            "unread" => History::Unread,
+            _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
         };
         let connections = args.u64("connections")?;
         let identity = Identity::from_args(args)?;
@@ -246,7 +248,7 @@ pub fn peer(args: &mut Args) -> Outcome {
         .try_clone_to_owned()
         .map_err(|e| format!("stdin: {e}"))?;
     let link = Link::new(UnixStream::from(socket));
-    serve(&shared, &config, &link).map_err(|e| format!("the peer: {e}"))
+    serve(&shared, &config, &link).map_err(|e| format!("the peer: {e}").into())
 }
 
 fn serve(shared: &Shared, config: &Config, link: &Shares) -> io::Result<()> {
@@ -290,7 +292,7 @@ impl Peer {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn_peer()
-            .map_err(|e| format!("cannot start the peer: {e}"))?;
+            .map_err(|e| crate::common::Class::Peer.error(format!("cannot start the peer: {e}")))?;
         Ok((Self { child }, Link::new(near)))
     }
 
@@ -322,23 +324,11 @@ impl Drop for Tells {
     }
 }
 
-/// Resident memory in KiB, all of it and what is no file's.
-#[derive(Clone, Copy)]
-struct Resident {
-    all: u64,
-    anonymous: u64,
+use straumr_bench::procfs::Resident;
+trait Put {
+    fn put(self, report: &mut Report, when: &str);
 }
-
-impl Resident {
-    fn now() -> Result<Self, Failure> {
-        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
-        let field = |name| straumr_bench::procfs::kib(&status, name);
-        Ok(Self {
-            all: field("VmRSS:")?,
-            anonymous: field("RssAnon:")?,
-        })
-    }
-
+impl Put for Resident {
     fn put(self, report: &mut Report, when: &str) {
         report.number(
             &format!("rss_{when}_kib"),
@@ -432,7 +422,11 @@ fn peer_words(args: &Args) -> Vec<(&'static str, std::ffi::OsString)> {
     crate::process::Role::TlsIdlePeer.forward(args)
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver_name = args.string("driver")?;
     let driver = if driver_name == "tokio-io" {
         Driver::Tokio
@@ -441,7 +435,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let seconds = args.u64("seconds")?;
     let words = peer_words(args);
-    let mut phases = Phases::start(markers);
+
     let shared = Shared::take(args)?;
     args.finish()?;
     let (peer, link) = Peer::start(&words)?;
@@ -459,10 +453,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let slot_bytes = size_of::<Option<Tls>>();
     let warm = measured.establish().map_err(failed)?;
     if warm.connection().negotiated_version() != Some(shared.protocol) {
-        return Err(format!(
-            "negotiated {:?}",
-            warm.connection().negotiated_version()
-        ));
+        return Err(format!("negotiated {:?}", warm.connection().negotiated_version()).into());
     }
     let received = size_of_chain(warm.connection().peer_certificates());
     let suite = warm.connection().negotiated_cipher_suite_name();
@@ -472,7 +463,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let before = Resident::now()?;
     let mut quarters = Vec::with_capacity(4);
 
-    phases.open_window();
+    let markers = setup.markers();
+    let measuring = setup.open();
     markers.mark("ESTABLISH_START");
     for (i, slot) in held.iter_mut().enumerate() {
         let mut tls = measured.establish().map_err(failed)?;
@@ -488,10 +480,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     std::thread::sleep(Duration::from_secs(seconds));
     markers.mark("QUIET_END");
     let ticks = cpu_ticks()? - ticks;
-    let quiet = phases.close_window();
+    let closed = measuring.close();
+    let quiet = closed.duration();
 
     let after = Resident::now()?;
-    let threads = threads_with_prefix("")?;
+    let threads = threads()?;
     let (woken, retained) = (wakes.wakes.load(Relaxed), wakes.alive.load(Relaxed));
     let mut live = 0u64;
     for tls in held.iter_mut().flatten() {
@@ -547,8 +540,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     after.put(report, "quiet");
     dropped.put(report, "dropped");
-    phases.finish(report);
-    Ok(())
+    let finished = closed.finish(report);
+    Ok(finished)
 }
 
 #[test]
@@ -561,6 +554,7 @@ fn invalid_forwarded_side_is_usage_before_peer_start() {
     assert!(
         crate::plan::preflight("tls-idle-peer", &mut args, &mut Report::default())
             .unwrap_err()
+            .to_string()
             .contains("--side")
     );
     assert_eq!(args.failure_code(), 2.into());

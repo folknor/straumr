@@ -1,5 +1,5 @@
 //! The boundary shared by streaming callers and checks of an already received chain.
-use super::{CertChain, CertificatePolicyRef, Collection, Judgement, Presentation, VerifiedPath};
+use super::{CertChain, CertificatePolicyRef, Judgement, PoolMeter, Presentation, VerifiedPath};
 use crate::{
     CertificateError, ChainIndex, ExpectedName, signature_registry::SignaturePolicy, x509::Time,
 };
@@ -8,7 +8,7 @@ use straumr_crypto::keys::AnyPublicKey;
 /// Account for each entry before copying its bytes or decoding its metadata.
 #[derive(Default)]
 #[doc(hidden)]
-pub struct ChainBudget(Collection);
+pub struct ChainBudget(PoolMeter);
 impl ChainBudget {
     pub fn room(&self) -> Result<(), CertificateError> {
         self.0.room(1).map_err(Into::into)

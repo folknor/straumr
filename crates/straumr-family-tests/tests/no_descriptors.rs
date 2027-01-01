@@ -37,7 +37,7 @@ fn start_the_reactor() {
         let answer = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
         peer.write_all(answer).unwrap();
     });
-    let request = Request::get(&format!("http://{address}/")).unwrap();
+    let request = Request::get(&format!("http://{address}/")).build().unwrap();
     let response = BlockingClient::try_new(Config::default())
         .unwrap()
         .send(request);
@@ -69,7 +69,7 @@ fn exercise() {
         .enable_all()
         .build()
         .unwrap();
-    let get = || Request::get(&format!("http://{NOBODY}/")).unwrap();
+    let get = || Request::get(&format!("http://{NOBODY}/")).build().unwrap();
     let through = || Config {
         connector: Arc::new(HttpConnector::new(proxied())),
         ..Config::default()

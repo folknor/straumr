@@ -331,19 +331,39 @@ impl DistinguishedName {
         let mut rdns = Vec::new();
         // Conventional ordering: C, O, OU, CN.
         if let Some(c) = &self.country {
-            rdns.extend_from_slice(&rdn(oid::COUNTRY, tag::PRINTABLE_STRING, c));
+            rdns.extend_from_slice(&rdn(
+                oid::COUNTRY,
+                tag::TextTag::fixed::<{ tag::PRINTABLE_STRING }>(),
+                c,
+            ));
         }
         if let Some(o) = &self.organization {
-            rdns.extend_from_slice(&rdn(oid::ORGANIZATION, tag::UTF8_STRING, o));
+            rdns.extend_from_slice(&rdn(
+                oid::ORGANIZATION,
+                tag::TextTag::fixed::<{ tag::UTF8_STRING }>(),
+                o,
+            ));
         }
         if let Some(ou) = &self.organizational_unit {
-            rdns.extend_from_slice(&rdn(oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, ou));
+            rdns.extend_from_slice(&rdn(
+                oid::ORGANIZATIONAL_UNIT,
+                tag::TextTag::fixed::<{ tag::UTF8_STRING }>(),
+                ou,
+            ));
         }
         if let Some(cn) = &self.common_name {
-            rdns.extend_from_slice(&rdn(oid::COMMON_NAME, tag::UTF8_STRING, cn));
+            rdns.extend_from_slice(&rdn(
+                oid::COMMON_NAME,
+                tag::TextTag::fixed::<{ tag::UTF8_STRING }>(),
+                cn,
+            ));
         }
         if let Some(email) = &self.email_address {
-            rdns.extend_from_slice(&rdn(oid::EMAIL_ADDRESS, tag::IA5_STRING, email.as_str()));
+            rdns.extend_from_slice(&rdn(
+                oid::EMAIL_ADDRESS,
+                tag::TextTag::fixed::<{ tag::IA5_STRING }>(),
+                email.as_str(),
+            ));
         }
         encode_sequence(&rdns)
     }
@@ -668,9 +688,9 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
 }
 
 /// Encodes a single-attribute RDN: `SET { SEQUENCE { type OID, value } }`.
-fn rdn(attr_oid: Oid<'_>, value_tag: u8, value: &str) -> Vec<u8> {
+fn rdn(attr_oid: Oid<'_>, value_tag: tag::TextTag, value: &str) -> Vec<u8> {
     let atv = encode_sequence(&[encode_oid(attr_oid), encode_string(value_tag, value)].concat());
-    encode_tlv(tag::SET, &atv)
+    encode_tlv(tag::Tag::SET, &atv)
 }
 
 #[cfg(test)]

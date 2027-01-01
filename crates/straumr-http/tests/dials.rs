@@ -1,3 +1,5 @@
+//! The process observer sees the dial in separately spawned Tokio tasks.
+//! A caller's thread-local gathering scope does not follow those tasks.
 //! What is told of the dials of a pool, and by which number the caller finds it.
 
 use std::{
@@ -41,7 +43,7 @@ fn client(change: impl FnOnce(&mut Config)) -> Client {
 }
 
 fn get(url: &str) -> Request {
-    Request::get(url).unwrap()
+    Request::get(url).build().unwrap()
 }
 
 straumr_test_support::isolated_test!(a_dial_is_told_by_the_number_that_its_callers_get, exercise);

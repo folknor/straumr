@@ -79,7 +79,10 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
             .unwrap()
         };
         let bits = key.public_key().as_bytes();
-        let implicit = straumr_crypto::der::encode_tlv(0x81, &[&[0][..], bits].concat());
+        let implicit = straumr_crypto::der::encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x81>(),
+            &[&[0][..], bits].concat(),
+        );
         let explicit = encode_context::<1>(&encode_bit_string(bits));
         let AnyPrivateKey::MlDsa(read) = load(&encrypt(&container(implicit))).unwrap() else {
             panic!()

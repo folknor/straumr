@@ -6,6 +6,9 @@
 //! [`tls_handshake`](crate::tls_handshake) exchanged the keys, which works them out by itself. For
 //! the other groups it is for the test vectors and the OpenSSL peers in the tests of straumr-tls.
 
+use crate::tls_peers::Endpoint;
+use straumr_tls::tls::ProtocolVersion;
+
 use std::cell::RefCell;
 
 use straumr_crypto::{
@@ -20,33 +23,42 @@ use straumr_tls::tls::KeyLog;
 
 use crate::pq::fixture_drbg::FixtureDrbg;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ContentType(pub u8);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageKind(pub u8);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extension(pub u16);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scheme(pub [u8; 2]);
 /// The extension with which a client asks for an OCSP response.
-pub const STATUS_REQUEST: u16 = 5;
-pub const ALPN: u16 = 16;
-pub const EXTENDED_MASTER_SECRET: u16 = 23;
-pub const SUPPORTED_VERSIONS: u16 = 43;
-pub const KEY_SHARE: u16 = 51;
+pub const STATUS_REQUEST: Extension = Extension(5);
+pub const ALPN: Extension = Extension(16);
+pub const EXTENDED_MASTER_SECRET: Extension = Extension(23);
+pub const SUPPORTED_VERSIONS: Extension = Extension(43);
+pub const KEY_SHARE: Extension = Extension(51);
 
-pub const CHANGE_CIPHER_SPEC: u8 = 20;
-pub const ALERT: u8 = 21;
-pub const HANDSHAKE: u8 = 22;
-pub const APPLICATION_DATA: u8 = 23;
+pub const CHANGE_CIPHER_SPEC: ContentType = ContentType(20);
+pub const ALERT: ContentType = ContentType(21);
+pub const HANDSHAKE: ContentType = ContentType(22);
+pub const APPLICATION_DATA: ContentType = ContentType(23);
 
 pub mod kind {
-    pub const HELLO_REQUEST: u8 = 0;
-    pub const CLIENT_HELLO: u8 = 1;
-    pub const SERVER_HELLO: u8 = 2;
-    pub const ENCRYPTED_EXTENSIONS: u8 = 8;
-    pub const CERTIFICATE: u8 = 11;
-    pub const SERVER_KEY_EXCHANGE: u8 = 12;
-    pub const CERTIFICATE_REQUEST: u8 = 13;
-    pub const SERVER_HELLO_DONE: u8 = 14;
-    pub const CERTIFICATE_VERIFY: u8 = 15;
-    pub const CLIENT_KEY_EXCHANGE: u8 = 16;
-    pub const FINISHED: u8 = 20;
-    pub const CERTIFICATE_STATUS: u8 = 22;
-    pub const KEY_UPDATE: u8 = 24;
-    pub const MESSAGE_HASH: u8 = 254;
+    use super::MessageKind;
+    pub const HELLO_REQUEST: MessageKind = MessageKind(0);
+    pub const CLIENT_HELLO: MessageKind = MessageKind(1);
+    pub const SERVER_HELLO: MessageKind = MessageKind(2);
+    pub const ENCRYPTED_EXTENSIONS: MessageKind = MessageKind(8);
+    pub const CERTIFICATE: MessageKind = MessageKind(11);
+    pub const SERVER_KEY_EXCHANGE: MessageKind = MessageKind(12);
+    pub const CERTIFICATE_REQUEST: MessageKind = MessageKind(13);
+    pub const SERVER_HELLO_DONE: MessageKind = MessageKind(14);
+    pub const CERTIFICATE_VERIFY: MessageKind = MessageKind(15);
+    pub const CLIENT_KEY_EXCHANGE: MessageKind = MessageKind(16);
+    pub const FINISHED: MessageKind = MessageKind(20);
+    pub const CERTIFICATE_STATUS: MessageKind = MessageKind(22);
+    pub const KEY_UPDATE: MessageKind = MessageKind(24);
+    pub const MESSAGE_HASH: MessageKind = MessageKind(254);
 }
 
 /// RFC 8446 section 4.1.3.
@@ -228,8 +240,8 @@ impl Hash {
     }
 
     /// The same for TLS 1.2.
-    pub fn finished12(self, master: &[u8], client: bool, transcript: &[u8]) -> Vec<u8> {
-        let label: &[u8] = if client {
+    pub fn finished12(self, master: &[u8], role: Endpoint, transcript: &[u8]) -> Vec<u8> {
+        let label: &[u8] = if role == Endpoint::Client {
             b"client finished"
         } else {
             b"server finished"
@@ -240,7 +252,7 @@ impl Hash {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Suite {
-    pub tls13: bool,
+    pub version: ProtocolVersion,
     pub hash: Hash,
     aead: AeadAlgorithm,
 }
@@ -249,17 +261,21 @@ impl Suite {
     /// All that straumr-tls has.
     pub fn of(codepoint: u16) -> Option<Self> {
         use AeadAlgorithm::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
-        let (tls13, hash, aead) = match codepoint {
-            0x1301 => (true, Hash::Sha256, Aes128Gcm),
-            0x1302 => (true, Hash::Sha384, Aes256Gcm),
-            0x1303 => (true, Hash::Sha256, ChaCha20Poly1305),
+        let (version, hash, aead) = match codepoint {
+            0x1301 => (ProtocolVersion::TLSv1_3, Hash::Sha256, Aes128Gcm),
+            0x1302 => (ProtocolVersion::TLSv1_3, Hash::Sha384, Aes256Gcm),
+            0x1303 => (ProtocolVersion::TLSv1_3, Hash::Sha256, ChaCha20Poly1305),
             // With ECDSA, and with RSA.
-            0xC02B | 0xC02F => (false, Hash::Sha256, Aes128Gcm),
-            0xC02C | 0xC030 => (false, Hash::Sha384, Aes256Gcm),
-            0xCCA9 | 0xCCA8 => (false, Hash::Sha256, ChaCha20Poly1305),
+            0xC02B | 0xC02F => (ProtocolVersion::TLSv1_2, Hash::Sha256, Aes128Gcm),
+            0xC02C | 0xC030 => (ProtocolVersion::TLSv1_2, Hash::Sha384, Aes256Gcm),
+            0xCCA9 | 0xCCA8 => (ProtocolVersion::TLSv1_2, Hash::Sha256, ChaCha20Poly1305),
             _ => return None,
         };
-        Some(Self { tls13, hash, aead })
+        Some(Self {
+            version,
+            hash,
+            aead,
+        })
     }
 }
 
@@ -269,7 +285,7 @@ struct RecordNumber(u64);
 pub struct RecordKey {
     aead: Aead,
     iv: Vec<u8>,
-    tls13: bool,
+    version: ProtocolVersion,
     number: RecordNumber,
 }
 
@@ -279,7 +295,7 @@ impl RecordKey {
         Self {
             aead: Aead::new(&expanded),
             iv: iv.to_vec(),
-            tls13: suite.tls13,
+            version: suite.version,
             number: RecordNumber(0),
         }
     }
@@ -290,7 +306,7 @@ impl RecordKey {
     }
 
     /// Of the client or of the server, by the key block of RFC 5246 section 6.3.
-    pub fn tls12(suite: Suite, master: &[u8], randoms: &Randoms, client: bool) -> Self {
+    pub fn tls12(suite: Suite, master: &[u8], randoms: &Randoms, role: Endpoint) -> Self {
         let key = suite.aead.key_len();
         // RFC 5288 has the rest of the nonce in the record, RFC 7905 has none there.
         let iv = if suite.aead == AeadAlgorithm::ChaCha20Poly1305 {
@@ -302,7 +318,7 @@ impl RecordKey {
         let block = suite
             .hash
             .prf(master, b"key expansion", &seed, 2 * (key + iv));
-        let side = usize::from(!client);
+        let side = usize::from(role == Endpoint::Server);
         let iv_at = 2 * key + side * iv;
         Self::new(
             suite,
@@ -329,17 +345,29 @@ impl RecordKey {
         Nonce96(nonce)
     }
 
-    fn data12(&self, content: u8, version: [u8; 2], len: usize) -> Vec<u8> {
+    fn data12(&self, content: ContentType, version: [u8; 2], len: usize) -> Vec<u8> {
         let len = u16::try_from(len).unwrap().to_be_bytes();
-        [&self.number.0.to_be_bytes()[..], &[content], &version, &len].concat()
+        [
+            &self.number.0.to_be_bytes()[..],
+            &[content.0],
+            &version,
+            &len,
+        ]
+        .concat()
     }
 
     /// The next record, with `padding` zeros if the version has room for them.
-    pub fn seal(&mut self, content: u8, version: [u8; 2], body: &[u8], padding: usize) -> Vec<u8> {
+    pub fn seal(
+        &mut self,
+        content: ContentType,
+        version: [u8; 2],
+        body: &[u8],
+        padding: usize,
+    ) -> Vec<u8> {
         let nonce = self.nonce();
         let mut text = body.to_vec();
-        let (header, explicit) = if self.tls13 {
-            text.push(content);
+        let (header, explicit) = if self.version == ProtocolVersion::TLSv1_3 {
+            text.push(content.0);
             text.resize(text.len() + padding, 0);
             let header = header(APPLICATION_DATA, version, text.len() + AeadTag::LEN);
             (header.clone(), Vec::new())
@@ -352,7 +380,7 @@ impl RecordKey {
             let len = explicit.len() + text.len() + AeadTag::LEN;
             (header(content, version, len), explicit)
         };
-        let associated = if self.tls13 {
+        let associated = if self.version == ProtocolVersion::TLSv1_3 {
             header.clone()
         } else {
             self.data12(content, version, body.len())
@@ -370,7 +398,7 @@ impl RecordKey {
     }
 
     /// What is in the next record, with its real type, if it is under this key.
-    pub fn open(&mut self, record: &Record<'_>) -> Option<(u8, Vec<u8>)> {
+    pub fn open(&mut self, record: &Record<'_>) -> Option<(ContentType, Vec<u8>)> {
         let mut nonce = self.nonce();
         let mut text = record.body;
         if self.has_explicit_nonce() {
@@ -379,7 +407,7 @@ impl RecordKey {
             text = rest;
         }
         let (text, tag) = text.split_last_chunk::<{ AeadTag::LEN }>()?;
-        let associated = if self.tls13 {
+        let associated = if self.version == ProtocolVersion::TLSv1_3 {
             header(record.content, record.version, record.body.len())
         } else {
             self.data12(record.content, record.version, text.len())
@@ -389,10 +417,10 @@ impl RecordKey {
             .open(nonce, &associated, &mut text, &AeadTag(*tag))
             .ok()?;
         self.number.0 += 1;
-        if !self.tls13 {
+        if self.version == ProtocolVersion::TLSv1_2 {
             return Some((record.content, text));
         }
-        let (content, body) = inner(0, &text);
+        let (content, body) = inner(ContentType(0), &text);
         let end = body.len();
         text.truncate(end);
         Some((content, text))
@@ -401,28 +429,28 @@ impl RecordKey {
 
 /// What a protected record of TLS 1.3 says that was made from `content` and `body`. The last byte
 /// that is not zero is the type (RFC 8446 section 5.4), so a type of zero is padding.
-pub fn inner(content: u8, body: &[u8]) -> (u8, &[u8]) {
-    if content != 0 {
+pub fn inner(content: ContentType, body: &[u8]) -> (ContentType, &[u8]) {
+    if content.0 != 0 {
         return (content, body);
     }
     match body.iter().rposition(|&byte| byte != 0) {
-        Some(end) => (body[end], &body[..end]),
-        None => (0, &[]),
+        Some(end) => (ContentType(body[end]), &body[..end]),
+        None => (ContentType(0), &[]),
     }
 }
 
-fn header(content: u8, version: [u8; 2], len: usize) -> Vec<u8> {
+fn header(content: ContentType, version: [u8; 2], len: usize) -> Vec<u8> {
     let len = u16::try_from(len).unwrap().to_be_bytes();
-    [&[content][..], &version, &len].concat()
+    [&[content.0][..], &version, &len].concat()
 }
 
 /// A record without protection.
-pub fn plain(content: u8, version: [u8; 2], body: &[u8]) -> Vec<u8> {
+pub fn plain(content: ContentType, version: [u8; 2], body: &[u8]) -> Vec<u8> {
     [&header(content, version, body.len())[..], body].concat()
 }
 
 pub struct Record<'a> {
-    pub content: u8,
+    pub content: ContentType,
     pub version: [u8; 2],
     pub body: &'a [u8],
 }
@@ -437,7 +465,7 @@ pub fn records(mut wire: &[u8]) -> Vec<Record<'_>> {
         let len = usize::from(u16::from_be_bytes([*high, *low]));
         let (body, rest) = rest.split_at_checked(len).expect("a whole record");
         out.push(Record {
-            content: *content,
+            content: ContentType(*content),
             version: [*major, *minor],
             body,
         });
@@ -460,10 +488,10 @@ impl Messages {
     }
 
     /// The type and the length with the header, of what comes next.
-    pub fn announced(&self) -> Option<(u8, usize)> {
+    pub fn announced(&self) -> Option<(MessageKind, usize)> {
         let [kind, high, middle, low] = *self.0.first_chunk()?;
         let len = u32::from_be_bytes([0, high, middle, low]);
-        Some((kind, 4 + usize::try_from(len).unwrap()))
+        Some((MessageKind(kind), 4 + usize::try_from(len).unwrap()))
     }
 
     pub fn next(&mut self) -> Option<Vec<u8>> {
@@ -477,7 +505,7 @@ impl Messages {
 }
 
 /// A message of `kind` around `body`.
-pub fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+pub fn message(MessageKind(kind): MessageKind, body: &[u8]) -> Vec<u8> {
     [&[kind][..], &length24(body.len()), body].concat()
 }
 
@@ -518,14 +546,16 @@ fn extensions(mut list: &[u8]) -> Option<Extensions<'_>> {
     Some(out)
 }
 
-fn extension<'a>(list: &Extensions<'a>, wanted: u16) -> Option<&'a [u8]> {
-    let found = list.iter().find(|&&(kind, _)| kind == usize::from(wanted));
+fn extension<'a>(list: &Extensions<'a>, wanted: Extension) -> Option<&'a [u8]> {
+    let found = list
+        .iter()
+        .find(|&&(kind, _)| kind == usize::from(wanted.0));
     found.map(|&(_, body)| body)
 }
 
 /// The body of an extension of a hello or an EncryptedExtensions.
-pub fn extension_of(raw: &[u8], wanted: u16) -> Option<&[u8]> {
-    if raw.first() == Some(&kind::ENCRYPTED_EXTENSIONS) {
+pub fn extension_of(raw: &[u8], wanted: Extension) -> Option<&[u8]> {
+    if raw.first().copied().map(MessageKind) == Some(kind::ENCRYPTED_EXTENSIONS) {
         let mut rest = raw.get(4..)?;
         let list = vector(&mut rest, 2)?;
         return extension(&extensions(list)?, wanted);
@@ -574,7 +604,7 @@ impl<'a> Hello<'a> {
         let _version = take(&mut rest, 2)?;
         let random = *take(&mut rest, 32)?.first_chunk()?;
         let session = vector(&mut rest, 1)?;
-        let suites = match header[0] {
+        let suites = match MessageKind(header[0]) {
             kind::CLIENT_HELLO => {
                 let suites = vector(&mut rest, 2)?;
                 if !vector(&mut rest, 1)?.contains(&0) {
@@ -616,7 +646,7 @@ impl<'a> Hello<'a> {
         })
     }
 
-    pub fn extension(&self, wanted: u16) -> Option<&'a [u8]> {
+    pub fn extension(&self, wanted: Extension) -> Option<&'a [u8]> {
         extension(&self.extensions, wanted)
     }
 
@@ -628,7 +658,7 @@ impl<'a> Hello<'a> {
 /// Where the list of extensions begins that ends a message of `kind`, at its length.
 pub fn extensions_at(raw: &[u8]) -> Option<usize> {
     let mut rest = raw.get(4..)?;
-    match raw[0] {
+    match MessageKind(raw[0]) {
         kind::CLIENT_HELLO => {
             take(&mut rest, 34)?;
             vector(&mut rest, 1)?;
@@ -653,9 +683,9 @@ pub fn extensions_at(raw: &[u8]) -> Option<usize> {
 }
 
 /// The certificates in a Certificate message.
-pub fn certificates(raw: &[u8], tls13: bool) -> Option<Vec<&[u8]>> {
+pub fn certificates(raw: &[u8], version: Option<ProtocolVersion>) -> Option<Vec<&[u8]>> {
     let mut rest = raw.get(4..)?;
-    if tls13 {
+    if version == Some(ProtocolVersion::TLSv1_3) {
         let _context = vector(&mut rest, 1)?;
     }
     let mut list = vector(&mut rest, 3)?;
@@ -663,7 +693,7 @@ pub fn certificates(raw: &[u8], tls13: bool) -> Option<Vec<&[u8]>> {
     while !list.is_empty() {
         straumr_fuzz_engine::turn();
         out.push(vector(&mut list, 3)?);
-        if tls13 {
+        if version == Some(ProtocolVersion::TLSv1_3) {
             let _extensions = vector(&mut list, 2)?;
         }
     }
@@ -671,9 +701,12 @@ pub fn certificates(raw: &[u8], tls13: bool) -> Option<Vec<&[u8]>> {
 }
 
 /// The OCSP response for the leaf in a Certificate of TLS 1.3 or a CertificateStatus of TLS 1.2.
-pub fn staple(raw: &[u8], tls13: bool) -> Option<&[u8]> {
+pub fn staple(raw: &[u8], version: Option<ProtocolVersion>) -> Option<&[u8]> {
     let mut rest = raw.get(4..)?;
-    let status = match (raw[0], tls13) {
+    let status = match (
+        MessageKind(raw[0]),
+        version == Some(ProtocolVersion::TLSv1_3),
+    ) {
         (kind::CERTIFICATE, true) => {
             let _context = vector(&mut rest, 1)?;
             let mut list = vector(&mut rest, 3)?;
@@ -690,16 +723,20 @@ pub fn staple(raw: &[u8], tls13: bool) -> Option<&[u8]> {
 }
 
 /// A Certificate message without extensions.
-pub fn certificate_message(chain: &[&[u8]], tls13: bool) -> Vec<u8> {
+pub fn certificate_message(chain: &[&[u8]], version: ProtocolVersion) -> Vec<u8> {
     let mut list = Vec::new();
     for certificate in chain {
         list.extend(length24(certificate.len()));
         list.extend_from_slice(certificate);
-        if tls13 {
+        if version == ProtocolVersion::TLSv1_3 {
             list.extend([0, 0]);
         }
     }
-    let context: &[u8] = if tls13 { &[0] } else { &[] };
+    let context: &[u8] = if version == ProtocolVersion::TLSv1_3 {
+        &[0]
+    } else {
+        &[]
+    };
     let body = [context, &length24(list.len()), &list].concat();
     message(kind::CERTIFICATE, &body)
 }
@@ -709,7 +746,7 @@ pub fn certificate_message(chain: &[&[u8]], tls13: bool) -> Vec<u8> {
 pub fn transcript13<'a>(hash: Hash, messages: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut out = Vec::new();
     for raw in messages {
-        let retry = raw.first() == Some(&kind::SERVER_HELLO)
+        let retry = raw.first().copied().map(MessageKind) == Some(kind::SERVER_HELLO)
             && Hello::read(raw).is_some_and(|hello| hello.is_retry());
         if retry {
             out = message(kind::MESSAGE_HASH, &hash.of(&out));
@@ -720,8 +757,8 @@ pub fn transcript13<'a>(hash: Hash, messages: impl IntoIterator<Item = &'a [u8]>
 }
 
 /// What a CertificateVerify of TLS 1.3 signs.
-pub fn verify_content(server: bool, transcript: &[u8]) -> Vec<u8> {
-    let context: &[u8] = if server {
+pub fn verify_content(role: Endpoint, transcript: &[u8]) -> Vec<u8> {
+    let context: &[u8] = if role == Endpoint::Server {
         b"TLS 1.3, server CertificateVerify\0"
     } else {
         b"TLS 1.3, client CertificateVerify\0"
@@ -754,7 +791,7 @@ impl Key {
 
     /// A signature of `content` by `scheme`, or by one that this key has if that is for others. It is the
     /// same each time.
-    pub fn sign(&self, scheme: [u8; 2], content: &[u8]) -> Vec<u8> {
+    pub fn sign(&self, Scheme(scheme): Scheme, content: &[u8]) -> Vec<u8> {
         let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz proofs", b"fixture").unwrap();
         let rng = &mut rng;
         match self {
@@ -776,8 +813,8 @@ impl Key {
     /// for such a key (RFC 8446 section 4.2.3, and the ML-DSA draft for TLS).
     fn has_signed(
         &self,
-        scheme: [u8; 2],
-        tls13: bool,
+        Scheme(scheme): Scheme,
+        version: Option<ProtocolVersion>,
         content: &[u8],
         signature: straumr_crypto::signature::Signature<'_>,
     ) -> bool {
@@ -790,9 +827,15 @@ impl Key {
             (Self::Rsa(key), scheme) => {
                 let key = key.public_key();
                 match scheme {
-                    [4, 1] if !tls13 => key.verify_pkcs1v15::<Sha256>(content, signature),
-                    [5, 1] if !tls13 => key.verify_pkcs1v15::<Sha384>(content, signature),
-                    [6, 1] if !tls13 => key.verify_pkcs1v15::<Sha512>(content, signature),
+                    [4, 1] if version != Some(ProtocolVersion::TLSv1_3) => {
+                        key.verify_pkcs1v15::<Sha256>(content, signature)
+                    }
+                    [5, 1] if version != Some(ProtocolVersion::TLSv1_3) => {
+                        key.verify_pkcs1v15::<Sha384>(content, signature)
+                    }
+                    [6, 1] if version != Some(ProtocolVersion::TLSv1_3) => {
+                        key.verify_pkcs1v15::<Sha512>(content, signature)
+                    }
                     [8, 4] => DigestPss::<Sha256>::SPEC.verify(key, content, signature),
                     [8, 5] => DigestPss::<Sha384>::SPEC.verify(key, content, signature),
                     [8, 6] => DigestPss::<Sha512>::SPEC.verify(key, content, signature),
@@ -809,7 +852,7 @@ impl Key {
                 };
                 let read = mldsa::MlDsaSignature::from_bytes(key.parameter_set(), signature.0);
                 let right = |read| key.public_key().verify(content, &read).is_ok();
-                tls13 && set == own && read.is_ok_and(right)
+                version == Some(ProtocolVersion::TLSv1_3) && set == own && read.is_ok_and(right)
             }
             _ => false,
         }
@@ -817,21 +860,26 @@ impl Key {
 }
 
 /// A signature of `content` by `key`, in a message that says it is by `scheme`.
-pub fn signed(scheme: [u8; 2], key: &Key, content: &[u8]) -> Vec<u8> {
-    let signature = key.sign(scheme, content);
+pub fn signed(Scheme(scheme): Scheme, key: &Key, content: &[u8]) -> Vec<u8> {
+    let signature = key.sign(Scheme(scheme), content);
     let len = u16::try_from(signature.len()).unwrap().to_be_bytes();
     [&scheme[..], &len, &signature].concat()
 }
 
 /// Whether `signed` is by `key` over `content`, as it says it is, and nothing else.
-pub fn is_signed(signed: &[u8], key: &Key, tls13: bool, content: &[u8]) -> bool {
+pub fn is_signed(
+    signed: &[u8],
+    key: &Key,
+    version: Option<ProtocolVersion>,
+    content: &[u8],
+) -> bool {
     let Some(([first, second, high, low], signature)) = signed.split_first_chunk() else {
         return false;
     };
     usize::from(u16::from_be_bytes([*high, *low])) == signature.len()
         && key.has_signed(
-            [*first, *second],
-            tls13,
+            Scheme([*first, *second]),
+            version,
             content,
             straumr_crypto::signature::Signature(signature),
         )

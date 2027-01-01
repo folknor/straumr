@@ -117,11 +117,17 @@ fn a_unique_id_is_a_bit_string_of_v2_or_later() {
                 } else {
                     Ok(())
                 };
-                let id = straumr_crypto::der::encode_tlv(tag, good);
+                let id = straumr_crypto::der::encode_tlv(
+                    straumr_crypto::der::tag::Tag::new(tag).unwrap(),
+                    good,
+                );
                 assert_eq!(read(&id), expected, "v{} {id:02x?}", version + 1);
             }
             for bad in [&[][..], &[1], &[3, 0xa1], &[8, 0]] {
-                let id = straumr_crypto::der::encode_tlv(tag, bad);
+                let id = straumr_crypto::der::encode_tlv(
+                    straumr_crypto::der::tag::Tag::new(tag).unwrap(),
+                    bad,
+                );
                 assert_eq!(
                     read(&id),
                     Err(Error::Malformed(if version == 0 {
@@ -230,7 +236,7 @@ fn negative_serial_is_rejected() {
     // Forge a negative INTEGER serial (high bit set, no leading 0x00).
     // `Reader::read_unsigned_integer` (called from `serial_number`)
     // must reject this as malformed per X.690.
-    let neg = encode_tlv(tag::INTEGER, &[0xFF, 0x42]);
+    let neg = encode_tlv(tag::Tag::INTEGER, &[0xFF, 0x42]);
     let mut body = alloc::vec::Vec::new();
     body.extend_from_slice(&encode_context::<0>(&straumr_crypto::der::encode_integer(
         &[2],
@@ -312,7 +318,7 @@ fn inspection_does_not_change_what_is_refused_first() {
     use straumr_crypto::der::{encode_context, encode_integer, encode_null, encode_string};
     use straumr_crypto::keys::PssRule;
     // What this crate does not read.
-    let unsupported = [Error::UnsupportedName; 2];
+    let unsupported = [Error::UnsupportedName, Error::UnsupportedName];
     first_refusals(
         &encode_null(),
         unsupported,
@@ -332,7 +338,7 @@ fn inspection_does_not_change_what_is_refused_first() {
         encode_context::<2>(&encode_integer(&[20])),
     ];
     first_refusals(
-        &encode_string(tag::UTF8_STRING, "\n"),
+        &encode_string(tag::TextTag::UTF8_STRING, "\n"),
         [NameField::Issuer, NameField::Subject].map(|field| field.breaks(NameRule::Control)),
         &encode_sequence(&default_salt.concat()),
         PssField::Signature.breaks(PssRule::ExplicitDefaultSaltLength),
@@ -360,7 +366,11 @@ fn first_refusals(
     const KEY: usize = 6;
     // In the order in which they are found. No two neighbours have the same error.
     let faults = [
-        Error::Der(DerError::Malformed),
+        Error::Der(DerError::At {
+            position: 0,
+            expected: Some(straumr_crypto::der::tag::INTEGER),
+            fault: straumr_crypto::der::Fault::NegativeInteger,
+        }),
         Error::Malformed(Fault::SignatureAlgorithms),
         issuer,
         Error::Malformed(Fault::Time(TimeField::NotAfter, TimeRule::Month)),
@@ -377,12 +387,12 @@ fn first_refusals(
     let build = |has: &dyn Fn(usize) -> bool| {
         let name = DistinguishedName::common_name("faults").to_der();
         let foreign = [&encode_oid(straumr_crypto::oid!(1, 2, 3, 6))[..], spoilt];
-        let foreign = encode_tlv(tag::SET, &encode_sequence(&foreign.concat()));
+        let foreign = encode_tlv(tag::Tag::SET, &encode_sequence(&foreign.concat()));
         let foreign = encode_sequence(&foreign);
         let name = |bad| if bad { foreign.clone() } else { name.clone() };
         let dates = if has(DATE) {
-            let first = encode_string(tag::UTC_TIME, "240101000000Z");
-            let last = encode_string(tag::UTC_TIME, "341301000000Z");
+            let first = encode_string(tag::TextTag::UTC_TIME, "240101000000Z");
+            let last = encode_string(tag::TextTag::UTC_TIME, "341301000000Z");
             encode_sequence(&[first, last].concat())
         } else {
             validity().to_der().unwrap()
@@ -414,7 +424,7 @@ fn first_refusals(
             AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der()
         };
         let tbs = [
-            encode_tlv(tag::INTEGER, if has(SERIAL) { &[0x80] } else { &[1] }),
+            encode_tlv(tag::Tag::INTEGER, if has(SERIAL) { &[0x80] } else { &[1] }),
             inner,
             name(has(ISSUER)),
             dates,
@@ -442,9 +452,9 @@ fn first_refusals(
     let judge = |present: &[usize]| {
         let der = build(&|fault| present.contains(&fault));
         let first = present.iter().min().copied();
-        let refusal = first.map(|fault| faults[fault]);
+        let refusal = first.map(|fault| faults[fault].clone());
         // Structure alone has nothing to say of the last two.
-        let framing = refusal.filter(|_| first < Some(PARAMETERS));
+        let framing = refusal.clone().filter(|_| first < Some(PARAMETERS));
         let cert = || CertificateInspection::from_der(der.clone()).unwrap();
         let (forwards, backwards, untouched) = (cert(), cert(), cert());
         let there = LOOKS.map(|look| look(&forwards));
@@ -456,7 +466,11 @@ fn first_refusals(
         for (at, found) in there.into_iter().enumerate() {
             let hides = |&&fault: &&usize| hidden[fault].contains(&at);
             let reason = present.iter().filter(hides).min();
-            assert_eq!(found.err(), reason.map(|&fault| faults[fault]), "{at}");
+            assert_eq!(
+                found.err(),
+                reason.map(|&fault| faults[fault].clone()),
+                "{at}"
+            );
         }
         for cert in [&forwards, &backwards, &untouched] {
             assert_eq!(cert.check_well_formed().err(), framing, "{present:?}");
@@ -464,7 +478,7 @@ fn first_refusals(
             assert_eq!(strict, refusal, "{present:?}");
             let mut roots = RootCertStore::new();
             let trusted = roots.add_der(cert.to_der()).err();
-            assert_eq!(trusted, refusal.map(StoreError::Certificate));
+            assert_eq!(trusted, refusal.clone().map(StoreError::Certificate));
             assert_eq!(roots.is_empty(), refusal.is_some());
         }
     };
@@ -501,7 +515,7 @@ fn first_refusals(
         );
         assert_eq!(
             verify(&[PARAMETERS], &other, policy),
-            Err(Unchecked(parameters))
+            Err(Unchecked(faults[PARAMETERS].clone()))
         );
     }
     let refused = Err(crate::x509::Unverified::DisallowedAlgorithm);
@@ -522,7 +536,7 @@ fn an_empty_issuer_comes_between_the_dates_and_their_order() {
         straumr_crypto::der::Parameters::Null,
     );
     let read = |issuer: &DistinguishedName, dates: [&str; 2]| {
-        let dates = dates.map(|date| encode_string(tag::UTC_TIME, date));
+        let dates = dates.map(|date| encode_string(tag::TextTag::UTC_TIME, date));
         let tbs = [
             encode_context::<0>(&encode_integer(&[2])),
             encode_integer(&[1]),
@@ -549,7 +563,7 @@ fn an_empty_issuer_comes_between_the_dates_and_their_order() {
         DistinguishedName::common_name("ca"),
     );
     for (dates, with_none, with_one) in [
-        ([first, last], nobody, None),
+        ([first, last], nobody.clone(), None),
         ([last, first], nobody, order),
         (
             [impossible, impossible],

@@ -172,9 +172,19 @@ pub(crate) enum Retry {
     Blocked,
 }
 /// Raw nonblocking sockets and blocking::Stream agree here. TimedOut is final.
-pub(crate) fn retryable(kind: io::ErrorKind) -> Option<Retry> {
-    match kind {
-        io::ErrorKind::Interrupted => Some(Retry::Interrupted),
+pub(crate) fn interrupted(error: &io::Error) -> bool {
+    // A socket may have used its whole turn already. The driver still owns
+    // the exchange and can resume it, just as after one interrupted call.
+    use straumr_host::stream::{AfterRead, after_read};
+    matches!(
+        after_read(error),
+        AfterRead::Interrupted | AfterRead::Deferred
+    )
+}
+
+pub(crate) fn retryable(error: &io::Error) -> Option<Retry> {
+    match error.kind() {
+        _ if interrupted(error) => Some(Retry::Interrupted),
         io::ErrorKind::WouldBlock => Some(Retry::Blocked),
         _ => None,
     }
@@ -182,7 +192,7 @@ pub(crate) fn retryable(kind: io::ErrorKind) -> Option<Retry> {
 pub(crate) fn attempt<T>(result: io::Result<T>) -> Transfer<Attempt<T>> {
     match result {
         Ok(t) => Ok(Attempt::Done(t)),
-        Err(e) => match retryable(e.kind()) {
+        Err(e) => match retryable(&e) {
             Some(Retry::Interrupted) => Ok(Attempt::Interrupted),
             Some(Retry::Blocked) => Ok(Attempt::Blocked),
             None => Err(Halt::Lost(e)),

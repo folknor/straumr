@@ -255,7 +255,10 @@ fn run_failures_before_and_after_route_attempts() {
     let c = client(HttpConnector::new(
         ProxyConnector::new(Resolver::direct()).with_origin_tls(policy),
     ));
-    assert!(c.send(Request::get("https://localhost/").unwrap()).is_err());
+    assert!(
+        c.send(Request::get("https://localhost/").build().unwrap())
+            .is_err()
+    );
     // Nothing was tried, so the pool tells of its dial and the connector of nothing.
     let connection_number = connection();
     assert_eq!(
@@ -271,7 +274,7 @@ fn run_failures_before_and_after_route_attempts() {
     let server = std::thread::spawn(move || ends_behind_the_hello(&listener));
     let c = client(HttpConnector::new(ProxyConnector::new(Resolver::direct())));
     assert!(
-        c.send(Request::get(&format!("https://{origin}/")).unwrap())
+        c.send(Request::get(&format!("https://{origin}/")).build().unwrap())
             .is_err_and(|error| error.connection() == Some(connection()))
     );
     let connection_number = connection();
@@ -299,7 +302,7 @@ fn run_failures_before_and_after_route_attempts() {
     let proxy = Proxy::parse(&format!("http://{gone}")).unwrap();
     let routes = Resolver::routes(vec![Route::Proxy(proxy)]);
     let c = client(HttpConnector::new(ProxyConnector::new(routes)));
-    let sent = c.send(Request::get("http://example.invalid/").unwrap());
+    let sent = c.send(Request::get("http://example.invalid/").build().unwrap());
     let number = sent.err().unwrap().connection().unwrap();
     let refused = std::io::ErrorKind::ConnectionRefused;
     let told = process_events::drain();
@@ -332,7 +335,7 @@ fn run_failures_before_and_after_route_attempts() {
                 .refusals_as_responses(),
         );
         let response = c
-            .send(Request::get("http://example.invalid/").unwrap())
+            .send(Request::get("http://example.invalid/").build().unwrap())
             .unwrap();
         assert_eq!(response.status, 407);
         one(Event::ProxyForward407 {
@@ -945,7 +948,7 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
             ..Config::default()
         };
         let client = BlockingClient::try_new(config).unwrap();
-        let request = Request::get("http://example.test/").unwrap();
+        let request = Request::get("http://example.test/").build().unwrap();
         let error = client.send(request).err().unwrap();
         let lookup = straumr_http::LocalKind::ProxyLookup;
         assert_eq!(error.kind(), straumr_http::ErrorKind::Local(lookup));

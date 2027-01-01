@@ -30,21 +30,20 @@ fn config() -> Config {
 }
 fn app() -> App {
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/callback",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             assert_eq!(req.head().query(), Some("code=x&state=y"));
             Response::text(straumr_server::FinalStatus::OK, "done")
-        },
+        }),
     );
-    app.sync_route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/echo",
         BodyLimit(4096),
-        &straumr_server::web::Concurrency::new(2),
-        |req| {
+        straumr_server::web::Handler::limited(&straumr_server::web::Concurrency::new(2), |req| {
             let mut data = Vec::new();
             req.body().blocking().read_to_end(&mut data).unwrap();
             Reply::reader(
@@ -52,7 +51,7 @@ fn app() -> App {
                 None,
                 std::io::Cursor::new(data),
             )
-        },
+        }),
     );
     app
 }
@@ -127,11 +126,11 @@ fn websocket() {
     let (l, a) = socket();
     let mut peer = TcpStream::connect_timeout(&a, straumr_test_support::patience()).unwrap();
     let mut server = App::default();
-    server.route(
+    server.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             let h = req.head();
             let accepted =
                 ServerHandshake::from_request(&h.method(), h.target(), h.headers()).unwrap();
@@ -140,7 +139,7 @@ fn websocket() {
                     .header("sec-websocket-accept", accepted.accept_key().as_bytes()),
                 Connection::server(),
             )
-        },
+        }),
     );
     let mut wire=b"GET / HTTP/1.1\r\nHost: example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec();
     wire.extend_from_slice(&[0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2]);

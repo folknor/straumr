@@ -91,7 +91,7 @@ mod tests {
             .unwrap();
         let rsae_spki = AnyPublicKey::Rsa(rsa_test_public_key());
         let unrestricted = pss_spki(None);
-        let restricted = pss_spki(Some(pss_params(
+        let restricted = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA256,
             algorithm_oid::ID_SHA256,
             32,
@@ -127,7 +127,7 @@ mod tests {
             .unwrap();
         let rsae_spki = AnyPublicKey::Rsa(rsa_test_public_key());
         let unrestricted = pss_spki(None);
-        let restricted = pss_spki(Some(pss_params(
+        let restricted = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA256,
             algorithm_oid::ID_SHA256,
             32,
@@ -219,43 +219,23 @@ mod tests {
     /// the given AlgorithmIdentifier parameters (`None` = absent =
     /// unrestricted key), parsed back into the key the registry verifies
     /// under.
-    fn pss_spki(params: Option<alloc::vec::Vec<u8>>) -> AnyPublicKey {
+    fn pss_spki(params: Option<&[u8]>) -> AnyPublicKey {
         AnyPublicKey::from_spki_der(&pss_spki_der(params)).unwrap()
     }
 
-    fn pss_spki_der(params: Option<alloc::vec::Vec<u8>>) -> alloc::vec::Vec<u8> {
-        use straumr_crypto::der::{encode_bit_string, encode_oid, encode_sequence};
-        let pkcs1 = rsa_test_public_key().to_pkcs1_der();
-        let mut algid = encode_oid(algorithm_oid::ID_RSASSA_PSS);
-        if let Some(p) = params {
-            algid.extend_from_slice(&p);
-        }
-        encode_sequence(&[encode_sequence(&algid), encode_bit_string(&pkcs1)].concat())
+    fn pss_spki_der(params: Option<&[u8]>) -> alloc::vec::Vec<u8> {
+        crate::pss_fixture::spki(
+            &rsa_test_public_key().to_pkcs1_der(),
+            params.unwrap_or_default(),
+        )
     }
 
-    /// Encodes an `RSASSA-PSS-params` SEQUENCE with the given hash OID, MGF1
-    /// hash OID, and salt length (trailerField left absent = DEFAULT 1).
     fn pss_params(hash: Oid<'_>, mgf1_hash: Oid<'_>, salt_len: u8) -> alloc::vec::Vec<u8> {
-        use straumr_crypto::der::{
-            encode_context, encode_integer, encode_null, encode_oid, encode_sequence,
-        };
-        let hash_algid = encode_sequence(&[encode_oid(hash), encode_null()].concat());
-        let mgf1_hash_algid = encode_sequence(&[encode_oid(mgf1_hash), encode_null()].concat());
-        let mgf_algid =
-            encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
-        // DER leaves the default out.
-        let salt = if salt_len == 20 {
-            alloc::vec::Vec::new()
-        } else {
-            encode_context::<2>(&encode_integer(&[salt_len]))
-        };
-        encode_sequence(
-            &[
-                encode_context::<0>(&hash_algid),
-                encode_context::<1>(&mgf_algid),
-                salt,
-            ]
-            .concat(),
+        crate::pss_fixture::params(
+            hash,
+            Some(mgf1_hash),
+            (salt_len != 20).then_some(salt_len),
+            None,
         )
     }
 
@@ -273,27 +253,27 @@ mod tests {
         verify_named(algo, &pss_spki(None), b"hi", Signature(&sig)).unwrap();
         // The supported parameter set (SHA-256 / MGF1-SHA-256 / salt 32).
         let good = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32);
-        verify_named(algo, &pss_spki(Some(good)), b"hi", Signature(&sig)).unwrap();
+        verify_named(algo, &pss_spki(Some(&good)), b"hi", Signature(&sig)).unwrap();
 
         // An empty params SEQUENCE means ALL fields take their DER DEFAULTs -
         // SHA-1 / MGF1-SHA-1 / salt 20 - which no key parse accepts.
         let empty = encode_sequence(&[]);
         assert_eq!(
-            AnyPublicKey::from_spki_der(&pss_spki_der(Some(empty))).err(),
+            AnyPublicKey::from_spki_der(&pss_spki_der(Some(&empty))).err(),
             Some(straumr_crypto::keys::PublicKeyError::PssAlgorithm)
         );
         // Mismatched hash or MGF1 hash must each reject.
         let bad_hash = pss_params(algorithm_oid::ID_SHA384, algorithm_oid::ID_SHA256, 32);
-        assert!(verify_named(algo, &pss_spki(Some(bad_hash)), b"hi", Signature(&sig)).is_err());
+        assert!(verify_named(algo, &pss_spki(Some(&bad_hash)), b"hi", Signature(&sig)).is_err());
         let bad_mgf = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA384, 32);
-        assert!(verify_named(algo, &pss_spki(Some(bad_mgf)), b"hi", Signature(&sig)).is_err());
+        assert!(verify_named(algo, &pss_spki(Some(&bad_mgf)), b"hi", Signature(&sig)).is_err());
         // RFC 4055 §3.3: the signature's salt (32 here) must be at least the
         // key's - a key restricted to salt 20 accepts it, one restricted to
         // salt 48 does not.
         let short_salt = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 20);
-        verify_named(algo, &pss_spki(Some(short_salt)), b"hi", Signature(&sig)).unwrap();
+        verify_named(algo, &pss_spki(Some(&short_salt)), b"hi", Signature(&sig)).unwrap();
         let long_salt = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 48);
-        assert!(verify_named(algo, &pss_spki(Some(long_salt)), b"hi", Signature(&sig)).is_err());
+        assert!(verify_named(algo, &pss_spki(Some(&long_salt)), b"hi", Signature(&sig)).is_err());
     }
 
     /// X.509 verification honours the signature's `RSASSA-PSS-params`:
@@ -401,12 +381,12 @@ mod tests {
         assert!(SignatureAlgorithmIdentifier::from_der(&id).is_err());
         // A key restricted to salt 32 refuses a salt-20 signature even with
         // honest parameters; a key restricted to salt 20 accepts both.
-        let r32 = pss_spki(Some(pss_params(
+        let r32 = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA256,
             algorithm_oid::ID_SHA256,
             32,
         )));
-        let r20 = pss_spki(Some(pss_params(
+        let r20 = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA256,
             algorithm_oid::ID_SHA256,
             20,
@@ -474,12 +454,12 @@ mod tests {
             )
         };
         let unrestricted = pss_spki(None);
-        let r_mixed = pss_spki(Some(pss_params(
+        let r_mixed = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA256,
             algorithm_oid::ID_SHA384,
             32,
         )));
-        let r_plain = pss_spki(Some(pss_params(
+        let r_plain = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA256,
             algorithm_oid::ID_SHA256,
             32,
@@ -598,7 +578,7 @@ mod tests {
             Signature(&sig),
         )
         .unwrap();
-        let r = pss_spki(Some(pss_params(
+        let r = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA512,
             algorithm_oid::ID_SHA256,
             32,
@@ -666,17 +646,17 @@ mod tests {
         let a512 = crate::signature_registry::AlgorithmId::PssPssSha512;
         assert!(a384.x509_oid().is_none() && a512.x509_oid().is_none());
 
-        let r384 = pss_spki(Some(pss_params(
+        let r384 = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA384,
             algorithm_oid::ID_SHA384,
             48,
         )));
-        let r512 = pss_spki(Some(pss_params(
+        let r512 = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA512,
             algorithm_oid::ID_SHA512,
             64,
         )));
-        let r256 = pss_spki(Some(pss_params(
+        let r256 = pss_spki(Some(&pss_params(
             algorithm_oid::ID_SHA256,
             algorithm_oid::ID_SHA256,
             32,

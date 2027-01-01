@@ -1,4 +1,5 @@
 use super::*;
+use crate::pki::bounded::Chain;
 
 /// What this crate says to a server that sent `sent` and that a platform accepted on
 /// `path`, for the root it was given and for one of its own.
@@ -27,11 +28,15 @@ fn judge_both(
     let judge = |accepted| super::judge(&server(&peer), &accepted, &rules);
     let extra = Extra::parse(ders(&path[path.len() - 1..]).remove(0)).unwrap();
     Judged {
-        supplied: judge(PlatformPath::Supplied {
-            path: ders(path),
-            anchor: &extra.anchor,
-        }),
-        machine: judge(PlatformPath::Machine(vec![ders(path)])),
+        supplied: Chain::check(ders(path), &server(&peer).sent)
+            .map_err(VerifierError::from)
+            .and_then(|path| {
+                judge(PlatformPath::Supplied {
+                    path,
+                    anchor: &extra.anchor,
+                })
+            }),
+        machine: machine_path(&sent, vec![ders(path)]).and_then(judge),
     }
 }
 
@@ -44,11 +49,11 @@ fn platform_pins_and_self_signed_refusals_read_the_leaf_once() {
         fn accepted_path<'a>(
             &self,
             server: &Server<'_>,
-            extras: &'a [Extra],
+            extras: &'a crate::system::Extras,
         ) -> Result<PlatformPath<'a>, VerifierError> {
-            let extra = extras.first().ok_or(Reason::UnknownIssuer)?;
+            let extra = extras.roots.first().ok_or(Reason::UnknownIssuer)?;
             Ok(PlatformPath::Supplied {
-                path: server.chain().as_slice().to_vec(),
+                path: Chain::check(server.chain().as_slice().to_vec(), &server.sent)?,
                 anchor: &extra.anchor,
             })
         }
@@ -64,7 +69,7 @@ fn platform_pins_and_self_signed_refusals_read_the_leaf_once() {
         } else {
             vec![]
         };
-        let verifier = Machine::new(Pin, extras);
+        let verifier = Machine::new(Pin, crate::system::Extras::new(extras));
         let before = STRICT_READS.get();
         let result = verifier
             .prepare(peer(&chain, &name, true, &now), &rules)
@@ -108,11 +113,11 @@ fn a_peer_intermediate_is_read_in_full_below_a_supplied_root_alone() {
             let path = path.to_vec();
             let accepted = if supplied {
                 PlatformPath::Supplied {
-                    path,
+                    path: Chain::check(path, &server(&peer(&sent, &name, true, &now)).sent)?,
                     anchor: &anchor,
                 }
             } else {
-                PlatformPath::Machine(vec![path])
+                machine_path(&sent, vec![path])?
             };
             super::judge(&server(&peer(&sent, &name, true, &now)), &accepted, &any)
         };
@@ -197,7 +202,7 @@ fn an_intermediate_has_a_key_that_can_be_read() {
         let sent = crate::CertChain::new(path[..sent].to_vec()).unwrap();
         let said = super::judge(
             &server(&peer(&sent, &name, true, &now)),
-            &PlatformPath::Machine(vec![path.to_vec()]),
+            &machine_path(&sent, vec![path.to_vec()]).unwrap(),
             &crate::pki::ChainRules::implicit(crate::signature_registry::SignaturePolicy::modern()),
         );
         assert_eq!(said, refused_at(Reason::DisallowedKey, position));
@@ -356,7 +361,10 @@ fn a_supplied_root_needs_a_path() {
         super::judge(
             &server(&peer(&sent, &name, false, &now)),
             &PlatformPath::Supplied {
-                path: path.iter().map(|c| c.to_der().to_vec()).collect(),
+                path: Chain::check(
+                    path.iter().map(|c| c.to_der().to_vec()).collect(),
+                    &server(&peer(&sent, &name, false, &now)).sent,
+                )?,
                 anchor: &extra.anchor,
             },
             &crate::pki::ChainRules::new(

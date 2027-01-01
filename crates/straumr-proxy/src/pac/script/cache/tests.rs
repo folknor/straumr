@@ -331,12 +331,12 @@ fn a_failure_in_a_hurry_is_not_kept() {
             http(Connection::new(ConnectReason::Socket).into()),
             Says::Host,
         ),
-        // What loads its roots got no thread. The kind is that of a wrong policy.
+        // What loads its roots got no thread.
         (
             http(Connection::setup(straumr_dial::TlsSetupError::Worker(io())).into()),
             Says::Host,
         ),
-        // Nor do the threads of a handshake, whose failure has the kind of its peer.
+        // The same goes for the threads of a handshake.
         (handshake(Tls::Worker(TlsWorker::Lost)), Says::Host),
         (
             handshake(Tls::Worker(TlsWorker::Start {
@@ -358,11 +358,12 @@ fn a_failure_in_a_hurry_is_not_kept() {
             ))),
             Says::Full,
         ),
-        // What a verifier of the application lacked is not known.
+        // A verifier that could not check is local even without evidence of a limit.
         (
             handshake(Tls::VerifierUnavailable(VerifierUnavailable::new(io()))),
-            Says::Source,
+            Says::Host,
         ),
+        (handshake(Tls::NoVerificationTime), Says::Host),
         (dialled(DialError::Local(io())), Says::Host),
         (
             dialled(DialError::Invalid(InvalidAddress::TooMany)),

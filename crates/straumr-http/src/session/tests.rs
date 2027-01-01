@@ -150,7 +150,10 @@ fn queued(r: Reservation, end: Deadline, body: Body) -> Call {
 }
 fn queued_as(r: Reservation, end: Deadline, body: Body, expect: bool) -> Call {
     let url = "http://example.test/";
-    let mut request = Request::new(Method::POST, url).unwrap().body(body);
+    let mut request = Request::builder(Method::POST, url)
+        .body(body)
+        .build()
+        .unwrap();
     request.expect_continue = expect;
     let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
     let (pipe, place) = (r.pipe(), r.place());
@@ -699,7 +702,7 @@ impl Reservation {
         host: OriginHost,
         times: Deadlines,
     ) -> Result<(Head, Reader)> {
-        let (head, content) = Prepared::prepare(request.map_url(|_| Ok::<_, Error>(host))?).await?;
+        let (head, content) = Prepared::prepare(request.into_hop(|_| Ok(host)).unwrap()).await?;
         self.submit(Submission::new(head, content), times).await
     }
 }

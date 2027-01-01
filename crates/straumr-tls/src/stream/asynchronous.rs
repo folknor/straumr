@@ -212,7 +212,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
                         return Err(Stop::Later(self.come_again()));
                     }
                 }
-                Asked::Ready(result) => return result.map_err(Stop::Failed),
+                Asked::Ready(result) => return result.map_err(Stop::from),
                 Asked::Nothing => return Err(Stop::Later(Halt::Nothing)),
                 Asked::PutOff => return Err(Stop::Later(Halt::PutOff)),
             }
@@ -280,7 +280,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
 fn settle<T>(result: Result<T, Stop<Halt>>) -> Poll<io::Result<T>> {
     match result {
         Ok(done) => Poll::Ready(Ok(done)),
-        Err(Stop::Failed(error)) => Poll::Ready(Err(error)),
+        Err(Stop::Failed(error)) => Poll::Ready(Err(error.take())),
         Err(Stop::Later(halt)) => {
             if matches!(halt, Halt::PutOff) {
                 put_off();
@@ -380,7 +380,7 @@ impl<S> TlsStream<S> {
                 let result = match result {
                     Ok(()) => Ok(()),
                     Err(Stop::Later(h)) => return Err(Stop::Later(h)),
-                    Err(Stop::Failed(e)) => Err(e),
+                    Err(Stop::Failed(e)) => Err(e.take()),
                 };
                 end.advance(result).map_err(|e| s.fail_output(e))?;
                 s.output = Output::Transport(end);

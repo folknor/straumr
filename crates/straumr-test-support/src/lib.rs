@@ -98,7 +98,7 @@ struct Tool {
     name: &'static str,
     hints: &'static [&'static str],
     check: fn(&Path),
-    selected: OnceLock<Option<PathBuf>>,
+    selected: OnceLock<Result<Option<PathBuf>, String>>,
 }
 
 impl Tool {
@@ -111,7 +111,7 @@ impl Tool {
         }
     }
 
-    fn resolve(&self, search: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    fn resolve(&self, search: Option<&std::ffi::OsStr>) -> Result<Option<PathBuf>, String> {
         self.selected
             .get_or_init(|| {
                 let mut file = PathBuf::from(self.name);
@@ -129,7 +129,7 @@ impl Tool {
                     match executable(&path) {
                         Ok(()) => {
                             (self.check)(&path);
-                            return Some(path);
+                            return Ok(Some(path));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {
@@ -138,9 +138,9 @@ impl Tool {
                     }
                 }
                 if let Some(reason) = refused {
-                    panic!("cannot run {}: {reason}", self.name);
+                    return Err(format!("cannot run {}: {reason}", self.name));
                 }
-                None
+                Ok(None)
             })
             .clone()
     }
@@ -164,6 +164,7 @@ macro_rules! host_tools {
         pub enum HostTool { $($(#[$attr])* $id,)+ }
 
         impl HostTool {
+            #[cfg(test)]
             const ALL: &'static [(Self, bool)] = &[
                 $($(#[$attr])* (Self::$id, $required),)+
             ];
@@ -232,16 +233,22 @@ host_tools! {
 }
 
 impl HostTool {
-    fn find(self) -> Option<PathBuf> {
+    fn find(self) -> Result<Option<PathBuf>, String> {
         static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
         let path = PATH.get_or_init(|| std::env::var_os("PATH"));
         self.tool().resolve(path.as_deref())
     }
 
+    /// Bench drivers report missing or inaccessible tools as host failures.
+    /// An installed program that fails its mandatory version check still
+    /// aborts the test, including a failed OpenSSL version command.
+    pub fn try_path(self) -> Result<PathBuf, String> {
+        self.find()?.ok_or_else(|| missing(self.tool().name))
+    }
+
     #[track_caller]
     pub fn path(self) -> PathBuf {
-        self.find()
-            .unwrap_or_else(|| panic!("{}", missing(self.tool().name)))
+        self.try_path().unwrap_or_else(|e| panic!("{e}"))
     }
 
     #[track_caller]
@@ -250,24 +257,8 @@ impl HostTool {
     }
 }
 
-/// Names supplied by the benchmark drivers.
-#[track_caller]
-pub fn require_path(name: &str) -> PathBuf {
-    HostTool::ALL
-        .iter()
-        .find(|(id, _)| id.tool().name == name)
-        .unwrap_or_else(|| panic!("undeclared benchmark program {name}"))
-        .0
-        .path()
-}
-
 /// The oldest OpenSSL that every test can use: docs/test-environment.md says why.
 const OPENSSL: (u32, u32) = (3, 6);
-
-/// The SFTP benchmarks can also take an explicit path instead of the installed server.
-pub fn sftp_server_path() -> Option<PathBuf> {
-    HostTool::SftpServer.find()
-}
 
 /// An executable resolved once, even when a test starts several processes.
 pub struct HostProgram(PathBuf);
@@ -286,7 +277,7 @@ impl HostProgram {
 /// program that is there and does not work fails the test on every platform.
 #[track_caller]
 pub fn test_peer(tool: HostTool) -> Option<HostProgram> {
-    let Some(path) = tool.find() else {
+    let Some(path) = tool.find().unwrap_or_else(|e| panic!("{e}")) else {
         lacking(missing(tool.tool().name));
         return None;
     };
@@ -308,12 +299,6 @@ pub fn lacking(what: impl std::fmt::Display) {
 
 fn missing(tool: &str) -> String {
     format!("required host program {tool} is missing")
-}
-
-/// For benchmarks that require the program.
-#[track_caller]
-pub fn require_peer(tool: &str) -> Command {
-    HostProgram(require_path(tool)).command()
 }
 
 fn check_openssl(path: &Path) {
@@ -371,10 +356,11 @@ fn an_openssl_that_fails_is_refused_whatever_it_says() {
         hints: &[],
         selected: OnceLock::new(),
     };
-    assert!(tool().resolve(None).is_none());
+    assert!(tool().resolve(None).unwrap().is_none());
     assert!(
         tool()
             .resolve(Some(std::ffi::OsStr::new(":.:relative")))
+            .unwrap()
             .is_none()
     );
     let named = |name: &str, end: &str| {
@@ -388,12 +374,22 @@ fn an_openssl_that_fails_is_refused_whatever_it_says() {
     let good = named("good", "exit 0");
     let bad = named("bad", "exit 1");
     let killed = named("killed", "kill -TERM $$");
+    let denied = named("denied", "exit 0");
+    std::fs::set_permissions(
+        denied.join("openssl"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(tool().resolve(Some(denied.as_os_str())).is_err());
     let selected = tool();
     let path = std::env::join_paths([&good, &bad]).unwrap();
-    assert_eq!(selected.resolve(Some(&path)), Some(good.join("openssl")));
+    assert_eq!(
+        selected.resolve(Some(&path)).unwrap(),
+        Some(good.join("openssl"))
+    );
     for other in [bad, killed] {
         assert_eq!(
-            selected.resolve(Some(other.as_os_str())),
+            selected.resolve(Some(other.as_os_str())).unwrap(),
             Some(good.join("openssl"))
         );
         assert!(std::panic::catch_unwind(|| tool().resolve(Some(other.as_os_str()))).is_err());

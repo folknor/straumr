@@ -4,6 +4,8 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import astuple, dataclass, fields
+from enum import StrEnum
 from datetime import datetime, timezone
 import os
 import re
@@ -16,14 +18,40 @@ ROOT = Path(__file__).resolve().parents[2]
 LOG = "reference/fuzzes.md"
 # What a "passed" in the log means goes by this script too: by how it starts the engine, how it
 # reads what that says, and what it holds to be the sources of a target. Whoever changes that so
-# that a pass from before is none any more takes the next number, here and in the file. No
+# that a pass from before is none any more takes the next number, in the file. No
 # number is ever used twice. The file is among the sources of every target, so all runs
 # before are then of other sources. Any other change of this script leaves them as good as they were.
-RULES = 4
 RULES_FILE = "devtools/fuzz-runner/rules"
+RULES = int((ROOT / RULES_FILE).read_text(encoding="utf-8"))
 # Of every target, beside the packages.
 SHARED = (RULES_FILE, "Cargo.toml", "Cargo.lock", ".cargo", "rust-toolchain", "rust-toolchain.toml")
-COLUMNS = ("ended", "package", "target", "seconds", "commit", "uncommitted", "result", "notes")
+
+
+class Result(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    NONE = "no result"
+
+
+class Uncommitted(StrEnum):
+    YES = "yes"
+    NO = "no"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class Row:
+    ended: str
+    package: str
+    target: str
+    seconds: int
+    commit: str
+    uncommitted: Uncommitted
+    result: Result
+    notes: str
+
+
+COLUMNS = tuple(field.name for field in fields(Row))
 
 
 def git(*args, ok=(0,), stderr=None):
@@ -91,6 +119,7 @@ def same(old, new, paths):
 
 def entries():
     """The runs in the log, the last one first."""
+    # One locked, append-only table lets readers and writers share a single history.
     table = (ROOT / LOG).read_text(encoding="utf-8")
     header = "| " + " | ".join(name.title() for name in COLUMNS) + " |"
     rows = table.partition(header + "\n")[2]
@@ -100,22 +129,26 @@ def entries():
         cells = [cell.strip() for cell in line[1:-1].split("|")]
         if not (line.startswith("|") and line.endswith("|") and len(cells) == len(COLUMNS)
                 and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", cells[0])
-                and cells[1] and cells[2] and re.fullmatch("[0-9]{1,3}", cells[3])
-                and 1 <= int(cells[3]) <= MAX_SECONDS and re.fullmatch("[0-9a-f]{12,40}", cells[4])
-                and cells[5] in ("yes", "no", "unknown") and cells[6] in ("passed", "failed", "no result")):
+                and cells[1] and cells[2] and re.fullmatch("[1-9][0-9]{0,19}", cells[3])
+                and int(cells[3]) < 2**64 and re.fullmatch("[0-9a-f]{12,40}", cells[4])):
             raise SystemExit(f"{LOG}: malformed row {line!r}")
-        yield dict(zip(COLUMNS, cells))
+        # The current inventory limits new requests only. History survives a change of limit.
+        try:
+            yield Row(*cells[:3], int(cells[3]), cells[4], Uncommitted(cells[5]), Result(cells[6]), cells[7])
+        except ValueError as error:
+            raise SystemExit(f"{LOG}: malformed row {line!r}") from error
 
 
-def record(*cells):
+def record(row):
+    cells = astuple(row)
     cells = [" ".join(str(cell).replace("|", "/").split()) for cell in cells]
     with (ROOT / LOG).open("a", encoding="utf-8", newline="\n") as file:
         file.write(f"| {' | '.join(cells)} |\n")
 
 
 def describe(row):
-    return (f"{row['result']} {row['seconds']} s at {row['commit']}, ended "
-            f"{row['ended']} UTC, uncommitted={row['uncommitted']}")
+    return (f"{row.result} {row.seconds} s at {row.commit}, ended "
+            f"{row.ended} UTC, uncommitted={row.uncommitted}")
 
 
 def reuse(seconds, paths, now, history):
@@ -125,28 +158,28 @@ def reuse(seconds, paths, now, history):
         return False, "uncommitted sources"
     reason = None
     for row in history:
-        equivalent = same(row["commit"], commit, paths) if row["uncommitted"] == "no" else None
+        equivalent = same(row.commit, commit, paths) if row.uncommitted == Uncommitted.NO else None
         if equivalent is False:
             reason = reason or "sources changed"
-        elif row["result"] != "passed":
+        elif row.result != Result.PASSED:
             which = "uncertain" if equivalent is None else "equivalent"
             return False, f"{which} sources, blocking result: {describe(row)}"
         elif equivalent is None:
             reason = reason or "pass with uncertain sources"
-        elif int(row["seconds"]) >= seconds:
+        elif row.seconds >= seconds:
             return True, f"equivalent sources, reusable pass: {describe(row)}"
         else:
             reason = f"pass too short for {seconds} s: {describe(row)}"
     return False, reason or "no previous run"
 
 
-def fuzz(command, name, directory):
+def fuzz(command, name, directory, action="run"):
     """Accept exactly one terminal record consistent with the process status."""
     child = subprocess.Popen(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, encoding="utf-8", errors="replace")
     terminal = None
     for line in child.stdout:
-        if line.startswith("@fuzz-v1"):
+        if line.startswith("@fuzz-"):
             terminal = line.rstrip("\n") if terminal is None and len(line) <= 8192 and line.endswith("\n") else ""
         else:
             print(line, end="", flush=True)
@@ -154,19 +187,20 @@ def fuzz(command, name, directory):
     status = child.wait()
     reason = "missing record" if terminal is None else "invalid or repeated record"
     match (terminal or "").split("\t"):
-        case ["@fuzz-v1", target, seed, tag, detail] if (target == name and detail
-                and re.fullmatch("[0-9]{1,20}", seed) and int(seed) < 2**64
-                and tag in ("passed", "failed", "expired", "seeds", "error")):
-            if (status == 0) == (tag == "passed"):
-                result = tag if tag in ("passed", "failed") else "no result"
+        case ["@fuzz-v2", verb, target, seed, tag, detail] if (verb == action and target == name and detail
+                and (re.fullmatch("[0-9]{1,20}", seed) and int(seed) < 2**64 if action == "run" else seed == "-")
+                and tag in (Result.PASSED, Result.FAILED, "expired", "seeds", "error")):
+            if (status == 0) == (tag == Result.PASSED):
+                result = Result(tag) if tag in (Result.PASSED, Result.FAILED) else Result.NONE
                 detail = detail.replace(f"{ROOT}{os.sep}", "")
-                return result, f"seed={seed} {tag} {detail}"
+                prefix = f"seed={seed}" if action == "run" else action
+                return result, f"{prefix} {tag} {detail}"
             reason = f"inconsistent {tag} record"
-    return "no result", f"{reason}, exit status {status}"
+    return Result.NONE, f"{reason}, exit status {status}"
 
 
 def logged(command, package, name, seconds, directory, paths, before):
-    result = "no result", "stopped"
+    result = Result.NONE, "stopped"
     try:
         result = fuzz(command, name, directory)
     finally:
@@ -176,16 +210,16 @@ def logged(command, package, name, seconds, directory, paths, before):
             try:
                 after = state(paths)
                 if before[1] and after[1]:
-                    uncommitted = "yes"
+                    uncommitted = Uncommitted.YES
                 elif before[1] or after[1] or not same(before[0], after[0], paths):
-                    uncommitted = "unknown"
+                    uncommitted = Uncommitted.UNKNOWN
                 else:
-                    uncommitted = "no"
+                    uncommitted = Uncommitted.NO
             except (OSError, SystemExit) as error:
-                uncommitted = "unknown"
-                result = "no result", f"{result[0]} {result[1]} (git failed: {error})"
+                uncommitted = Uncommitted.UNKNOWN
+                result = Result.NONE, f"{result[0]} {result[1]} (git failed: {error})"
             ended = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-            record(ended, package, name, seconds, before[0], uncommitted, *result)
+            record(Row(ended, package, name, seconds, before[0], uncommitted, *result))
         except OSError as error:
             if original is None:
                 raise
@@ -201,24 +235,14 @@ def targets(package, directory):
     return inventory(package, run.stdout)
 
 
-def valid_name(name):
-    return re.fullmatch("[A-Za-z0-9_]+", name) and name not in ("minimise", "replay")
-
-
 def inventory(package, output):
-    names = [
-        line.removeprefix("target:")
-        for line in output.splitlines()
-        if line.startswith("target:")
-    ]
-    if [line for line in output.splitlines() if line.startswith("max-seconds:")] != [f"max-seconds:{MAX_SECONDS}"]:
-        raise SystemExit("unexpected engine time limit")
-    if not names or len(set(names)) != len(names) or not all(map(valid_name, names)):
+    names = [line[7:] for line in output.splitlines() if line.startswith("target:")]
+    limits = [line[12:] for line in output.splitlines() if line.startswith("max-seconds:")]
+    # Validate framing before using the names as arguments or log cells.
+    if (len(limits) != 1 or not names or len(set(names)) != len(names)
+            or any(not re.fullmatch("[A-Za-z0-9_]+", name) for name in names)):
         raise SystemExit(f"{package} --list returned an invalid inventory")
-    return names
-
-
-MAX_SECONDS = 120
+    return names, number(limits[0], 1, 2**64 - 1)
 
 
 def number(value, low, high):
@@ -254,7 +278,7 @@ def parse(args):
         if action == "replay":
             cmd.add_argument("file", metavar="FILE", type=Path)
         if batch or action == "short":
-            cmd.add_argument("--seconds", default="10", help="per target, 1-120 (default 10)")
+            cmd.add_argument("--seconds", default="10", help="per target, in seconds (default 10)")
         if action in ("short", "run"):
             cmd.add_argument("--seed", help="unsigned 64-bit integer (default random, ignored for reuse)")
         if action == "run":
@@ -263,7 +287,7 @@ def parse(args):
     if hasattr(opts, "all") and bool(opts.names) == opts.all:
         parser.error("give targets or --all")
     if hasattr(opts, "seconds"):
-        opts.seconds = number(opts.seconds, 1, MAX_SECONDS)
+        opts.seconds = number(opts.seconds, 1, 2**64 - 1)
     if hasattr(opts, "seed"):
         opts.seed = [] if opts.seed is None else [str(number(opts.seed, 0, 2**64 - 1))]
     return opts
@@ -279,7 +303,7 @@ def locked_log(*, exclusive=False):
 
 
 def history(rows, package, name):
-    return [row for row in rows if (row["package"], row["target"]) == (package, name)]
+    return [row for row in rows if (row.package, row.target) == (package, name)]
 
 
 def main(args):
@@ -290,36 +314,37 @@ def main(args):
         with locked_log() as table:
             rows = history(table, package, opts.names[0])
         for row in rows:
-            print(describe(row), row["notes"])
+            print(describe(row), row.notes)
         if not rows:
             print("no previous run")
         return 0
+    names, limit = targets(package, directory)
+    if hasattr(opts, "seconds") and opts.seconds > limit:
+        raise SystemExit(f"expected at most {limit} seconds")
+    for name in getattr(opts, "names", ()):
+        if name not in names:
+            raise SystemExit(f"unknown target {name!r}")
     if opts.action in ("short", "replay", "minimise"):
         name, = opts.names
-        if not valid_name(name):
-            raise SystemExit(f"invalid target {name!r}")
         command = ["brokkr", "run"]
         if opts.action != "minimise":
             command.append("--debug")
         command.extend([package, "--"])
         if opts.action == "short":
-            command.extend([name, str(min(20, opts.seconds)), *opts.seed])
-            result, detail = fuzz(command, name, directory)
-            if result == "no result":
-                print(f"{name}: {result}, {detail}")
-            return int(result != "passed")
-        command.extend([opts.action, name])
-        if opts.action == "replay":
-            command.append(str(opts.file.resolve()))
-        return subprocess.run(command, cwd=directory).returncode
+            command.extend(["run", name, str(min(20, opts.seconds)), *opts.seed])
+        else:
+            command.extend([opts.action, name])
+            if opts.action == "replay":
+                command.append(str(opts.file.resolve()))
+        action = "run" if opts.action == "short" else opts.action
+        result, detail = fuzz(command, name, directory, action)
+        if result == Result.NONE:
+            print(f"{name}: {result}, {detail}")
+        return int(result != Result.PASSED)
 
-    names = targets(package, directory)
     if opts.action == "list":
         print(*names, sep="\n")
         return 0
-    for name in opts.names:
-        if name not in names:
-            raise SystemExit(f"unknown target {name!r}")
     requested = names if opts.all else opts.names
     if opts.action == "status":
         with locked_log() as table:
@@ -348,13 +373,13 @@ def batch(opts, package, directory, names):
             if decision(name, opts.seconds, paths, now, rows, opts.again):
                 counts["skipped"] += 1
                 continue
-            command = ["brokkr", "run", package, "--", name, str(opts.seconds), *opts.seed]
+            command = ["brokkr", "run", package, "--", "run", name, str(opts.seconds), *opts.seed]
             result, detail = logged(command, package, name, opts.seconds, directory, paths, now)
-            if result == "no result":
+            if result == Result.NONE:
                 print(f"{name}: {result}, {detail}", flush=True)
             counts[result] += 1
-    print(", ".join(f"{counts[key]} {key}" for key in ("passed", "skipped", "failed", "no result")))
-    return int(bool(counts["failed"] or counts["no result"]))
+    print(", ".join(f"{counts[key]} {key}" for key in (Result.PASSED, "skipped", Result.FAILED, Result.NONE)))
+    return int(bool(counts[Result.FAILED] or counts[Result.NONE]))
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ fn failures(connector: &Arc<dyn straumr_dial::Connector>, http: &str) -> (Error,
         ..Config::default()
     })
     .unwrap();
-    let request = Request::get(&format!("{http}/{SECRET}")).unwrap();
+    let request = Request::get(&format!("{http}/{SECRET}")).build().unwrap();
     let failure = client.send(request).err().unwrap();
     let dialer = ws::Dialer::new()
         .with_timeout(straumr_base::time::Timeout::After(patience()))
@@ -501,13 +501,28 @@ fn an_unusable_private_key_keeps_its_cause() {
         straumr_crypto::der::PemLabel::PrivateKey,
         &der::encode_sequence(&ec.concat()),
     );
-    let trailing = der::Error::TrailingData;
+    let truncated = |position| {
+        KeyError::Der(der::Error::At {
+            position,
+            expected: Some(der::tag::SEQUENCE),
+            fault: der::Fault::Truncated,
+        })
+    };
+    let trailing = |position| {
+        KeyError::Der(der::Error::At {
+            position,
+            expected: None,
+            fault: der::Fault::TrailingData,
+        })
+    };
+    // Parameters follow the outer header, version, algorithm header and OID.
+    // The OID bodies start at byte 9 and occupy 9, 3 and 7 bytes respectively.
     for (pem, expected) in [
         (encrypted, KeyError::PasswordRequired),
-        (&damaged, KeyError::Der(der::Error::Truncated)),
-        (&mldsa, KeyError::Der(trailing)),
-        (&x25519, KeyError::Der(trailing)),
-        (&ec, KeyError::Der(der::Error::Truncated)),
+        (&damaged, truncated(0)),
+        (&mldsa, trailing(18)),
+        (&x25519, trailing(12)),
+        (&ec, truncated(16)),
     ] {
         let error = Identity::from_pem("", pem).err().unwrap();
         reads_well(&error);
@@ -553,7 +568,7 @@ fn a_printed_chain_has_every_cause() {
         ..Config::default()
     })
     .unwrap();
-    let request = Request::get("https://origin.test/").unwrap();
+    let request = Request::get("https://origin.test/").build().unwrap();
     let error = client.send(request).err().unwrap();
     let mut links = Vec::new();
     let mut next: Option<&(dyn StdError + 'static)> = Some(&error);
@@ -786,7 +801,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
         })
         .unwrap();
         let error = client
-            .send(Request::get("https://example.invalid/").unwrap())
+            .send(Request::get("https://example.invalid/").build().unwrap())
             .err()
             .unwrap();
         assert_eq!(error.kind(), kind);
@@ -828,7 +843,9 @@ fn a_proxy_that_wants_a_login() {
         })
         .unwrap();
         let url = format!("http://origin.test/{SECRET}");
-        let request = Request::new(straumr_http::Method::POST, &url).unwrap();
+        let request = Request::builder(straumr_http::Method::POST, &url)
+            .build()
+            .unwrap();
         let failure = client.send(request).err().unwrap();
         reads_well(&failure);
         assert_eq!(
@@ -870,7 +887,7 @@ fn a_tls_policy_that_cannot_be_used() {
             ..Config::default()
         })
         .unwrap();
-        let request = Request::get("https://origin.test/").unwrap();
+        let request = Request::get("https://origin.test/").build().unwrap();
         let failure = client.send(request).err().unwrap();
         let dialer = ws::Dialer::new().with_connector(connector);
         let handshake = ws::ClientHandshake::template();

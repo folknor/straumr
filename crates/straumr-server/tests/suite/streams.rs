@@ -76,10 +76,15 @@ fn get_seen(
     mut seen: impl FnMut(&str),
 ) -> (String, bool, Option<(FailureCause, ErrorKind)>) {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let reply = reply();
-        async { reply }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let reply = reply();
+            async { reply }
+        }),
+    );
     let request = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     let (info, events) = (ContextInfo::default(), EventSink::default());
     let mut out = Vec::new();
@@ -420,10 +425,15 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     }
     let (tx, dropped) = mpsc::channel();
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let source = Quiet(tx.clone());
-        async { Reply::sse(source) }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let source = Quiet(tx.clone());
+            async { Reply::sse(source) }
+        }),
+    );
     let (events_tx, events) = mpsc::sync_channel(8);
     let mut server = web::blocking::Server::new(app).with_events(events_tx);
     server.config = config(straumr_base::time::Timeout::Off, SHORT);

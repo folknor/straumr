@@ -37,6 +37,7 @@ pub use client::{ClientConn, ClientEvent};
 pub use encoder::BodyToken;
 pub use error::ParseError;
 pub use framing::{BodyFraming, CloseReason, Persistence};
+pub use interpret::Membership;
 pub use parse::{Parsed, ParsedRequest, ParsedResponse, parse_request_head, parse_response_head};
 pub use raw::{RawHead, StartLine};
 pub use request::{Request, Submission};
@@ -45,7 +46,7 @@ pub use response::{BodyPlan, ResponseHeadRef, ResponseSource};
 pub use response_head::{OwnedResponseHead, ResponseContext, ResponseHead};
 pub use server::{PreparedResponse, Progress, ServerConn, ServerEvent};
 pub use upgrade::{UpgradeAnswer, UpgradeRequest};
-pub use upgrade_scan::UpgradeHeadScan;
+pub use upgrade_scan::{UpgradeHeadScan, UpgradeScanError};
 
 /// Delivery of validated trailing fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

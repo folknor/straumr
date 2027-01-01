@@ -282,6 +282,7 @@ impl Engine for H2Engine {
                         Ok(headers) => ExchangeEvent::Head {
                             status: head.status(),
                             headers,
+                            drain: None,
                             end: end_stream,
                         },
                         // The core took it, so the connection is in order. A map
@@ -417,7 +418,7 @@ mod tests {
         let settings = SessionConfig::from(&cfg);
         assert_eq!(
             settings.h2.get_max_output() as usize,
-            crate::limits::H2_OUTPUT_HIGH_WATER
+            crate::tuning::session::H2_OUTPUT_HIGH_WATER
         );
         let engine = H2Engine::new(&settings, connection(), Reading::system());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
@@ -517,7 +518,7 @@ mod tests {
         let queued = engine.output().len();
         engine
             .begin(
-                &Request::get("https://example.com/").unwrap(),
+                &Request::get("https://example.com/").build().unwrap(),
                 &OriginHost::from_url("https://example.com/".parse().unwrap()).unwrap(),
             )
             .unwrap();
@@ -549,10 +550,11 @@ mod tests {
         let now = Reading::system();
         let mut engine = H2Engine::new(&SessionConfig::from(&Config::default()), connection(), now);
         engine.consume(engine.output().len(), now);
-        let mut request = Request::new(Method::POST, "https://example.com/")
-            .unwrap()
-            .body(Body::bytes("abc"));
-        request.expect_continue = true;
+        let mut request = Request::builder(Method::POST, "https://example.com/")
+            .body(Body::bytes("abc"))
+            .expect_continue()
+            .build()
+            .unwrap();
         let mut secret = HeaderValue::from_static("private");
         secret.set_sensitive(true);
         request.headers.append("x-custom", secret);
@@ -597,9 +599,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.limits.request_field_bytes = crate::RequestFieldBytes(1 << 20);
         let mut engine = H2Engine::new(&SessionConfig::from(&cfg), connection(), Reading::system());
-        let request = Request::new(Method::GET, "https://example.com/")
-            .unwrap()
+        let request = Request::builder(Method::GET, "https://example.com/")
             .header("x", vec![b'a'; 300 * 1024])
+            .build()
             .unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         let error = engine.begin(&request, &host).unwrap_err();
@@ -621,8 +623,14 @@ mod tests {
                 connection(),
                 Reading::system(),
             );
-            let request = Request::new(Method::POST, "https://example.com/").unwrap();
-            let request = request.body(Body::bytes("abc"));
+            let request = Request::builder(Method::POST, "https://example.com/")
+                .build()
+                .unwrap();
+            let request = request
+                .into_builder()
+                .body(Body::bytes("abc"))
+                .build()
+                .unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             let upload = engine.begin(&request, &host).unwrap().1.unwrap();
             (engine, upload)
@@ -677,7 +685,7 @@ mod tests {
                 .unwrap();
             let mut engine = H2Engine::new(&SessionConfig::from(&cfg), connection(), now);
             for _ in 0..2 {
-                let request = Request::get("https://example.com/").unwrap();
+                let request = Request::get("https://example.com/").build().unwrap();
                 let host = OriginHost::from_url(request.url.clone()).unwrap();
                 engine.begin(&request, &host).unwrap();
             }
@@ -784,7 +792,7 @@ mod tests {
             frame::encode(&frame, DEFAULT_MAX_FRAME_SIZE, wire).unwrap();
         };
         let begin = |engine: &mut H2Engine| {
-            let request = Request::get("https://example.com/").unwrap();
+            let request = Request::get("https://example.com/").build().unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             engine.begin(&request, &host).unwrap().0
         };
@@ -861,7 +869,7 @@ mod tests {
             .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
             .unwrap();
         let mut engine = H2Engine::new(&SessionConfig::from(&cfg), connection(), now);
-        let request = Request::get("https://example.com/").unwrap();
+        let request = Request::get("https://example.com/").build().unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         engine.begin(&request, &host).unwrap();
 
@@ -936,7 +944,9 @@ mod tests {
             let mut engine =
                 H2Engine::new(&SessionConfig::from(&Config::default()), connection(), now);
             engine.consume(engine.output().len(), now);
-            let mut request = Request::get("https://example.com/a?signature=b").unwrap();
+            let mut request = Request::get("https://example.com/a?signature=b")
+                .build()
+                .unwrap();
             request.never_index_target = never;
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             engine.begin(&request, &host).unwrap();

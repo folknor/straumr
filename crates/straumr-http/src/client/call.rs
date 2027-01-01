@@ -179,48 +179,52 @@ impl Client {
         })
     }
 
-    pub(super) async fn send_until(
+    // Prove Send here so a caller spawning a request need not traverse
+    // the pool and session types again under its own stack of futures.
+    pub(super) fn send_until(
         &self,
         req: resume::Outgoing,
         outer: Option<&Cutoff>,
-    ) -> Result<Response> {
+    ) -> impl Future<Output = Result<Response>> + Send {
         let mut call = Connecting::new(req.request().url.origin());
-        // Once for the whole request: what it leaves with a connection is
-        // judged there, on the same time.
-        let home = Home::current(self.driver).map_err(|error| call.hop.failure(error))?;
-        let clock = self
-            .cfg
-            .clock
-            .clone()
-            .map_or_else(|| home.clock(), Ok)
-            .map_err(|error| call.hop.failure(error))?;
-        let timeout = req.request().timeout.unwrap_or(self.cfg.total_timeout);
-        let total = match outer {
-            None => Cutoff::after(clock, timeout),
-            // Connections are pooled on the client's clock, and are given the
-            // end of the request without one.
-            Some(outer) if straumr_base::time::same_time(outer.clock(), &clock) => {
-                outer.project(&clock).within(timeout)
-            }
-            Some(_) => return Err(call.hop.failure(Error::context(ContextError::Clock))),
-        };
-        let result = total
-            .race(
-                self.follow(req, &total, &home, &mut call),
-                Error::new(crate::Reason::TotalTimeout { waiting: None }),
-            )
-            .await;
-        // A request that fails is no event, whatever its reason and its time limit: this goes to
-        // the one who made it. What it says of a connection or a dial is told as the end of that.
-        within_total(&total, result)
-            .map_err(|error| {
-                let error = match (error.connection(), call.dial) {
-                    (None, Some(dial)) => error.of_dial(dial),
-                    _ => error,
-                };
-                call.hop.failure(error.timed_out_in(call.stage()))
-            })
-            .map(|finish| finish(call.hop))
+        async move {
+            // Once for the whole request: what it leaves with a connection is
+            // judged there, on the same time.
+            let home = Home::current(self.driver).map_err(|error| call.hop.failure(error))?;
+            let clock = self
+                .cfg
+                .clock
+                .clone()
+                .map_or_else(|| home.clock(), Ok)
+                .map_err(|error| call.hop.failure(error))?;
+            let timeout = req.request().timeout.unwrap_or(self.cfg.total_timeout);
+            let total = match outer {
+                None => Cutoff::after(clock, timeout),
+                // Connections are pooled on the client's clock, and are given the
+                // end of the request without one.
+                Some(outer) if straumr_base::time::same_time(outer.clock(), &clock) => {
+                    outer.project(&clock).within(timeout)
+                }
+                Some(_) => return Err(call.hop.failure(Error::context(ContextError::Clock))),
+            };
+            let result = total
+                .race(
+                    self.follow(req, &total, &home, &mut call),
+                    Error::new(crate::Reason::TotalTimeout { waiting: None }),
+                )
+                .await;
+            // A request that fails is no event, whatever its reason and its time limit: this goes to
+            // the one who made it. What it says of a connection or a dial is told as the end of that.
+            within_total(&total, result)
+                .map_err(|error| {
+                    let error = match (error.connection(), call.dial) {
+                        (None, Some(dial)) => error.of_dial(dial),
+                        _ => error,
+                    };
+                    call.hop.failure(error.timed_out_in(call.stage()))
+                })
+                .map(|finish| finish(call.hop))
+        }
     }
     async fn follow(
         &self,
@@ -294,7 +298,7 @@ impl Client {
                     continue;
                 }
             };
-            let response = sent.response(&head)?;
+            let response = sent.decode.select(&head)?;
             let redirect_refused = match redirects.next(&mut sent, &hop.origin, &mut head, cfg) {
                 RedirectStep::Final => None,
                 // The response says so to its caller, which is why no event does. Of one
@@ -309,7 +313,19 @@ impl Client {
                         connection: progress.connection(),
                         cross_origin
                     });
-                    drop(reader);
+                    if !cross_origin
+                        && cfg.idle_pool.is_some()
+                        && head.drain.is_some_and(|n| {
+                            n.get() <= cfg.wire_limit.0.min(crate::tuning::redirect::BYTES)
+                        })
+                    {
+                        drain_redirect(reader, total).await;
+                        if total.expired() {
+                            return Err(Error::new(Reason::TotalTimeout { waiting: None }));
+                        }
+                    } else {
+                        drop(reader);
+                    }
                     hop.origin = Arc::new(origin);
                     hop.redirect();
                     prepared = next.prepare_in_time(total).await?;
@@ -343,4 +359,23 @@ impl Client {
             });
         }
     }
+}
+
+/// Only the engine can return the connection to the pool. Read to its EOF,
+/// giving up on a stall or error just as if the reader had been dropped.
+async fn drain_redirect(mut reader: Reader, total: &Cutoff) {
+    let grace = total.within(crate::tuning::redirect::GRACE);
+    let mut alarm = grace.alarm();
+    std::future::poll_fn(|cx| {
+        let mut buf = [0; 512];
+        while !grace.expired() {
+            match reader.poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(0) | Err(_)) => break,
+                Poll::Ready(Ok(_)) => continue,
+                Poll::Pending => return alarm.poll(cx),
+            }
+        }
+        Poll::Ready(())
+    })
+    .await;
 }

@@ -491,7 +491,8 @@ async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     stream.write_all(&[1; 100]).await.unwrap();
     assert_eq!(end(&mut stream), after(10 * second));
 }
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn endpoint_has_room(stream: &Stream) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let tcp = within(stream).unwrap();

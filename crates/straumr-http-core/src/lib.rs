@@ -66,6 +66,7 @@ mod output;
 mod owned_head;
 mod preface;
 mod protocol;
+pub mod range;
 mod redact;
 mod request;
 mod scheme;
@@ -96,7 +97,7 @@ pub use limits::{
 pub use message::{
     BodyLength, BodySize, ContinueState, FIELD_OVERHEAD, HeaderField, OutgoingBody, ResponseMessage,
 };
-pub use method::Method;
+pub use method::{Method, Retrieval};
 pub use out::response::{AnswerHead, Handoff, Head, Payload, Response, Whole, Wire};
 pub use output::Output;
 pub use owned_head::{HeadStorage, OwnedRequestHead};

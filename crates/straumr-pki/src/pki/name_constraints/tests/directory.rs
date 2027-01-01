@@ -20,9 +20,9 @@ fn unique_identifiers_are_compared_by_their_bits() {
     let name = |tag_byte, value: &[u8]| {
         let atv = [
             encode_oid(oid::X500_UNIQUE_IDENTIFIER),
-            encode_tlv(tag_byte, value),
+            encode_tlv(straumr_crypto::der::tag::Tag::new(tag_byte).unwrap(), value),
         ];
-        encode_sequence(&encode_tlv(tag::SET, &encode_sequence(&atv.concat())))
+        encode_sequence(&encode_tlv(tag::Tag::SET, &encode_sequence(&atv.concat())))
     };
     let names = [
         name(tag::BIT_STRING, &[0, 0x80]),
@@ -120,7 +120,14 @@ fn nc_directory_name_rdn_order_matters() {
         (oid::ORGANIZATION, tag::UTF8_STRING, "Corp"),
         (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
     ]);
-    let nc = nc_ext_raw(&[encode_tlv(0xA4, &swapped)], &[], true);
+    let nc = nc_ext_raw(
+        &[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+            &swapped,
+        )],
+        &[],
+        true,
+    );
     assert_eq!(
         why(leaf_under(
             nc,
@@ -137,7 +144,14 @@ fn nc_directory_name_rdn_order_matters() {
         (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
         (oid::ORGANIZATION, tag::UTF8_STRING, "Corp"),
     ]);
-    let nc = nc_ext_raw(&[encode_tlv(0xA4, &ordered)], &[], true);
+    let nc = nc_ext_raw(
+        &[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+            &ordered,
+        )],
+        &[],
+        true,
+    );
     leaf_under(nc, &corp_dn("host.example"), &[Dns("host.example".into())]).unwrap();
 }
 
@@ -155,10 +169,24 @@ fn nc_directory_name_rdn_comparison_is_normalized() {
         (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
         (oid::ORGANIZATION, tag::PRINTABLE_STRING, "Corp"),
     ]);
-    let nc = nc_ext_raw(&[encode_tlv(0xA4, &printable)], &[], true);
+    let nc = nc_ext_raw(
+        &[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+            &printable,
+        )],
+        &[],
+        true,
+    );
     leaf_under(nc, &corp_dn("host.example"), &san).unwrap();
     // Permitted O=Corp still refuses O=Other.
-    let nc = nc_ext_raw(&[encode_tlv(0xA4, &printable)], &[], true);
+    let nc = nc_ext_raw(
+        &[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+            &printable,
+        )],
+        &[],
+        true,
+    );
     assert_eq!(
         why(leaf_under(
             nc,
@@ -189,7 +217,14 @@ fn nc_directory_name_rdn_comparison_is_normalized() {
             (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
             (oid::ORGANIZATION, t, org),
         ]);
-        let nc = nc_ext_raw(&[], &[encode_tlv(0xA4, &excluded)], true);
+        let nc = nc_ext_raw(
+            &[],
+            &[encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+                &excluded,
+            )],
+            true,
+        );
         assert_eq!(
             why(leaf_under(nc, &victim, &san)),
             Fault::at(
@@ -204,7 +239,14 @@ fn nc_directory_name_rdn_comparison_is_normalized() {
         (oid::COUNTRY, tag::PRINTABLE_STRING, "US"),
         (oid::ORGANIZATION, tag::PRINTABLE_STRING, "Victims"),
     ]);
-    let nc = nc_ext_raw(&[], &[encode_tlv(0xA4, &excluded)], true);
+    let nc = nc_ext_raw(
+        &[],
+        &[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+            &excluded,
+        )],
+        true,
+    );
     leaf_under(nc, &victim, &san).unwrap();
 }
 
@@ -214,7 +256,10 @@ fn nc_directory_name_unicode_preparation() {
     use straumr_crypto::der::{encode_tlv, tag};
     let san = [Dns("host.example".into())];
     let org = raw_name(&[(oid::ORGANIZATION, tag::UTF8_STRING, "Café Straße")]);
-    let subtree = [encode_tlv(0xa4, &org)];
+    let subtree = [encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0xa4>(),
+        &org,
+    )];
     for spelling in [
         "Cafe\u{301} Straße",
         "Ca\u{ad}fé Stra\u{200d}ße",
@@ -343,10 +388,10 @@ fn one_name_has_one_key() {
     // The order within an RDN is not. DER sorts by the encoding, and so by how a value is written.
     let pair = |values: [(Oid<'_>, &str); 2]| {
         let mut set = values.map(|(o, v)| {
-            encode_sequence(&[encode_oid(o), encode_string(tag::UTF8_STRING, v)].concat())
+            encode_sequence(&[encode_oid(o), encode_string(tag::TextTag::UTF8_STRING, v)].concat())
         });
         set.sort_unstable();
-        encode_sequence(&encode_tlv(tag::SET, &set.concat()))
+        encode_sequence(&encode_tlv(tag::Tag::SET, &set.concat()))
     };
     let (cn, org) = ((oid::COMMON_NAME, "Corp"), (oid::ORGANIZATION, "CA"));
     let wide = (oid::ORGANIZATION, "  CA  ");
@@ -578,7 +623,7 @@ fn dn_in_subtree_semantics() {
 fn malformed_attribute_framing_is_no_name() {
     use straumr_crypto::der::{encode_sequence, encode_tlv, tag};
     for set in [vec![], encode_sequence(&[]), vec![tag::SEQUENCE, 2, 6]] {
-        let name = encode_sequence(&encode_tlv(tag::SET, &set));
+        let name = encode_sequence(&encode_tlv(tag::Tag::SET, &set));
         assert!(Name::from_der(&name).is_err());
     }
 }

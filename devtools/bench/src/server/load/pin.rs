@@ -20,7 +20,7 @@ impl Split {
             .collect::<Vec<_>>();
         Self::plan(cores, &cpus, |cpu| {
             let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-            std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
+            std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}").into())
         })
     }
 
@@ -38,7 +38,7 @@ impl Split {
             }
             let siblings = parse(topology(cpu)?.trim())?;
             if !siblings.contains(&cpu) || siblings.iter().any(|s| !seen.insert(*s)) {
-                return Err(format!("inconsistent topology for CPU {cpu}"));
+                return Err(format!("inconsistent topology for CPU {cpu}").into());
             }
             if siblings.iter().all(|s| allowed.contains(s)) {
                 groups.push(siblings);
@@ -51,7 +51,7 @@ impl Split {
             return Err(format!(
                 "--cores {cores}: this host has {} complete cores, of which the server can have 1 to {half}",
                 groups.len()
-            ));
+            ).into());
         }
         let cpus = |groups: &[Vec<usize>]| groups.concat();
         let (first, second) = groups.split_at(groups.len() - half);
@@ -81,11 +81,11 @@ pub fn parse(list: &str) -> Result<Vec<usize>, Failure> {
         let (first, last) = item.split_once('-').unwrap_or((item, item));
         let (first, last) = (index(first)?, index(last)?);
         if last < first {
-            return Err(format!("reversed CPU range {item}"));
+            return Err(format!("reversed CPU range {item}").into());
         }
         for cpu in first..=last {
             if cpus.contains(&cpu) {
-                return Err(format!("repeated CPU {cpu}"));
+                return Err(format!("repeated CPU {cpu}").into());
             }
             cpus.push(cpu);
         }
@@ -98,20 +98,20 @@ pub fn to(cpus: &[usize]) -> Result<(), Failure> {
     let mut set = CpuSet::new();
     for &cpu in cpus {
         if cpu >= CpuSet::MAX_CPU {
-            return Err(format!("CPU {cpu} exceeds the affinity mask"));
+            return Err(format!("CPU {cpu} exceeds the affinity mask").into());
         }
         set.set(cpu);
     }
     sched_setaffinity(None, &set).map_err(|e| format!("setting the CPU affinity: {e}"))?;
     let actual = sched_getaffinity(None).map_err(|e| format!("reading CPU affinity: {e}"))?;
     if (0..CpuSet::MAX_CPU).any(|cpu| actual.is_set(cpu) != set.is_set(cpu)) {
-        return Err(format!("could not pin to CPUs {}", list(cpus)));
+        return Err(format!("could not pin to CPUs {}", list(cpus)).into());
     }
     Ok(())
 }
 
 #[test]
-fn peer_affinity_uses_only_whole_cores() {
+fn affinity_uses_only_whole_cores() {
     let plan = Split::plan(1, &[0, 1, 4, 6, 9, 10, 11], |cpu| {
         Ok(match cpu {
             0 => "0-1",

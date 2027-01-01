@@ -133,9 +133,8 @@ pub(in crate::system) fn verdict<'a>(
     let single = report.status.0 & trust::UNTRUSTED_ROOT != 0
         && report.status.0 & !forgivable == 0
         && report.single_chain;
-    let supplied = extras
-        .iter()
-        .find(|e| single && e.der == report.last && e.anchor.grant(report.leaf_only).is_some());
+    let supplied = crate::system::Extras::ending(extras.iter(), report.last)
+        .filter(|extra| single && extra.anchor.grant(report.leaf_only).is_some());
     let mut allowed = Allowed::default();
     let mut answer = report.policy;
     loop {

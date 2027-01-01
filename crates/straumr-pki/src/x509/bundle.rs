@@ -1,5 +1,5 @@
 //! Selection and numbering are independent of the consumer's admission policy.
-use straumr_crypto::der::{PemBlock, PemBlocks, PemError, PemLabel, pem_blocks};
+use straumr_crypto::der::{CrlBoundary, PemBlock, PemBlocks, PemError, PemLabel, pem_blocks};
 
 /// Zero-based position among candidates for this kind of document, including refusals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +68,10 @@ impl<'a> Iterator for Candidates<'a> {
         for block in self.blocks.by_ref() {
             let (wanted, label) = match self.family {
                 Family::Certificate => (block.is_certificate(), PemLabel::Certificate),
-                // A damaged boundary hides both labels. A missed CRL can leave its
+                // A missed CRL can leave its
                 // issuer unchecked, so report even unattributable damage.
                 Family::Crl => (
-                    block.label().is_none() || block.known() == Some(PemLabel::X509Crl),
+                    block.crl_boundary() != CrlBoundary::Unrelated,
                     PemLabel::X509Crl,
                 ),
             };
@@ -85,5 +85,42 @@ impl<'a> Iterator for Candidates<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_definitely_unrelated_damage_is_free() {
+        for (begin, end, counted) in [
+            ("PRIVATE KEY", "RSA PRIVATE KEY", false),
+            ("PRIVATE KEY", "PRIVATE K", true),
+            ("PRIVATE KEY", "X509 CRL", true),
+            ("X509 CRL", "PRIVATE KEY", true),
+            ("VENDOR CRL", "VENDOR CRL", true),
+            ("VENDOR", "VENDOR", false),
+            ("", "", true),
+        ] {
+            let text = alloc::format!("-----BEGIN {begin}-----\n!\n-----END {end}-----\n");
+            let mut candidates = Candidates::crls(&text);
+            assert_eq!(
+                candidates.next().map(|(i, block)| {
+                    assert!(block.decode_as(PemLabel::X509Crl).is_err());
+                    i
+                }),
+                counted.then_some(PemIndex(0)),
+                "{text}"
+            );
+            assert!(candidates.next().is_none());
+        }
+        assert_eq!(
+            Candidates::crls("-----BEGIN PRIVATE KEY-----\n!").count(),
+            0
+        );
+        assert_eq!(Candidates::crls("-----BEGIN VENDOR-----\n!").count(), 1);
+        let hidden = "-----BEGIN PRIVATE KEY-----\n!-----BEGIN X509 CRL-----\n";
+        assert_eq!(Candidates::crls(hidden).count(), 1);
     }
 }

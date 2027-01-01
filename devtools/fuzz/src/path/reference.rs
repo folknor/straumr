@@ -20,7 +20,7 @@ use straumr_pki::{
 };
 
 /// With the leaf there are ten certificates below the anchor at most.
-const INTERMEDIATES: usize = 9;
+pub(super) const INTERMEDIATES: u8 = 9;
 /// So many steps from one certificate to the next are tried.
 const STEPS: usize = 400;
 
@@ -762,7 +762,7 @@ impl Path<'_> {
         let last = issuers.len();
         let short =
             |limit: Option<usize>, from| limit.is_none_or(|n| self.between(from, last) <= n);
-        let length = last <= INTERMEDIATES
+        let length = last <= usize::from(INTERMEDIATES)
             && short(anchor.path_len, 0)
             && (0..last).all(|i| short(self.below[i].path_len, i + 1));
 
@@ -853,7 +853,7 @@ impl<'a> Search<'a> {
             if child == 0 {
                 let below: Vec<_> = above.iter().map(|&i| &pool[i]).collect();
                 self.judge(&below, false);
-            } else if above.len() <= INTERMEDIATES + 1 {
+            } else if above.len() <= usize::from(INTERMEDIATES) + 1 {
                 // One more than there may be, so that what is too long is seen.
                 self.walk(above)?;
             }

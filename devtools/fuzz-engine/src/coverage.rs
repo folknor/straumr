@@ -1,5 +1,8 @@
 //! The counters that the compiler puts into every instrumented module. All that touches them is here.
 
+// These are whole-build edges. The caller crate can instantiate a
+// generic reader from another crate. Filtering out harness crates at
+// compilation would lose those edges too, along with the oracle edges.
 use std::{
     ptr,
     sync::{Mutex, PoisonError},

@@ -11,45 +11,59 @@
 //!
 //! Every bench whose requests go over TCP begins with [`own`]. Its peer is started
 //! after that and gets the same network. The proxy benches have more to hide than
-//! the network and a setup of their own (`proxy/isolate.rs`).
+//! the network and a setup of their own (`mount.rs`).
 //!
 //! Unprivileged user namespaces have to be allowed. Where they are not, `unshare`
 //! says so and the run fails.
 
 use crate::common::Outcome;
 #[cfg(target_os = "linux")]
-use straumr_bench::figure::field;
+use crate::figure::field;
+
+pub(crate) const LEFT: &str = "BENCH_NAMESPACE_LEFT";
+
+/// Re-exec keeps the process id. An inherited marker is not our proof.
+pub fn outside() -> Option<String> {
+    let marker = std::env::var(LEFT).ok()?;
+    marker
+        .strip_prefix(&format!("{}:", std::process::id()))
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+pub fn restart(cmd: &mut std::process::Command, outside: &str) -> crate::common::Failure {
+    use std::os::unix::process::CommandExt as _;
+    cmd.env(LEFT, format!("{}:{outside}", std::process::id()));
+    eprintln!("bench-bootstrap begin");
+    format!("starting isolated workload: {}", cmd.exec()).into()
+}
 
 /// Starts this process again in a network of its own, unless it is there. It stays
 /// the same process, the one that is measured. Before anything else, since nothing
 /// of this start is left.
 #[cfg(target_os = "linux")]
 pub fn own(report: &mut crate::common::Report) -> Outcome {
-    use std::os::unix::process::CommandExt as _;
-
-    /// Set for the second start, with the network that the first one was in.
-    const LEFT: &str = "BENCH_NETWORK_LEFT";
-
+    use straumr_test_support::HostTool;
     let here = id()?;
-    if let Some(left) = std::env::var_os(LEFT) {
-        if left == *here {
-            return Err("still in the network that was to be left".to_owned());
+    if let Some(left) = outside() {
+        if left == here {
+            return Err("still in the network that was to be left".to_owned().into());
         }
         only_loopback()?;
         report.describe(field::ISOLATION, "linux_net");
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-    let error = std::process::Command::new(straumr_test_support::require_path("unshare"))
-        .args(["--user", "--map-current-user", "--keep-caps", "--net", "--"])
-        .arg(straumr_test_support::require_path("sh"))
-        .args(["-c", r#""$1" link set lo up && shift && exec "$0" "$@""#])
-        .arg(exe)
-        .arg(straumr_test_support::require_path("ip"))
-        .args(std::env::args_os().skip(1))
-        .env(LEFT, here)
-        .exec();
-    Err(format!("starting in a network of its own: {error}"))
+    Err(restart(
+        std::process::Command::new(HostTool::Unshare.try_path()?)
+            .args(["--user", "--map-current-user", "--keep-caps", "--net", "--"])
+            .arg(HostTool::Sh.try_path()?)
+            .args(["-c", r#""$1" link set lo up && shift && exec "$0" "$@""#])
+            .arg(exe)
+            .arg(HostTool::Ip.try_path()?)
+            .args(std::env::args_os().skip(1)),
+        &here,
+    ))
 }
 
 /// A run on the host network cannot be compared with an isolated run.
@@ -64,7 +78,7 @@ pub fn id() -> Result<String, crate::common::Failure> {
     let link = "/proc/self/ns/net";
     std::fs::read_link(link)
         .map(|id| id.display().to_string())
-        .map_err(|e| format!("{link}: {e}"))
+        .map_err(|e| format!("{link}: {e}").into())
 }
 
 /// That the network has no device but the loopback.
@@ -86,13 +100,13 @@ fn check_devices(devices: &str) -> Outcome {
     if names == ["lo"] {
         Ok(())
     } else {
-        Err(format!("there is more network than loopback: {names:?}"))
+        Err(format!("there is more network than loopback: {names:?}").into())
     }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn peer_isolation_needs_only_loopback() {
+fn isolation_needs_only_loopback() {
     assert!(check_devices("header\nheader\n lo: 0\n").is_ok());
     assert!(check_devices("header\nheader\n lo: 0\n eth0: 0\n").is_err());
     assert!(check_devices("").is_err());

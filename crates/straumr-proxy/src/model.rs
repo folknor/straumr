@@ -295,6 +295,8 @@ pub enum ProxyRouteFailure {
     Io(std::io::ErrorKind),
     Timeout(ProxyLimit),
     ProxyTls(TlsCause),
+    /// This host could not prepare the TLS session.
+    LocalTls(std::io::ErrorKind),
     AuthenticationRequired,
     PasswordRejected {
         remembered: bool,

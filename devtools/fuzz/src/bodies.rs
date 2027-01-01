@@ -324,8 +324,10 @@ fn facts(error: &Error) -> (Failure, Option<*const ()>) {
 
 /// All that a caller gets of the body, and how it ends.
 async fn call(client: Client, limit: u64, size: usize) -> (Vec<u8>, Result<(), Failure>) {
-    let mut request = Request::get("http://a.example/").expect("a sound request");
-    request.decoded_limit = Some(DecodedBytes(limit));
+    let request = Request::get("http://a.example/")
+        .decoded_limit(DecodedBytes(limit))
+        .build()
+        .expect("a sound request");
     let mut response = client
         .send(request)
         .await
@@ -773,7 +775,16 @@ const WEIGHTS: &[u8] =
     b"\x28\xb5\x2f\xfd\0\0\x75\0\0\x12\x80\x02\x08\x21\xd4\x92\x24\x49\x3a\x41\x10\x04\0";
 
 fn seeds() -> Vec<Seed> {
-    const PIECES: &[u8] = &[5, 70, 30, 50, 200, 75, 61];
+    use straumr_fuzz_engine::wire::{Cue, code};
+    const PIECES: &[u8] = &[
+        code(5, Cue::Yielded),
+        code(70, Cue::Take(7)),
+        code(30, Cue::PutOff),
+        code(50, Cue::Interrupted),
+        code(200, Cue::Take(usize::MAX)),
+        code(75, Cue::Take(12)),
+        code(61, Cue::Take(14)),
+    ];
     // Settings that are not zero, by their place.
     let input = |settings: &[(usize, u8)], content: &[u8]| {
         let mut input = [0; HEAD];

@@ -26,12 +26,12 @@ pub fn layer(app: &mut App, layers: u64, sync: bool, tally: &Arc<Tally>) {
     for _ in 0..layers {
         let tally = Arc::clone(tally);
         if sync {
-            app.sync_layer(move |req, next| {
+            app.routes.sync_layer(move |req, next| {
                 tally.layers.add();
                 next.run(req)
             });
         } else {
-            app.layer(move |req, next| {
+            app.routes.layer(move |req, next| {
                 tally.layers.add();
                 next.run(req)
             });

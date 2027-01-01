@@ -34,7 +34,7 @@ fn tokio_client_does_not_wait_for_a_runtime_that_stands_still() {
         tokio::time::resume();
     });
     let client = Client::try_tokio(setup()).unwrap();
-    let get = || Request::get(&url).unwrap();
+    let get = || Request::get(&url).build().unwrap();
     let ask = |runtime: &tokio::runtime::Runtime| runtime.block_on(client.send(get())).unwrap();
     let text = |runtime: &tokio::runtime::Runtime, response: Response| {
         assert_eq!(runtime.block_on(response.text()).unwrap(), "ok");
@@ -97,7 +97,7 @@ fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
         ..setup()
     })
     .unwrap();
-    let mut send = Box::pin(client.send(Request::get("http://o.test/").unwrap()));
+    let mut send = Box::pin(client.send(Request::get("http://o.test/").build().unwrap()));
     assert!(home.block_on(poll_once(&mut send)).is_none());
     // It resolves and dials here.
     assert!(other.block_on(poll_once(&mut send)).is_none());
@@ -125,7 +125,7 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
     runtime.block_on(async {
         for _ in 0..3 {
             assert!(
-                futures_lite::future::poll_once(c.send(Request::get("http://a/").unwrap()))
+                futures_lite::future::poll_once(c.send(Request::get("http://a/").build().unwrap()))
                     .await
                     .is_none()
             );
@@ -142,7 +142,7 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
         .block_on(
             Client::try_tokio(setup())
                 .unwrap()
-                .send(Request::get(&url).unwrap()),
+                .send(Request::get(&url).build().unwrap()),
         )
         .unwrap();
     drop(runtime);

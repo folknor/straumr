@@ -75,6 +75,24 @@ impl<'a> PemBlock<'a> {
         self.is_of(Family::PrivateKey)
     }
 
+    /// Whether either boundary names a revocation list. A damaged boundary
+    /// with an unreadable label may hide one, as may a swallowed opener.
+    pub fn crl_boundary(&self) -> CrlBoundary {
+        if self.is_of(Family::Crl) {
+            return CrlBoundary::Relevant;
+        }
+        let unknown = |label: &str| Family::of(label).is_none() && PemLabel::of(label).is_none();
+        if (matches!(
+            self.verdict,
+            Err(PemError::Boundary | PemError::Unterminated)
+        ) && self.concerns(unknown))
+            || (self.verdict.is_err() && self.body.contains(BEGIN))
+        {
+            return CrlBoundary::Uncertain;
+        }
+        CrlBoundary::Unrelated
+    }
+
     /// Whether the block is sound: its boundaries, and the Base64 between them. What that
     /// encodes is not looked at.
     pub fn validate(&self) -> Result<(), PemError> {
@@ -136,11 +154,23 @@ impl core::fmt::Debug for PemBlock<'_> {
     }
 }
 
+/// Evidence about the kind of document even when decoding failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrlBoundary {
+    /// A CRL label, including formats this reader cannot decode.
+    Relevant,
+    /// The boundary identifies another kind of document.
+    Unrelated,
+    /// Damage prevents ruling out a CRL.
+    Uncertain,
+}
+
 /// Labels that stand for the same thing in another format.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     Certificate,
     PrivateKey,
+    Crl,
 }
 
 impl Family {
@@ -150,7 +180,9 @@ impl Family {
                 .strip_suffix(words.as_str())
                 .is_some_and(|before| before.is_empty() || before.ends_with(' '))
         };
-        if ends_in(PemLabel::Certificate) {
+        if label == "CRL" || label.ends_with(" CRL") {
+            Some(Self::Crl)
+        } else if ends_in(PemLabel::Certificate) {
             Some(Self::Certificate)
         } else if ends_in(PemLabel::PrivateKey) {
             Some(Self::PrivateKey)
@@ -389,7 +421,7 @@ impl<'a> Iterator for PemBlocks<'a> {
                 } else {
                     PemError::Boundary
                 }),
-                body: "",
+                body: &self.text[name.next..self.at],
             });
         }
         let body = &self.text[name.next..self.at];

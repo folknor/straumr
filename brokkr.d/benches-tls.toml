@@ -8,7 +8,7 @@
 # how to read it is in its script's header comment.
 #
 # The server is one of the committed identities (tls_identity, in
-# benches-crypto.toml), and so is a client that authenticates, with the certificate
+# benches.toml), and so is a client that authenticates, with the certificate
 # that each of them has for that.
 
 # Certificates that have nothing to do with the leaf, sent after it for their size.
@@ -30,9 +30,10 @@ profile = "release"
 uses = ["build", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Application data through a TlsStream at each end, by driver, transport, and size of the reads and writes"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "Over tcp in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
@@ -51,9 +52,10 @@ profile = "release"
 uses = ["build", "tls_identity", "tls_client"]
 rustflags = [{ from_param = "build" }]
 description = "TLS 1.3 handshakes through the constructors of TlsStream, with signers and certificate checks that take their time"
-version = 5
-date = 2026-12-30
+version = 6
+date = 2027-01-01
 changelog = [
+  { version = 6, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 5, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 4, date = 2026-12-29, note = "Prepare latency storage before release and count verifier threads without a per-handshake reservation" },
   { version = 3, date = 2026-12-28, note = "More handshakes by default with --signer polled, whose pauses grow more slowly now" },
@@ -80,9 +82,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Memory that one end of many established, idle TLS connections holds"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "The client's identity can be chosen, and is another P-256 one than before" },
   { version = 1, date = 2026-12-25, note = "First version" },

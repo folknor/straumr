@@ -141,20 +141,24 @@ fn fault(code: Code) -> Fault {
     }
 }
 
-#[test]
-fn only_a_broken_format_is_the_fault_of_the_body() {
-    let local = |code| match fault(code) {
-        Fault::Failed(error) => Some(error.kind()),
-        Fault::Rejected(_) => None,
-    };
-    assert_eq!(local(Code::BROTLI_DECODER_ERROR_FORMAT_DISTANCE), None);
-    let kind = |kind| Some(ErrorKind::Local(kind));
-    assert_eq!(
-        local(Code::BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1),
-        kind(crate::LocalKind::DecoderAllocation)
-    );
-    assert_eq!(
-        local(Code::BROTLI_DECODER_ERROR_UNREACHABLE),
-        kind(crate::LocalKind::Invariant)
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_broken_format_is_the_fault_of_the_body() {
+        let local = |code| match fault(code) {
+            Fault::Failed(error) => Some(error.kind()),
+            Fault::Rejected(_) => None,
+        };
+        assert_eq!(local(Code::BROTLI_DECODER_ERROR_FORMAT_DISTANCE), None);
+        let kind = |kind| Some(ErrorKind::Local(kind));
+        assert_eq!(
+            local(Code::BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1),
+            kind(crate::LocalKind::DecoderAllocation)
+        );
+        assert_eq!(
+            local(Code::BROTLI_DECODER_ERROR_UNREACHABLE),
+            kind(crate::LocalKind::Invariant)
+        );
+    }
 }

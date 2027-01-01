@@ -223,6 +223,23 @@ def crate_roots(paths):
     return {root.relative_to(ROOT): root.read_text(encoding="utf-8") for root in roots if root.is_file()}
 
 
+def core_foundation_errors(crates):
+    # PKI and proxy also have private bindings. Only the declarations in
+    # straumr-base are shared, and each new one must have a single owner.
+    owner = crates / "straumr-base/src/cf.rs"
+    declaration = re.compile(r"\bfn\s+(CF\w+)\s*\(")
+    shared = set(declaration.findall(owner.read_text(encoding="utf-8")))
+    if not shared:
+        yield f"{owner}: no Core Foundation declarations found"
+    for path in sorted(crates.glob("*/src/**/*.rs")):
+        if path == owner:
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "CF" in source:
+            for name in sorted(shared.intersection(declaration.findall(source))):
+                yield f"{path}: use straumr_base::cf for {name}"
+
+
 def stage_errors(label, source):
     stages = re.findall(r"^ +python3? scripts/ci_required_tests.py --run (\w+) (\S+)$", source, re.M)
     platform = "linux" if label.startswith("rust-") else label.removesuffix(".yml")
@@ -503,6 +520,7 @@ def main():
     names = set()
     package_info = read(ROOT / "Cargo.toml")["workspace"]["package"]
     errors = list(version_errors(package_info))
+    errors.extend(core_foundation_errors(ROOT / "crates"))
     errors.extend(ci_errors(package_info["rust-version"]))
     errors.extend(fuzz_errors())
     errors.extend(bench_errors(config))

@@ -74,23 +74,29 @@ impl Sessions {
         let session = Arc::new(session);
         let (tell, done) = mpsc::channel();
         let mut app = App::default();
-        app.blocking_route(Method::GET, "/ws", BodyLimit(0), move |req| {
-            let upgrade = AcceptPolicy::new()
-                .with_endpoint(Endpoint::Known(if tls {
-                    Transport::Tls
-                } else {
-                    Transport::Plain
-                }))
-                .upgrade(&req.http1().unwrap(), req.info().connection.id)
-                .unwrap();
-            let (session, tell) = (Arc::clone(&session), tell.clone());
-            Reply::takeover(upgrade.into_parts().0, move |up: Upgraded<Stream>| {
-                let ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
-                session(ws, Connection::server());
-                tell.send(()).unwrap();
-                Ok(())
-            })
-        });
+        app.routes.add(
+            Method::GET,
+            "/ws",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(move |req| {
+                let upgrade = AcceptPolicy::new()
+                    .with_endpoint(Endpoint::Known(if tls {
+                        Transport::Tls
+                    } else {
+                        Transport::Plain
+                    }))
+                    .upgrade(&req.http1().unwrap(), req.info().connection.id)
+                    .unwrap();
+                let (session, tell) = (Arc::clone(&session), tell.clone());
+                Reply::takeover(upgrade.into_parts().0, move |up: Upgraded<Stream>| {
+                    let ws =
+                        WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+                    session(ws, Connection::server());
+                    tell.send(()).unwrap();
+                    Ok(())
+                })
+            }),
+        );
         let (listener, addr) = support::loopback();
         let mut server = Server::new(app);
         set(&mut server);

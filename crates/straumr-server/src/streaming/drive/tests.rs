@@ -61,12 +61,17 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
     );
     threads.set_barren(true);
     let later = threads.clone();
-    app.route(Method::GET, "/:nth", BodyLimit(0), move |req| {
-        // For the third request there is a thread again, and the only
-        // place under the limit has to be free for it.
-        later.set_barren(req.param("nth").unwrap().as_str() == "1");
-        async { Reply::writer(FinalStatus::OK, Some(2), |out| out.write_all(b"ok")) }
-    });
+    app.routes.add(
+        Method::GET,
+        "/:nth",
+        BodyLimit(0),
+        crate::web::Handler::future(move |req| {
+            // For the third request there is a thread again, and the only
+            // place under the limit has to be free for it.
+            later.set_barren(req.param("nth").unwrap().as_str() == "1");
+            async { Reply::writer(FinalStatus::OK, Some(2), |out| out.write_all(b"ok")) }
+        }),
+    );
     let get = |nth| format!("GET /{nth} HTTP/1.1\r\nHost: a\r\n\r\n");
     let gets = [1, 1, 2, 1].map(get).concat();
     let mut bytes = Vec::new();
@@ -127,14 +132,19 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
 fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
     for (wanted, phase) in [(true, Phase::Body), (false, Phase::Handler)] {
         let mut app = App::default();
-        app.route(Method::POST, "/", BodyLimit(9), move |mut req| async move {
-            if wanted {
-                drop(futures_lite::AsyncReadExt::read(req.reader(), &mut [0; 9]).await);
-            } else {
-                drop(req);
-            }
-            std::future::pending::<Response>().await
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            crate::web::Handler::future(move |mut req| async move {
+                if wanted {
+                    drop(futures_lite::AsyncReadExt::read(req.reader(), &mut [0; 9]).await);
+                } else {
+                    drop(req);
+                }
+                std::future::pending::<Response>().await
+            }),
+        );
         let cfg = Config {
             upload_yield_every: NonZeroUsize::MIN,
             ..Config::default()
@@ -186,7 +196,7 @@ fn web_driver_a_late_success_is_still_silence() {
     let mut source = Reader::plain(Late);
     let failed = socket
         .pull(&mut source, &mut [0], |_, _, _, _| {
-            unreachable!("it was not asked to")
+            panic!("it was not asked to")
         })
         .unwrap_err();
     assert_eq!(failed.cause, FailureCause::Application);
@@ -230,14 +240,14 @@ fn web_driver_a_late_heartbeat_is_still_silence() {
         let crate::streaming::reply::ReplyBody::Stream(body) =
             Reply::sse(Slow(takes.into_iter())).into_body()
         else {
-            unreachable!("just made")
+            panic!("just made")
         };
         let reply::Source::Async(mut source) = body.source else {
-            unreachable!("it is asynchronous")
+            panic!("it is asynchronous")
         };
         let mut out = [0; 64];
         let read = socket.pull(&mut source, &mut out, |_, _, _, _| {
-            unreachable!("it was not asked to")
+            panic!("it was not asked to")
         });
         match read {
             Ok(n) => assert!(beats && out[..n] == *sse::HEARTBEAT),
@@ -303,16 +313,21 @@ async fn a_synchronous_reader_gets_what_has_arrived_in_one_go() {
     let mut app = App::default();
     let (tx, mut reads) = tokio::sync::mpsc::unbounded_channel();
     let also = tx.clone();
-    app.blocking_route(Method::POST, "/sync", BodyLimit(u64::MAX), move |req| {
-        let n = io::Read::read(&mut req.body().blocking(), &mut vec![0; 2 * MOST]);
-        tx.send(n.unwrap()).unwrap();
-        FinalStatus::OK
-    });
-    app.route(
+    app.routes.add(
+        Method::POST,
+        "/sync",
+        BodyLimit(u64::MAX),
+        crate::web::Handler::blocking(move |req| {
+            let n = io::Read::read(&mut req.body().blocking(), &mut vec![0; 2 * MOST]);
+            tx.send(n.unwrap()).unwrap();
+            FinalStatus::OK
+        }),
+    );
+    app.routes.add(
         Method::POST,
         "/async",
         BodyLimit(u64::MAX),
-        move |mut req| {
+        crate::web::Handler::future(move |mut req| {
             let also = also.clone();
             async move {
                 also.send(
@@ -323,7 +338,7 @@ async fn a_synchronous_reader_gets_what_has_arrived_in_one_go() {
                 .unwrap();
                 FinalStatus::OK
             }
-        },
+        }),
     );
     let mut first = async |path: &str, size: usize| {
         let head = format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: 999999\r\n\r\n");
@@ -359,11 +374,16 @@ async fn a_synchronous_reader_gets_what_has_arrived_in_one_go() {
 async fn a_connection_that_fails_behind_some_of_an_upload_is_not_read_again() {
     for on_disconnect in [OnDisconnect::Ignore, OnDisconnect::EndRequest] {
         let mut app = App::default();
-        app.blocking_route(Method::POST, "/", BodyLimit(u64::MAX), |req| {
-            // It would have been content with this.
-            drop(io::Read::read(&mut req.body().blocking(), &mut [0; 9]));
-            FinalStatus::OK
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(u64::MAX),
+            crate::web::Handler::blocking(|req| {
+                // It would have been content with this.
+                drop(io::Read::read(&mut req.body().blocking(), &mut [0; 9]));
+                FinalStatus::OK
+            }),
+        );
         let past = Arc::<std::sync::atomic::AtomicUsize>::default();
         let post = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9999\r\n\r\n";
         let stream = Sends {
@@ -460,10 +480,15 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
 #[test]
 fn only_the_wire_plan_can_promise_room_for_trailers() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::stream(FinalStatus::OK, None, &b"rows"[..])
-            .trailers(async { panic!("no room for trailers") })
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            Reply::stream(FinalStatus::OK, None, &b"rows"[..])
+                .trailers(async { panic!("no room for trailers") })
+        }),
+    );
     let wire = block_on(app.exchange(b"GET / HTTP/1.0\r\n\r\n", Config::default())).unwrap();
     assert!(wire.ends_with(b"\r\n\r\nrows"));
     let wire =

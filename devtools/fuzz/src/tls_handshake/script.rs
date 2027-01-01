@@ -1,9 +1,10 @@
 //! What the peer says, and how an input changes it.
 
-use super::Level;
 use super::scenarios::ENGINES;
+use super::{Level, Protection};
 use crate::tls_peers::Parties;
 use crate::tls_wire::{self as wire, ALERT, HANDSHAKE, kind};
+use straumr_tls::tls::ProtocolVersion;
 
 /// How a signature or a Finished is made.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,7 +83,7 @@ pub(super) enum Own {
 pub(super) struct Item {
     /// It waits until the subject has answered the ones before.
     pub(super) flight: usize,
-    pub(super) content: u8,
+    pub(super) content: wire::ContentType,
     pub(super) raw: Vec<u8>,
     /// Before the proof is made, and after that.
     pub(super) patches: [Vec<Patch>; 2],
@@ -91,8 +92,8 @@ pub(super) struct Item {
     pub(super) fragment: Option<usize>,
     /// In one record with the next message.
     pub(super) joined: bool,
-    /// What protects it, if not what has to. `None` in it is a key that nobody has.
-    pub(super) level: Option<Option<Level>>,
+    /// An override. With none, use the protection due for this record.
+    pub(super) protection: Option<Protection>,
     pub(super) padding: usize,
     pub(super) version: [u8; 2],
     /// What the subject does once it has that.
@@ -100,7 +101,7 @@ pub(super) struct Item {
 }
 
 impl Item {
-    pub(super) fn new(flight: usize, (content, raw): (u8, Vec<u8>)) -> Self {
+    pub(super) fn new(flight: usize, (content, raw): (wire::ContentType, Vec<u8>)) -> Self {
         Self {
             flight,
             content,
@@ -109,7 +110,7 @@ impl Item {
             proof: Proof::Right,
             fragment: None,
             joined: false,
-            level: None,
+            protection: None,
             padding: 0,
             version: [3, 3],
             own: Vec::new(),
@@ -133,15 +134,17 @@ impl Item {
     /// Whether it says the same as `recorded`, which is as it was recorded. The cuts, the joins
     /// and the padding are what TLS leaves to whoever sends. Its protection is judged when it is
     /// sent. What the subject does by itself is no change of what it is told.
-    fn is_as(&self, recorded: &Self, tls13: bool) -> bool {
-        const PROVEN: [u8; 3] = [
+    fn is_as(&self, recorded: &Self, version: ProtocolVersion) -> bool {
+        const PROVEN: [wire::MessageKind; 3] = [
             kind::FINISHED,
             kind::CERTIFICATE_VERIFY,
             kind::SERVER_KEY_EXCHANGE,
         ];
         let handshake = self.content == HANDSHAKE;
         // TLS 1.3 has alerts whole.
-        let cut = tls13 && self.content == ALERT && self.fragment == Some(1);
+        let cut = version == ProtocolVersion::TLSv1_3
+            && self.content == ALERT
+            && self.fragment == Some(1);
         if cut
             || self.flight != recorded.flight
             || self.content != recorded.content
@@ -153,7 +156,11 @@ impl Item {
         for patch in &self.patches[0] {
             patch.apply(handshake, &mut raw);
         }
-        if handshake && raw.first().is_some_and(|kind| PROVEN.contains(kind)) {
+        if handshake
+            && raw
+                .first()
+                .is_some_and(|kind| PROVEN.contains(&wire::MessageKind(*kind)))
+        {
             // What the patches behind the proof do to it is not known here.
             return raw == recorded.raw && self.proof == Proof::Right && self.patches[1].is_empty();
         }
@@ -213,9 +220,9 @@ impl Script {
     }
 
     /// It is not certain that an honest subject takes it as it takes `recorded`.
-    pub(super) fn is_changed(&self, recorded: &[Item], tls13: bool) -> bool {
+    pub(super) fn is_changed(&self, recorded: &[Item], version: ProtocolVersion) -> bool {
         let mut pairs = self.items.iter().zip(recorded);
-        self.items.len() != recorded.len() || !pairs.all(|(item, old)| item.is_as(old, tls13))
+        self.items.len() != recorded.len() || !pairs.all(|(item, old)| item.is_as(old, version))
     }
 
     /// Whether `bytes` more are allowed.
@@ -225,7 +232,7 @@ impl Script {
         left.is_some()
     }
 
-    pub(super) fn apply(&mut self, tls13: bool, change: &Change) {
+    pub(super) fn apply(&mut self, version: ProtocolVersion, change: &Change) {
         let [what, item, low, high, rest @ ..] = *change;
         let what = what % change::KINDS;
         let Some(at) = usize::from(item).checked_rem(self.items.len()) else {
@@ -298,15 +305,15 @@ impl Script {
             }
             change::RECORD => {
                 let body = [b, c, d][..usize::from(low) % 4].to_vec();
-                let new = Item::new(target.flight, (a, body));
+                let new = Item::new(target.flight, (wire::ContentType(a), body));
                 self.items.insert(at, new);
             }
             change::LEVEL => {
-                target.level = Some(match a % 4 {
-                    0 => Some(Level::Plain),
-                    1 => Some(Level::Handshake),
-                    2 => Some(Level::Application),
-                    _ => None,
+                target.protection = Some(match a % 4 {
+                    0 => Protection::At(Level::Plain),
+                    1 => Protection::At(Level::Handshake),
+                    2 => Protection::At(Level::Application),
+                    _ => Protection::Foreign,
                 });
             }
             change::VERSION => target.version = [a, b],
@@ -333,7 +340,7 @@ impl Script {
                     _ => &[client, &junk],
                 };
                 target.content = HANDSHAKE;
-                target.raw = wire::certificate_message(chain, tls13);
+                target.raw = wire::certificate_message(chain, version);
             }
             _ => {}
         }

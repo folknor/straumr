@@ -118,128 +118,6 @@ impl CallRecord {
     }
 }
 
-/// What the HTTP client observed while consuming the request body.
-#[non_exhaustive]
-#[derive(Clone)]
-pub enum RequestBodyFailure {
-    /// The reader panicked while the connection read from it.
-    Panicked,
-    /// The reader reported more bytes than its buffer holds. If it met such a count in a stream
-    /// that it reads from itself, that is an error of the reader's and [`Self::Reader`].
-    ImpossibleCount(straumr_base::BadCount),
-    /// The body did not have the declared length. A reader's own error that holds such a
-    /// mismatch is about something else, and is [`Self::Reader`].
-    Length(crate::BodyMismatch),
-    /// Inspect explicitly. The reader's error may contain private data.
-    Reader(Held<io::Error>),
-}
-
-impl fmt::Debug for RequestBodyFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Panicked => f.write_str("Panicked"),
-            Self::ImpossibleCount(count) => f.debug_tuple("ImpossibleCount").field(count).finish(),
-            Self::Length(mismatch) => f.debug_tuple("Length").field(mismatch).finish(),
-            Self::Reader(error) => f
-                .debug_tuple("Reader")
-                .field(&straumr_base::Shown::new(&***error))
-                .finish(),
-        }
-    }
-}
-impl fmt::Display for RequestBodyFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Panicked => "the reader of the request body panicked",
-            Self::ImpossibleCount(_) => {
-                "request body reader returned more bytes than its buffer holds"
-            }
-            Self::Length(_) => "the request body did not have its declared length",
-            Self::Reader(_) => "the reader of the request body failed",
-        })
-    }
-}
-impl StdError for RequestBodyFailure
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            Self::Panicked => None,
-            Self::ImpossibleCount(count) => Some(count),
-            Self::Length(mismatch) => Some(mismatch),
-            Self::Reader(error) => Some(&***error),
-        }
-    }
-}
-impl straumr_base::QuotesNobody for RequestBodyFailure {}
-impl RequestBodyFailure {
-    /// The source of the [`Error`]: what the reader or the length said by itself, if that is an
-    /// error already.
-    pub(super) fn cause(&self) -> &(dyn StdError + 'static) {
-        match self {
-            Self::Length(mismatch) => mismatch,
-            Self::Reader(error) => &***error,
-            Self::Panicked | Self::ImpossibleCount(_) => self,
-        }
-    }
-}
-
-/// Where an invariant was found broken.
-struct InvariantSite(&'static std::panic::Location<'static>);
-
-fn source_name(path: &'static str) -> &'static str {
-    path.rsplit(['/', '\\']).next().unwrap_or_default()
-}
-
-#[test]
-fn invariant_site_omits_build_directories() {
-    for path in [
-        "src/file.rs",
-        "/home/person/src/file.rs",
-        r"C:\person\src\file.rs",
-        "file.rs",
-    ] {
-        assert_eq!(source_name(path), "file.rs");
-    }
-}
-
-impl fmt::Debug for InvariantSite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-impl InvariantSite {
-    fn report(&self) {
-        straumr_diagnostics::report!(crate::telemetry::Event::HttpInvariant {
-            file: source_name(self.0.file()),
-            line: self.0.line(),
-        });
-    }
-}
-
-impl fmt::Display for InvariantSite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invariant failed at {}:{}:{}",
-            source_name(self.0.file()),
-            self.0.line(),
-            self.0.column()
-        )
-    }
-}
-
-impl StdError for InvariantSite
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-}
-impl straumr_base::QuotesNobody for InvariantSite {}
-
 impl Error {
     /// Whether it answers for the requests that waited for the same dial. What
     /// is about the time of one request does not, and neither does what may be.
@@ -276,23 +154,6 @@ impl Error {
 
     pub(crate) fn limit(limit: LimitKind) -> Self {
         Self::new(crate::Reason::Limit(limit))
-    }
-
-    /// What broke in this crate, without a caller or a peer at fault. The place is
-    /// that of the call, so make it in a closure and do not pass the function.
-    #[track_caller]
-    pub(crate) fn invariant() -> Self {
-        let site = InvariantSite(std::panic::Location::caller());
-        site.report();
-        Self::caused(Reason::Local(LocalKind::Invariant), Arc::new(site))
-    }
-
-    /// As [`Self::invariant`], for a refusal by the protocol engine that nothing
-    /// outside this crate can bring about. The refusal is the source.
-    #[track_caller]
-    pub(crate) fn invariant_from(refusal: impl StdError + Send + Sync + 'static) -> Self {
-        InvariantSite(std::panic::Location::caller()).report();
-        Self::foreign(Reason::Local(LocalKind::Invariant), refusal)
     }
 
     /// The peer said over TLS why it goes away.
@@ -576,16 +437,20 @@ impl Error {
     }
 }
 
-#[test]
-fn debug_bounds_lost_attempts() {
-    let mut error = Error::new(crate::Reason::ConnectionClosed);
-    error.call = Some(Box::new(CallRecord {
-        origin: None,
-        evidence: Evidence::unsent(),
-        lost: Some(Arc::new(vec![error.clone(); 1000])),
-    }));
-    assert_eq!(error.lost_attempts().len(), 1000);
-    for text in [format!("{error:?}"), format!("{error:#?}")] {
-        assert!(text.len() < 512 && text.contains("996"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn debug_bounds_lost_attempts() {
+        let mut error = Error::new(crate::Reason::ConnectionClosed);
+        error.call = Some(Box::new(CallRecord {
+            origin: None,
+            evidence: Evidence::unsent(),
+            lost: Some(Arc::new(vec![error.clone(); 1000])),
+        }));
+        assert_eq!(error.lost_attempts().len(), 1000);
+        for text in [format!("{error:?}"), format!("{error:#?}")] {
+            assert!(text.len() < 512 && text.contains("996"));
+        }
     }
 }

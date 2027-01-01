@@ -1,7 +1,7 @@
 //! `server-reply`: the same GET again and again on every connection.
 //!
 //! * `--handler ready` answers at once. `wait` awaits a [`Helper`], which wakes it
-//!   `--wait-us` after it was asked. `sync` is a `sync_route` with `--places`.
+//!   `--wait-us` after it was asked. `sync` is a `Handler::limited` with `--places`.
 //! * `--reply buffered` is content the handler has. `stream` is an async source of
 //!   unknown length, `reader` a synchronous one with its length, and `writer` a
 //!   closure without.
@@ -10,7 +10,7 @@
 use super::app::{self, Helper, Tally};
 use super::serving::{self, Plan};
 use super::{Common, Shape, Standing, size};
-use crate::common::{Args, Markers, Outcome, Report};
+use crate::common::{Args, Report};
 use std::sync::Arc;
 use std::time::Duration;
 use straumr_bench::figure::field;
@@ -44,7 +44,11 @@ impl Kind {
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let common = Common::enter(args)?;
     let standing = Standing::parse(args)?;
     let handler = args.string("handler")?;
@@ -58,7 +62,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         "buffered" => Kind::Buffered,
         "stream" => Kind::Stream,
         "reader" => Kind::Reader,
-        _ => Kind::Writer,
+        "writer" => Kind::Writer,
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     args.finish()?;
     super::pin::to(&common.cpus.server)?;
@@ -70,30 +75,46 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let seen = Arc::clone(&tally);
     match handler.as_str() {
         "ready" => {
-            app.route(at, "/", limit, move |_| {
-                seen.handled.add();
-                std::future::ready(kind.reply(content))
-            });
+            app.routes.add(
+                at,
+                "/",
+                limit,
+                straumr_server::web::Handler::future(move |_| {
+                    seen.handled.add();
+                    std::future::ready(kind.reply(content))
+                }),
+            );
         }
         "wait" => {
             let helper = helper.clone();
-            app.route(at, "/", limit, move |_| {
-                seen.handled.add();
-                let wait = helper.wait();
-                async move {
-                    wait.await;
-                    kind.reply(content)
-                }
-            });
+            app.routes.add(
+                at,
+                "/",
+                limit,
+                straumr_server::web::Handler::future(move |_| {
+                    seen.handled.add();
+                    let wait = helper.wait();
+                    async move {
+                        wait.await;
+                        kind.reply(content)
+                    }
+                }),
+            );
         }
-        _ => {
+        "sync" => {
             let parallel = app::places(places, standing.callers())?;
-            app.sync_route(at, "/", limit, &parallel, move |_| {
-                let _inside = seen.placed.enter();
-                seen.handled.add();
-                kind.reply(content)
-            });
+            app.routes.add(
+                at,
+                "/",
+                limit,
+                straumr_server::web::Handler::limited(&parallel, move |_| {
+                    let _inside = seen.placed.enter();
+                    seen.handled.add();
+                    kind.reply(content)
+                }),
+            );
         }
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     }
     app::layer(&mut app, layers, layer_kind == "sync", &tally);
 
@@ -101,9 +122,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         wanted_sized: matches!(kind, Kind::Buffered | Kind::Reader),
         ..Shape::get(size(bytes)?)
     };
-    let before = std::cell::Cell::new((0, 0));
-    let after = std::cell::Cell::new((0, 0));
-    let counts = || (tally.handled.get(), tally.layers.get());
+    let before = std::cell::Cell::new(Reading::default());
+    let after = std::cell::Cell::new(Reading::default());
+    #[derive(Clone, Copy, Default)]
+    struct Reading {
+        handled: u64,
+        layered: u64,
+    }
+    let counts = || Reading {
+        handled: tally.handled.get(),
+        layered: tally.layers.get(),
+    };
     let ran = serving::run(
         Plan {
             common: &common,
@@ -122,22 +151,22 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             may_tell: |_| false,
         },
         report,
-        markers,
+        setup,
     )?;
-    let handled = after.get().0 - before.get().0;
-    let layered = after.get().1 - before.get().1;
+    let handled = after.get().handled - before.get().handled;
+    let layered = after.get().layered - before.get().layered;
     if handled != standing.requests || ran.count("answered")? != handled {
-        return Err(format!("{handled} calls of the handler"));
+        return Err(format!("{handled} calls of the handler").into());
     }
     if layered != layers * handled {
-        return Err(format!("{layered} calls of {layers} layers"));
+        return Err(format!("{layered} calls of {layers} layers").into());
     }
     let waits = helper.late().len();
     if waits != if handler == "wait" { handled } else { 0 } {
-        return Err(format!("{waits} waits for {handled} calls"));
+        return Err(format!("{waits} waits for {handled} calls").into());
     }
     if tally.placed.most() > places {
-        return Err(format!("{} in {places} places", tally.placed.most()));
+        return Err(format!("{} in {places} places", tally.placed.most()).into());
     }
     standing.put(report);
     report.describe(field::HANDLER, &handler);
@@ -150,11 +179,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::MB_PER_S, rate);
     if handler == "wait" {
         report.measure(field::WAIT_US, wait_us);
-        serving::put_late(report, &helper);
+        serving::put_late(report, &helper)?;
     }
     if handler == "sync" {
         report.measure(field::PLACES, places);
         report.measure(field::MOST_PLACED, tally.placed.most());
     }
-    Ok(())
+    Ok(ran.finished)
 }

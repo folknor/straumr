@@ -11,9 +11,10 @@ use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
 use alloc::vec::Vec;
 
+use super::config::ConfigRng;
 use straumr_base::ambient::foreign;
+#[cfg(test)]
 use straumr_base::entropy::EntropySource;
-use straumr_crypto::rng::{CryptoRng, RngCore};
 
 #[cfg(test)]
 use super::config::ClientConfig;
@@ -21,6 +22,7 @@ use super::config::ServerConfig;
 use super::error::{AlertDescription, Error};
 use super::groups::NamedGroup;
 use crate::version::ProtocolVersion;
+#[cfg(test)]
 use alloc::sync::Arc;
 
 /// Disposition of a local fatal alert. Queueing does not imply delivery.
@@ -46,42 +48,6 @@ pub(crate) mod tests;
 pub use engine::Negotiation;
 use engine::SessionEngine;
 use session::Session;
-
-/// Type-erased RNG the public [`Connection`] hands to its engines: the
-/// caller-supplied [`EntropySource`], wrapped so
-/// it satisfies the `R: CryptoRng` bound the per-(version, role) engines are
-/// generic over (the public enum itself cannot be generic).
-///
-/// The protocol engines receive the selected source through their constructors.
-pub(crate) struct ConfigRng(alloc::sync::Arc<dyn EntropySource>);
-
-impl ConfigRng {
-    pub(super) fn new(source: &Arc<dyn EntropySource>) -> Self {
-        Self(Arc::clone(source))
-    }
-}
-
-impl RngCore for ConfigRng {
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
-        EntropySource::try_fill(self, dest).map_err(Into::into)
-    }
-}
-
-/// For a [`HandshakeSigner`](super::HandshakeSigner), which is given the source itself. The
-/// failure is reported where it was asked for bytes: an error that a signer returns need
-/// not be about this source, and one that copes without it returns none.
-impl EntropySource for ConfigRng {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
-        self.0.try_fill(dest).inspect_err(|_| {
-            straumr_diagnostics::report!(straumr_diagnostics::EntropyEvent::EntropyUnavailable);
-        })
-    }
-}
-
-// The configured source is contractually a CSPRNG - the caller promises the
-// `EntropySource` is cryptographically secure - so it is valid wherever the
-// engines require `CryptoRng`.
-impl CryptoRng for ConfigRng {}
 
 /// What [`Connection::drive`] needs next. The same loop services peer I/O
 /// and signing-device readiness regardless of the configured key.
@@ -221,7 +187,7 @@ impl Connection {
         // The source of randomness and the verifier are the application's: see `Session`.
         foreign(|| {
             let start = super::conn::Start::client(config)?;
-            let entropy = ConfigRng::new(&engines.common.rng);
+            let entropy = engines.common.rng.clone();
             Ok(Connection {
                 session: Session::new(start, engines.broker(), entropy),
                 received: 0,
@@ -253,11 +219,7 @@ impl Connection {
         let engines = &config.engines;
         let judge = engines.common.client_auth.as_ref();
         Connection {
-            session: Session::new(
-                start,
-                engines.broker.clone(),
-                ConfigRng::new(&engines.common.rng),
-            ),
+            session: Session::new(start, engines.broker.clone(), engines.common.rng.clone()),
             received,
             // As in `client`.
             blocks: foreign(|| judge.is_some_and(|auth| auth.anchored.blocks())),

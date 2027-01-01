@@ -15,7 +15,7 @@ mod data;
 mod idle;
 mod transport;
 
-use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(straumr_bench)]
@@ -32,12 +32,7 @@ use straumr_tls::{
 };
 
 #[path = "generated/tls_stream.rs"]
-mod commands;
-
-/// This family's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;
 
 /// The kernel for AES-GCM, which every payload here goes through.
 fn put_kernel(report: &mut Report) {
@@ -59,7 +54,7 @@ struct Party {
 
 impl Party {
     fn load(root: &Path, leaf: &Path, key: &Path) -> Result<Self, Failure> {
-        let key_der = read_fixture(key)?;
+        let key_der = straumr_bench::fixture::Fixture::Object.read(key)?;
         let parsed = PrivateKeyReadOptions::new()
             .read_der(&key_der)
             .map(|loaded| loaded.key)
@@ -68,15 +63,15 @@ impl Party {
             AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
             AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
             other @ (AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_)) => {
-                return Err(format!("{}: {other:?} cannot sign", key.display()));
+                return Err(format!("{}: {other:?} cannot sign", key.display()).into());
             }
         };
         let mut roots = RootCertStore::new();
         roots
-            .add_der(read_fixture(root)?)
+            .add_der(straumr_bench::fixture::Fixture::Object.read(root)?)
             .map_err(|e| format!("root certificate: {e:?}"))?;
         Ok(Self {
-            chain: vec![read_fixture(leaf)?],
+            chain: vec![straumr_bench::fixture::Fixture::Object.read(leaf)?],
             key,
             roots,
         })
@@ -84,12 +79,12 @@ impl Party {
 
     fn identity(&self) -> Result<tls::Identity, Failure> {
         tls::Identity::new(self.chain.clone(), self.key.clone())
-            .map_err(|e| format!("identity: {e:?}"))
+            .map_err(|e| format!("identity: {e:?}").into())
     }
 
     fn with_signer(&self, signer: Arc<dyn HandshakeSigner>) -> Result<tls::Identity, Failure> {
         tls::Identity::with_signer(self.chain.clone(), signer)
-            .map_err(|e| format!("identity: {e:?}"))
+            .map_err(|e| format!("identity: {e:?}").into())
     }
 }
 
@@ -113,7 +108,8 @@ impl Identity {
             }
         };
         if let Some(extra) = args.raw("extra") {
-            let extra = certificates(&read_fixture(Path::new(&extra))?)?;
+            let extra =
+                certificates(&straumr_bench::fixture::Fixture::Object.read(Path::new(&extra))?)?;
             server.chain.extend(extra.iter().cloned());
             if let Some(client) = &mut client {
                 client.chain.extend(extra);
@@ -124,21 +120,8 @@ impl Identity {
 }
 
 /// Splits a concatenation of certificates.
-fn certificates(mut der: &[u8]) -> Result<Vec<Vec<u8>>, Failure> {
-    let mut all = Vec::new();
-    while !der.is_empty() {
-        // Each is a SEQUENCE with a length in two bytes.
-        let &[0x30, 0x82, high, low, ..] = der else {
-            return Err("the extra certificates are not whole DER objects".to_owned());
-        };
-        let length = 4 + usize::from(u16::from_be_bytes([high, low]));
-        let (one, rest) = der
-            .split_at_checked(length)
-            .ok_or("an extra certificate is cut short")?;
-        all.push(one.to_vec());
-        der = rest;
-    }
-    Ok(all)
+fn certificates(der: &[u8]) -> Result<Vec<Vec<u8>>, Failure> {
+    straumr_bench::fixture::split_der(der, "extra certificates")
 }
 
 /// What a workload settles for both ends. Empty lists leave the default.
@@ -180,7 +163,7 @@ fn client_config(
     }
     more(builder)
         .build()
-        .map_err(|e| format!("client config: {e:?}"))
+        .map_err(|e| format!("client config: {e:?}").into())
 }
 
 fn server_config(
@@ -211,11 +194,13 @@ fn server_config(
         }
         builder = builder.client_auth(auth);
     } else if options.verifier.is_some() {
-        return Err("a server has nobody to verify without client-auth".to_owned());
+        return Err("a server has nobody to verify without client-auth"
+            .to_owned()
+            .into());
     }
     more(builder)
         .build()
-        .map_err(|e| format!("server config: {e:?}"))
+        .map_err(|e| format!("server config: {e:?}").into())
 }
 
 /// An error of a stream or its transport, with the one of TLS behind it.
@@ -225,6 +210,7 @@ fn failed(e: std::io::Error) -> Failure {
         Some(tls) => format!("{e}: {tls:?}"),
         None => e.to_string(),
     }
+    .into()
 }
 
 /// Runs the handshake of two sessions without a driver, and whatever follows it.
@@ -249,6 +235,6 @@ fn handshake(client: &mut Connection, server: &mut Connection) -> Outcome {
     if client.is_handshake_complete() && server.is_handshake_complete() {
         Ok(())
     } else {
-        Err("the handshake stalled".to_owned())
+        Err("the handshake stalled".to_owned().into())
     }
 }

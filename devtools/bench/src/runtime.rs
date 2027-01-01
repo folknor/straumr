@@ -1,7 +1,7 @@
 //! The execution policy is independent of the I/O traits. In particular,
 //! manually polling a Tokio stream needs no runtime worker.
 use crate::common::{Args, Failure, Report};
-use straumr_bench::figure::field;
+use crate::figure::field;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Driver {
@@ -82,26 +82,20 @@ struct Needs {
     built: bool,
 }
 
-pub fn prepare(name: &str, args: &Args, report: &mut Report) -> crate::common::Outcome {
+pub fn prepare(name: &str, args: &mut Args, report: &mut Report) -> crate::common::Outcome {
     let Some(needs) = needs::get(name) else {
         return Ok(());
     };
     if needs.linux && !cfg!(target_os = "linux") {
-        return Err(format!("{name} requires Linux"));
+        return Err(format!("{name} requires Linux").into());
     }
     if !needs.built {
-        return Err(format!("missing instrument features for {name}"));
+        return Err(format!("missing instrument features for {name}").into());
     }
     let is = |key, value: &str| args.forwarded(key).is_some_and(|v| v == value);
     let tcp = is("transport", "tcp");
     if is("clock", "tokio") {
         report.measure(field::CLOCK_WORKERS, CLOCK_WORKERS);
-    }
-    match needs.isolation {
-        Isolation::Network => crate::network::own(report)?,
-        Isolation::Tcp if tcp => crate::network::own(report)?,
-        // The proxy mounts its fixtures as part of namespace setup.
-        Isolation::Mount | Isolation::None | Isolation::Tcp => {}
     }
     let axis = match needs.runtime {
         Policy::Server => "server",
@@ -126,6 +120,22 @@ pub fn prepare(name: &str, args: &Args, report: &mut Report) -> crate::common::O
         Policy::Stream if is("flow", "duplex") => ("tokio-current", 1),
         Policy::Stream => selected,
     };
+    match needs.isolation {
+        Isolation::Network => crate::network::own(report)?,
+        Isolation::Tcp if tcp => crate::network::own(report)?,
+        Isolation::Mount => {
+            #[cfg(target_os = "linux")]
+            crate::mount::start(
+                args,
+                (name == "proxy-settings").then_some(crate::mount::HELPERS),
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            return Err("mount isolation requires Linux".into());
+            #[cfg(target_os = "linux")]
+            report.describe(field::ISOLATION, "linux_net_mount");
+        }
+        Isolation::None | Isolation::Tcp => report.describe(field::ISOLATION, "none"),
+    }
     report.describe(field::RUNTIME, kind);
     if !matches!(needs.runtime, Policy::Measured | Policy::Multi) {
         report.measure(field::PLANNED_WORKERS, workers);
@@ -135,6 +145,18 @@ pub fn prepare(name: &str, args: &Args, report: &mut Report) -> crate::common::O
 
 pub const STREAM_WORKERS: usize = 2;
 pub const CLIENT_WORKERS: usize = 4;
-pub const CONNECT_WORKERS: u64 = 4;
+#[path = "generated/workers.rs"]
+mod workers;
+pub use workers::CONNECT_WORKERS;
 pub const CLOCK_WORKERS: usize = 1;
 pub const PEER_WORKERS: usize = 8;
+
+impl Driver {
+    pub async fn sleep(self, time: std::time::Duration) {
+        if self == Self::Blocking {
+            std::thread::sleep(time);
+        } else {
+            tokio::time::sleep(time).await;
+        }
+    }
+}

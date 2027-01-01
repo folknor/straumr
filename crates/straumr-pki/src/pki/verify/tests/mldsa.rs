@@ -51,7 +51,7 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
         let expected = Error::Malformed(Fault::MlDsaKeyUsage);
         assert_eq!(
             Certificate::fixture_self(&issuer, &name, &validity(), 1, &exts),
-            Err(expected)
+            Err(expected.clone())
         );
         // The subject key governs this even when the issuer uses ECDSA.
         let public = issuer.public_key();
@@ -103,7 +103,10 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
     let unreadable = Extension {
         oid: oid::KEY_USAGE.into(),
         critical: true,
-        value: straumr_crypto::der::encode_tlv(straumr_crypto::der::tag::BIT_STRING, &[0xff, 0x80]),
+        value: straumr_crypto::der::encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<{ straumr_crypto::der::tag::BIT_STRING }>(),
+            &[0xff, 0x80],
+        ),
     };
     for (issuer, judged) in [
         (CertSigner::Ecdsa(&ec), false),

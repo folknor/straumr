@@ -44,9 +44,25 @@ fn echo(req: Request) -> Result<Response, BodyError> {
 #[test]
 fn only_content_in_a_coding_is_refused() {
     let mut app = App::default();
-    app.blocking_route(Method::POST, "/", LIMIT, echo);
-    app.blocking_route(Method::GET, "/", LIMIT, echo);
-    app.blocking_route(Method::POST, "/any", LIMIT, echo)
+    app.routes.add(
+        Method::POST,
+        "/",
+        LIMIT,
+        straumr_server::web::Handler::blocking(echo),
+    );
+    app.routes.add(
+        Method::GET,
+        "/",
+        LIMIT,
+        straumr_server::web::Handler::blocking(echo),
+    );
+    app.routes
+        .add(
+            Method::POST,
+            "/any",
+            LIMIT,
+            straumr_server::web::Handler::blocking(echo),
+        )
         .any_content_coding();
     for (codings, coded) in [
         (&[][..], false),
@@ -92,14 +108,26 @@ fn the_coding_is_the_last_thing_to_be_judged() {
         }
     };
     let mut app = App::default();
-    app.blocking_route(Method::POST, "/up", LIMIT, |_| -> Response {
-        unreachable!("it is in a coding")
-    })
-    .sync_layer(pass("route"));
-    app.route(Method::POST, "/other", LIMIT, |_| async { FinalStatus::OK })
+    app.routes
+        .add(
+            Method::POST,
+            "/up",
+            LIMIT,
+            straumr_server::web::Handler::blocking(|_| -> Response {
+                unreachable!("it is in a coding")
+            }),
+        )
+        .sync_layer(pass("route"));
+    app.routes
+        .add(
+            Method::POST,
+            "/other",
+            LIMIT,
+            straumr_server::web::Handler::future(|_| async { FinalStatus::OK }),
+        )
         .sync_layer(pass("other"));
     let seen = pass("app");
-    app.sync_layer(move |req, next| {
+    app.routes.sync_layer(move |req, next| {
         // A check of the app is not what this is about.
         if req.head().header("x-stop").is_some() {
             return next.run(req);
@@ -192,36 +220,48 @@ fn a_layer_can_decode() {
         (Some("gzip"), 0, 415),
     ] {
         let mut app = App::default();
-        app.blocking_route(Method::POST, "/", LIMIT, move |_| {
-            assert_eq!(
-                code, 200,
-                "nobody reads it, so only the route can refuse it"
-            );
-            FinalStatus::OK
-        })
-        .sync_layer(move |mut req, next| {
-            req.replace_content(vec![b'x'; size], left).unwrap();
-            next.run(req)
-        });
+        app.routes
+            .add(
+                Method::POST,
+                "/",
+                LIMIT,
+                straumr_server::web::Handler::blocking(move |_| {
+                    assert_eq!(
+                        code, 200,
+                        "nobody reads it, so only the route can refuse it"
+                    );
+                    FinalStatus::OK
+                }),
+            )
+            .sync_layer(move |mut req, next| {
+                req.replace_content(vec![b'x'; size], left).unwrap();
+                next.run(req)
+            });
         let reply = app.call_blocking(request(Method::POST, "/", &["gzip, zstd"], b"abc"));
         assert_eq!(status(&reply), code, "{left:?} {size}");
         assert_eq!(is_refused(&reply), code == 415);
     }
     // A request without a host is one of HTTP/1.0, and stays that.
     let mut app = App::default();
-    app.blocking_route(Method::POST, "/", LIMIT, |req| {
-        let head = req.head();
-        assert_eq!(
-            (req.http1().unwrap().version(), head.host()),
-            (Version::Http10, None)
-        );
-        assert_eq!(head.content_length(), Some(5));
-        echo(req)
-    })
-    .sync_layer(|mut req, next| {
-        req.replace_content(b"plain".to_vec(), None).unwrap();
-        next.run(req)
-    });
+    app.routes
+        .add(
+            Method::POST,
+            "/",
+            LIMIT,
+            straumr_server::web::Handler::blocking(|req| {
+                let head = req.head();
+                assert_eq!(
+                    (req.http1().unwrap().version(), head.host()),
+                    (Version::Http10, None)
+                );
+                assert_eq!(head.content_length(), Some(5));
+                echo(req)
+            }),
+        )
+        .sync_layer(|mut req, next| {
+            req.replace_content(b"plain".to_vec(), None).unwrap();
+            next.run(req)
+        });
     let wire = b"POST / HTTP/1.0\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc";
     let out = block_on(app.exchange(wire, Config::default())).unwrap();
     let out = String::from_utf8(out).unwrap();
@@ -229,7 +269,13 @@ fn a_layer_can_decode() {
     assert!(out.ends_with("\r\n\r\nplain"), "{out}");
     // One that only reads the body has not decoded it, and it was not empty.
     let mut app = App::default();
-    app.route(Method::POST, "/", LIMIT, |_| async { FinalStatus::OK })
+    app.routes
+        .add(
+            Method::POST,
+            "/",
+            LIMIT,
+            straumr_server::web::Handler::future(|_| async { FinalStatus::OK }),
+        )
         .layer(|mut req, next| async move {
             let mut read = Vec::new();
             futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut read)
@@ -248,13 +294,19 @@ fn a_layer_can_decode() {
 fn a_body_over_the_limit_stays_a_413() {
     for coding in [&["gzip"][..], &[]] {
         let mut app = App::default();
-        app.blocking_route(Method::POST, "/", LIMIT, |_| -> Response {
-            unreachable!("the first body was over the limit")
-        })
-        .sync_layer(|mut req, next| {
-            req.replace_content(b"abc".to_vec(), None).unwrap();
-            next.run(req)
-        });
+        app.routes
+            .add(
+                Method::POST,
+                "/",
+                LIMIT,
+                straumr_server::web::Handler::blocking(|_| -> Response {
+                    unreachable!("the first body was over the limit")
+                }),
+            )
+            .sync_layer(|mut req, next| {
+                req.replace_content(b"abc".to_vec(), None).unwrap();
+                next.run(req)
+            });
         let reply = app.call_blocking(request(Method::POST, "/", coding, &[0; 9]));
         assert_eq!(status(&reply), 413);
         assert!(!is_refused(&reply));
@@ -265,17 +317,31 @@ fn a_body_over_the_limit_stays_a_413() {
 #[test]
 fn an_app_that_is_called_has_its_own_say() {
     let mut inner = App::default();
-    inner.blocking_route(Method::POST, "/plain", LIMIT, echo);
+    inner.routes.add(
+        Method::POST,
+        "/plain",
+        LIMIT,
+        straumr_server::web::Handler::blocking(echo),
+    );
     inner
-        .blocking_route(Method::POST, "/any", LIMIT, echo)
+        .routes
+        .add(
+            Method::POST,
+            "/any",
+            LIMIT,
+            straumr_server::web::Handler::blocking(echo),
+        )
         .any_content_coding();
     let inner = Arc::new(inner);
     for open in [false, true] {
         let inner = Arc::clone(&inner);
         let mut app = App::default();
-        let route = app.blocking_route(Method::POST, "/:name", LIMIT, move |req| {
-            inner.call_blocking(req)
-        });
+        let route = app.routes.add(
+            Method::POST,
+            "/:name",
+            LIMIT,
+            straumr_server::web::Handler::blocking(move |req| inner.call_blocking(req)),
+        );
         if open {
             route.any_content_coding();
         }
@@ -297,11 +363,21 @@ fn a_refused_upload_takes_no_place() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut app = App::default();
     let count = Arc::clone(&calls);
-    app.collected_route(Method::POST, "/collected", LIMIT, &none, move |_, _| {
-        count.fetch_add(1, Ordering::Relaxed);
-        FinalStatus::OK
-    });
-    app.sync_route(Method::POST, "/sync", LIMIT, &none, |_| FinalStatus::OK);
+    app.routes.add(
+        Method::POST,
+        "/collected",
+        LIMIT,
+        straumr_server::web::Handler::collected_bytes(&none, move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            FinalStatus::OK
+        }),
+    );
+    app.routes.add(
+        Method::POST,
+        "/sync",
+        LIMIT,
+        straumr_server::web::Handler::limited(&none, |_| FinalStatus::OK),
+    );
     for path in ["/collected", "/sync"] {
         for (codings, code) in [(&["gzip"][..], 415), (&[], 503)] {
             let reply = app.call_blocking(request(Method::POST, path, codings, b"abc"));
@@ -359,13 +435,18 @@ fn no_reader_takes_a_coding_for_the_content() {
         // An empty body as well: nothing in a coding is no empty form.
         for body in [&b"a=b"[..], b""] {
             let mut app = App::default();
-            let route = app.blocking_route(Method::POST, "/", LIMIT, move |mut req| {
-                let refused = read(&mut req).unwrap_err();
-                assert!(matches!(refused, BodyError::UnsupportedCoding), "{at}");
-                // It is all there still, for whoever knows what it is.
-                assert_eq!(req.body().blocking().collect(LIMIT).unwrap(), body);
-                FinalStatus::NO_CONTENT
-            });
+            let route = app.routes.add(
+                Method::POST,
+                "/",
+                LIMIT,
+                straumr_server::web::Handler::blocking(move |mut req| {
+                    let refused = read(&mut req).unwrap_err();
+                    assert!(matches!(refused, BodyError::UnsupportedCoding), "{at}");
+                    // It is all there still, for whoever knows what it is.
+                    assert_eq!(req.body().blocking().collect(LIMIT).unwrap(), body);
+                    FinalStatus::NO_CONTENT
+                }),
+            );
             route.any_content_coding();
             let reply = app.call_blocking(request(Method::POST, "/", &["gzip"], body));
             assert_eq!(status(&reply), 204, "{at}");

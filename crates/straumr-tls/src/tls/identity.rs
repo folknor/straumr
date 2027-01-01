@@ -186,7 +186,7 @@ pub enum IdentityError {
     KeyUsage,
     /// The public key that a [`HandshakeSigner`](crate::tls::HandshakeSigner)
     /// declares cannot be read.
-    SignerKey(crate::x509::Error),
+    SignerKey(crate::tls::SignerFailure),
     /// The key of an [`Identity`], or the one that a
     /// [`HandshakeSigner`](crate::tls::HandshakeSigner) declares, is not the key that the leaf
     /// certificate certifies. Unchecked, only the *peer* would find out, as a signature
@@ -241,7 +241,8 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Certificate { cause, .. } | Self::SignerKey(cause) => Some(cause),
+            Self::Certificate { cause, .. } => Some(cause),
+            Self::SignerKey(cause) => Some(cause),
             Self::CertificatePem { cause, .. } => Some(cause),
             Self::PrivateKey(cause) => Some(cause),
             Self::KeyKind(cause) => Some(cause),
@@ -387,20 +388,14 @@ impl Identity {
     /// has to handle the signature by hand. TLS 1.2 cannot wait for it and is off.
     ///
     /// If the signer tells its public key, with
-    /// [`HandshakeSigner::public_key_spki`], that has to be the leaf's. An RSA key can always
+    /// [`HandshakeSigner::public_key`], that has to be the leaf's. An RSA key can always
     /// be told as `rsaEncryption`. One told as `id-RSASSA-PSS`, for such a leaf, has to have
     /// the same restrictions. One that cannot be read is [`IdentityError::SignerKey`].
     pub fn with_signer(
         chain: Vec<Vec<u8>>,
         signer: Arc<dyn HandshakeSigner>,
     ) -> Result<Self, IdentityError> {
-        // Our own key: it is only compared, so its size does not matter here.
-        let declared = signer
-            .public_key_spki()
-            .map(|spki| AnyPublicKey::parse_spki(&spki));
-        let declared = declared
-            .transpose()
-            .map_err(|error| IdentityError::SignerKey(error.into()))?;
+        let declared = signer.public_key().map_err(IdentityError::SignerKey)?;
         let key = SigningKey::Device {
             schemes: signer.schemes(),
             signer,
@@ -958,7 +953,7 @@ mod tests {
         let odd = assembled(&spki, &[unreadable(oid::EXT_KEY_USAGE)], &ecdsa, nothing);
         let cause = Certificate::from_der(odd.clone()).unwrap_err();
         assert_eq!(of(&[&good, &odd]).err(), None);
-        assert_eq!(of(&[&odd]).err(), fault(0, cause));
+        assert_eq!(of(&[&odd]).err(), fault(0, cause.clone()));
         assert_eq!(of(&[&odd, &good]).err(), fault(0, cause));
         let junk = vec![0x30, 0];
         let later = of(&[&odd, &junk]).err();
@@ -1026,7 +1021,7 @@ mod tests {
         let key = p384_key(b"logon");
         let other_name = [
             encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
-            encode_context::<0>(&encode_string(tag::UTF8_STRING, "user@corp")),
+            encode_context::<0>(&encode_string(tag::TextTag::UTF8_STRING, "user@corp")),
         ];
         let names = Extension {
             oid: oid::SUBJECT_ALT_NAME.into(),
@@ -1083,8 +1078,12 @@ mod tests {
         ) -> Result<alloc::boxed::Box<dyn SignOp>, crate::tls::SignerFailure> {
             Err(crate::tls::SignerFailure::new(Error::InappropriateState))
         }
-        fn public_key_spki(&self) -> Option<Vec<u8>> {
-            self.0.clone()
+        fn public_key(&self) -> Result<Option<AnyPublicKey>, crate::tls::SignerFailure> {
+            self.0
+                .as_deref()
+                .map(AnyPublicKey::parse_spki)
+                .transpose()
+                .map_err(crate::tls::SignerFailure::new)
         }
     }
 
@@ -1119,10 +1118,15 @@ mod tests {
             assert_eq!(numbers(&identity.schemes(TLSv1_3, &policy)), [0x0503]);
         }
         assert_eq!(of(local(&wrong)).err(), Some(IdentityError::KeyMismatch));
-        assert!(matches!(
-            of(Arc::new(Device(Some(vec![0x30, 0])))).err(),
-            Some(IdentityError::SignerKey(_))
-        ));
+        let bad = vec![0x30, 0];
+        let expected = AnyPublicKey::parse_spki(&bad).unwrap_err();
+        let error = of(Arc::new(Device(Some(bad)))).err().unwrap();
+        assert!(matches!(error, IdentityError::SignerKey(_)));
+        let cause = core::error::Error::source(&error)
+            .unwrap()
+            .source()
+            .unwrap();
+        assert_eq!(cause.downcast_ref(), Some(&expected));
     }
 
     /// The real key with each scheme, by the policies that there are.

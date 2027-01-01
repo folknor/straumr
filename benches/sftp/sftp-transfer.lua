@@ -38,12 +38,7 @@ local contract = require("catalog")("sftp-transfer")
 local plan = require("sftp")
 
 function preflight(params)
-    if params.sftp_server ~= nil then
-        local r = binary_with({ program = params.sftp_server, deadline = 10 }, "-h")
-        if r.start_error then
-            fail("sftp-server cannot run at " .. params.sftp_server .. ": " .. r.start_error)
-        end
-    end
+    plan.preflight(params)
 end
 
 function validate(params, keys)

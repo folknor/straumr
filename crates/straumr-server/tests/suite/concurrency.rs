@@ -78,23 +78,28 @@ fn shared_limit() {
     let (hold, seen, release) = held();
     let mut app = App::default();
     app.max_workers(0);
-    app.layer(|req, next| async move { next.run(req).await });
+    app.routes
+        .layer(|req, next| async move { next.run(req).await });
     let first = hold.clone();
-    app.sync_route(Method::GET, "/one", BodyLimit(0), &limit, move |_| {
-        first();
-        Response::text(FinalStatus::OK, "one")
-    });
-    app.collected_route(
+    app.routes.add(
+        Method::GET,
+        "/one",
+        BodyLimit(0),
+        straumr_server::web::Handler::limited(&limit, move |_| {
+            first();
+            Response::text(FinalStatus::OK, "one")
+        }),
+    );
+    app.routes.add(
         Method::POST,
         "/two",
         BodyLimit(9),
-        &limit,
-        move |mut req: Request, body| {
+        straumr_server::web::Handler::collected_bytes(&limit, move |mut req: Request, body| {
             hold();
             // The bytes are beside it, and nothing is left in it.
             assert!(futures_lite::future::block_on(req.body_is_over()));
             Response::new(FinalStatus::OK).body(body)
-        },
+        }),
     );
     let mut server = Server::new(app);
     server.worker_idle_timeout = straumr_base::time::Timeout::After(Duration::from_millis(20));
@@ -156,9 +161,12 @@ fn a_wait_that_takes_too_long_is_a_503() {
     );
     let place = limit.acquire_blocking().unwrap();
     let mut app = App::default();
-    app.sync_route(Method::GET, "/", BodyLimit(0), &limit, |_| {
-        Response::new(FinalStatus::NO_CONTENT)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::limited(&limit, |_| Response::new(FinalStatus::NO_CONTENT)),
+    );
     let server = Running::start(Server::new(app));
     let mut peers = [server.send(get("/")), server.send(get("/"))];
     eventually("both queue timers", || clock.pending() == 2);
@@ -180,10 +188,15 @@ fn an_upload_is_received_before_the_wait() {
     let limit = Concurrency::new(1).queue(1, straumr_base::time::Timeout::After(BEYOND));
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
-    app.collected_route(Method::POST, "/", BodyLimit(5), &limit, move |_, body| {
-        ran.send(body.len()).unwrap();
-        Response::new(FinalStatus::OK).body(body)
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(5),
+        straumr_server::web::Handler::collected_bytes(&limit, move |_, body| {
+            ran.send(body.len()).unwrap();
+            Response::new(FinalStatus::OK).body(body)
+        }),
+    );
     let server = Running::start(Server::new(app));
     let whole = post("/", "Expect: 100-continue\r\n", "abcde");
     let (head, body) = whole.split_at(whole.len() - 5);
@@ -217,12 +230,20 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
     let limit = Concurrency::new(1).queue(2, straumr_base::time::Timeout::After(BEYOND));
     let mut app = App::default();
     app.max_workers(1);
-    app.collected_route(Method::POST, "/", BodyLimit(9), &limit, |_, body| {
-        Response::new(FinalStatus::OK).body(body)
-    });
-    app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
-        Response::new(FinalStatus::NO_CONTENT)
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::collected_bytes(&limit, |_, body| {
+            Response::new(FinalStatus::OK).body(body)
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(|_| Response::new(FinalStatus::NO_CONTENT)),
+    );
     // Without a timer of its own.
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -260,14 +281,24 @@ fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
     let sent = ran.clone();
-    app.sync_route(Method::GET, "/", BodyLimit(0), &limit, move |_| {
-        sent.send("sync").unwrap();
-        Response::new(FinalStatus::NO_CONTENT)
-    });
-    app.collected_route(Method::POST, "/", BodyLimit(9), &limit, move |_, _| {
-        ran.send("collected").unwrap();
-        Response::new(FinalStatus::NO_CONTENT)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::limited(&limit, move |_| {
+            sent.send("sync").unwrap();
+            Response::new(FinalStatus::NO_CONTENT)
+        }),
+    );
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::collected_bytes(&limit, move |_, _| {
+            ran.send("collected").unwrap();
+            Response::new(FinalStatus::NO_CONTENT)
+        }),
+    );
     let mut server = Server::new(app);
     server.config.on_disconnect = OnDisconnect::EndRequest;
     let server = Running::start(server);
@@ -318,16 +349,21 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
         let mut app = App::default();
         for method in [Method::GET, Method::POST] {
             let (entered, tx) = (entered.clone(), tx.clone());
-            app.route(method, "/", BodyLimit(9), move |mut req| {
-                let guard = Dropped(tx.clone(), end == End::Panic);
-                let entered = entered.clone();
-                async move {
-                    let _guard = guard;
-                    assert!(body || req.body_is_over().await);
-                    entered.send(()).unwrap();
-                    std::future::pending::<Response>().await
-                }
-            });
+            app.routes.add(
+                method,
+                "/",
+                BodyLimit(9),
+                straumr_server::web::Handler::future(move |mut req| {
+                    let guard = Dropped(tx.clone(), end == End::Panic);
+                    let entered = entered.clone();
+                    async move {
+                        let _guard = guard;
+                        assert!(body || req.body_is_over().await);
+                        entered.send(()).unwrap();
+                        std::future::pending::<Response>().await
+                    }
+                }),
+            );
         }
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = Server::new(app).with_events(tx);
@@ -388,7 +424,7 @@ fn an_async_wait_goes_on_when_it_is_woken() {
     let mut app = App::default();
     app.max_workers(0);
     let (workers, spawned) = mpsc::channel();
-    app.layer(move |req, next| {
+    app.routes.layer(move |req, next| {
         let workers = workers.clone();
         async move {
             for wait in 0..20 {
@@ -399,10 +435,15 @@ fn an_async_wait_goes_on_when_it_is_woken() {
             next.run(req).await
         }
     });
-    app.blocking_route(Method::POST, "/", BodyLimit(9), |req: Request| {
-        let body = req.body().blocking().collect(BodyLimit(9)).unwrap();
-        Response::new(FinalStatus::OK).body(body)
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::blocking(|req: Request| {
+            let body = req.body().blocking().collect(BodyLimit(9)).unwrap();
+            Response::new(FinalStatus::OK).body(body)
+        }),
+    );
     let server = Running::start(Server::new(app));
     let mut peers: Vec<_> = (0..16).map(|_| server.send(post("/", "", "abc"))).collect();
     for peer in &mut peers {
@@ -454,11 +495,16 @@ fn async_channel(wait: u64) -> (JoinHandle<()>, impl Future<Output = ()> + Send)
 fn a_handler_without_a_place_answers_503() {
     let limit = Concurrency::new(0);
     let mut app = App::default();
-    app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-        let place = limit.acquire_blocking()?;
-        drop(place);
-        std::io::Result::Ok(Response::new(FinalStatus::NO_CONTENT))
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            let place = limit.acquire_blocking()?;
+            drop(place);
+            std::io::Result::Ok(Response::new(FinalStatus::NO_CONTENT))
+        }),
+    );
     let request = Request::build(Method::GET, "/").header("host", "a");
     let reply = app.call_blocking(request.body("").unwrap());
     assert_eq!(reply.response().status(), 503);

@@ -27,7 +27,7 @@ fn driver_pool_expiry_and_unread_drop() {
             ..setup()
         })
         .unwrap();
-        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        let r = c.send(Request::get(&url).build().unwrap()).unwrap();
         if unread {
             drop(r);
         } else {
@@ -41,7 +41,10 @@ fn driver_pool_expiry_and_unread_drop() {
             clock.advance(T * 3);
         }
         assert_eq!(
-            c.send(Request::get(&url).unwrap()).unwrap().text().unwrap(),
+            c.send(Request::get(&url).build().unwrap())
+                .unwrap()
+                .text()
+                .unwrap(),
             "b"
         );
         straumr_test_support::joined("the peer", patience(), t);
@@ -72,14 +75,14 @@ fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
     })
     .unwrap();
     for _ in 0..ROUNDS {
-        drop(c.send(Request::get(&url).unwrap()).unwrap());
-        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        drop(c.send(Request::get(&url).build().unwrap()).unwrap());
+        let r = c.send(Request::get(&url).build().unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "a");
     }
     straumr_test_support::joined("the peer", patience(), t);
 }
 
-/// The client drops the body of a redirect it follows and sends again at once.
+/// After the short drain grace a stalled redirect must release its place.
 /// That must not be refused because its own connection is still in the way.
 #[test]
 fn driver_an_abandoned_response_makes_room_for_the_next_request() {
@@ -108,7 +111,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         cfg.limits.connections = straumr_http::ConnectionCount::new(total).unwrap();
         let c = BlockingClient::try_new(cfg).unwrap();
         for _ in 0..ROUNDS {
-            let r = c.send(Request::get(&url).unwrap()).unwrap();
+            let r = c.send(Request::get(&url).build().unwrap()).unwrap();
             assert_eq!(r.status, 204);
         }
         straumr_test_support::joined("the peer", patience(), t);
@@ -142,7 +145,7 @@ fn driver_an_abandoned_stream_makes_room_for_the_next_request() {
     cfg.limits.h2_streams(straumr_http::StreamCount(1)).unwrap();
     let c = BlockingClient::try_new(cfg).unwrap();
     for _ in 0..200 {
-        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        let r = c.send(Request::get(&url).build().unwrap()).unwrap();
         assert_eq!(r.status, 204);
     }
     drop(c);
@@ -231,7 +234,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
     };
     cfg.limits.connections = straumr_http::ConnectionCount::new(1).unwrap();
     let c = BlockingClient::try_new(cfg).unwrap();
-    let get = || Request::get("http://a.test/").unwrap();
+    let get = || Request::get("http://a.test/").build().unwrap();
     c.send(get()).unwrap();
     closing.recv().unwrap();
     thread::scope(|scope| {
@@ -239,8 +242,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
         // reached the gate before the first socket is allowed to close.
         let expiry = clock.time() + T;
         let next = scope.spawn(|| {
-            let mut request = get();
-            request.timeout = Some(Timeout::After(T));
+            let request = get().into_builder().timeout(T).build().unwrap();
             c.send(request).unwrap().status
         });
         until(
@@ -265,7 +267,7 @@ fn driver_a_response_outlives_its_client() {
         assert_eq!(s.read(&mut [0]).unwrap(), 0);
     });
     let c = BlockingClient::try_new(setup()).unwrap();
-    let r = c.send(Request::get(&url).unwrap()).unwrap();
+    let r = c.send(Request::get(&url).build().unwrap()).unwrap();
     drop(c);
     assert_eq!(r.bytes().unwrap().len(), LEN);
     straumr_test_support::joined("the peer", patience(), t);
@@ -337,7 +339,7 @@ fn driver_shares_connections_between_paths_that_go_the_same_way() {
     let client = BlockingClient::try_new(config.clone()).unwrap();
     let send_by = |client: &BlockingClient, path: &str| {
         let url = format!("http://{}/{path}", server.address());
-        let sent = client.send(Request::get(&url).unwrap());
+        let sent = client.send(Request::get(&url).build().unwrap());
         sent.and_then(BlockingResponse::text)
     };
     let send = |path: &str| send_by(&client, path);
@@ -397,4 +399,114 @@ fn driver_shares_connections_between_paths_that_go_the_same_way() {
     }
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     drop(client);
+}
+
+#[test]
+fn a_late_redirect_body_returns_the_only_connection_at_eof() {
+    let clock = HandClock::new();
+    let timer = Arc::clone(&clock);
+    let (url, peer) = server(move |mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 3\r\n\r\na")
+            .unwrap();
+        // Hold back the tail until the caller is waiting for it.
+        let grace = timer.time() + Duration::from_millis(10);
+        until(
+            "the redirect drain",
+            || waiting_for(&timer, grace) > 0,
+            || timer.advance(patience()),
+        );
+        s.write_all(b"bc").unwrap();
+        assert!(head(&mut s).starts_with("get /next "));
+        s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+    });
+    let client = BlockingClient::try_new(Config {
+        clock: Some(clock.handle()),
+        max_connections_per_host: ConnectionsPerHost::new(1).unwrap(),
+        redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
+        ..setup()
+    })
+    .unwrap();
+    assert_eq!(client.get(&url).send().unwrap().status, 204);
+    straumr_test_support::joined("the peer", patience(), peer);
+}
+
+#[test]
+fn a_redirect_does_not_depend_on_a_body_that_cannot_be_reused() {
+    for fields in [
+        "Content-Length: 8193",
+        "Content-Length: 3\r\nConnection: close",
+        "Transfer-Encoding: chunked",
+        "Content-Length: 3",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let mut first = accept(&listener);
+            head(&mut first);
+            write!(
+                first,
+                "HTTP/1.1 302 Found\r\nLocation: /next\r\n{fields}\r\n\r\n"
+            )
+            .unwrap();
+            if fields == "Content-Length: 3" {
+                first.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            assert_eq!(first.read(&mut [0]).unwrap(), 0);
+            let mut second = accept(&listener);
+            assert!(head(&mut second).starts_with("get /next "));
+            second
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+        // No grace can expire on this clock.
+        let client = BlockingClient::try_new(Config {
+            clock: Some(HandClock::new()),
+            redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
+            ..setup()
+        })
+        .unwrap();
+        assert_eq!(client.get(&url).send().unwrap().status, 204);
+        straumr_test_support::joined("the peer", patience(), peer);
+    }
+}
+
+#[test]
+fn a_blocking_dial_releases_the_only_slot_when_its_caller_times_out() {
+    struct FirstStalls(AtomicUsize);
+    impl Connector for FirstStalls {
+        fn connect(&self, target: Target) -> Connect<'_> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Box::pin(std::future::pending())
+            } else {
+                Tcp.connect(target)
+            }
+        }
+    }
+    let (url, peer) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+    });
+    let connector = Arc::new(FirstStalls(AtomicUsize::new(0)));
+    let clock = HandClock::new();
+    let mut cfg = Config {
+        clock: Some(clock.handle()),
+        connector: Arc::<FirstStalls>::clone(&connector),
+        ..setup()
+    };
+    cfg.limits.connections = ConnectionCount::new(1).unwrap();
+    let client = BlockingClient::try_new(cfg).unwrap();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| client.get(&url).timeout(T).send().err().unwrap());
+        until(
+            "the blocking connector",
+            || connector.0.load(Ordering::SeqCst) > 0,
+            || clock.advance(patience()),
+        );
+        clock.advance(T);
+        assert_eq!(first.join().unwrap().kind(), ErrorKind::TotalTimeout);
+    });
+    assert_eq!(client.get(&url).send().unwrap().status, 204);
+    assert_eq!(connector.0.load(Ordering::SeqCst), 2);
+    straumr_test_support::joined("the peer", patience(), peer);
 }

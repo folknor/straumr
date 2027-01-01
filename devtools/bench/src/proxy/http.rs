@@ -18,10 +18,9 @@
 //! that. So a path of the second origin makes it give another, which setup asks
 //! for once.
 
-use super::isolate;
 use super::peer::{CLOSE, KEEP, Peer, Reading};
 use super::support::{Counted, Dials, client, config, exchange, through};
-use crate::common::{Args, Failure, Markers, Outcome, Report, millis};
+use crate::common::{Args, Failure, Report, millis};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
@@ -33,18 +32,18 @@ const CHALLENGE: u64 = 999_999;
 
 /// The URL of the proxy, unless the route is direct, and the words of a script
 /// for it.
-fn way(route: &str, port: u16) -> (Option<String>, String) {
+fn way(route: super::peer::Route, port: u16) -> (Option<String>, String) {
     let (scheme, word) = match route {
-        "connect" | "forward" => ("http", "PROXY"),
-        "socks4" => ("socks4", "SOCKS"),
-        "socks5" => ("socks5h", "SOCKS5"),
-        _ => return (None, "DIRECT".to_owned()),
+        super::peer::Route::Connect | super::peer::Route::Forward => ("http", "PROXY"),
+        super::peer::Route::Socks4 => ("socks4", "SOCKS"),
+        super::peer::Route::Socks5 => ("socks5h", "SOCKS5"),
+        super::peer::Route::Direct => return (None, "DIRECT".to_owned()),
     };
     let at = format!("127.0.0.1:{port}");
     (Some(format!("{scheme}://{at}")), format!("{word} {at}"))
 }
 
-fn resolver(kind: &str, route: &str, port: u16) -> Result<Resolver, Failure> {
+fn resolver(kind: &str, route: super::peer::Route, port: u16) -> Result<Resolver, Failure> {
     let (url, answer) = way(route, port);
     Ok(match kind {
         "fixed" => Resolver::routes(vec![match &url {
@@ -56,11 +55,11 @@ fn resolver(kind: &str, route: &str, port: u16) -> Result<Resolver, Failure> {
             ..ProxyConfig::default()
         })
         .map_err(|e| e.to_string())?,
-        _ => {
+        "script" => {
             let other = if url.is_some() {
                 "DIRECT".to_owned()
             } else {
-                way("connect", port).1
+                way(super::peer::Route::Connect, port).1
             };
             Resolver::pac_script(&format!(
                 "function FindProxyForURL(url, host) {{\
@@ -69,60 +68,72 @@ fn resolver(kind: &str, route: &str, port: u16) -> Result<Resolver, Failure> {
                  }}"
             ))
         }
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     })
 }
 
 /// How many requests of the second origin came by `route` since `earlier`.
-fn warmed(now: &Reading, earlier: &Reading, route: &str) -> Result<u64, crate::common::Failure> {
-    now.since(earlier, &format!("warm_{route}"))
+fn warmed(
+    now: &Reading,
+    earlier: &Reading,
+    route: super::peer::Route,
+) -> Result<u64, crate::common::Failure> {
+    now.warmed(earlier, route)
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let route = args.string("route")?;
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    let route = super::peer::Route::parse(&args.string("route")?)?;
     let kind = args.string("resolver")?;
     let paths = args.u64("paths")?;
     let reuse = args.string("reuse")?;
     let requests = args.u64("requests")?;
 
-    let (_, mut phases) = isolate::start(args, None, markers)?;
+    args.finish()?;
+
     let mut peer = Peer::start(Duration::ZERO)?;
     let ports = peer.ports;
     let dials = Arc::new(Dials::default());
-    let routes = ProxyConnector::new(resolver(&kind, &route, ports.proxy)?)
+    let routes = ProxyConnector::new(resolver(&kind, route, ports.proxy.0)?)
         .with_network(Arc::new(Counted(Arc::clone(&dials))));
     let mut connector = HttpConnector::new(routes);
-    if route == "forward" {
+    if route == super::peer::Route::Forward {
         connector = connector.forward_http();
     }
     let client = client(config(connector))?;
     let below = if reuse == "yes" { KEEP } else { CLOSE };
     let urls: Vec<_> = (0..paths)
-        .map(|n| format!("http://127.0.0.1:{}{below}{n}", ports.origin))
+        .map(|n| format!("http://127.0.0.1:{}{below}{n}", ports.origin.0))
         .collect();
-    let warm = |n: u64, below: &str| format!("http://127.0.0.1:{}{below}{n}", ports.warm);
+    let warm = |n: u64, below: &str| format!("http://127.0.0.1:{}{below}{n}", ports.warm.0);
     let start = peer.counts()?;
     for _ in 0..WARMUP {
         exchange(&client, &warm(0, below))?;
     }
     let settled = peer.counts()?;
-    if warmed(&settled, &start, &route)? != WARMUP {
-        return Err(format!("the warm-up did not come by {route}"));
+    if warmed(&settled, &start, route)? != WARMUP {
+        return Err(format!("the warm-up did not come by {route}").into());
     }
     if kind == "script" {
         exchange(&client, &warm(CHALLENGE, KEEP))?;
-        let other = if route == "direct" {
-            "connect"
+        let other = if route == super::peer::Route::Direct {
+            super::peer::Route::Connect
         } else {
-            "direct"
+            super::peer::Route::Direct
         };
         if warmed(&peer.counts()?, &settled, other)? != 1 {
-            return Err("the script was not asked about a path of its own".to_owned());
+            return Err("the script was not asked about a path of its own"
+                .to_owned()
+                .into());
         }
     }
     let before = peer.counts()?;
     let dialled = dials.all();
 
-    phases.open_window();
+    let measuring = setup.open();
     let opened = Instant::now();
     for url in &urls {
         exchange(&client, url)?;
@@ -131,21 +142,24 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     for url in urls.iter().cycle().take(usize_of(requests - paths)?) {
         exchange(&client, url)?;
     }
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let dialled = dials.all() - dialled;
     let after = peer.counts()?;
-    after.all_by(&before, &route, requests)?;
-    let accepted = after.since(&before, "accepted")?;
+    after.all_by(&before, route, requests)?;
+    let accepted = after.accepted(&before)?;
     if accepted == 0 || dialled == 0 {
-        return Err("the measured origin was connected to before the window".to_owned());
+        return Err("the measured origin was connected to before the window"
+            .to_owned()
+            .into());
     }
-    if after.get("paths") != paths {
-        return Err(format!("{} paths were asked for", after.get("paths")));
+    if after.paths != paths {
+        return Err(format!("{} paths were asked for", after.paths).into());
     }
     drop(client);
     peer.finish()?;
-    phases.finish(report);
+    let finished = measured.finish(report);
     report.describe(field::ROUTE, route);
     report.describe(field::RESOLVER, kind);
     report.measure(field::PATHS, paths);
@@ -161,9 +175,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         field::US_PER_LATER_REQUEST,
         each(window.saturating_sub(first), requests - paths),
     );
-    Ok(())
+    Ok(finished)
 }
 
 fn usize_of(n: u64) -> Result<usize, Failure> {
-    usize::try_from(n).map_err(|e| e.to_string())
+    usize::try_from(n).map_err(|e| e.to_string().into())
 }

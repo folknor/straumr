@@ -150,11 +150,51 @@ impl Request {
     #[must_use]
     pub fn new(method: Method, target: &str) -> Self {
         let checked = check_target(crate::method::Kind::from(&method), target.as_bytes());
-        let form = checked.as_ref().ok().map(CheckedTarget::form);
-        let error = checked.err().map(|_| UsageError::InvalidTarget);
+        Self::from_target(
+            method,
+            target.into(),
+            checked.ok().as_ref().map(CheckedTarget::form),
+        )
+    }
+
+    /// Build an origin request with Host. The asterisk is reserved for OPTIONS.
+    #[must_use]
+    pub fn origin(
+        method: Method,
+        host: crate::grammar::WebAuthority<&str>,
+        target: crate::OriginForm<'_>,
+    ) -> Self {
+        let text = target.as_str();
+        let form = if method == Method::CONNECT {
+            None
+        } else if text == "*" {
+            (method == Method::OPTIONS).then_some(crate::TargetForm::Asterisk)
+        } else {
+            Some(crate::TargetForm::Origin)
+        };
+        Self::from_target(method, text.into(), form).generated_header("host", host.as_str())
+    }
+
+    /// Build the proxy target and Host from the same checked authority.
+    /// CONNECT requires authority form and a star is never a URI path.
+    #[must_use]
+    pub fn absolute(
+        method: Method,
+        scheme: crate::Scheme,
+        host: crate::grammar::WebAuthority<&str>,
+        target: crate::OriginForm<'_>,
+    ) -> Self {
+        let form = (method != Method::CONNECT && target.as_str() != "*")
+            .then_some(crate::TargetForm::Absolute);
+        let uri = format!("{}://{}{}", scheme.as_str(), host.as_str(), target.as_str());
+        Self::from_target(method, uri, form).generated_header("host", host.as_str())
+    }
+
+    fn from_target(method: Method, target: String, form: Option<crate::TargetForm>) -> Self {
+        let error = form.is_none().then_some(UsageError::InvalidTarget);
         Self {
             method,
-            target: target.into(),
+            target,
             form,
             fields: FieldLines::default(),
             offers: Vec::new(),
@@ -824,6 +864,35 @@ mod tests {
         assert!(!format!("{error:?} {error}").contains("secret"));
         assert!(out.is_empty());
     }
+    #[test]
+    fn checked_targets_bind_host_and_keep_query() {
+        let host = crate::grammar::WebAuthority::parse("[::1]:444").unwrap();
+        let path = crate::OriginForm::parse("//a?x=%23").unwrap();
+        let star = crate::OriginForm::parse("*").unwrap();
+        let absolute =
+            |method, target| Request::absolute(method, crate::Scheme::Https, host, target);
+        let proxy = absolute(Method::GET, path);
+        assert_eq!(proxy.target(), "https://[::1]:444//a?x=%23");
+        assert_eq!(proxy.header_value("host"), Some(&b"[::1]:444"[..]));
+        assert_eq!(
+            Request::origin(Method::GET, host, path).target(),
+            path.as_str()
+        );
+        assert!(
+            Request::origin(Method::OPTIONS, host, star)
+                .validate()
+                .is_ok()
+        );
+        for bad in [
+            absolute(Method::CONNECT, path),
+            absolute(Method::OPTIONS, star),
+            Request::origin(Method::GET, host, star),
+            Request::origin(Method::CONNECT, host, path),
+        ] {
+            assert_eq!(bad.validate(), Err(UsageError::InvalidTarget));
+        }
+    }
+
     #[test]
     fn test_request_validates_method_target_and_host() {
         assert!(Method::from_bytes(b"G T").is_err());

@@ -31,7 +31,7 @@ use super::{
     Issuers, Key, LEAF_SERIAL, Manifest, REVOKED_SERIAL, VERIFY_AT, drbg, failed, magnitude, time,
     write,
 };
-use crate::common::{Failure, read_fixture};
+use crate::common::Failure;
 use std::collections::BTreeSet;
 use std::path::Path;
 use straumr_crypto::der::{
@@ -78,7 +78,7 @@ type Drbg = FixtureDrbg<Sha256>;
 pub fn generate(out: &Path) -> Result<u64, Failure> {
     let mut n = 0;
     for kind in [Web::P384, Web::Rsa] {
-        n += web_fixture(&out.join(format!("pki/web-{}", kind.name())), kind)?;
+        n += web_fixture(&out.join(format!("pki/web-{}", kind.fixture_token())), kind)?;
     }
     n += crl_fixture(&out.join("pki/crl-5k-random"), false)?;
     n += crl_fixture(&out.join("pki/crl-5k-reasons"), true)?;
@@ -97,7 +97,7 @@ enum Web {
 }
 
 impl Web {
-    fn name(self) -> &'static str {
+    fn fixture_token(self) -> &'static str {
         match self {
             Self::P384 => "p384",
             Self::Rsa => "rsa",
@@ -271,7 +271,7 @@ impl Authority {
 }
 
 fn uri(uri: &str) -> Vec<u8> {
-    encode_tlv(tag::context_primitive::<6>(), uri.as_bytes())
+    encode_tlv(tag::Tag::primitive::<6>(), uri.as_bytes())
 }
 
 /// `authorityInfoAccess`, for which the crate has no writer.
@@ -289,7 +289,10 @@ fn information_access(ocsp: Option<&str>, issuers: &str) -> Extension {
 /// `certificatePolicies` with the address of a practice statement at the second,
 /// which the crate's writer leaves out.
 fn policies() -> Extension {
-    let statement = encode_string(tag::IA5_STRING, "https://pki.bench.example/repository");
+    let statement = encode_string(
+        tag::TextTag::IA5_STRING,
+        "https://pki.bench.example/repository",
+    );
     let qualifier = encode_sequence(&[encode_oid(oid::CPS_URI), statement].concat());
     let own = [encode_oid(POLICY_OWN.oid()), encode_sequence(&qualifier)].concat();
     Extension {
@@ -375,7 +378,7 @@ fn authorities(kind: Web, rng: &mut Drbg) -> Result<(Authority, Authority), Fail
 }
 
 fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
-    let mut rng = drbg(&format!("straumr-bench/pki/web-{}", kind.name()));
+    let mut rng = drbg(&format!("straumr-bench/pki/web-{}", kind.fixture_token()));
     let (root, issuing) = authorities(kind, &mut rng)?;
     let (leaf_key, responder_key) = match kind {
         Web::P384 => (ec(CurveId::P256, &mut rng)?, ec(CurveId::P256, &mut rng)?),
@@ -386,7 +389,11 @@ fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
     n += write(dir, "root.der", root.cert.to_der())?;
     n += write(dir, "intermediate.der", issuing.cert.to_der())?;
     n += write(dir, "leaf-key.p8", &leaf_key.pkcs8())?;
-    for (names, count, serial) in [("few", 3, 0x2000_0001), ("many", 100, 0x2000_0002)] {
+    let (names_few, names_many) = (3, 100);
+    for (names, count, serial) in [
+        ("few", names_few, 0x2000_0001),
+        ("many", names_many, 0x2000_0002),
+    ] {
         let leaf = issuing.leaf(&leaf_key, &web_names(count), serial)?;
         n += write(dir, &format!("leaf-{names}.der"), leaf.to_der())?;
         let (since, until) = (time(2026, 5, 30), time(2026, 6, 6));
@@ -416,10 +423,13 @@ fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
         }
     }
     let text = Manifest::Web {
+        kind: kind.fixture_token().into(),
+        issuer_key: straumr_bench::plan::key_name(issuing.cert.decoded_key()),
+        subject_key: straumr_bench::plan::key_name(&leaf_key.public()),
         verification_time: VERIFY_AT.into(),
         hostname: WEB_HOST.into(),
-        names_few: 3,
-        names_many: 100,
+        names_few,
+        names_many,
     }
     .encode()?;
     n += write(dir, "manifest.json", text.as_bytes())?;
@@ -465,7 +475,7 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
         // Positive, and all of one length.
         serial[0] = 0x40 | serial[0] >> 2;
         if !seen.insert(serial) {
-            return Err("a random serial came twice".to_owned());
+            return Err("a random serial came twice".to_owned().into());
         }
         list.revoke(
             straumr_pki::x509::SerialNumber::from_magnitude(&serial),
@@ -550,7 +560,8 @@ fn bundled_fixture(dir: &Path) -> Result<u64, Failure> {
 }
 
 fn encrypted_key(out: &Path, name: &str) -> Result<u64, Failure> {
-    let plain = read_fixture(&out.join(format!("tls/{name}/leaf-key.p8")))?;
+    let plain = straumr_bench::fixture::Fixture::Object
+        .read(&out.join(format!("tls/{name}/leaf-key.p8")))?;
     let params = Pbes2Params::new(
         Prf::Sha256,
         Pbes2Params::MIN_ITERATIONS,

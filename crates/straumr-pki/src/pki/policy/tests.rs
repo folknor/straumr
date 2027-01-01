@@ -213,7 +213,7 @@ fn rollover_preserves_counters_and_applies_its_own_limits() {
 #[test]
 fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
     use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, tag};
-    let uri = encode_string(tag::IA5_STRING, "https://cps.example/");
+    let uri = encode_string(tag::TextTag::IA5_STRING, "https://cps.example/");
     // The type of a qualifier that nobody knows can have any tag.
     let high = [0x9f, 0x1f, 1, 0];
     let policies = |qualifier: Oid<'_>, value: &[u8], critical| {
@@ -230,7 +230,11 @@ fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
     let unknown = straumr_crypto::oid!(1, 2, 3, 4);
     let id = crate::x509::oid::CERTIFICATE_POLICIES;
     let unsupported = Reason::UnsupportedCritical(id.into());
-    let no_tag = crate::x509::Error::Der(straumr_crypto::der::Error::Malformed);
+    let no_tag = crate::x509::Error::Der(straumr_crypto::der::Error::At {
+        position: 26,
+        expected: None,
+        fault: straumr_crypto::der::Fault::HighTag,
+    });
     let no_tag = Reason::Malformed(Some(no_tag));
     let [.., long] = crate::x509::oid::of_any_size();
     for (qualifier, value, critical, refused) in [

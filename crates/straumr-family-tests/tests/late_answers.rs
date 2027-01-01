@@ -243,9 +243,10 @@ fn a_client_waits_for_a_late_refusal_through_tls_and_not_for_ever() {
                 ..Config::default()
             };
             let scheme = if secure { "https" } else { "http" };
-            let request = Request::new(Method::POST, &format!("{scheme}://origin.test/"))
-                .unwrap()
-                .body(Body::stream(upload, None));
+            let request = Request::builder(Method::POST, &format!("{scheme}://origin.test/"))
+                .body(Body::stream(upload, None))
+                .build()
+                .unwrap();
             let sent = async move {
                 let answer = Client::try_tokio(config).unwrap().send(request).await?;
                 Ok::<_, straumr_http::Error>((answer.status, answer.text().await?))

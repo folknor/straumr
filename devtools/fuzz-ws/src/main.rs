@@ -1,4 +1,8 @@
-//! `straumr-ws-fuzz TARGET SECONDS [SEED]`, or `replay TARGET FILE`.
+//! `straumr-ws-fuzz run TARGET SECONDS [SEED]`, or `replay TARGET FILE`.
+//!
+//! The HTTP client pump and pool also use the shared line here. This
+//! package has no dependency on the server or SFTP, so their changes
+//! leave the logged passes for these drivers reusable.
 //!
 //! Each module has its targets in a slice `TARGETS`, with their properties, words and seeds beside
 //! them, and here they are only put together. [`frames`], [`heads`] and [`url`] take the engine by

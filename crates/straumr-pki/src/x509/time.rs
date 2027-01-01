@@ -143,9 +143,9 @@ impl Time {
             *pair = two_digits(n);
         }
         let (kind, start) = if allow_short && Self::UTC_YEARS.contains(&year) {
-            (tag::UTC_TIME, 2)
+            (tag::Tag::fixed::<{ tag::UTC_TIME }>(), 2)
         } else {
-            (tag::GENERALIZED_TIME, 0)
+            (tag::Tag::fixed::<{ tag::GENERALIZED_TIME }>(), 0)
         };
         Ok(straumr_crypto::der::encode_tlv(kind, &text[start..]))
     }
@@ -607,8 +607,8 @@ mod tests {
         assert!(Time::from_repr(b"20000229000000Z").is_ok());
         let invalid = encode_sequence(
             &[
-                encode_string(tag::UTC_TIME, "240101000000Z"),
-                encode_string(tag::UTC_TIME, "241301000000Z"),
+                encode_string(tag::TextTag::UTC_TIME, "240101000000Z"),
+                encode_string(tag::TextTag::UTC_TIME, "241301000000Z"),
             ]
             .concat(),
         );
@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn a_time_says_which_rule_it_breaks() {
         use TimeRule::{Day, Digits, Length, Month, TimeOfDay, Type, UtcSuffix, Year};
-        let good = encode_string(tag::UTC_TIME, "240101000000Z");
+        let good = encode_string(tag::TextTag::UTC_TIME, "240101000000Z");
         let read = |times: &[&[u8]]| {
             let der = encode_sequence(&times.concat());
             Validity::decode(&mut Reader::new(&der)).err()
@@ -641,7 +641,7 @@ mod tests {
             (tag::GENERALIZED_TIME, "20240101000000.5Z", Length),
             (tag::UTF8_STRING, "240101000000Z", Type),
         ] {
-            let bad = encode_string(tag, text);
+            let bad = encode_string(straumr_crypto::der::tag::TextTag::new(tag).unwrap(), text);
             let not_before = Some(TimeField::NotBefore.breaks(rule));
             assert_eq!(read(&[&bad, &good]), not_before, "{text}");
             assert_eq!(read(&[&bad, &bad]), not_before, "{text}");
@@ -688,7 +688,7 @@ mod tests {
     fn read_time_binds_format_to_tag() {
         // RFC 5280 §4.1.2.5 binds the body format to the tag. The correct
         // pairings parse...
-        let ok_utc = encode_string(tag::UTC_TIME, "240101000000Z");
+        let ok_utc = encode_string(tag::TextTag::UTC_TIME, "240101000000Z");
         assert!(
             read_time_as(
                 TimeField::Time,
@@ -699,20 +699,20 @@ mod tests {
         );
         let t = read_time(TimeField::Time, &mut Reader::new(&ok_utc)).unwrap();
         assert_eq!(t, unix(1_704_067_200)); // 2024-01-01
-        let ok_gen = encode_string(tag::GENERALIZED_TIME, "20240101000000Z");
+        let ok_gen = encode_string(tag::TextTag::GENERALIZED_TIME, "20240101000000Z");
         let t = read_time(TimeField::Time, &mut Reader::new(&ok_gen)).unwrap();
         assert_eq!(t, unix(1_704_067_200));
         // ...a 13-byte (UTCTime-shaped) body under the GeneralizedTime tag is
         // rejected up front - otherwise the century rule would silently apply
         // to a GeneralizedTime, shifting the year by ±100...
-        let bad_gen = encode_string(tag::GENERALIZED_TIME, "240101000000Z");
+        let bad_gen = encode_string(tag::TextTag::GENERALIZED_TIME, "240101000000Z");
         assert!(read_time(TimeField::Time, &mut Reader::new(&bad_gen)).is_err());
         // ...a 15-byte (GeneralizedTime-shaped) body under the UTCTime tag is
         // rejected too...
-        let bad_utc = encode_string(tag::UTC_TIME, "20240101000000Z");
+        let bad_utc = encode_string(tag::TextTag::UTC_TIME, "20240101000000Z");
         assert!(read_time(TimeField::Time, &mut Reader::new(&bad_utc)).is_err());
         // ...and any other tag (here UTF8String) never parses as a Time.
-        let other = encode_string(tag::UTF8_STRING, "240101000000Z");
+        let other = encode_string(tag::TextTag::UTF8_STRING, "240101000000Z");
         assert!(read_time(TimeField::Time, &mut Reader::new(&other)).is_err());
     }
 
@@ -721,16 +721,16 @@ mod tests {
         // A Validity whose notAfter is a UTCTime-shaped body under the
         // GeneralizedTime tag must fail to decode.
         let body = [
-            encode_string(tag::UTC_TIME, "240101000000Z"),
-            encode_string(tag::GENERALIZED_TIME, "340101000000Z"),
+            encode_string(tag::TextTag::UTC_TIME, "240101000000Z"),
+            encode_string(tag::TextTag::GENERALIZED_TIME, "340101000000Z"),
         ]
         .concat();
         let der = encode_sequence(&body);
         assert!(Validity::decode(&mut Reader::new(&der)).is_err());
         // The well-formed mixed-tag variant still decodes.
         let body = [
-            encode_string(tag::UTC_TIME, "240101000000Z"),
-            encode_string(tag::GENERALIZED_TIME, "20340101000000Z"),
+            encode_string(tag::TextTag::UTC_TIME, "240101000000Z"),
+            encode_string(tag::TextTag::GENERALIZED_TIME, "20340101000000Z"),
         ]
         .concat();
         let der = encode_sequence(&body);
@@ -743,9 +743,9 @@ mod tests {
     #[test]
     fn validity_rejects_trailing_bytes() {
         let body = [
-            encode_string(tag::UTC_TIME, "240101000000Z"),
-            encode_string(tag::UTC_TIME, "340101000000Z"),
-            encode_string(tag::UTC_TIME, "300101000000Z"),
+            encode_string(tag::TextTag::UTC_TIME, "240101000000Z"),
+            encode_string(tag::TextTag::UTC_TIME, "340101000000Z"),
+            encode_string(tag::TextTag::UTC_TIME, "300101000000Z"),
         ]
         .concat();
         let der = encode_sequence(&body);

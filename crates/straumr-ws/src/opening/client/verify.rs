@@ -1,6 +1,7 @@
 use crate::opening::client::{ClientHandshake, Refusal, ResponseRejected};
 use crate::opening::fields;
-use crate::opening::grammar::{Listed, Listing, Singleton};
+use crate::opening::grammar::Singleton;
+use straumr_http_core::h1::Membership;
 use straumr_http_core::{
     Limits, Method,
     h1::{OwnedResponseHead, ResponseHead},
@@ -77,7 +78,7 @@ impl ClientHandshake {
         &self,
         response: &ResponseHead<'_>,
     ) -> Result<Option<OpeningResponse<'_>>, ResponseRejected> {
-        if response.raw().wire_minor() != 1 {
+        if response.version() != straumr_http_core::h1::Version::Http11 {
             return Err(ResponseRejected::UnsupportedHttpVersion);
         }
         // A server must not send Content-Length with a 1xx (RFC 9110 section
@@ -98,7 +99,6 @@ impl ClientHandshake {
             }
         }
         let mut upgrade = false;
-        let mut connection = Listed::default();
         let mut accept = Singleton::default();
         let mut selected: Option<&str> = None;
         let mut protocol = Singleton::default();
@@ -110,8 +110,6 @@ impl ClientHandshake {
                     return Err(ResponseRejected::MissingUpgrade);
                 }
                 upgrade = true;
-            } else if connection.connection_field(name, value) {
-                continue;
             } else if name.eq_ignore_ascii_case(fields::ACCEPT_FIELD) {
                 accept.add(value);
             } else if name.eq_ignore_ascii_case(fields::EXTENSIONS_FIELD) {
@@ -131,10 +129,10 @@ impl ClientHandshake {
         if !upgrade {
             return Err(ResponseRejected::MissingUpgrade);
         }
-        match connection.outcome() {
-            Listing::Found => {}
-            Listing::Missing => return Err(ResponseRejected::MissingConnectionUpgrade),
-            Listing::Malformed => return Err(ResponseRejected::InvalidConnection),
+        match response.connection_upgrade() {
+            Membership::Found => {}
+            Membership::Missing => return Err(ResponseRejected::MissingConnectionUpgrade),
+            Membership::Malformed => return Err(ResponseRejected::InvalidConnection),
         }
         if accept.one() != Some(expected.as_bytes()) {
             return Err(ResponseRejected::AcceptMismatch);

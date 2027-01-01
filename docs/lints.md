@@ -28,9 +28,9 @@ Left out, on purpose:
   `panic`, `unreachable`, `todo` and `unimplemented` for its modules `tls` and `stream`,
   `crates/straumr-pki/src/lib.rs` for its modules `pki`, `x509` and `signature_registry`,
   and `crates/straumr-server/src/{web,streaming}.rs` and `crates/straumr-server/src/blocking/{park,outbox}.rs` for the
-  application, the streaming connections and what parked ones rest on,
-  outside of tests. `clippy.toml` leaves tests out of the first three, so a module can deny all six in every build. Those of
-  `straumr-tls` and `straumr-pki` do, and the library is held to them as it is built for its tests too. There is no such setting for `unreachable`: a test
+  application, the streaming connections and what parked ones rest on. All these modules deny the six lints
+  when built for tests too. `keep-lints-in-test-builds` checks for conditional lint attributes that would
+  exempt library code. `clippy.toml` leaves tests out of the first three. There is no such setting for `unreachable`. A test
   there says with `panic!` what it found. State there is held in a type that has what it needs, or its lack is
   an `Error`. The lints do not see an index out of range, a slice of the wrong length, an
   overflow or an `assert!`, nor what the functions of other modules and crates do.

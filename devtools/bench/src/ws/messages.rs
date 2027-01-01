@@ -28,8 +28,8 @@
 
 use super::peer::{self, Peer};
 use super::shape::{ACK, Content, Flow, Plan, Side};
-use super::wire::{Counted, Counts, Impatient, Memory, wire_limit};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use super::wire::{Calls, Counted, Counts, Impatient, Memory, wire_limit};
+use crate::common::{Args, Failure, Outcome, Report};
 use crate::common::{Origin, Unit};
 use std::future::poll_fn;
 use std::pin::pin;
@@ -86,7 +86,7 @@ impl Load {
         };
         Limits::new()
             .try_with_send_frame(frame.get() as u64)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string().into())
     }
 
     fn connection(&self) -> Result<Connection, Failure> {
@@ -103,7 +103,7 @@ impl Load {
         }
         match self.plan.side {
             Side::Server => Ok(options.server()),
-            Side::Client => options.client().map_err(|e| e.to_string()),
+            Side::Client => options.client().map_err(|e| e.to_string().into()),
         }
     }
 
@@ -114,7 +114,7 @@ impl Load {
             (Message::Text(text), Content::Text | Content::Wide) => text.len(),
             (Message::Binary(data), Content::Binary) => data.len(),
             (Message::Ping(data), Content::Ping) => data.as_ref().len(),
-            _ => return Err(format!("received {message:?}")),
+            _ => return Err(format!("received {message:?}").into()),
         };
         self.check_len(len)
     }
@@ -124,7 +124,7 @@ impl Load {
             (Received::Data(MessageKind::Text), Content::Text | Content::Wide)
             | (Received::Data(MessageKind::Binary), Content::Binary) => self.check_len(buf.len()),
             (Received::Ping(data), Content::Ping) => self.check_len(data.as_ref().len()),
-            _ => Err(format!("received {received:?}")),
+            _ => Err(format!("received {received:?}").into()),
         }
     }
 
@@ -132,7 +132,7 @@ impl Load {
         if len == self.plan.size {
             Ok(())
         } else {
-            Err(format!("received a message of {len} bytes"))
+            Err(format!("received a message of {len} bytes").into())
         }
     }
 }
@@ -140,36 +140,34 @@ impl Load {
 fn check_ack(message: &Message) -> Outcome {
     match message {
         Message::Binary(data) if data == ACK => Ok(()),
-        _ => Err(format!("received {message:?}, not the acknowledgment")),
+        _ => Err(format!("received {message:?}, not the acknowledgment").into()),
     }
 }
 
 /// The measured window with the calls that fell into it.
-struct Window<'a> {
-    phases: Phases<'a>,
+struct Window {
+    setup: Option<straumr_bench::window::Setup>,
+    measuring: Option<straumr_bench::window::Open>,
+    measured: Option<straumr_bench::window::Closed>,
     counts: Arc<Counts>,
-    before: [u64; 3],
-    calls: [u64; 3],
-    took: Duration,
+    before: Calls,
+    calls: Calls,
 }
 
-impl Window<'_> {
+impl Window {
     fn open(&mut self) {
         self.before = self.counts.now();
-        self.phases.open_window();
+        self.measuring = Some(self.setup.take().expect("one warmup").open());
     }
 
     fn close(&mut self) {
-        self.took = self.phases.close_window();
+        self.measured = Some(self.measuring.take().expect("after warmup").close());
         let after = self.counts.now();
-        for ((calls, after), before) in self.calls.iter_mut().zip(after).zip(self.before) {
-            *calls = after - before;
-        }
+        self.calls = after.since(self.before);
     }
 
     fn empty(&self) -> u64 {
-        let [_, empty, _] = self.counts.now();
-        empty
+        self.counts.now().empty
     }
 
     /// A forced receive must have read exactly once and found nothing.
@@ -178,12 +176,16 @@ impl Window<'_> {
         if reads == 1 {
             Ok(())
         } else {
-            Err(format!("a receive found nothing in {reads} reads"))
+            Err(format!("a receive found nothing in {reads} reads").into())
         }
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let peer_command = crate::process::Role::WsPeer.with_plan(args)?;
     let plan = Plan::parse(args)?;
     let driver_name = args.string("driver")?;
@@ -208,7 +210,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     args.finish()?;
     let empty = usize::try_from(empty).map_err(|e| args.reject(e.to_string()))?;
 
-    let phases = Phases::start(markers);
     let limits = Load::limits(&plan)?;
     let (message, prepared) = match plan.content {
         Content::Text | Content::Wide => {
@@ -237,11 +238,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     });
     let counts = Arc::new(Counts::default());
     let mut window = Window {
-        phases,
+        setup: Some(setup),
+        measuring: None,
+        measured: None,
         counts: Arc::clone(&counts),
-        before: [0; 3],
-        calls: [0; 3],
-        took: Duration::ZERO,
+        before: Calls::default(),
+        calls: Calls::default(),
     };
     let peer = if transport == "tcp" {
         Some(Peer::start(peer_command)?)
@@ -280,12 +282,18 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
     let plan = &load.plan;
     let Window {
-        phases,
-        calls: [reads, empty_reads, writes],
-        took,
+        measured,
+        calls:
+            Calls {
+                reads,
+                empty: empty_reads,
+                writes,
+            },
         ..
     } = window;
-    phases.finish(report);
+    let measured = measured.ok_or("incomplete message window")?;
+    let took = measured.duration();
+    let finished = measured.finish(report);
     report.describe(field::DRIVER, driver_name);
     report.describe(field::RECV, recv);
     report.describe(field::SEND, send);
@@ -317,12 +325,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     ] {
         report.number(name, Origin::Derived, Unit::Ratio, calls as f64 / messages);
     }
-    Ok(())
+    Ok(finished)
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "it is given to map_err")]
 fn failed(e: straumr_ws::Error) -> Failure {
-    format!("the measured side: {}", straumr_proxy::WithCauses(&e))
+    format!("the measured side: {}", straumr_proxy::WithCauses(&e)).into()
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +341,7 @@ type Blocking<S> = blocking::WebSocket<Counted<S>>;
 fn run_blocking<S: BoundedIo + Impatient>(
     load: &Load,
     stream: Counted<S>,
-    window: &mut Window<'_>,
+    window: &mut Window,
 ) -> Outcome {
     let mut ws = blocking::WebSocket::from_upgraded(stream, &[], load.connection()?);
     let plan = &load.plan;
@@ -356,7 +364,7 @@ fn run_blocking<S: BoundedIo + Impatient>(
                         let before = window.empty();
                         match ws.read() {
                             Err(e) if e.is_timeout() => {}
-                            other => return Err(format!("an empty read gave {other:?}")),
+                            other => return Err(format!("an empty read gave {other:?}").into()),
                         }
                         window.found_nothing(before)?;
                     }
@@ -465,11 +473,7 @@ macro_rules! tokio_work {
 
         /// Polls one receive that finds nothing `load.empty` times. Outside of
         /// tokio's budget, since a poll without any left never reads.
-        async fn $empty<S: Stream>(
-            ws: &mut ws::$From<S>,
-            load: &Load,
-            window: &Window<'_>,
-        ) -> Outcome {
+        async fn $empty<S: Stream>(ws: &mut ws::$From<S>, load: &Load, window: &Window) -> Outcome {
             if load.empty == 0 {
                 return Ok(());
             }
@@ -478,7 +482,7 @@ macro_rules! tokio_work {
                 for _ in 0..load.empty {
                     let before = window.empty();
                     if let Poll::Ready(received) = receive.as_mut().poll(cx) {
-                        return Poll::Ready(Err(format!("an empty poll gave {received:?}")));
+                        return Poll::Ready(Err(format!("an empty poll gave {received:?}").into()));
                     }
                     window.found_nothing(before)?;
                 }
@@ -529,7 +533,7 @@ tokio_work!(
 async fn run_tokio<S: Stream>(
     load: &Arc<Load>,
     stream: S,
-    window: &mut Window<'_>,
+    window: &mut Window,
     split: bool,
 ) -> Outcome {
     let ws =
@@ -552,11 +556,7 @@ async fn acknowledged(
     check_ack(&last.map_err(failed)?)
 }
 
-async fn whole<S: Stream>(
-    load: &Load,
-    mut ws: ws::WebSocket<S>,
-    window: &mut Window<'_>,
-) -> Outcome {
+async fn whole<S: Stream>(load: &Load, mut ws: ws::WebSocket<S>, window: &mut Window) -> Outcome {
     let plan = &load.plan;
     let depth = plan.depth as u64;
     let (warmup, total) = (plan.warmup(), plan.total());
@@ -598,11 +598,7 @@ async fn whole<S: Stream>(
     Ok(())
 }
 
-async fn halves<S: Stream>(
-    load: &Arc<Load>,
-    ws: ws::WebSocket<S>,
-    window: &mut Window<'_>,
-) -> Outcome {
+async fn halves<S: Stream>(load: &Arc<Load>, ws: ws::WebSocket<S>, window: &mut Window) -> Outcome {
     let (mut from, mut to) = ws.split();
     let plan = &load.plan;
     let depth = plan.depth as u64;

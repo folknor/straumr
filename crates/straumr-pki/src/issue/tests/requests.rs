@@ -35,13 +35,13 @@ fn a_certificate_has_the_names_of_the_request() {
         encode_sequence(
             &[
                 encode_oid(id),
-                encode_tlv(tag::UTF8_STRING, text.as_bytes()),
+                encode_tlv(tag::Tag::UTF8_STRING, text.as_bytes()),
             ]
             .concat(),
         )
     };
     let rdn = [atv(oid::COMMON_NAME, "x"), atv(oid::ORGANIZATION, "Corp")].concat();
-    let directory = Name::from_der(&encode_sequence(&encode_tlv(tag::SET, &rdn))).unwrap();
+    let directory = Name::from_der(&encode_sequence(&encode_tlv(tag::Tag::SET, &rdn))).unwrap();
     let names = [
         dns("Host.Example."),
         GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
@@ -94,10 +94,19 @@ fn a_name_that_no_ca_takes_is_not_requested() {
         value: encode_sequence(&entries.concat()),
     };
     let blank = encode_sequence(&encode_tlv(
-        tag::SET,
-        &encode_sequence(&[encode_oid(oid::COMMON_NAME), encode_tlv(0x0c, &[])].concat()),
+        tag::Tag::SET,
+        &encode_sequence(
+            &[
+                encode_oid(oid::COMMON_NAME),
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x0c>(), &[]),
+            ]
+            .concat(),
+        ),
     ));
-    let foreign = encode_tlv(0x88, &[0x2b, 6, 1]);
+    let foreign = encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+        &[0x2b, 6, 1],
+    );
     for (ext, signed, read) in [
         (
             san(&[]),
@@ -116,7 +125,14 @@ fn a_name_that_no_ca_takes_is_not_requested() {
             Some(Error::Malformed(Fault::AltNameBlank(TextName::Dns))),
         ),
         // This one can be read, and is not signed.
-        (san(&[encode_tlv(0xa4, &blank)]), false, None),
+        (
+            san(&[encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0xa4>(),
+                &blank,
+            )]),
+            false,
+            None,
+        ),
     ] {
         let exts = core::slice::from_ref(&ext);
         let created = CertificationRequest::create_with_extensions(&signer, &subject, exts);
@@ -129,7 +145,7 @@ fn a_name_that_no_ca_takes_is_not_requested() {
         )
         .unwrap();
         let csr = CertificationRequest::from_der(der);
-        if let Some(expected) = read.filter(|e| *e != Error::UnsupportedName) {
+        if let Some(expected) = read.clone().filter(|e| *e != Error::UnsupportedName) {
             assert_eq!(csr.unwrap_err(), expected, "{ext:02x?}");
             continue;
         }
@@ -252,11 +268,11 @@ fn issuance_keeps_the_signed_rdn_sequence() {
         let atv = encode_sequence(
             &[
                 encode_oid(oid),
-                encode_tlv(tag::UTF8_STRING, text.as_bytes()),
+                encode_tlv(tag::Tag::UTF8_STRING, text.as_bytes()),
             ]
             .concat(),
         );
-        encode_tlv(tag::SET, &atv)
+        encode_tlv(tag::Tag::SET, &atv)
     };
     let subject = encode_sequence(
         &[
@@ -336,7 +352,7 @@ fn ca_issues_from_csr() {
     let proof = csr.verify_self_signed().unwrap();
     let approves = |grant: &RequestReview<'_>| {
         grant.subject() == csr.subject()
-            && grant.public_key().to_spki_der() == proof.public_key().to_spki_der()
+            && grant.public_key() == proof.public_key()
             && grant.alt_names() == [dns("leaf.example")]
             && grant.role() == crate::x509::DeclaredRole::EndEntity
     };

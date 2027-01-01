@@ -104,12 +104,12 @@ fn responses_for_serial_magnitude() {
             ),
             encode_octet_string(&sha1(issuer_name)),
             encode_octet_string(&sha1(bits)),
-            encode_tlv(tag::INTEGER, body),
+            encode_tlv(tag::Tag::INTEGER, body),
         ];
         let time = from.to_generalized_time(TimeField::Time).unwrap();
         let status = match status {
-            OcspCertStatus::Good => encode_tlv(tag::context_primitive::<0>(), &[]),
-            _ => encode_tlv(tag::context::<1>(), &time),
+            OcspCertStatus::Good => encode_tlv(tag::Tag::primitive::<0>(), &[]),
+            _ => encode_tlv(tag::Tag::context::<1>(), &time),
         };
         encode_sequence(&[encode_sequence(&id.concat()), status, time].concat())
     };
@@ -129,10 +129,25 @@ fn responses_for_serial_magnitude() {
         ))
     };
     let good = OcspCertStatus::Good;
-    let malformed = Error::Der(straumr_crypto::der::Error::Malformed);
-    for body in [&[][..], &[0x80], &[0xff, 0x7f], &[0, 0x7f], &[0, 0]] {
+    use straumr_crypto::der::Fault::{EmptyInteger, NegativeInteger, NonMinimalInteger};
+    for (body, fault) in [
+        (&[][..], EmptyInteger),
+        (&[0x80], NegativeInteger),
+        (&[0xff, 0x7f], NegativeInteger),
+        (&[0, 0x7f], NonMinimalInteger),
+        (&[0, 0], NonMinimalInteger),
+    ] {
+        let malformed = Error::Der(straumr_crypto::der::Error::At {
+            position: 0,
+            expected: Some(straumr_crypto::der::tag::INTEGER),
+            fault,
+        });
         let refused = respond(&[row(body, &good)]).err();
-        assert_eq!(refused, Some(OcspError::Row(0, malformed)), "{body:02x?}");
+        assert_eq!(
+            refused,
+            Some(OcspError::Row(0, malformed.clone())),
+            "{body:02x?}"
+        );
     }
     // Zero, a sign pad that is needed, and one octet more than a certificate can have.
     for body in [&[0][..], &[0, 0x80], &[0x7f; 21]] {
@@ -421,7 +436,7 @@ fn an_unknown_hash_in_a_row_spoils_no_other() {
             named,
         ];
         let time = at.to_generalized_time(TimeField::Time).unwrap();
-        let revoked = encode_tlv(tag::context::<1>(), &time);
+        let revoked = encode_tlv(tag::Tag::context::<1>(), &time);
         let other = [encode_sequence(&id.concat()), revoked, time];
         let other = encode_sequence(&other.concat());
         let rows = encode_sequence(&[&other[..], row].concat());
@@ -573,6 +588,49 @@ fn who_cannot_check_a_signature_says_why() {
     ))
     .unwrap();
     assert_eq!(unknown.signature_algorithm_oid(), OID_ARCHIVE_CUTOFF);
+    let policy = SignaturePolicy::modern();
+    let opts = OcspCheckOptions::new(&policy, &at);
+    let pair = Pair::of(
+        &leaf,
+        issuer.subject_der(),
+        issuer.spki_der(),
+        &opts,
+        Some(&issuer),
+        issuer.key_usage(),
+    )
+    .unwrap();
+    let check =
+        |response: &OcspResponse, authority: &Authority<'_>, opts: &OcspCheckOptions<'_>| {
+            let mut charges = 0;
+            let result = authenticate(response, CandidateSigner::Issuer, authority, opts, || {
+                charges += 1;
+                Ok::<_, OcspCheckError>(())
+            });
+            (result.map(|_| ()), charges)
+        };
+    assert_eq!(check(&response, &pair.authority, &opts), (Ok(()), 1));
+    assert_eq!(
+        check(
+            &response,
+            &pair.authority,
+            &OcspCheckOptions::new(&large, &at)
+        ),
+        (Err(OcspCheckError::KeyPolicy), 0)
+    );
+    assert_eq!(
+        check(&unknown, &pair.authority, &opts),
+        (Err(OcspCheckError::X509(Error::UnsupportedAlgorithm)), 0)
+    );
+    let other = Authority {
+        key: Cow::Owned(AnyPublicKey::Ecdsa(
+            crate::test_util::p384_key(b"responder").public_key(),
+        )),
+        ..pair.authority
+    };
+    assert_eq!(
+        check(&response, &other, &opts),
+        (Err(OcspCheckError::InvalidSignature(Error::KeyMismatch)), 0)
+    );
     let unsupported = Err(OcspCheckError::X509(Error::UnsupportedAlgorithm));
     assert_eq!(
         unknown

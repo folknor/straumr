@@ -114,7 +114,7 @@ fn request_deadline_is_rejected_before_reading() {
     assert_eq!(refused, Some(InvalidSetting::RequestTimeoutWithoutTokio));
 }
 
-fn link(socket: std::net::TcpStream, cfg: &Config) -> Link<Transport> {
+pub(super) fn link(socket: std::net::TcpStream, cfg: &Config) -> Link<Transport> {
     Link {
         stream: Transport::Plain(Plain::new(endpoint::Endpoint::Tcp(Arc::new(socket)))),
         io: crate::blocking::transport::Conn::standalone(
@@ -251,13 +251,18 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
         let link = link(socket, &cfg);
         let mut app = App::default();
         let (tx, heard) = std::sync::mpsc::channel();
-        app.route(Method::POST, "/", BodyLimit(1), move |req| {
-            let read = req.body().blocking().read(&mut [0]).unwrap_err();
-            tx.send(matches!(BodyError::of(&read), Some(BodyError::Invariant)))
-                .unwrap();
-            assert!(!panics, "on purpose");
-            async { Response::new(FinalStatus::OK) }
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(1),
+            crate::web::Handler::future(move |req| {
+                let read = req.body().blocking().read(&mut [0]).unwrap_err();
+                tx.send(matches!(BodyError::of(&read), Some(BodyError::Invariant)))
+                    .unwrap();
+                assert!(!panics, "on purpose");
+                async { Response::new(FinalStatus::OK) }
+            }),
+        );
         let req = crate::web::Request::build(Method::POST, "/")
             .header("host", "a")
             .header("expect", "100-continue")
@@ -351,7 +356,6 @@ fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_host::Peer) {
         rest: Vec::new(),
         at: 0,
         ended: false,
-        left: Some(length),
         broken: None,
     };
     let borrowed = Borrowed {
@@ -948,3 +952,155 @@ fn a_parked_connection_reports_only_unfinished_work() {
 
 #[cfg(test)]
 use crate::web::{App, blocking::Server};
+
+#[test]
+fn an_immediate_upload_probe_keeps_its_body_deadline() {
+    let cfg = Config {
+        upload_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
+        ..Config::default()
+    };
+    let (body, _peer) = uploading(6, &cfg);
+    assert!(matches!(
+        body.lent.lock().as_mut().unwrap().arrived(),
+        Arrived::Something
+    ));
+    assert!(matches!(
+        body.lent.state.failure(),
+        Some(BodyError::Timeout(crate::UploadLimit::Progress))
+    ));
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn an_abandoned_request_reports_the_recorded_deadline_without_reading_time() {
+    let (slot, events, _peer) = admitted();
+    let mut cfg = crate::TransportConfig::default();
+    cfg.clocks.monotonic = Some(straumr_test_host::AskedClock::new(|| {
+        panic!("clock during drop")
+    }));
+    cfg.connection_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
+    let start = straumr_base::time::Reading::system();
+    let life = Life::attached(&cfg, start, &slot);
+    life.phase(Phase::Handler);
+    let guard = crate::life::Guard::new(&life);
+    assert_eq!(
+        life.limits().sample(|| start).unwrap_err(),
+        Cancelled::ConnectionDeadline
+    );
+    drop(guard);
+    assert_eq!(
+        failures(&events),
+        vec![(
+            Phase::Connection,
+            crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline)
+        )]
+    );
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn a_parked_session_can_read_again_after_finding_nothing() {
+    let (slot, _events, mut peer) = admitted();
+    let cfg = Config::default();
+    let mut link = attached(&slot, &cfg);
+    let (poller, _watcher) = Poller::start(
+        system(),
+        crate::streaming::Threads::default(),
+        crate::tuning::streaming::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
+    let outbox = Outbox::new(
+        (slot.socket().clone(), slot.seat.key),
+        &poller,
+        link.io.life().limits().clone(),
+        (crate::BLOCK, straumr_base::time::Timeout::Off),
+    );
+    outbox.begin().unwrap();
+    link.stream.queue(outbox);
+    let mut stream = Stream::new(
+        link,
+        crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
+    );
+    let mut b = [0];
+    assert_eq!(
+        stream.read(&mut b).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    peer.write_all(b"x").unwrap();
+    straumr_test_support::eventually("the next readable event", || match stream.read(&mut b) {
+        Ok(1) => true,
+        Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+        other => panic!("the session lost the connection: {other:?}"),
+    });
+    assert_eq!(&b, b"x");
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn an_interrupted_session_parks_between_looks_and_hears_notifications() {
+    let (slot, _events, _peer) = admitted();
+    let life = Life::attached(
+        &Config::default().transport,
+        straumr_base::time::Reading::system(),
+        &slot,
+    );
+    let (poller, _watcher) = Poller::start(
+        system(),
+        crate::streaming::Threads::default(),
+        crate::tuning::streaming::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
+    let outbox = Outbox::new(
+        (slot.socket().clone(), slot.seat.key),
+        &poller,
+        life.limits().clone(),
+        (crate::BLOCK, straumr_base::time::Timeout::Off),
+    );
+    let rung = Arc::<AtomicBool>::default();
+    let cell = ParkCell::default();
+    let output = Arc::clone(&outbox);
+    let (sent, events) = std::sync::mpsc::channel();
+    let on = move |event| {
+        sent.send(event).unwrap();
+        if event == Event::Readable {
+            assert!(output.hear().unwrap());
+            output.interrupted();
+        }
+        Ok(Next::Wait)
+    };
+    let mut session = std::pin::pin!(parked(
+        || Ok(Box::new(on)),
+        Arc::clone(&rung),
+        &cell,
+        Owner(outbox),
+        &life
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    for event in [
+        Event::Readable,
+        Event::Notified,
+        Event::Readable,
+        Event::Stopping,
+    ] {
+        if event == Event::Notified {
+            rung.store(true, Ordering::Release);
+        } else if event == Event::Stopping {
+            slot.meet(crate::blocking::listener::Fate::Stopped);
+        }
+        assert!(session.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            cell.take(),
+            Some(Ask::Session {
+                times: Times { look: Some(_), .. },
+                ..
+            })
+        ));
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [event]);
+    }
+    slot.meet(crate::blocking::listener::Fate::Forced);
+    assert!(matches!(
+        session.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert!(events.try_recv().is_err());
+}

@@ -255,7 +255,7 @@ fn test_upgrade_scanner_keeps_its_answer() {
             HttpRule::WhitespaceBeforeColon,
         ),
         (
-            b"GET / HTTP/1.1\r\nHost: a\r\nX: a\rb",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n",
             99,
             HttpRule::BareCr,
         ),
@@ -273,7 +273,11 @@ fn test_upgrade_scanner_keeps_its_answer() {
         let mut state = UpgradeHeadScan::default();
         let mut longer = wire.to_vec();
         for _ in 0..3 {
-            assert_eq!(state.request(&longer, max).unwrap_err(), error, "{wire:?}");
+            assert_eq!(
+                state.request(&longer, max).unwrap_err(),
+                error.into(),
+                "{wire:?}"
+            );
             longer.extend_from_slice(b"\r\nHost: a\r\n\r\n");
         }
     }
@@ -373,7 +377,7 @@ fn test_upgrade_scanner_reads_a_complete_head_for_each_method() {
             state
                 .response(wire, 99, crate::h1::ResponseContext::origin(Method::GET))
                 .unwrap_err(),
-            HttpRule::InvalidContentLength
+            HttpRule::InvalidContentLength.into()
         );
         assert!(matches!(
             state.response(wire, 99, crate::h1::ResponseContext::origin(Method::CONNECT)),
@@ -541,13 +545,20 @@ fn test_upgrade_scanner_with_empty_lines_before_a_request() {
         state.request(wire, whole - 1).unwrap_err(),
         Limits::head_left(whole - 1).over_head().into()
     );
-    // A bare CR is refused at the next byte behind an empty line too.
+    // The line ending decides a bare CR even behind an empty line.
     let mut state = UpgradeHeadScan::default();
     assert!(matches!(
         state.request(b"\r", 99),
         Ok(crate::h1::Parsed::Partial)
     ));
-    assert_eq!(state.request(b"\r\n\rX", 99).unwrap_err(), HttpRule::BareCr);
+    assert!(matches!(
+        state.request(b"\r\n\rX", 99),
+        Ok(crate::h1::Parsed::Partial)
+    ));
+    assert_eq!(
+        state.request(b"\r\n\rX\r\n", 99).unwrap_err(),
+        HttpRule::BareCr.into()
+    );
     let mut state = UpgradeHeadScan::default();
     assert_eq!(
         state.request(b"\r\n", 1).unwrap_err(),
@@ -569,7 +580,10 @@ fn test_upgrade_scanner_refuses_an_empty_line_before_a_response_only() {
                     crate::h1::ResponseContext::origin(Method::GET),
                 )
                 .err();
-            assert_eq!(error, (end > 1).then_some(HttpRule::InvalidStartLine));
+            assert_eq!(
+                error,
+                (end > 1).then_some(HttpRule::InvalidStartLine.into())
+            );
             assert_eq!(
                 matches!(
                     state.request(&request[..end], 99),
@@ -763,7 +777,7 @@ fn replaced_upgrade_storage_never_lends_stale_spans() {
             changed.extend_from_slice(suffix);
             assert_eq!(
                 state.request(&changed, 99).unwrap_err(),
-                HttpRule::InvalidHeaderName
+                HttpRule::InvalidHeaderName.into()
             );
         }
     }

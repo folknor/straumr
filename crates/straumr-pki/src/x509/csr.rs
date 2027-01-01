@@ -124,7 +124,7 @@ pub(crate) fn attributes(exts: &[Extension]) -> Vec<u8> {
     }
     // extensionRequest ::= Extensions ::= SEQUENCE OF Extension.
     let exts_seq = extension::encode_extensions(exts);
-    let values = encode_tlv(tag::SET, &exts_seq); // values SET OF { Extensions }
+    let values = encode_tlv(tag::Tag::SET, &exts_seq); // values SET OF { Extensions }
     let attr = encode_sequence(&[encode_oid(oid::EXTENSION_REQUEST), values].concat());
     encode_context::<0>(&attr) // [0] IMPLICIT SET OF Attribute
 }
@@ -319,9 +319,12 @@ impl CertificationRequest {
         } = Frame::read(&der)?;
         let key = match AnyPublicKey::from_spki_der(spki.as_bytes()).map_err(Error::from) {
             Ok(key) => Ok(key),
-            Err(error @ (Error::UnsupportedAlgorithm | Error::UnsupportedPssParameters)) => {
-                Err(error)
-            }
+            Err(
+                error @ (Error::UnsupportedAlgorithm
+                | Error::UnknownKeyAlgorithm(_)
+                | Error::UnknownKeyCurve(_)
+                | Error::UnsupportedPssParameters),
+            ) => Err(error),
             Err(error) => return Err(error),
         };
         let names = match extensions
@@ -402,7 +405,7 @@ impl CertificationRequest {
     /// imposes no further strength policy on the signature algorithm. A caller
     /// must separately decide which keys and algorithms to trust.
     pub fn verify_self_signed(&self) -> Result<VerifiedRequest<'_>, Error> {
-        let key = self.key.as_ref().map_err(|e| *e)?;
+        let key = self.key.as_ref().map_err(Clone::clone)?;
         self.signed.evidence().verify(key)?;
         Ok(VerifiedRequest { request: self, key })
     }

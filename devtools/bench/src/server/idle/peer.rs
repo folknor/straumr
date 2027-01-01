@@ -1,5 +1,7 @@
 //! The clients' side, in its own process.
 
+use straumr_bench::wire::Version;
+
 use super::{DONE, ORDINARY, PROTOCOL, Plan, STALLED, State, pattern, step_limit};
 use crate::common::{Args, Failure, Outcome};
 use std::io::{self, BufRead as _, Read, Write};
@@ -41,15 +43,18 @@ fn connect(address: &str) -> io::Result<Box<dyn Io>> {
 }
 
 impl Connection {
-    fn open(address: &str, h2: bool) -> Result<Self, Failure> {
+    fn open(address: &str, version: Version) -> Result<Self, Failure> {
         Ok(Self {
             io: connect(address).map_err(|e| format!("connecting: {e}"))?,
-            h2: h2.then(|| Box::new(ClientConn::new(H2Config::new().auto_release(true)))),
+            h2: (version == Version::H2)
+                .then(|| Box::new(ClientConn::new(H2Config::new().auto_release(true)))),
             stream: None,
         })
     }
     fn send(&mut self, data: &[u8]) -> Outcome {
-        self.io.write_all(data).map_err(|e| format!("sending: {e}"))
+        self.io
+            .write_all(data)
+            .map_err(|e| format!("sending: {e}").into())
     }
     fn flush(&mut self) -> Outcome {
         while let Some(conn) = &mut self.h2
@@ -60,7 +65,7 @@ impl Connection {
                 .write(conn.output())
                 .map_err(|e| format!("sending: {e}"))?;
             if n == 0 {
-                return Err("the socket took no bytes".to_owned());
+                return Err("the socket took no bytes".to_owned().into());
             }
             conn.consume_output(n)
                 .map_err(|e| format!("sending: {e}"))?;
@@ -90,7 +95,7 @@ impl Connection {
 
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, Failure> {
         match self.io.read(buf).map_err(|e| format!("reading: {e}"))? {
-            0 => Err("the server closed a connection".to_owned()),
+            0 => Err("the server closed a connection".to_owned().into()),
             n => Ok(n),
         }
     }
@@ -106,7 +111,7 @@ impl Connection {
         if body == expected {
             Ok(())
         } else {
-            Err(format!("a body of {} bytes is wrong", body.len()))
+            Err(format!("a body of {} bytes is wrong", body.len()).into())
         }
     }
 
@@ -123,16 +128,22 @@ impl Connection {
                 return Ok((head, rest));
             }
             if got.len() > 16 * 1024 {
-                return Err("a head without an end".to_owned());
+                return Err("a head without an end".to_owned().into());
             }
         }
     }
 
     fn answer_h1(&mut self, length: usize, buf: &mut [u8]) -> Result<Vec<u8>, Failure> {
         let (head, mut body) = self.head(buf)?;
-        let framing = format!("\r\ncontent-length: {length}\r\n");
-        if !head.starts_with("HTTP/1.1 200 ") || !head.contains(&framing) {
-            return Err(format!("a reply that begins {:?}", head.lines().next()));
+        use straumr_bench::wire::{Fields, Framing, status};
+        let mut lines = head.split("\r\n");
+        let code = status(lines.next().unwrap_or_default().as_bytes())?;
+        let mut fields = Fields::default();
+        for line in lines.take_while(|s| !s.is_empty()) {
+            fields.add(line.as_bytes())?;
+        }
+        if code != 200 || fields.get() != Some(Framing::Length(length)) {
+            return Err(format!("a reply that begins {:?}", head.lines().next()).into());
         }
         while body.len() < length {
             let n = self.receive(buf)?;
@@ -174,11 +185,11 @@ impl Connection {
                         }
                         // A server that stops says so, and answers all the same.
                         H2Event::GoAway { .. } => {}
-                        event => return Err(format!("not expected: {event:?}")),
+                        event => return Err(format!("not expected: {event:?}").into()),
                     }
                 }
                 if !moved {
-                    return Err("the connection stopped taking input".to_owned());
+                    return Err("the connection stopped taking input".to_owned().into());
                 }
             }
             self.flush()?;
@@ -186,7 +197,7 @@ impl Connection {
         if accepted {
             Ok(body)
         } else {
-            Err("the server did not answer 200".to_owned())
+            Err("the server did not answer 200".to_owned().into())
         }
     }
 
@@ -199,7 +210,7 @@ impl Connection {
         if head.starts_with("HTTP/1.1 101 ") && rest.is_empty() {
             Ok(())
         } else {
-            Err(format!("no session: {:?}", head.lines().next()))
+            Err(format!("no session: {:?}", head.lines().next()).into())
         }
     }
 
@@ -214,7 +225,7 @@ impl Connection {
         if back == message.as_bytes() {
             Ok(())
         } else {
-            Err("an echo is not what was sent".to_owned())
+            Err("an echo is not what was sent".to_owned().into())
         }
     }
 }
@@ -245,15 +256,15 @@ pub(super) fn peer(args: &mut Args) -> Outcome {
     };
     for order in io::stdin().lock().lines() {
         let order = order.map_err(|e| format!("reading orders: {e}"))?;
-        match order.as_str() {
-            "warm" => {
-                let mut connection = Connection::open(&address, plan.h2)?;
+        match super::Order::parse(&order)? {
+            super::Order::Warm => {
+                let mut connection = Connection::open(&address, plan.version)?;
                 connection.ask("/")?;
                 connection.answer(&ordinary, &mut buf)?;
             }
-            "open" => {
+            super::Order::Open => {
                 for index in 0..plan.connections {
-                    let mut connection = Connection::open(&address, plan.h2)?;
+                    let mut connection = Connection::open(&address, plan.version)?;
                     match plan.state {
                         State::Idle => {
                             connection.ask("/")?;
@@ -268,15 +279,14 @@ pub(super) fn peer(args: &mut Args) -> Outcome {
                     all.push(connection);
                 }
             }
-            "round-1" => round(&mut all, 1, &mut buf)?,
-            "round-2" => round(&mut all, 2, &mut buf)?,
-            "finish" => {
+            super::Order::First => round(&mut all, 1, &mut buf)?,
+            super::Order::Last => round(&mut all, 2, &mut buf)?,
+            super::Order::Finish => {
                 for connection in &mut all {
                     connection.answer(&expected, &mut buf)?;
                 }
             }
-            "close" => all.clear(),
-            other => return Err(format!("no such order: {other:?}")),
+            super::Order::Close => all.clear(),
         }
         let mut out = io::stdout().lock();
         writeln!(out, "{order}")

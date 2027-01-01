@@ -1,19 +1,29 @@
 //! Client IP resolution. Choose one forwarding header per listener.
-use crate::RequestMessage;
+use crate::{Peer, RequestMessage};
 use std::net::{IpAddr, Ipv6Addr};
 use straumr_http_core::grammar::{is_ows, is_token};
 
 pub use crate::issues::{Forwarding, WalkError, WalkProblem};
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    Peer,
-    Header { field: Forwarding, hops: usize },
+#[derive(Clone, Copy, Debug)]
+pub enum ClientAddress {
+    Transport(Peer),
+    Header {
+        address: IpAddr,
+        field: Forwarding,
+        hops: usize,
+    },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClientAddress {
-    pub address: IpAddr,
-    pub origin: Origin,
+impl ClientAddress {
+    pub fn ip(self) -> Option<IpAddr> {
+        match self {
+            Self::Transport(Peer::Tcp(socket)) => Some(socket.ip()),
+            Self::Header { address, .. } => Some(address),
+            Self::Transport(Peer::Unix | Peer::InProcess) => None,
+        }
+    }
 }
+// Independent grammar properties. Forwarded can be quoted, Real-IP
+// must be single, and the X-Forwarded-For list needs neither restriction.
 struct Rule {
     singleton: bool,
     quoted: bool,
@@ -42,31 +52,35 @@ impl Forwarding {
 }
 
 /// Configure one per listener. Trust only proxies that append to or replace the selected field.
-pub struct Policy<F> {
+/// The transport predicate sees the real peer, including Unix. Do not trust
+/// the default InProcess peer as evidence of a proxy. The hop predicate sees
+/// only addresses from the selected header. Both receive canonical IPs.
+pub struct Policy<P, F> {
+    peer: P,
     field: Forwarding,
     max_hops: usize,
     trusted: F,
 }
-impl<F: Fn(IpAddr) -> bool> Policy<F> {
-    pub fn new(field: Forwarding, max_hops: usize, trusted: F) -> Self {
+impl<P: Fn(Peer) -> bool, F: Fn(IpAddr) -> bool> Policy<P, F> {
+    pub fn new(field: Forwarding, max_hops: usize, peer: P, trusted: F) -> Self {
         Self {
+            peer,
             field,
             max_hops,
             trusted,
         }
     }
     /// Walk repeated field lines from right to left. Never fall back to another field.
-    pub fn resolve(
-        &self,
-        h: &RequestMessage<'_>,
-        peer: IpAddr,
-    ) -> Result<ClientAddress, WalkError> {
-        let address = peer.to_canonical();
-        if !(self.trusted)(address) {
-            return Ok(ClientAddress {
-                address,
-                origin: Origin::Peer,
-            });
+    pub fn resolve(&self, h: &RequestMessage<'_>, peer: Peer) -> Result<ClientAddress, WalkError> {
+        let peer = match peer {
+            Peer::Tcp(mut socket) => {
+                socket.set_ip(socket.ip().to_canonical());
+                Peer::Tcp(socket)
+            }
+            other => other,
+        };
+        if !(self.peer)(peer) {
+            return Ok(ClientAddress::Transport(peer));
         }
         self.walk(h).map_err(|problem| WalkError {
             field: self.field,
@@ -95,12 +109,10 @@ impl<F: Fn(IpAddr) -> bool> Policy<F> {
                 }
                 hops += 1;
                 let address = (rule.parse)(entry?)?.to_canonical();
-                let client = ClientAddress {
+                let client = ClientAddress::Header {
                     address,
-                    origin: Origin::Header {
-                        field: self.field,
-                        hops,
-                    },
+                    field: self.field,
+                    hops,
                 };
                 if !(self.trusted)(address) {
                     return Ok(client);

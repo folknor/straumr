@@ -22,8 +22,8 @@ impl App {
     /// and can delay the timeout response. A running sync handler keeps its
     /// slot until it returns.
     pub fn request_timeout(&mut self, budget: straumr_base::time::Timeout) {
-        self.has_deadline = true;
-        self.layer(move |req, next| async move {
+        self.routes.has_deadline = true;
+        self.routes.layer(move |req, next| async move {
             if next.blocking {
                 return io::Error::from(crate::InvalidSetting::RequestTimeoutWithoutTokio).into();
             }

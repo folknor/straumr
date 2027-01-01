@@ -82,7 +82,7 @@ impl Work {
             .iter()
             .find(|(i, k, _)| *i == child.id && *k == digest)
         {
-            return Ok(*verdict);
+            return Ok(verdict.clone());
         }
         // As for CRLs, only execution spends a signature. The memo is
         // therefore bounded by that same allowance even for many namesakes.
@@ -92,7 +92,7 @@ impl Work {
         };
         self.signatures.charge()?;
         let verdict = admitted.verify().map_err(SignatureFault::Invalid);
-        self.edges.push((child.id, digest, verdict));
+        self.edges.push((child.id, digest, verdict.clone()));
         Ok(verdict)
     }
 }

@@ -207,6 +207,7 @@ impl HttpRule {
             Self::UnexpectedData => "data received when no message was expected",
             Self::UnexpectedUpgrade(reason) => match reason {
                 UpgradeRefusal::UploadIncomplete => "protocol switch before the upload finished",
+                UpgradeRefusal::InvalidConnection => "protocol switch with malformed Connection",
                 UpgradeRefusal::MissingConnection => "protocol switch without Connection upgrade",
                 UpgradeRefusal::MissingSelection => "protocol switch without a selected protocol",
                 UpgradeRefusal::InvalidSelection => "invalid selected upgrade protocol",
@@ -245,6 +246,7 @@ pub enum InterimRefusal {
 pub enum UpgradeRefusal {
     UploadIncomplete,
     MissingConnection,
+    InvalidConnection,
     MissingSelection,
     InvalidSelection,
     NotOffered,

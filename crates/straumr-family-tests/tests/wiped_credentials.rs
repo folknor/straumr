@@ -18,7 +18,7 @@ const LOGIN: &str =
     "TWF4aW1pbGlhbmEtRmVhdGhlcnN0b25laGF1Z2g6Y29ycmVjdC1ob3JzZS1iYXR0ZXJ5LXN0YXBsZS05NzMx";
 
 fn value(request: &Request) -> &HeaderValue {
-    let value = &request.headers["authorization"];
+    let value = &request.headers()["authorization"];
     assert!(value.is_sensitive());
     value
 }
@@ -51,7 +51,7 @@ fn exercise() {
 
     let closed = ClosedPort::new();
     let url = format!("http://{}/", closed.address());
-    let get = || Request::get(&url).unwrap();
+    let get = || Request::get(&url);
     let markers = || {
         [
             USER,
@@ -64,18 +64,18 @@ fn exercise() {
         .to_vec()
     };
 
-    let request = get().basic(USER, PASSWORD).unwrap();
+    let request = get().basic(USER, PASSWORD).build().unwrap();
     assert_eq!(value(&request), &format!("Basic {LOGIN}"));
-    let request = get().bearer(TOKEN).unwrap();
+    let request = get().bearer(TOKEN).build().unwrap();
     assert_eq!(value(&request), &format!("Bearer {TOKEN}"));
     // What takes a copy without wiping it is found.
-    let plain = || drop(get().header("authorization", TOKEN).unwrap());
+    let plain = || drop(get().header("authorization", TOKEN).build().unwrap());
     assert_eq!(search(markers(), plain), Some(2));
 
     let client = BlockingClient::try_new(Config::default()).unwrap();
     let work = || {
         // One replaces the other, and a clone outlives the request.
-        let request = get().basic(USER, PASSWORD).unwrap().bearer(TOKEN).unwrap();
+        let request = get().basic(USER, PASSWORD).bearer(TOKEN).build().unwrap();
         let clone = value(&request).clone();
         drop(request);
         drop(clone);
@@ -83,14 +83,19 @@ fn exercise() {
         assert!(
             get()
                 .bearer(concat!("access-token-5512-abcdef", "\n"))
+                .build()
                 .is_err()
         );
         assert!(
             get()
                 .basic(USER, concat!("correct-horse-battery-staple-9731", "\n"))
+                .build()
                 .is_err()
         );
-        for request in [get().basic(USER, PASSWORD), get().bearer(TOKEN)] {
+        for request in [
+            get().basic(USER, PASSWORD).build(),
+            get().bearer(TOKEN).build(),
+        ] {
             let error = client.send(request.unwrap()).err().unwrap();
             assert_eq!(error.connect_stage(), Some(ConnectStage::Dial), "{error:?}");
         }

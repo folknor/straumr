@@ -118,7 +118,7 @@ where
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() {
 /// let (_silent, server) = tokio::io::duplex(1024);
-/// let clock = Arc::new(ws::TokioClock::current());
+/// let clock = Arc::new(ws::TokioClock::try_current().unwrap());
 /// let deadline = Cutoff::after(clock, Duration::from_millis(10));
 /// let accepted = ws::accept_until(server, ServerOpening::new(), &AcceptPolicy::new(), &deadline).await;
 /// assert!(accepted.unwrap_err().is_timeout());

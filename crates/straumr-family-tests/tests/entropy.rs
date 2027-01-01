@@ -126,7 +126,7 @@ fn exercise() {
             .part("a", None, "text/plain", Body::empty())
             .with_entropy(Arc::clone(&source))
     };
-    let request = || Request::get("http://a.test/").unwrap();
+    let request = || Request::get("http://a.test/");
     let template = ClientHandshake::template();
     let open = || {
         ClientOpening::with_entropy(
@@ -136,9 +136,9 @@ fn exercise() {
         )
     };
 
-    let sent = request().multipart(form()).unwrap();
+    let sent = request().multipart(form()).build().unwrap();
     let boundary = format!("boundary=straumr-{}", "07".repeat(16));
-    let content_type = sent.headers["content-type"].to_str().unwrap();
+    let content_type = sent.headers()["content-type"].to_str().unwrap();
     assert!(content_type.ends_with(&boundary), "{content_type}");
     let key = ClientHandshake::with_nonce([7; 16]).key().to_owned();
     let opening = open().unwrap();
@@ -151,7 +151,7 @@ fn exercise() {
     let form = form();
     assert!(told().is_empty());
 
-    let http = request().multipart(form).err().unwrap();
+    let http = request().multipart(form).build().err().unwrap();
     assert_eq!(
         told(),
         [straumr_diagnostics::EntropyEvent::EntropyUnavailable]

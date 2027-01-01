@@ -216,7 +216,10 @@ fn scripts_that_cannot_be_had() {
         no_place(&error, https.port());
         // The request that needed the script has it as a failure of the proxy.
         let c = client(ProxyConnector::new(system(&url, PacFailure::NextSource)));
-        let error = c.send(Request::get("https://a.x/").unwrap()).err().unwrap();
+        let error = c
+            .send(Request::get("https://a.x/").build().unwrap())
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), straumr_http::ErrorKind::Proxy);
         assert_eq!(error.tls().unwrap().0, straumr_dial::TlsPeer::PacServer);
     }

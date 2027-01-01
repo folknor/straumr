@@ -20,6 +20,7 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
+use straumr_fuzz_engine::wire::{Cue, code};
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_dial::{Connect, Connector, HttpProtocol, Target, Transport};
@@ -303,7 +304,7 @@ impl Connector for Dialer {
         assert!(open < LIMIT, "more connections than there may be");
         let conduct = world.conducts.get(at % world.conducts.len().max(1));
         let conduct = conduct.copied().unwrap_or(0);
-        let wire = Wire::new(&world.answers);
+        let wire = Wire::new(&world.answers).without_yields();
         world.servers.push(Server {
             wire,
             conduct: Conduct::of(conduct),
@@ -334,7 +335,9 @@ struct Got {
 }
 
 async fn get(client: &Client, n: usize) -> Got {
-    let request = Request::get(&format!("http://peer.invalid/{n}")).unwrap();
+    let request = Request::get(&format!("http://peer.invalid/{n}"))
+        .build()
+        .unwrap();
     let kinds = |lost: &[straumr_http::Error]| {
         lost.iter()
             .map(|error| {
@@ -384,13 +387,7 @@ fn pool(data: &[u8], marks: &mut Marks) {
     let count = usize::from(input.byte() % 6);
     let conducts = input.take(count);
     let count = usize::from(input.byte() % 32);
-    let mut answers = input.take(count);
-    // A stream that only wakes its reader has not said that there is nothing.
-    for byte in &mut answers {
-        if *byte < 20 {
-            *byte += 20;
-        }
-    }
+    let answers = input.take(count);
     let rounds: Vec<Round> = std::iter::from_fn(|| (!input.0.is_empty()).then(|| input.byte()))
         .take(12)
         .map(|byte| Round {
@@ -604,7 +601,14 @@ fn seed(replays: bool, conducts: &[u8], answers: &[u8], rounds: &[u8]) -> Vec<u8
 }
 
 fn seeds() -> Vec<Seed> {
-    const HOLDS: &[u8] = &[70, 25, 45, 100, 200, 150];
+    const HOLDS: &[u8] = &[
+        code(70, Cue::Take(7)),
+        code(25, Cue::PutOff),
+        code(45, Cue::Interrupted),
+        code(100, Cue::Take(5)),
+        code(200, Cue::Take(usize::MAX)),
+        code(150, Cue::Take(7)),
+    ];
     vec![
         Seed::new(
             "one after the other",

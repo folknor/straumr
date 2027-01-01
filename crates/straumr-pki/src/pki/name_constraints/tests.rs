@@ -196,8 +196,14 @@ fn raw_name(rdns: &[(Oid<'_>, u8, &str)]) -> Vec<u8> {
     let body: Vec<u8> = rdns
         .iter()
         .flat_map(|&(o, t, v)| {
-            let atv = encode_sequence(&[encode_oid(o), encode_string(t, v)].concat());
-            encode_tlv(tag::SET, &atv)
+            let atv = encode_sequence(
+                &[
+                    encode_oid(o),
+                    encode_string(straumr_crypto::der::tag::TextTag::new(t).unwrap(), v),
+                ]
+                .concat(),
+            );
+            encode_tlv(tag::Tag::SET, &atv)
         })
         .collect();
     encode_sequence(&body)
@@ -447,9 +453,15 @@ fn nc_cab_forum_technically_constrained_sub_ca() {
         nc_ext_raw(
             &[
                 Dns("corp.example".into()).to_der(),
-                encode_tlv(0xA4, &corp.to_der()),
+                encode_tlv(
+                    straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+                    &corp.to_der(),
+                ),
             ],
-            &[encode_tlv(0x87, &[0u8; 8]), encode_tlv(0x87, &[0u8; 32])],
+            &[
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x87>(), &[0u8; 8]),
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x87>(), &[0u8; 32]),
+            ],
             false,
         )
     };
@@ -536,7 +548,7 @@ fn other_name_tlv(value: &str) -> Vec<u8> {
     // Microsoft UPN 1.3.6.1.4.1.311.20.2.3.
     let body = [
         encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
-        encode_context::<0>(&encode_string(tag::UTF8_STRING, value)),
+        encode_context::<0>(&encode_string(tag::TextTag::UTF8_STRING, value)),
     ]
     .concat();
     encode_context::<0>(&body)
@@ -591,7 +603,10 @@ fn nc_unsupported_subtree_form_fails_closed_only_when_presented() {
     }
     // A different unsupported form in the SAN (registeredID) is not
     // what an otherName subtree constrains.
-    let registered_id = straumr_crypto::der::encode_tlv(0x88, &[0x2b, 0x06, 0x01]);
+    let registered_id = straumr_crypto::der::encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+        &[0x2b, 0x06, 0x01],
+    );
     let (root, int, leaf) = build_nc_chain(
         None,
         Some(nc_ext_raw(&[other_name_tlv("ca@corp")], &[], true)),
@@ -622,7 +637,10 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
         let name = DistinguishedName::common_name("nc-forms-int");
         build_nc_chain(root, int, &name, &[], &cn, &[], leaf)
     };
-    let registered_id = straumr_crypto::der::encode_tlv(0x88, &[0x2b, 6, 1]);
+    let registered_id = straumr_crypto::der::encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+        &[0x2b, 6, 1],
+    );
     for unread in [other_name_tlv("user@corp"), registered_id] {
         for entries in [
             [host.clone(), unread.clone()],
@@ -835,11 +853,17 @@ fn an_excluded_mapped_network_prevents_anchor_admission() {
         .to_ipv6_mapped()
         .octets();
     let network = [&address[..], &[0xff; 13], &[0; 3]].concat();
-    let subtree = encode_sequence(&encode_tlv(0x87, &network));
+    let subtree = encode_sequence(&encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0x87>(),
+        &network,
+    ));
     let excluded = Extension {
         oid: oid::NAME_CONSTRAINTS.into(),
         critical: false,
-        value: encode_sequence(&encode_tlv(0xa1, &subtree)),
+        value: encode_sequence(&encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa1>(),
+            &subtree,
+        )),
     };
     let ca = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
     let key = crate::test_util::rsa_test_key_a();
@@ -855,8 +879,11 @@ fn an_excluded_mapped_network_prevents_anchor_admission() {
         &[ca, excluded],
     );
     let error = ConstraintList::Excluded.breaks(ConstraintRule::MappedAddress);
-    assert_eq!(cert.name_constraints(), Err(error));
-    assert_eq!(Certificate::from_der((cert.to_der()).to_vec()), Err(error));
+    assert_eq!(cert.name_constraints(), Err(error.clone()));
+    assert_eq!(
+        Certificate::from_der((cert.to_der()).to_vec()),
+        Err(error.clone())
+    );
     let mut roots = RootCertStore::new();
     assert_eq!(
         roots.add_der(cert.to_der()),

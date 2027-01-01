@@ -21,7 +21,7 @@ pub(super) struct Blocking {
 
 pub(super) struct Pause {
     needs: Needs,
-    reason: io::Error,
+    reason: drive::Reason,
 }
 
 /// Makes a read again for as long as it is interrupted. Nothing counts that: a signal can have cut
@@ -42,9 +42,12 @@ fn reading(mut call: impl FnMut() -> io::Result<usize>) -> Result<usize, Stop<Pa
             AfterRead::Deferred => Needs::Retry,
             AfterRead::Recalled => Needs::Recalled,
             AfterRead::NewsOfLoss => Needs::Loss,
-            AfterRead::Final => return Err(Stop::Failed(reason)),
+            AfterRead::Final => return Err(reason.into()),
         };
-        return Err(Stop::Later(Pause { needs, reason }));
+        return Err(Stop::Later(Pause {
+            needs,
+            reason: reason.into(),
+        }));
     }
 }
 
@@ -62,9 +65,12 @@ fn writing<T>(mut call: impl FnMut() -> io::Result<T>) -> Result<T, Stop<Pause>>
             }
             AfterWrite::NoRoom => Needs::Room,
             AfterWrite::Deferred => Needs::Retry,
-            AfterWrite::Final => return Err(Stop::Failed(reason)),
+            AfterWrite::Final => return Err(reason.into()),
         };
-        return Err(Stop::Later(Pause { needs, reason }));
+        return Err(Stop::Later(Pause {
+            needs,
+            reason: reason.into(),
+        }));
     }
 }
 
@@ -78,7 +84,7 @@ impl Blocking {
                     // It would wait once more, and there was no room just now.
                     Err(Stop::Later(Pause {
                         needs: Needs::Room,
-                        reason: ErrorKind::WouldBlock.into(),
+                        reason: io::Error::from(ErrorKind::WouldBlock).into(),
                     }))
                 })
             }
@@ -138,7 +144,7 @@ impl<S: Read + Write> Port<S> for Blocking {
     fn news_of_loss(&self) -> Option<Pause> {
         news_of_loss().map(|reason| Pause {
             needs: Needs::Loss,
-            reason,
+            reason: reason.into(),
         })
     }
     // Only a look that found nothing is a reason to end the input after output was lost.
@@ -153,8 +159,8 @@ impl<S: Read + Write> Port<S> for Blocking {
 
 fn settle<T>(result: Result<T, Stop<Pause>>) -> io::Result<T> {
     result.map_err(|stop| match stop {
-        Stop::Later(p) => failure::opening(p.reason),
-        Stop::Failed(error) => error,
+        Stop::Later(p) => failure::opening(p.reason.take()),
+        Stop::Failed(error) => error.take(),
     })
 }
 
@@ -329,31 +335,41 @@ impl<S: Read + Write> TlsStream<S> {
         &mut self,
         call: impl FnOnce(&mut Self, &mut Blocking) -> Result<T, Stop<Pause>>,
     ) -> Attempt<T> {
-        self.unless_it_panics(|s| match call(s, &mut Blocking::default()) {
-            Ok(t) => Attempt::Done(t),
-            Err(Stop::Later(Pause { needs, reason })) => Attempt::Later { needs, reason },
-            Err(Stop::Failed(e)) => Attempt::Failed(StreamError(e)),
+        self.unless_it_panics(|s| {
+            // Drop the port and any earlier pause while the answer is still guarded.
+            let result = call(s, &mut Blocking::default());
+            match result {
+                Ok(t) => Attempt::Done(t),
+                Err(Stop::Later(Pause { needs, reason })) => Attempt::Later {
+                    needs,
+                    reason: reason.take(),
+                },
+                Err(Stop::Failed(e)) => Attempt::Failed(StreamError(e.take())),
+            }
         })
     }
-    fn read_into(&mut self, out: &mut [u8], mode: ReadMode) -> Attempt<Received> {
+    fn read_into(
+        &mut self,
+        port: &mut Blocking,
+        out: &mut [u8],
+        mode: ReadMode,
+    ) -> Result<Received, Stop<Pause>> {
         if out.is_empty() {
-            return Attempt::Done(Received::EmptyBuffer);
+            return Ok(Received::EmptyBuffer);
         }
-        self.call(|s, port| {
-            s.read_plain(port, mode, |plain| {
-                let n = out.len().min(plain.len());
-                out[..n].copy_from_slice(&plain[..n]);
-                n
-            })
+        self.read_plain(port, mode, |plain| {
+            let n = out.len().min(plain.len());
+            out[..n].copy_from_slice(&plain[..n]);
+            n
         })
     }
     pub fn try_read(&mut self, out: &mut [u8]) -> Attempt<Received> {
-        self.read_into(out, ReadMode::Normal)
+        self.call(|s, port| s.read_into(port, out, ReadMode::Normal))
     }
     /// Read without sending outstanding records. Requires a nonwaiting
     /// transport, as described by [`Self::read_past_output`].
     pub fn try_read_past_output(&mut self, out: &mut [u8]) -> Attempt<Received> {
-        self.read_into(out, ReadMode::PastOutput)
+        self.call(|s, port| s.read_into(port, out, ReadMode::PastOutput))
     }
     pub fn try_write(&mut self, buf: &[u8]) -> Attempt<usize> {
         self.call(|s, port| s.send(port, buf))
@@ -373,47 +389,42 @@ impl<S: Read + Write> TlsStream<S> {
     /// Read and offer outstanding output on a transport configured never to wait. A read that
     /// was [recalled](Needs::Recalled) or [put off](Needs::Retry) returns before anything is sent.
     pub fn read_immediate(&mut self, out: &mut [u8]) -> Attempt<Received> {
-        let read = self.try_read_past_output(out);
-        if let Attempt::Later {
-            needs: Needs::Recalled | Needs::Retry,
-            ..
-        } = read
-        {
-            return read;
-        }
-        if out.is_empty() || !self.output_owed() {
-            return read;
-        }
-        let flush = self.try_flush();
-        match (read, flush) {
-            (
-                Attempt::Later {
+        self.call(|s, port| {
+            let read = s.read_into(port, out, ReadMode::PastOutput);
+            if matches!(
+                read,
+                Err(Stop::Later(Pause {
+                    needs: Needs::Recalled | Needs::Retry,
+                    ..
+                }))
+            ) || out.is_empty()
+                || !s.output_owed()
+            {
+                return read;
+            }
+            s.wire.flush_owed = true;
+            let flush = s.drain(port);
+            let Err(Stop::Later(
+                mut pause @ Pause {
                     needs: Needs::Input,
                     ..
                 },
-                Attempt::Failed(_),
-            ) => self.try_read_past_output(out),
-            (
-                Attempt::Later {
-                    needs: Needs::Input,
-                    reason,
-                },
-                Attempt::Later {
+            )) = read
+            else {
+                return read;
+            };
+            match flush {
+                Err(Stop::Failed(_)) => s.read_into(port, out, ReadMode::PastOutput),
+                Err(Stop::Later(Pause {
                     needs: Needs::Room, ..
-                },
-            ) => Attempt::Later {
-                needs: Needs::Either,
-                reason,
-            },
-            (
-                Attempt::Later {
-                    needs: Needs::Input,
-                    ..
-                },
-                Attempt::Later { needs, reason },
-            ) => Attempt::Later { needs, reason },
-            (read, _) => read,
-        }
+                })) => {
+                    pause.needs = Needs::Either;
+                    Err(Stop::Later(pause))
+                }
+                Err(Stop::Later(other)) => Err(Stop::Later(other)),
+                Ok(()) => Err(Stop::Later(pause)),
+            }
+        })
     }
     /// Ask the peer for new keys and change our own. Taken like a write: a
     /// [`WouldBlock`](ErrorKind::WouldBlock) means that earlier output is in

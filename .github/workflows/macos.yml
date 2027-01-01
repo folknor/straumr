@@ -100,7 +100,7 @@ jobs:
         # The hosted runner has no configured PAC URL for a native CFNetwork PAC exchange.
         # The filter names one test, and nextest fails if it matches none.
         run: |
-          cargo nextest run --profile ci --locked --workspace --all-features --run-ignored only --no-tests=fail -E 'binary_id(=straumr-proxy::tunnel) & test(=this_machine_can_be_read)' 2>&1 |
+          cargo nextest run --profile ci --locked --workspace --all-features --run-ignored only --no-tests=fail -E 'binary_id(=straumr-proxy::suite) & test(=tunnel::this_machine_can_be_read)' 2>&1 |
             tee macos-logs/proxy-settings.txt
       - name: Documentation tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

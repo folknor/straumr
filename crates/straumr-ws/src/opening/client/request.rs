@@ -317,10 +317,9 @@ impl<K> ClientRequest<K> {
             return Err(ConfigError::InvalidOrigin);
         }
         self.origin = None;
-        self.check_size(
-            self.minimum_size()?
-                .saturating_add(fields::ORIGIN.len() + 4 + origin.len()),
-        )?;
+        self.check_size(self.minimum_size()?.saturating_add(
+            HeaderField::new(fields::ORIGIN.as_bytes(), origin.as_bytes()).line_len(),
+        ))?;
         // configured: one origin
         self.origin = Some(ClientOrigin(origin.to_owned()));
         Ok(self)
@@ -354,8 +353,7 @@ impl<K> ClientRequest<K> {
         check_extra(self.headers.len(), name, value)?;
         self.check_size(
             self.minimum_size()?
-                .saturating_add(name.len() + 4)
-                .saturating_add(value.len()),
+                .saturating_add(HeaderField::new(name.as_bytes(), value).line_len()),
         )?;
         // configured: held against the request budget above
         let (name, value) = (name.to_owned(), value.to_vec().into());
@@ -522,5 +520,46 @@ impl<K> fmt::Debug for ClientRequest<K> {
                 }),
             )
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_field_budgets_equal_the_written_size() {
+        let make = || ClientHandshake::with_nonce([0; 16]);
+        let origin = "https://example.org";
+        let dest = Destination::new("a", "/").unwrap();
+        let mut wire = Vec::new();
+        make()
+            .with_origin(origin)
+            .unwrap()
+            .with_header("x-test", &[b'v'; 256])
+            .unwrap()
+            .write_request(dest, &mut wire)
+            .unwrap();
+        for limit in [wire.len() - 1, wire.len()] {
+            let configured = make()
+                .try_with_max_request_head(limit)
+                .unwrap()
+                .with_origin("null")
+                .unwrap()
+                .with_origin(origin)
+                .unwrap()
+                .with_header("x-test", &[b'v'; 256]);
+            if limit == wire.len() {
+                assert!(configured.is_ok());
+            } else {
+                assert_eq!(
+                    configured.unwrap_err(),
+                    ConfigError::RequestTooLarge {
+                        bytes: wire.len(),
+                        limit
+                    }
+                );
+            }
+        }
     }
 }

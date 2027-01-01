@@ -46,7 +46,7 @@ impl Network for Counted {
 pub fn through(url: &str) -> Result<Route, Failure> {
     Proxy::parse(url)
         .map(Route::Proxy)
-        .map_err(|e| format!("{url}: {e}"))
+        .map_err(|e| format!("{url}: {e}").into())
 }
 
 /// The client settings that the workloads start from. The peer compresses
@@ -60,17 +60,19 @@ pub fn config(connector: impl Connector + 'static) -> Config {
 }
 
 pub fn client(config: Config) -> Result<BlockingClient, Failure> {
-    BlockingClient::try_new(config).map_err(|e| format!("client: {e}"))
+    BlockingClient::try_new(config).map_err(|e| format!("client: {e}").into())
 }
 
 /// One request, its answer checked and read to the end.
 pub fn exchange(client: &BlockingClient, url: &str) -> Outcome {
-    let request = Request::get(url).map_err(|e| format!("{url}: {e}"))?;
+    let request = Request::get(url)
+        .build()
+        .map_err(|e| format!("{url}: {e}"))?;
     let mut response = client
         .send(request)
         .map_err(|e| format!("{url}: {}", WithCauses(&e)))?;
     if response.status != StatusCode::OK {
-        return Err(format!("{url}: the peer answered {}", response.status));
+        return Err(format!("{url}: the peer answered {}", response.status).into());
     }
     let mut body = [0; 16];
     let mut got = 0;
@@ -84,7 +86,7 @@ pub fn exchange(client: &BlockingClient, url: &str) -> Outcome {
         got += n;
     }
     if &body[..got] != ANSWER {
-        return Err(format!("{url}: the body is not the peer's"));
+        return Err(format!("{url}: the body is not the peer's").into());
     }
     Ok(())
 }

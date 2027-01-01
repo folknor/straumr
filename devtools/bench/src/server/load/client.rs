@@ -1,9 +1,13 @@
 //! `server-client --work standing|connect|bodies ...`: the load generator.
 
+use straumr_bench::wire::Transport;
+
+use straumr_bench::wire::Version;
+
 use super::stats::{self, Histogram, Lines, put_times, us};
-use super::wire::{Conn, Got, MOVED, Prepared, Progress, Target, alpn};
+use super::wire::{Conn, Got, MOVED, Prepared, Progress, Target};
 use super::{Shape, pin, size};
-use crate::common::{Args, Failure, Outcome, millis, read_fixture};
+use crate::common::{Args, Failure, Outcome, millis};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::Ipv4Addr;
@@ -21,11 +25,19 @@ pub fn run(args: &mut Args) -> Outcome {
     let target = target(args)?;
     let shape = Shape::parse(args)?;
     let work = args.string("work")?;
-    let what = Arc::new(Prepared::new(shape, target.tls.is_some()));
+    let what = Arc::new(Prepared::new(
+        shape,
+        if target.tls.is_some() {
+            Transport::Tls
+        } else {
+            Transport::Clear
+        },
+    ));
     match work.as_str() {
         "standing" => standing(args, &cpus, &target, &what),
         "connect" => connect(args, &cpus, &target, &what),
-        _ => bodies(args, &cpus, &target, &what),
+        "bodies" => bodies(args, &cpus, &target, &what),
+        _ => Err(crate::common::Class::Defect.error("unhandled choice")),
     }
 }
 
@@ -45,20 +57,20 @@ fn start(cpus: &[usize], target: &Target) -> Result<Runtime, Failure> {
 
 fn target(args: &mut Args) -> Result<Target, Failure> {
     let port = u16::try_from(args.u64("port")?).map_err(|e| e.to_string())?;
-    let h2 = args.string("protocol")? == "h2";
+    let version = Version::parse(args)?;
     let tls = match args.raw("root") {
         None => None,
         Some(root) => {
             let mut roots = RootCertStore::new();
             roots
-                .add_der(read_fixture(root.as_ref())?)
+                .add_der(straumr_bench::fixture::Fixture::Object.read(root.as_ref())?)
                 .map_err(|e| format!("root certificate: {e:?}"))?;
             let config = ClientConfig::builder(
                 crate::pki::load_client_policy().tls13_only(),
                 Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?,
             )
             .server_name("localhost")
-            .alpn(vec![alpn(h2).to_vec()])
+            .alpn(vec![version.protocol().alpn().to_vec()])
             .build()
             .map_err(|e| format!("client config: {e:?}"))?;
             Some(config)
@@ -66,7 +78,7 @@ fn target(args: &mut Args) -> Result<Target, Failure> {
     };
     Ok(Target {
         address: (Ipv4Addr::LOCALHOST, port).into(),
-        h2,
+        version,
         tls,
     })
 }
@@ -81,12 +93,13 @@ fn watch_dog(port: u16) {
         if moved != seen.0 {
             seen = (moved, Instant::now());
         } else if seen.1.elapsed() > crate::process::Step::Progress.limit() {
-            eprintln!(
-                "error: no reply for {} s",
-                crate::process::Step::Progress.limit().as_secs()
-            );
             sockets(port);
-            std::process::exit(1);
+            crate::common::Class::Peer
+                .error(format!(
+                    "no reply for {} s",
+                    crate::process::Step::Progress.limit().as_secs()
+                ))
+                .terminate(true);
         }
     }
 }
@@ -127,35 +140,39 @@ fn sockets(port: u16) {
 }
 
 /// Tell the server's process.
-fn say(word: &str) -> Outcome {
+fn say(signal: super::Signal) -> Outcome {
+    write_line(signal.text())
+}
+fn write_line(word: &str) -> Outcome {
     let mut out = std::io::stdout().lock();
     writeln!(out, "{word}")
         .and_then(|()| out.flush())
-        .map_err(|e| format!("telling the server's process: {e}"))
+        .map_err(|e| format!("telling the server's process: {e}").into())
 }
 
-fn hear(word: &str) -> Outcome {
+fn hear(signal: super::Signal) -> Outcome {
+    let word = signal.text();
     let line = crate::process::record(&mut std::io::stdin().lock())
         .map_err(|e| format!("hearing the server's process: {e}"))?
         .ok_or("server control pipe closed")?;
-    if line == word {
+    if super::Signal::parse(&line)? == signal {
         Ok(())
     } else {
-        Err(format!("the server's process said {line:?}, not {word}"))
+        Err(format!("the server's process said {line:?}, not {word}").into())
     }
 }
 
 fn tell(lines: Lines) -> Outcome {
     for (key, value) in lines {
-        say(&format!("{key}={value}"))?;
+        write_line(&format!("{key}={value}"))?;
     }
-    say("end")
+    say(super::Signal::End)
 }
 
 /// The generator's own CPU time, to see whether it was what held up the run.
 struct Effort {
     cpu: f64,
-    threads: HashMap<String, f64>,
+    threads: HashMap<straumr_bench::procfs::Task, f64>,
     start: Instant,
 }
 
@@ -209,7 +226,7 @@ async fn open(
         }
         let (target, what) = (target.clone(), Arc::clone(what));
         tasks.spawn(async move {
-            let mut conn = Conn::new(target.dial(None).await?.io, target.h2);
+            let mut conn = Conn::new(target.dial(None).await?.io, target.version);
             conn.ready(depth).await?;
             conn.run(&what, warmup, depth.min(size(warmup)?), &mut Got::default())
                 .await?;
@@ -237,8 +254,8 @@ fn standing(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepare
     args.finish()?;
     let runtime = start(cpus, target)?;
     let conns = runtime.block_on(open(target, what, connections, depth, warmup))?;
-    say("ready")?;
-    hear("go")?;
+    say(super::Signal::Ready)?;
+    hear(super::Signal::Go)?;
     let effort = Effort::start()?;
     let start = effort.start;
     let done = runtime.block_on(async {
@@ -253,7 +270,7 @@ fn standing(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepare
         }
         all(&mut tasks).await
     })?;
-    say("done")?;
+    say(super::Signal::Done)?;
     let mut lines = Lines::new();
     effort.put(&mut lines)?;
     let mut times = Histogram::default();
@@ -267,7 +284,7 @@ fn standing(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepare
     lines.push(("answered".into(), times.len().to_string()));
     lines.push(("first_done_ms".into(), millis(first).to_string()));
     lines.push(("mean_us".into(), us(times.mean_us())));
-    put_times(&mut lines, "latency", &times);
+    put_times(&mut lines, "latency", &times)?;
     tell(lines)?;
     runtime.block_on(close(conns))
 }
@@ -316,7 +333,7 @@ impl Visitor {
         let start = Instant::now();
         let from = source(self.dialed.fetch_add(1, Relaxed));
         let dialed = self.target.dial(Some(from)).await?;
-        let mut conn = Conn::new(dialed.io, self.target.h2);
+        let mut conn = Conn::new(dialed.io, self.target.version);
         conn.run(&self.what, 1, 1, &mut Got::default()).await?;
         let took = start.elapsed();
         seen.all.record(took);
@@ -417,7 +434,7 @@ impl Watchers {
                 tokio::select! {
                     Some(end) = self.ended.recv() => end.map(|()| None),
                     Some(conn) = self.probed.recv() => Ok(Some(conn)),
-                    else => Err("nobody watches".to_owned()),
+                    else => Err("nobody watches".to_owned().into()),
                 }
             };
             let next = tokio::time::timeout(crate::process::Step::Progress.limit(), next).await;
@@ -453,7 +470,8 @@ fn connect(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared
         "client" => Ends::Client,
         "leaver" => Ends::Leaver,
         "server" => Ends::Server,
-        _ => Ends::Evicted,
+        "evicted" => Ends::Evicted,
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     args.finish()?;
     let runtime = start(cpus, target)?;
@@ -475,8 +493,8 @@ fn connect(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared
         }
         Ok::<_, Failure>(())
     })?;
-    say("ready")?;
-    hear("go")?;
+    say(super::Signal::Ready)?;
+    hear(super::Signal::Go)?;
     let effort = Effort::start()?;
     let seen = runtime.block_on(async {
         let seen = visit(&visitor, clients, connections).await?;
@@ -485,21 +503,21 @@ fn connect(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared
         }
         Ok::<_, Failure>(seen)
     })?;
-    say("done")?;
+    say(super::Signal::Done)?;
     let mut lines = Lines::new();
     effort.put(&mut lines)?;
     lines.push(("answered".into(), seen.all.len().to_string()));
     lines.push(("mean_us".into(), us(seen.all.mean_us())));
-    put_times(&mut lines, "latency", &seen.all);
+    put_times(&mut lines, "latency", &seen.all)?;
     for (name, part) in [
         ("connect", &seen.connect),
         ("handshake", &seen.handshake),
         ("request", &seen.request),
     ] {
-        lines.push((format!("{name}_p50_us"), us(part.quantile_us(500))));
+        lines.push((format!("{name}_p50_us"), us(part.quantile_us(500)?)));
     }
     // Only now, or the server would count what this asks of it to the window.
-    hear("probe")?;
+    hear(super::Signal::Probe)?;
     let there_were = if ends == Ends::Evicted {
         warmup + standing + connections
     } else {
@@ -518,7 +536,14 @@ fn bodies(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared>
     let settle = Duration::from_millis(args.u64("settle-ms")?);
     args.finish()?;
     let runtime = start(cpus, target)?;
-    let first = Arc::new(Prepared::new(Shape::get(0), target.tls.is_some()));
+    let first = Arc::new(Prepared::new(
+        Shape::get(0),
+        if target.tls.is_some() {
+            Transport::Tls
+        } else {
+            Transport::Clear
+        },
+    ));
     let conns = runtime.block_on(async {
         let mut conns = open(target, &first, connections, depth, 1).await?;
         for conn in &mut conns {
@@ -526,8 +551,8 @@ fn bodies(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared>
         }
         Ok::<_, Failure>(conns)
     })?;
-    say("ready")?;
-    hear("go")?;
+    say(super::Signal::Ready)?;
+    hear(super::Signal::Go)?;
     let effort = Effort::start()?;
     let progress = Arc::new(Progress::default());
     let (release, released) = watch::channel(false);
@@ -547,14 +572,14 @@ fn bodies(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared>
     // of it is let go.
     std::thread::sleep(settle.saturating_sub(start.elapsed()));
     let (now, taken) = (snapshot(&progress), Instant::now());
-    say("held")?;
-    hear("release")?;
+    say(super::Signal::Held)?;
+    hear(super::Signal::Release)?;
     let lag = taken.elapsed();
     release.send_replace(true);
     let let_go = Instant::now();
     let conns = runtime.block_on(all(&mut tasks))?;
     let drain = let_go.elapsed();
-    say("done")?;
+    say(super::Signal::Done)?;
     let mut lines = now;
     lines.push(("snapshot_to_release_ms".into(), millis(lag).to_string()));
     lines.push(("drain_ms".into(), millis(drain).to_string()));

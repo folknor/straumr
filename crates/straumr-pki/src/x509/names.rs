@@ -39,7 +39,7 @@ text_name!(Uri);
 impl DnsPattern {
     /// Normalize a concrete DNS host or a pattern with one whole wildcard label.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let suffix = crate::ident::PresentedDns::split_pattern(text);
+        let suffix = crate::x509::presented::PresentedDns::split_pattern(text);
         let name = ReferenceName::parse(suffix.unwrap_or(text))
             .map_err(|_| Error::Malformed(Fault::HostName))?;
         let ReferenceName::Dns(dns) = name else {
@@ -77,7 +77,7 @@ impl Mailbox {
     /// address literals are outside the issuance profile.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let bad = Error::Malformed(Fault::AltNameText(TextName::Email));
-        let (local, domain) = text.split_once('@').ok_or(bad)?;
+        let (local, domain) = text.split_once('@').ok_or(bad.clone())?;
         let atom = |c: u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&c);
         if !local
             .split('.')
@@ -93,7 +93,7 @@ impl Mailbox {
 impl Uri {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let bad = Error::Malformed(Fault::AltNameText(TextName::Uri));
-        let (scheme, rest) = text.split_once(':').ok_or(bad)?;
+        let (scheme, rest) = text.split_once(':').ok_or(bad.clone())?;
         if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             || !scheme
                 .bytes()
@@ -124,7 +124,7 @@ impl GeneralName {
         for (index, host) in names.into_iter().enumerate() {
             super::ParseLimit::Hosts.check(index + 1)?;
             let host = host.as_ref();
-            let pattern = crate::ident::PresentedDns::split_pattern(host);
+            let pattern = crate::x509::presented::PresentedDns::split_pattern(host);
             let name = ReferenceName::parse(pattern.unwrap_or(host))
                 .map_err(|_| Error::Malformed(Fault::HostName))?;
             if seen.insert((pattern.is_some(), name.clone())) {

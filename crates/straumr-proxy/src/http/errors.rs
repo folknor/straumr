@@ -49,7 +49,8 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
         | Failure::BeforeNextRoute(limit)
         | Failure::OriginSetupTimeout(limit)
         | Failure::OriginTimeout { limit, .. } => timeout(*limit, None),
-        Failure::ProxyTlsSetup(e) | Failure::OriginTlsSetup(e) => Reason::Setup(Arc::clone(e)),
+        Failure::ProxyTlsSetup(e) => Reason::Setup(TlsPeer::Proxy, Arc::clone(e)),
+        Failure::OriginTlsSetup(e) => Reason::Setup(TlsPeer::Origin, Arc::clone(e)),
         Failure::OriginTls { source, .. } => {
             Reason::Tls(straumr_dial::TlsFailure::new(TlsPeer::Origin, source))
         }
@@ -73,7 +74,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
             RouteError::BlockingSetup(_) => Reason::Socket,
             RouteError::BlockingStream => Reason::InvalidSettings,
             RouteError::Dial { source, .. } => Reason::dial(source.error(), ConnectLimit::Share),
-            RouteError::ProxyTlsSetup(e) => Reason::Setup(Arc::clone(e)),
+            RouteError::ProxyTlsSetup(e) => Reason::Setup(TlsPeer::Proxy, Arc::clone(e)),
             RouteError::ProxyTls(source) => {
                 Reason::Tls(straumr_dial::TlsFailure::new(TlsPeer::Proxy, source))
             }
@@ -118,6 +119,46 @@ mod tests {
             route: crate::RouteTaken::Direct,
             error: error.into(),
         }))
+    }
+
+    #[test]
+    fn a_local_setup_failure_is_local_through_every_route() {
+        use std::io::{Error as Io, ErrorKind::Other};
+        use straumr_dial::TlsSetupError;
+        use straumr_tls::{TlsWorkerFault, tls::Error as Tls};
+        for (error, kind) in [
+            (
+                TlsSetupError::Worker(Io::from(std::io::ErrorKind::QuotaExceeded)),
+                LocalKind::TlsWorker(TlsWorkerFault::Failure),
+            ),
+            (
+                TlsSetupError::Session(Tls::NoVerificationTime),
+                LocalKind::Tls,
+            ),
+        ] {
+            let error = Arc::new(error);
+            for (peer, e) in [
+                (
+                    TlsPeer::Proxy,
+                    failed(RouteError::ProxyTlsSetup(Arc::clone(&error))),
+                ),
+                (
+                    TlsPeer::Proxy,
+                    ConnectError::before(Failure::ProxyTlsSetup(Arc::clone(&error))),
+                ),
+                (
+                    TlsPeer::Origin,
+                    ConnectError::before(Failure::OriginTlsSetup(Arc::clone(&error))),
+                ),
+            ] {
+                let evidence = error.tls().map(|t| (peer, t));
+                assert_eq!(e.error().io_kind(), Other);
+                assert_eq!(e.error().tls(), evidence);
+                let failure = unstaged_error(e);
+                assert_eq!(failure.kind(), ErrorKind::Local(kind));
+                assert_eq!(failure.tls(), evidence);
+            }
+        }
     }
 
     #[test]

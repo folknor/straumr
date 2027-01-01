@@ -10,17 +10,17 @@
 //!
 //! Failures of the transport and changed records are not here.
 
+use crate::tls_peers::Endpoint;
+use straumr_tls::tls::ProtocolVersion;
+
 use std::{
     cell::RefCell,
     collections::VecDeque,
     io::{self, ErrorKind, Read, Write},
     pin::Pin,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll, Wake, Waker},
+    sync::Arc,
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -302,18 +302,7 @@ impl AsyncWrite for Lent {
     }
 }
 
-#[derive(Default)]
-struct Flag(AtomicBool);
-impl Flag {
-    fn is_set(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-impl Wake for Flag {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
+use crate::wake::Flag;
 
 type Stream = TlsStream<TlsStream<Lent>>;
 
@@ -420,8 +409,8 @@ impl Near {
 struct Script {
     tokio: bool,
     /// Our end is the server, of the outer session and of the inner one.
-    serves: [bool; 2],
-    tls13: [bool; 2],
+    roles: [Endpoint; 2],
+    versions: [ProtocolVersion; 2],
     finale: Finale,
     closes: bool,
     answers: Vec<u8>,
@@ -437,8 +426,14 @@ impl Script {
         let finales = [Finale::Both, Finale::Inner, Finale::Outer, Finale::Cut];
         let mut script = Self {
             tokio: bit(0),
-            serves: [bit(1), bit(2)],
-            tls13: [bit(3), bit(4)],
+            roles: [bit(1), bit(2)].map(Endpoint::from_server_bit),
+            versions: [bit(3), bit(4)].map(|v| {
+                if v {
+                    ProtocolVersion::TLSv1_3
+                } else {
+                    ProtocolVersion::TLSv1_2
+                }
+            }),
             finale: finales[usize::from(end % 4)],
             // Before TLS 1.3 a goodbye of ours ends the outer session both ways, and nothing of
             // the inner one arrives any more. Only the asynchronous stream says that one too.
@@ -461,7 +456,10 @@ impl Script {
                     said += 1 + small * 64;
                     script.deeds.push_back(Deed::Say(1 + small * 64));
                 }
-                layer @ (4 | 5) if script.tls13[usize::from(layer - 4)] && updates < UPDATES => {
+                layer @ (4 | 5)
+                    if script.versions[usize::from(layer - 4)] == ProtocolVersion::TLSv1_3
+                        && updates < UPDATES =>
+                {
                     updates += 1;
                     script.deeds.push_back(Deed::Update { inner: layer == 5 });
                 }
@@ -473,13 +471,17 @@ impl Script {
     }
 }
 
-fn peers(tls13: bool) -> &'static Peers {
-    if tls13 { &TLS13 } else { &TLS12 }
+fn peers(version: ProtocolVersion) -> &'static Peers {
+    if version == ProtocolVersion::TLSv1_3 {
+        &TLS13
+    } else {
+        &TLS12
+    }
 }
 
-fn session(tls13: bool, serves: bool) -> Connection {
-    let peers = peers(tls13);
-    if serves {
+fn session(version: ProtocolVersion, role: Endpoint) -> Connection {
+    let peers = peers(version);
+    if role == Endpoint::Server {
         Connection::server(&peers.server)
     } else {
         Connection::client(&peers.client).unwrap()
@@ -488,7 +490,7 @@ fn session(tls13: bool, serves: bool) -> Connection {
 
 fn open(script: &Script, world: &Rc<RefCell<World>>) -> Stream {
     let lent = Lent(Rc::clone(world));
-    let [outer, inner] = [0, 1].map(|at| session(script.tls13[at], script.serves[at]));
+    let [outer, inner] = [0, 1].map(|at| session(script.versions[at], script.roles[at]));
     if !script.tokio {
         let below = TlsStream::new(lent, outer).expect("the outer handshake");
         return TlsStream::new(below, inner).expect("the inner handshake");
@@ -514,7 +516,7 @@ fn run(data: &[u8], marks: &mut Marks) {
     let Some(script) = Script::read(data) else {
         return;
     };
-    let [outer, inner] = [0, 1].map(|at| session(script.tls13[at], !script.serves[at]));
+    let [outer, inner] = [0, 1].map(|at| session(script.versions[at], script.roles[at].peer()));
     let world = Rc::new(RefCell::new(World {
         wire: Wire::new(&script.answers),
         far: Far {
@@ -633,7 +635,16 @@ fn seeds() -> Vec<Seed> {
     const TLS13: u8 = 1 << 3 | 1 << 4;
     const CLOSES: u8 = 4;
     // Short, put off, interrupted and yielded.
-    const HOLDS: &[u8] = &[70, 25, 45, 100, 5, 200, 150];
+    use straumr_fuzz_engine::wire::{Cue, code};
+    const HOLDS: &[u8] = &[
+        code(70, Cue::Take(7)),
+        code(25, Cue::PutOff),
+        code(45, Cue::Interrupted),
+        code(100, Cue::Take(5)),
+        code(5, Cue::Yielded),
+        code(200, Cue::Take(usize::MAX)),
+        code(150, Cue::Take(7)),
+    ];
     let talk = [
         [0, 200],
         [3, 90],

@@ -186,7 +186,7 @@ async fn test_tokio_opening_responses() {
 
 #[cfg(feature = "tokio")]
 fn within(limit: std::time::Duration) -> straumr_ws::Cutoff {
-    let clock = std::sync::Arc::new(straumr_ws::tokio::TokioClock::current());
+    let clock = std::sync::Arc::new(straumr_ws::tokio::TokioClock::try_current().unwrap());
     straumr_ws::Cutoff::after(clock, limit)
 }
 

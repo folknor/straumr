@@ -68,9 +68,17 @@ impl Element {
 
     fn write(&self) -> Vec<u8> {
         match &self.body {
-            Body::Bytes(bytes) => encode_tlv(self.tag, bytes),
-            Body::Elements(inner) => encode_tlv(self.tag, &write(inner)),
-            Body::Bits(inner) => encode_tlv(self.tag, &[&[0], &write(inner)[..]].concat()),
+            Body::Bytes(bytes) => {
+                encode_tlv(straumr_crypto::der::tag::Tag::new(self.tag).unwrap(), bytes)
+            }
+            Body::Elements(inner) => encode_tlv(
+                straumr_crypto::der::tag::Tag::new(self.tag).unwrap(),
+                &write(inner),
+            ),
+            Body::Bits(inner) => encode_tlv(
+                straumr_crypto::der::tag::Tag::new(self.tag).unwrap(),
+                &[&[0], &write(inner)[..]].concat(),
+            ),
             Body::Unread(bytes) => bytes.clone(),
         }
     }

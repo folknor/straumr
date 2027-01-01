@@ -90,7 +90,10 @@ fn driver_h2_a_server_is_told_why_the_connection_ends() {
         ..setup()
     })
     .unwrap();
-    let error = client.send(Request::get(&url).unwrap()).err().unwrap();
+    let error = client
+        .send(Request::get(&url).build().unwrap())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), ErrorKind::Protocol);
     straumr_test_support::joined("the peer", patience(), peer);
 }
@@ -117,7 +120,10 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
             ..setup()
         })
         .unwrap();
-        let error = client.send(Request::get(&url).unwrap()).err().unwrap();
+        let error = client
+            .send(Request::get(&url).build().unwrap())
+            .err()
+            .unwrap();
         assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(error.stream(), h2::frame::StreamId::new(3));
         if refused {
@@ -159,7 +165,9 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
             ..setup()
         })
         .unwrap();
-        let req = Request::get(&format!("{url}private?secret")).unwrap();
+        let req = Request::get(&format!("{url}private?secret"))
+            .build()
+            .unwrap();
         let result = client.send(req);
         assert_eq!(result.is_ok(), answered);
         if answered {
@@ -210,7 +218,7 @@ fn driver_h2_ping_timeout() {
         ..setup()
     })
     .unwrap();
-    let error = c.send(Request::get(&url).unwrap()).err().unwrap();
+    let error = c.send(Request::get(&url).build().unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::PingTimeout);
     assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
     assert_eq!(error.stream(), h2::frame::StreamId::new(1));
@@ -234,10 +242,11 @@ fn driver_h2_expect_rejected_and_cancel() {
         ..setup()
     })
     .unwrap();
-    let mut r = Request::new(Method::PUT, &url)
-        .unwrap()
-        .body(Body::bytes("secret"));
-    r.expect_continue = true;
+    let r = Request::builder(Method::PUT, &url)
+        .body(Body::bytes("secret"))
+        .expect_continue()
+        .build()
+        .unwrap();
     let response = c.send(r).unwrap();
     assert_eq!(response.status, 417);
     response.bytes().unwrap();
@@ -314,7 +323,7 @@ fn driver_h2_a_reset_keeps_the_code_of_the_goaway() {
             ..setup()
         })
         .unwrap()
-        .send(Request::get(&url).unwrap())
+        .send(Request::get(&url).build().unwrap())
         .and_then(BlockingResponse::bytes)
         .unwrap_err();
         straumr_test_support::joined("the peer", patience(), t);

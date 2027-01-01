@@ -76,11 +76,7 @@ pub enum Deed {
     Drop,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Endpoint {
-    Client,
-    Server,
-}
+use crate::tls_peers::Endpoint;
 
 pub struct Script {
     pub driver: Driver,

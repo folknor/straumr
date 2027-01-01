@@ -4,9 +4,11 @@
 //!
 //! `http-decode`: the download again, of one compressed file.
 
+use straumr_bench::wire::Version;
+
 use super::content::Content;
 use super::{Agent, Bench, Driver, Files, Wire, get};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::io::Read;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -42,7 +44,7 @@ impl App {
             let body = answer.bytes().await.map_err(|e| format!("body: {e}"))?;
             self.pieces.fetch_add(1, Relaxed);
             if body.len() as u64 != self.content.len() {
-                return Err(format!("a body of {} bytes", body.len()));
+                return Err(format!("a body of {} bytes", body.len()).into());
             }
             return self.content.check(0, &body);
         }
@@ -66,13 +68,11 @@ impl App {
         if at == self.content.len() {
             Ok(())
         } else {
-            Err(format!("a body of {at} bytes"))
+            Err(format!("a body of {at} bytes").into())
         }
     }
 
     async fn upload(&self) -> Outcome {
-        let mut request =
-            Request::new(Method::POST, &self.url).map_err(|e| format!("{}: {e}", self.url))?;
         let len = self.sized.then(|| self.content.len());
         let source = || Source {
             content: self.content.clone(),
@@ -82,7 +82,7 @@ impl App {
             sleep: None,
             pieces: Arc::clone(&self.pieces),
         };
-        request.body = if self.read == 0 {
+        let body = if self.read == 0 {
             let mut whole = Vec::new();
             let mut source = Source {
                 read: usize::MAX,
@@ -96,6 +96,10 @@ impl App {
         } else {
             Body::tokio(source(), len)
         };
+        let request = Request::builder(Method::POST, &self.url)
+            .body(body)
+            .build()
+            .map_err(|e| format!("{}: {e}", self.url))?;
         let answer = self.agent.send(request).await;
         let mut answer = answer.map_err(|e| format!("send: {e}"))?;
         answer.check(self.wire)?;
@@ -159,7 +163,11 @@ impl tokio::io::AsyncRead for Source {
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
@@ -173,7 +181,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     args.finish()?;
     let transfers = total / size;
 
-    let mut phases = Phases::start(markers);
     let mut script = vec![("window", window.to_string()), ("unit", read.to_string())];
     script.push((if up { "upload" } else { "body" }, size.to_string()));
     if !up && !sized {
@@ -209,9 +216,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let before = bench.edge(0)?;
     let warmed = app.pieces.load(Relaxed);
 
-    phases.open_window();
+    let measuring = setup.open();
     bench.engine.run(transfer(transfers))?;
-    let window_len = phases.close_window();
+    let measured = measuring.close();
+    let window_len = measured.duration();
 
     let pieces = app.pieces.load(Relaxed) - warmed;
     let after = bench.edge(0)?;
@@ -225,48 +233,61 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::APP_PIECE_BYTES, total / pieces.max(1));
     let mib = total as f64 / f64::from(1 << 20);
     report.measure(field::MIB_PER_S, mib / window_len.as_secs_f64());
-    let (mut opened, mut closed) = (before.snapshot.get("stream_window"), 0);
-    if wire.h2 {
-        closed = after.snapshot.get("stream_window");
+    let (mut opened, mut closed) = (before.snapshot.counts.stream_window, 0);
+    if wire.version == Version::H2 {
+        closed = after.snapshot.counts.stream_window;
     } else {
         opened = 0;
     }
     let writes = after.tally.writes - before.tally.writes;
-    let span = bench.span(before, after, report)?;
-    span.put(
+    let span = bench.span(&before, after, report)?;
+    super::stats::put!(
+        span,
         report,
-        &[
-            "accepted",
-            "requests",
-            "received",
-            "sent",
-            "data_in",
-            "data_out",
-            "data_out_small",
-            "updates_stream",
-            "updates_connection",
-            "updates_unit",
-            "settings",
-            "pings",
-        ],
+        accepted,
+        requests,
+        received,
+        sent,
+        data_in,
+        data_out,
+        data_out_small,
+        updates_stream,
+        updates_connection,
+        updates_unit,
+        settings,
+        pings,
     );
     // What the client let its peer send on a stream, at both edges.
     report.measure(field::CLIENT_WINDOW_FIRST, opened);
     report.measure(field::CLIENT_WINDOW_LAST, closed);
-    report.measure(field::UPDATE_BYTES_MEDIAN_BELOW, span.median("update"));
-    report.measure(field::DATA_BYTES_MEDIAN_BELOW, span.median("data"));
-    let updates = span.get("updates_stream") + span.get("updates_connection");
+    report.measure(
+        field::UPDATE_BYTES_MEDIAN_BELOW,
+        span.delta.update_sizes.median(),
+    );
+    report.measure(
+        field::DATA_BYTES_MEDIAN_BELOW,
+        span.delta.data_sizes.median(),
+    );
+    let updates = span.delta.updates_stream + span.delta.updates_connection;
     let per_mib = |n: u64| n as f64 / mib;
     report.measure(field::UPDATES_PER_MIB, per_mib(updates));
     report.measure(field::WRITES_PER_MIB, per_mib(writes));
-    let frames = span.get(if up { "data_in" } else { "data_out" });
+    let frames = if up {
+        span.delta.data_in
+    } else {
+        span.delta.data_out
+    };
     report.measure(field::DATA_FRAMES_PER_MIB, per_mib(frames));
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
-pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn decode(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
@@ -277,7 +298,6 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let requests = args.u64("requests")?;
     args.finish()?;
 
-    let mut phases = Phases::start(markers);
     let mut script = vec![("file", encoded.display().to_string())];
     if coding != "identity" {
         script.push(("coding", coding.clone()));
@@ -305,8 +325,8 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         let body = answer.bytes().await.map_err(|e| format!("body: {e}"))?;
         Ok::<_, Failure>((left, body))
     })?;
-    if whole.0 || whole.1 != read_fixture(&plain)? {
-        return Err("the decoded body is not the plain file".to_owned());
+    if whole.0 || whole.1 != straumr_bench::fixture::Fixture::Roads.read(&plain)? {
+        return Err("the decoded body is not the plain file".to_owned().into());
     }
     let transfer = async |n: u64| {
         for _ in 0..n {
@@ -317,9 +337,10 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     bench.engine.run(transfer(10))?;
     let before = bench.edge(0)?;
 
-    phases.open_window();
+    let measuring = setup.open();
     bench.engine.run(transfer(requests))?;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let after = bench.edge(0)?;
     drop(app);
@@ -327,12 +348,12 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     report.describe(field::CODING, coding);
     report.measure(field::ASKED_REQUESTS, requests);
     report.measure(field::DECODED_BYTES, content.len());
-    let span = bench.span(before, after, report)?;
-    span.put(report, &["accepted", "requests", "sent"]);
-    report.measure(field::ENCODED_BYTES, span.get("sent") / requests);
+    let span = bench.span(&before, after, report)?;
+    super::stats::put!(span, report, accepted, requests, sent);
+    report.measure(field::ENCODED_BYTES, span.delta.sent / requests);
     let mib = content.len() as f64 * requests as f64 / f64::from(1 << 20);
     report.measure(field::DECODED_MIB_PER_S, mib / window.as_secs_f64());
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Entry, Fields, Got, Outcome, SETUP, UPGRADE};
+use super::{Entry, Fields, Got, Outcome, UPGRADE};
 use straumr_fuzz_engine::Seed;
 use straumr_test_support::http2::{
     ACK, CONTINUATION, DATA, END_HEADERS, END_STREAM, Frame, GOAWAY, HEADERS, PING, RESET,
@@ -436,19 +436,15 @@ const GET: u8 = 0x82;
 const POST: u8 = 0x83;
 
 pub fn seeds() -> Vec<Seed> {
-    let setup = |changes: &[(usize, u8)]| {
-        let mut setup = [0; SETUP];
-        setup[0] = 2;
-        // Cut in four places, with every kind of answer from the stream.
-        setup[8..].copy_from_slice(&[4, 20, 90, 130, 220, 0, 60, 200, 10, 30, 45, 75]);
-        for &(at, byte) in changes {
-            setup[at] = byte;
-        }
-        setup
-    };
-    let seed = |changes: &[(usize, u8)], frames: &[Vec<u8>]| {
+    use super::Slot;
+    let seed = |changes: &[(Slot, u8)], frames: &[Vec<u8>]| {
         let settings = built(SETTINGS, 0, 0, &[]);
-        [&setup(changes)[..], &settings, &frames.concat()].concat()
+        [
+            &super::prefix(2, super::SHORT, changes)[..],
+            &settings,
+            &frames.concat(),
+        ]
+        .concat()
     };
     let whole = END_STREAM | END_HEADERS;
     let get = |stream, letter| built(HEADERS, whole, stream, &head(GET, letter));
@@ -495,26 +491,33 @@ pub fn seeds() -> Vec<Seed> {
     let late = [post(1, b'a'), data(1, END_STREAM, b"abc"), data(1, 0, b"x")];
     // There is only room for a part of the settings, and at one moment the input fails and the
     // output does too.
-    let stuck = &[(1, 1), (2, 7), (3, 20), (5, 30), (7, 30), (8, 0)];
+    let stuck = &[
+        (Slot::EndReady, 1),
+        (Slot::FaultTime, 7),
+        (Slot::After, 20),
+        (Slot::At, 30),
+        (Slot::Delay, 30),
+        (Slot::Count, 0),
+    ];
     vec![
         Seed::new(
             "HTTP/2: several streams",
-            seed(&[(1, 2)], &several),
+            seed(&[(Slot::EndReady, 2)], &several),
             &["HTTP/2"],
         ),
         Seed::new(
             "HTTP/2: too large a head",
-            seed(&[(6, 1)], &[built(HEADERS, whole, 1, &large)]),
+            seed(&[(Slot::Stop, 1)], &[built(HEADERS, whole, 1, &large)]),
             &["refused"],
         ),
         Seed::new(
             "HTTP/2: the most credit",
-            seed(&[(2, 4), (3, 60)], &overflow),
+            seed(&[(Slot::FaultTime, 4), (Slot::After, 60)], &overflow),
             &["HTTP/2"],
         ),
         Seed::new(
             "HTTP/2: a length with zeros in front",
-            seed(&[(1, 2)], &zeros),
+            seed(&[(Slot::EndReady, 2)], &zeros),
             &["HTTP/2"],
         ),
         Seed::new(
@@ -524,13 +527,16 @@ pub fn seeds() -> Vec<Seed> {
         ),
         Seed::new(
             "HTTP/2: data behind the end",
-            seed(&[(1, 2), (8, 1), (9, 230)], &late),
+            seed(
+                &[(Slot::EndReady, 2), (Slot::Count, 1), (Slot::Cuts, 230)],
+                &late,
+            ),
             // Where all of it comes at once there is no answer.
             &["refused"],
         ),
         Seed::new(
             "HTTP/2: a reset beside a request",
-            seed(&[(0, 0xc2)], &reset),
+            seed(&[(Slot::Flags, 0xc2)], &reset),
             &["HTTP/2"],
         ),
         Seed::new(
@@ -540,7 +546,13 @@ pub fn seeds() -> Vec<Seed> {
         ),
         Seed::new(
             "HTTP/2: a handler that takes longer than the connection may",
-            seed(&[(1, 2), (2, 8 * 4)], &[get(1, b'f')]),
+            seed(
+                &[
+                    (Slot::EndReady, 2),
+                    (Slot::FaultTime, super::fault_time(0, 4)),
+                ],
+                &[get(1, b'f')],
+            ),
             &["HTTP/2", "out of time"],
         ),
     ]

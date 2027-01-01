@@ -6,17 +6,51 @@
 //! and the asynchronous one returns `Pending` for it.
 use super::*;
 
+/// Until handed to the caller or latched by the stream, either a pause or
+/// a failure can be superseded. Its cause belongs to the transport and its
+/// destructor must never see or change the marks of this read.
+pub(super) struct Reason(io::Error);
+
+impl Reason {
+    pub(super) fn take(mut self) -> io::Error {
+        core::mem::replace(&mut self.0, ErrorKind::Other.into())
+    }
+}
+impl From<io::Error> for Reason {
+    fn from(error: io::Error) -> Self {
+        Self(error)
+    }
+}
+impl core::ops::Deref for Reason {
+    type Target = io::Error;
+    fn deref(&self) -> &io::Error {
+        &self.0
+    }
+}
+impl Drop for Reason {
+    fn drop(&mut self) {
+        if self.0.get_ref().is_some() {
+            let error = core::mem::replace(&mut self.0, ErrorKind::Other.into());
+            if std::thread::panicking() {
+                straumr_base::panics::discard(error);
+            } else {
+                straumr_base::panics::let_go(error);
+            }
+        }
+    }
+}
+
 /// Why something did not get to its end.
 pub(super) enum Stop<H> {
     /// The transport cannot do it now. What was to be sent is kept, and the same call can be
     /// made again.
     Later(H),
-    Failed(io::Error),
+    Failed(Reason),
 }
 
 impl<H> From<io::Error> for Stop<H> {
     fn from(error: io::Error) -> Self {
-        Self::Failed(error)
+        Self::Failed(error.into())
     }
 }
 
@@ -180,9 +214,9 @@ impl<S> TlsStream<S> {
             let n = port.write(&mut self.io, self.wire.pending())?;
             let n = straumr_base::Transfer::Write
                 .check(self.wire.pending().len(), n)
-                .map_err(|e| Stop::Failed(e.into()))?;
+                .map_err(|e| Stop::from(io::Error::from(e)))?;
             if n == 0 {
-                return Err(Stop::Failed(ErrorKind::WriteZero.into()));
+                return Err(io::Error::from(ErrorKind::WriteZero).into());
             }
             self.wire.advance(n);
             self.wire.flush_owed = true;
@@ -191,7 +225,7 @@ impl<S> TlsStream<S> {
 
     pub(super) fn not_sent<H>(&mut self, stop: Stop<H>) -> Stop<H> {
         match stop {
-            Stop::Failed(error) => self.fail_output(error).into(),
+            Stop::Failed(error) => self.fail_output(error.take()).into(),
             later => later,
         }
     }
@@ -234,7 +268,7 @@ impl<S> TlsStream<S> {
         let read = port.read(&mut self.io, buf).and_then(|n| {
             straumr_base::Transfer::Read
                 .check(buf.len(), n)
-                .map_err(|e| Stop::Failed(e.into()))
+                .map_err(|e| Stop::from(io::Error::from(e)))
         });
         if matches!(read, Ok(n) if n > 0) {
             // The next look can find nothing for the same reasons as the first: Tokio holds
@@ -245,7 +279,7 @@ impl<S> TlsStream<S> {
         }
         let Some(lost) = self.lost_output().cloned() else {
             return read.map_err(|stop| match stop {
-                Stop::Failed(error) => self.not_heard(error).into(),
+                Stop::Failed(error) => self.not_heard(error.take()).into(),
                 later => later,
             });
         };
@@ -363,7 +397,7 @@ impl<S> TlsStream<S> {
             match self.receive(port) {
                 // What was authenticated before the failure comes first.
                 Err(Stop::Failed(error)) if !matches!(self.fill(), Ok(true)) => {
-                    return Err(error.into());
+                    return Err(Stop::Failed(error));
                 }
                 Ok(()) | Err(Stop::Failed(_)) => {}
                 later => later?,
@@ -407,7 +441,7 @@ impl<S> TlsStream<S> {
             // The session has ended and queued its alert, so the stream is over as well.
             return self
                 .told(port, Err(StreamStop::send(error)))
-                .map_err(Stop::Failed);
+                .map_err(Stop::from);
         }
         drop(self.drain(port));
         Ok(())
@@ -463,7 +497,7 @@ impl<S> TlsStream<S> {
             // If the peer has closed, reading cannot help, and only the output can still make
             // progress.
             Err(Stop::Later(_)) if !P::BLOCKS && !self.conn.received_close_notify() => {}
-            Err(Stop::Failed(error)) => return Err(failure::opening(error).into()),
+            Err(Stop::Failed(error)) => return Err(failure::opening(error.take()).into()),
             Err(stop) => return Err(stop),
         }
         storage.resize(self.quiet.room(), 0);

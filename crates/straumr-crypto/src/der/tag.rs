@@ -59,3 +59,82 @@ pub const fn context_primitive<const N: u8>() -> u8 {
 pub const fn context<const N: u8>() -> u8 {
     const { ShortTag::new(N).unwrap().constructed() }
 }
+
+/// One tag octet accepted by the short-form DER reader. This checks framing
+/// only. The writer of the contents is responsible for their value grammar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tag(u8);
+
+impl Tag {
+    pub const fn new(value: u8) -> Option<Self> {
+        if value & 0x1f == 0x1f || matches!(value, 0 | 0x20 | 15 | 0x2f) {
+            None
+        } else {
+            Some(Self(value))
+        }
+    }
+    pub const fn fixed<const VALUE: u8>() -> Self {
+        const { Self::new(VALUE).unwrap() }
+    }
+    pub(crate) const fn byte(self) -> u8 {
+        self.0
+    }
+}
+
+/// A string encoded from UTF-8 bytes or an ASCII subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextTag(pub(super) Tag);
+impl TextTag {
+    pub const fn new(value: u8) -> Option<Self> {
+        match value {
+            UTF8_STRING | PRINTABLE_STRING | IA5_STRING | UTC_TIME | GENERALIZED_TIME => {
+                Some(Self(Tag(value)))
+            }
+            _ => None,
+        }
+    }
+    pub const fn fixed<const VALUE: u8>() -> Self {
+        const { Self::new(VALUE).unwrap() }
+    }
+}
+
+/// INTEGER or a primitive context-specific implicit tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegerTag(pub(super) Tag);
+impl IntegerTag {
+    pub const INTEGER: Self = Self(Tag(INTEGER));
+    pub const fn implicit<const N: u8>() -> Self {
+        Self(Tag(context_primitive::<N>()))
+    }
+}
+
+impl Tag {
+    pub const fn context<const N: u8>() -> Self {
+        Self(context::<N>())
+    }
+    pub const fn primitive<const N: u8>() -> Self {
+        Self(context_primitive::<N>())
+    }
+}
+
+impl Tag {
+    pub const GENERALIZED_TIME: Self = Self::fixed::<{ GENERALIZED_TIME }>();
+    pub const BIT_STRING: Self = Self::fixed::<{ BIT_STRING }>();
+    pub const BOOLEAN: Self = Self::fixed::<{ BOOLEAN }>();
+    pub const ENUMERATED: Self = Self::fixed::<{ ENUMERATED }>();
+    pub const INTEGER: Self = Self::fixed::<{ INTEGER }>();
+    pub const NULL: Self = Self::fixed::<{ NULL }>();
+    pub const OCTET_STRING: Self = Self::fixed::<{ OCTET_STRING }>();
+    pub const OID: Self = Self::fixed::<{ OID }>();
+    pub const SEQUENCE: Self = Self::fixed::<{ SEQUENCE }>();
+    pub const SET: Self = Self::fixed::<{ SET }>();
+    pub const UTC_TIME: Self = Self::fixed::<{ UTC_TIME }>();
+    pub const UTF8_STRING: Self = Self::fixed::<{ UTF8_STRING }>();
+}
+
+impl TextTag {
+    pub const GENERALIZED_TIME: Self = Self::fixed::<{ GENERALIZED_TIME }>();
+    pub const IA5_STRING: Self = Self::fixed::<{ IA5_STRING }>();
+    pub const UTC_TIME: Self = Self::fixed::<{ UTC_TIME }>();
+    pub const UTF8_STRING: Self = Self::fixed::<{ UTF8_STRING }>();
+}

@@ -35,28 +35,14 @@ fn secure(name: &str, alpn: &[&[u8]]) -> (ServerConfig, RootCertStore) {
     (config, own.roots())
 }
 #[cfg(feature = "h2")]
-fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
-    let mut data = u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..].to_vec();
-    data.extend_from_slice(&[kind, flags]);
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(bytes);
-    data
-}
+mod peer;
+#[cfg(feature = "h2")]
+use peer::frame;
 /// Answers the first request over HTTP/2 with this header block and no body.
 #[cfg(feature = "h2")]
 fn answer_h2(s: &mut (impl Read + Write), block: &[u8]) {
-    let mut preface = [0; 24];
-    s.read_exact(&mut preface).unwrap();
-    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-    loop {
-        let mut head = [0; 9];
-        s.read_exact(&mut head).unwrap();
-        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
-        s.read_exact(&mut vec![0; length as usize]).unwrap();
-        if head[3] == 1 {
-            break;
-        }
-    }
+    peer::preface(s);
+    assert_eq!(peer::request(s), 1);
     let answer = [frame(4, 0, 0, &[]), frame(1, 5, 1, block)].concat();
     s.write_all(&answer).unwrap();
     s.flush().unwrap();
@@ -93,7 +79,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
                 ..config(policy)
             })
             .unwrap();
-            let request = Request::get(&format!("http://{address}/")).unwrap();
+            let request = Request::get(&format!("http://{address}/")).build().unwrap();
             let response = client.send(request).unwrap();
             assert_eq!(response.protocol, HttpProtocol::Http1);
             assert_eq!(response.text().unwrap(), "ok");
@@ -112,7 +98,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
                 ..config(ProtocolPolicy::Http2PriorKnowledgeOnHttp)
             })
             .unwrap();
-            let request = Request::get(&format!("http://{address}/")).unwrap();
+            let request = Request::get(&format!("http://{address}/")).build().unwrap();
             assert_eq!(client.send(request).unwrap().protocol, HttpProtocol::Http2);
             drop(client);
             straumr_test_support::joined("the peer", patience(), peer);
@@ -181,7 +167,7 @@ fn an_https_server_selects_from_the_offer() {
             })
             .unwrap();
             let response = client
-                .send(Request::get("https://localhost/").unwrap())
+                .send(Request::get("https://localhost/").build().unwrap())
                 .unwrap();
             assert_eq!(response.status, 200);
             assert_eq!(response.protocol, protocol, "{policy:?} {known:?}");
@@ -256,7 +242,7 @@ fn one_client_changes_the_version_with_the_scheme() {
         ("secure.test".to_owned(), HttpProtocol::Http2),
     ];
     let response = client
-        .send(Request::get("http://first.test/").unwrap())
+        .send(Request::get("http://first.test/").build().unwrap())
         .unwrap();
     assert_eq!(response.protocol, HttpProtocol::Http2);
     assert_eq!(response.url.as_str(), "https://secure.test/up");
@@ -265,7 +251,7 @@ fn one_client_changes_the_version_with_the_scheme() {
     assert_eq!(*asked.1.lock().unwrap(), expected);
 
     let next = response.headers["location"].to_str().unwrap();
-    let response = client.send(Request::get(next).unwrap()).unwrap();
+    let response = client.send(Request::get(next).build().unwrap()).unwrap();
     assert_eq!(response.protocol, HttpProtocol::Http1);
     assert_eq!(response.status, 200);
     expected.push(("last.test".to_owned(), HttpProtocol::Http1));
@@ -320,7 +306,7 @@ fn requests_to_an_http_server_dial_at_once() {
     thread::scope(|s| {
         for _ in 0..2 {
             s.spawn(|| {
-                let response = client.send(Request::get(&url).unwrap()).unwrap();
+                let response = client.send(Request::get(&url).build().unwrap()).unwrap();
                 assert_eq!(response.protocol, HttpProtocol::Http1);
             });
         }

@@ -19,30 +19,48 @@ fn only_http2_needs_a_worker_on_the_blocking_connection_thread() {
     let (entered, busy) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
-    app.blocking_route(Method::GET, "/hold", BodyLimit(0), move |_| {
-        entered.send(()).unwrap();
-        let result = wait.lock().unwrap().recv_timeout(patience());
-        assert_ne!(result, Err(mpsc::RecvTimeoutError::Timeout));
-        ok().body(&b"ok"[..])
-    });
+    app.routes.add(
+        Method::GET,
+        "/hold",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            entered.send(()).unwrap();
+            let result = wait.lock().unwrap().recv_timeout(patience());
+            assert_ne!(result, Err(mpsc::RecvTimeoutError::Timeout));
+            ok().body(&b"ok"[..])
+        }),
+    );
     let (called, calls) = mpsc::channel();
     let handled = called.clone();
-    app.blocking_route(Method::GET, "/handler", BodyLimit(0), move |_| {
-        handled.send("handler").unwrap();
-        ok().body(&b"ok"[..])
-    });
-    app.route(Method::GET, "/writer", BodyLimit(0), move |_| {
-        let written = called.clone();
-        async move {
-            Reply::writer(FinalStatus::OK, Some(2), move |out| {
-                written.send("writer").unwrap();
-                out.write_all(b"ok")
-            })
-        }
-    });
-    app.route(Method::GET, "/async", BodyLimit(0), |_| async {
-        ok().body(&b"ok"[..])
-    });
+    app.routes.add(
+        Method::GET,
+        "/handler",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            handled.send("handler").unwrap();
+            ok().body(&b"ok"[..])
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/writer",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let written = called.clone();
+            async move {
+                Reply::writer(FinalStatus::OK, Some(2), move |out| {
+                    written.send("writer").unwrap();
+                    out.write_all(b"ok")
+                })
+            }
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/async",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { ok().body(&b"ok"[..]) }),
+    );
 
     let server = start_with((Kind::Threads, true), app, |s| s.config = Config::default());
     let mut client = server.client();
@@ -136,19 +154,29 @@ fn synchronous_handlers_of_one_connection_run_at_once() {
         let meeting = Arc::new(Barrier::new(4));
         let begun = Arc::new(AtomicUsize::new(0));
         let (met, count) = (Arc::clone(&meeting), Arc::clone(&begun));
-        app.blocking_route(Method::GET, "/meet", BodyLimit(0), move |_| {
-            count.fetch_add(1, Ordering::SeqCst);
-            met.wait();
-            ok().body(&b"met"[..])
-        });
-        app.route(Method::GET, "/written", BodyLimit(0), |_| async {
-            Reply::writer(FinalStatus::OK, None, |out| {
-                for _ in 0..64 {
-                    out.write_all(&[1; 10_000])?;
-                }
-                Ok(())
-            })
-        });
+        app.routes.add(
+            Method::GET,
+            "/meet",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                met.wait();
+                ok().body(&b"met"[..])
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/written",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::writer(FinalStatus::OK, None, |out| {
+                    for _ in 0..64 {
+                        out.write_all(&[1; 10_000])?;
+                    }
+                    Ok(())
+                })
+            }),
+        );
         let server = start(at, app);
         let mut client = server.client();
         let meets: Vec<_> = (0..4).map(|_| client.get("/meet")).collect();
@@ -182,11 +210,16 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
         let begun = Arc::new(AtomicUsize::new(0));
         let mut app = app();
         let (waits, count) = (Arc::clone(&gate), Arc::clone(&begun));
-        app.blocking_route(Method::GET, "/busy", BodyLimit(0), move |_| {
-            count.fetch_add(1, Ordering::SeqCst);
-            waits.wait();
-            ok()
-        });
+        app.routes.add(
+            Method::GET,
+            "/busy",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                waits.wait();
+                ok()
+            }),
+        );
         let server = start_with(at, app, |setup| {
             let limits = setup.config.http2.as_mut().unwrap();
             *limits = limits.try_max_concurrent_streams(1).unwrap();
@@ -225,13 +258,18 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
         let given_up = Arc::new(AtomicUsize::new(0));
         let mut app = app();
         let (waits, count) = (Arc::clone(&gate), Arc::clone(&begun));
-        app.blocking_route(Method::GET, "/busy", BodyLimit(0), move |_| {
-            count.fetch_add(1, Ordering::SeqCst);
-            waits.wait();
-            ok()
-        });
+        app.routes.add(
+            Method::GET,
+            "/busy",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                waits.wait();
+                ok()
+            }),
+        );
         let (told, gave) = (Arc::clone(&quit), Arc::clone(&given_up));
-        app.layer(move |req, next| {
+        app.routes.layer(move |req, next| {
             let (told, gave) = (Arc::clone(&told), Arc::clone(&gave));
             async move {
                 if req.head().path() != "/busy" {

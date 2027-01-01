@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Longest CLI run per target, in seconds.
-pub const MAX_SECONDS: u64 = 120;
+const MAX_SECONDS: u64 = 120;
 
 fn verdict(name: &str, report: &Report) -> String {
     let Report {
@@ -45,19 +45,75 @@ fn verdict(name: &str, report: &Report) -> String {
         .collect();
     let made = made.join(", ");
     format!(
-        "{name}: {status}, {runs} runs in {took:?}, {inputs} inputs, {reached} of {edges} edges\n\
+        "{name}: {status}, {runs} runs in {took:?}, {inputs} inputs, {reached} of {edges} whole-build edges\n\
          {name}: new inputs that reached {made}"
     )
 }
 
-// One bounded record for the runner. Human diagnostics can change independently of the tag.
-pub(crate) fn terminal(name: &str, seed: u64, tag: &str, detail: &str) {
-    let detail: String = detail
-        .chars()
-        .take(4096)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    println!("@fuzz-v1\t{name}\t{seed}\t{tag}\t{detail}");
+#[derive(Clone, Copy)]
+pub(crate) enum Command {
+    Run(u64),
+    Replay,
+    Minimise,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Outcome {
+    Passed,
+    Expired,
+    Failed,
+    Seeds,
+    Error,
+}
+
+impl Outcome {
+    // The runner accepts a pass only after the supervisor exits successfully.
+    // A missing, truncated or duplicated record gives no result. A separate
+    // file would need the same protocol plus ownership and cleanup.
+    pub(crate) fn terminal(self, command: Command, name: &str, detail: &str) {
+        let (action, seed) = match command {
+            Command::Run(seed) => ("run", seed.to_string()),
+            Command::Replay => ("replay", "-".to_owned()),
+            Command::Minimise => ("minimise", "-".to_owned()),
+        };
+        let tag = match self {
+            Self::Passed => "passed",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+            Self::Seeds => "seeds",
+            Self::Error => "error",
+        };
+        let detail: String = detail
+            .chars()
+            .take(4096)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let record = format!("\n@fuzz-v2\t{action}\t{name}\t{seed}\t{tag}\t{detail}");
+        println!("{record}");
+    }
+
+    fn finish(self, command: Command, name: &str, part: Part, detail: &str) {
+        if matches!(self, Self::Passed) && !part.is_last() {
+            return;
+        }
+        self.terminal(command, name, detail);
+        match self {
+            Self::Passed => (),
+            Self::Failed | Self::Expired => std::process::exit(1),
+            Self::Error | Self::Seeds => std::process::exit(watchdog::REPORTED_ERROR),
+        }
+    }
+}
+
+fn complete(command: Command, name: &str, part: Part, result: Result<String, RunError>) {
+    let (outcome, detail) = match result {
+        Ok(detail) => (Outcome::Passed, detail),
+        Err(RunError::Seeds(message)) => (Outcome::Seeds, message),
+        Err(RunError::Harness(error)) => (Outcome::Error, error.to_string()),
+        Err(RunError::Finding(message)) => (Outcome::Failed, message),
+    };
+    eprintln!("{detail}");
+    outcome.finish(command, name, part, &detail);
 }
 
 fn inventory(targets: &[Target]) {
@@ -69,35 +125,23 @@ fn inventory(targets: &[Target]) {
 
 /// The run has passed only with its last part, which says so for all of them.
 fn finish(name: &str, random: u64, part: Part, report: Result<Report, RunError>) {
+    let command = Command::Run(random);
     let report = match report {
         Ok(report) => report,
-        Err(error) => {
-            let tag = match &error {
-                RunError::Seeds(_) => "seeds",
-                RunError::Harness(_) => "error",
-            };
-            let error = io::Error::from(error);
-            terminal(name, random, tag, &error.to_string());
-            eprintln!("{error}");
-            std::process::exit(watchdog::REPORTED_ERROR);
-        }
+        Err(error) => return complete(command, name, part, Err(error)),
     };
     let description = format!("{}, cpu={}", verdict(name, &report), Part::cpu());
     println!("{description}");
-    let tag = match report.end {
-        End::Passed if !part.is_last() => return,
-        End::Passed => "passed",
-        End::Expired { .. } => "expired",
-        End::Failed { .. } => "failed",
+    let outcome = match report.end {
+        End::Passed => Outcome::Passed,
+        End::Expired { .. } => Outcome::Expired,
+        End::Failed { .. } => Outcome::Failed,
     };
-    terminal(name, random, tag, &description);
-    if !matches!(report.end, End::Passed) {
-        std::process::exit(1);
-    }
+    outcome.finish(command, name, part, &description);
 }
 
 /// Runs from the package root supplied by the caller for corpus and artifact paths.
-/// `BINARY TARGET SECONDS [SEED]`, `BINARY minimise TARGET`, or
+/// `BINARY run TARGET SECONDS [SEED]`, `BINARY minimise TARGET`, or
 /// `BINARY replay TARGET FILE`.
 pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
     check_names(targets)?;
@@ -124,26 +168,40 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
         ["minimise", name] => {
             let target = find(name)?;
             // Only the edges that this CPU has are counted.
-            watchdog::supervise(root, &args, &[], None, |watch| {
-                let _guard = guard(root)?;
-                let pass = minimise(watch, root, target)?;
-                println!("{name}: removed {} of {} inputs", pass.removed, pass.of);
+            let command = Command::Minimise;
+            watchdog::supervise(root, &args, &[], Some((name, command)), |watch| {
+                let result = (|| {
+                    let _guard = guard(root)?;
+                    let pass = minimise(watch, root, target)?;
+                    Ok(format!(
+                        "{name}: removed {} of {} inputs",
+                        pass.removed, pass.of
+                    ))
+                })();
+                complete(command, name, watch.part, result);
                 Ok(())
             })
         }
         ["replay", name, file] => {
             let target = find(name)?;
-            watchdog::supervise(root, &args, CPUS, None, |watch| {
-                let stated = check_seeds(watch, target, &target.checked_seeds()?)?;
-                let input = read(Path::new(file))?;
-                let ran = replay_input(watch, target, &stated, &input)?
-                    .map_err(|failed| io::Error::other(format!("{name}: {file} {failed}")))?;
-                let cpu = Part::cpu();
-                println!("{name}: passed, cpu={cpu}, reached {:?}", ran.marks);
+            let command = Command::Replay;
+            watchdog::supervise(root, &args, CPUS, Some((name, command)), |watch| {
+                let result = (|| {
+                    let stated = check_seeds(watch, target, &target.checked_seeds()?)?;
+                    let input = read(Path::new(file))?;
+                    let ran = replay_input(watch, target, &stated, &input)?
+                        .map_err(|failed| RunError::Finding(format!("{name}: {file} {failed}")))?;
+                    let cpu = Part::cpu();
+                    Ok(format!(
+                        "{name}: passed, cpu={cpu}, reached {:?}",
+                        ran.marks
+                    ))
+                })();
+                complete(command, name, watch.part, result);
                 Ok(())
             })
         }
-        [name, seconds] | [name, seconds, _] => {
+        ["run", name, seconds] | ["run", name, seconds, _] => {
             let target = find(name)?;
             let seconds = number(seconds)?;
             if !(1..=MAX_SECONDS).contains(&seconds) {
@@ -152,15 +210,15 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                 )));
             }
             let time = Duration::from_secs(seconds);
-            let random = match args.get(2) {
+            let random = match args.get(3) {
                 Some(value) => number(value)?,
                 None => RandomState::new().hash_one(name),
             };
             watchdog::supervise(
                 root,
-                &[name, &seconds.to_string(), &random.to_string()],
+                &["run", name, &seconds.to_string(), &random.to_string()],
                 CPUS,
-                Some((name, random)),
+                Some((name, Command::Run(random))),
                 |watch| {
                     let time = time / watch.part.count;
                     let part = watch.part;
@@ -179,7 +237,7 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                                     inputs,
                                     reached,
                                 } = progress;
-                                println!("{name}: {runs} runs, {inputs} inputs, {reached} edges");
+                                println!("{name}: {runs} runs, {inputs} inputs, {reached} whole-build edges");
                             },
                         )
                     });
@@ -194,7 +252,7 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                 println!("  {}", t.name);
             }
             Err(io::Error::other(
-                "usage: TARGET SECONDS [SEED] | minimise TARGET | replay TARGET FILE | --list",
+                "usage: run TARGET SECONDS [SEED] | minimise TARGET | replay TARGET FILE | --list",
             ))
         }
     }
@@ -245,6 +303,21 @@ mod tests {
         let name = "example_1";
         let seed = u64::MAX;
         let end = match case.as_str() {
+            "replay" | "minimise" | "replay-failed" | "minimise-error" | "replay-first" => {
+                let action = if case.starts_with("minimise") {
+                    super::Command::Minimise
+                } else {
+                    super::Command::Replay
+                };
+                let part = if case == "replay-first" { FIRST } else { ONLY };
+                let outcome = match case.as_str() {
+                    "replay-failed" => Err(RunError::Finding("file failed".to_owned())),
+                    "minimise-error" => Err(io::Error::other("cannot read").into()),
+                    _ => Ok("done".to_owned()),
+                };
+                complete(action, name, part, outcome);
+                return;
+            }
             "inventory" => {
                 inventory(&[Target {
                     name,
@@ -262,27 +335,33 @@ mod tests {
                     .as_ref()
                     .map_or(Path::new("."), straumr_test_support::Scratch::path);
                 let args = ["--exact", "cli::tests::runner_protocol", "--nocapture"];
-                let result = watchdog::supervise(root, &args, &[], Some((name, seed)), |watch| {
-                    let target = Target {
-                        name,
-                        run: |_, _| {},
-                        seeds: Vec::new,
-                        words: &[],
-                        mutate: None,
-                    };
-                    watch.input(&target, false, &[1; 512], || ())?;
-                    if case == "idle" {
-                        process::exit(17);
-                    }
-                    let part = watch.part;
-                    watch.input(&target, case == "dead-seed", &[0, 42], || {
-                        if case == "reported" {
-                            let error = io::Error::other("checkpoint");
-                            finish(name, seed, part, Err(error.into()));
+                let result = watchdog::supervise(
+                    root,
+                    &args,
+                    &[],
+                    Some((name, super::Command::Run(seed))),
+                    |watch| {
+                        let target = Target {
+                            name,
+                            run: |_, _| {},
+                            seeds: Vec::new,
+                            words: &[],
+                            mutate: None,
+                        };
+                        watch.input(&target, false, &[1; 512], || ())?;
+                        if case == "idle" {
+                            process::exit(17);
                         }
-                        process::exit(17);
-                    })
-                });
+                        let part = watch.part;
+                        watch.input(&target, case == "dead-seed", &[0, 42], || {
+                            if case == "reported" {
+                                let error = io::Error::other("checkpoint");
+                                finish(name, seed, part, Err(error.into()));
+                            }
+                            process::exit(17);
+                        })
+                    },
+                );
                 assert!(result.is_err());
                 let dir = root.join("artifacts").join(name);
                 if matches!(case.as_str(), "idle" | "reported") {
@@ -297,15 +376,15 @@ mod tests {
                 process::exit(1);
             }
             "truncated" => {
-                print!("@fuzz-v1\t{name}\t{seed}\tpassed\tpartial");
+                print!("@fuzz-v2\trun\t{name}\t{seed}\tpassed\tpartial");
                 process::exit(0);
             }
             "duplicate" => {
-                terminal(name, seed, "passed", "first");
+                Outcome::Passed.terminal(super::Command::Run(seed), name, "first");
                 End::Passed
             }
             "disagree" => {
-                terminal(name, seed, "passed", "stopped");
+                Outcome::Passed.terminal(super::Command::Run(seed), name, "stopped");
                 process::exit(1);
             }
             "seeds" | "error" => {
@@ -357,7 +436,8 @@ mod tests {
             };
             verdict("t", &report)
         };
-        let rest = "7 runs in 1s, 2 inputs, 3 of 9 edges\nt: new inputs that reached a 0, b 4";
+        let rest =
+            "7 runs in 1s, 2 inputs, 3 of 9 whole-build edges\nt: new inputs that reached a 0, b 4";
         assert_eq!(said(End::Passed), format!("t: passed, {rest}"));
         let expired = End::Expired {
             left: 3,

@@ -17,10 +17,9 @@
 //! said how much it got. What the peer and the kernel do is most of the time
 //! there: the memory paths are for the wrapper, and these for what is left of it.
 
-use super::isolate;
 use super::peer::Peer;
 use super::support::through;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use futures_lite::{AsyncRead, AsyncWrite, future::block_on};
 use std::future::poll_fn;
 use std::hint::black_box;
@@ -166,7 +165,7 @@ struct Counts {
 
 #[expect(clippy::needless_pass_by_value, reason = "map_err passes it by value")]
 fn failed(e: io::Error) -> Failure {
-    format!("the connection: {}", WithCauses(&e))
+    format!("the connection: {}", WithCauses(&e)).into()
 }
 
 async fn put_all(io: &mut impl Calls, mut bytes: &[u8]) -> Outcome {
@@ -184,7 +183,7 @@ async fn answer(io: &mut impl Calls) -> Result<u64, Failure> {
     while got < said.len() {
         let rest = &mut said[got..];
         match poll_fn(|cx| io.get(cx, rest)).await.map_err(failed)? {
-            0 => return Err("the peer did not answer".to_owned()),
+            0 => return Err("the peer did not answer".to_owned().into()),
             n => got += n,
         }
     }
@@ -215,14 +214,14 @@ async fn transfer(io: &mut impl Calls, work: Work, total: u64) -> Result<Counts,
         .await
         .map_err(failed)?;
         if n == 0 {
-            return Err("the connection is over too soon".to_owned());
+            return Err("the connection is over too soon".to_owned().into());
         }
         counts.calls += 1;
         counts.partial += u64::from(n < size);
         left -= n as u64;
     }
     if work.peer && !work.down && answer(io).await? != total {
-        return Err("the peer got another number of bytes".to_owned());
+        return Err("the peer got another number of bytes".to_owned().into());
     }
     Ok(counts)
 }
@@ -231,15 +230,15 @@ async fn transfer(io: &mut impl Calls, work: Work, total: u64) -> Result<Counts,
 async fn measure(
     io: &mut impl Calls,
     work: Work,
-    phases: &mut Phases<'_>,
-) -> Result<(Counts, Duration), Failure> {
+    setup: straumr_bench::window::Setup,
+) -> Result<(Counts, straumr_bench::window::Closed), Failure> {
     // How large the kernel lets its buffers grow depends on what a connection has
     // done before. One that a proxy was asked for something on would be slower than
     // one that has only ever sent bulk data, whoever wraps it.
     transfer(io, work, work.total.min(WARMUP)).await?;
-    phases.open_window();
+    let measuring = setup.open();
     let counts = transfer(io, work, work.total).await?;
-    Ok((counts, phases.close_window()))
+    Ok((counts, measuring.close()))
 }
 
 /// The connector for a path, and where it is to go.
@@ -259,10 +258,10 @@ impl Way {
     async fn over_async(
         &self,
         work: Work,
-        phases: &mut Phases<'_>,
-    ) -> Result<(Counts, Duration), Failure> {
+        setup: straumr_bench::window::Setup,
+    ) -> Result<(Counts, straumr_bench::window::Closed), Failure> {
         if self.path == "memory" {
-            return measure(&mut Futures(Memory), work, phases).await;
+            return measure(&mut Futures(Memory), work, setup).await;
         }
         if self.is_bare() {
             let end = Cutoff::after(Arc::new(SystemClock), crate::process::Step::Drain.limit());
@@ -272,52 +271,56 @@ impl Way {
             let observer = DialWaitObserver::default();
             let socket = context.dial(list, Driver::Blocking, &end, &observer).await;
             let socket = socket.map_err(|e| WithCauses(&e).to_string())?;
-            return measure(&mut Futures(socket), work, phases).await;
+            return measure(&mut Futures(socket), work, setup).await;
         }
         let tunnel = self.connector.connect(&self.target).await;
         let tunnel = tunnel.map_err(|e| WithCauses(&e).to_string())?;
-        measure(&mut Futures(tunnel), work, phases).await
+        measure(&mut Futures(tunnel), work, setup).await
     }
 
     async fn over_tokio(
         &self,
         work: Work,
-        phases: &mut Phases<'_>,
-    ) -> Result<(Counts, Duration), Failure> {
+        setup: straumr_bench::window::Setup,
+    ) -> Result<(Counts, straumr_bench::window::Closed), Failure> {
         if self.path == "memory" {
-            return measure(&mut Tokio(Memory), work, phases).await;
+            return measure(&mut Tokio(Memory), work, setup).await;
         }
         if self.is_bare() {
             let socket = tokio::net::TcpStream::connect(self.address).await;
             let socket = socket.map_err(failed)?;
             #[expect(clippy::disallowed_methods, reason = "Linux takes it either way")]
             socket.set_nodelay(true).map_err(failed)?;
-            return measure(&mut Tokio(socket), work, phases).await;
+            return measure(&mut Tokio(socket), work, setup).await;
         }
         let tunnel = self.connector.connect_tokio(&self.target).await;
         let tunnel = tunnel.map_err(|e| WithCauses(&e).to_string())?;
-        measure(&mut Tokio(tunnel), work, phases).await
+        measure(&mut Tokio(tunnel), work, setup).await
     }
 
     fn over_blocking(
         &self,
         work: Work,
-        phases: &mut Phases<'_>,
-    ) -> Result<(Counts, Duration), Failure> {
+        setup: straumr_bench::window::Setup,
+    ) -> Result<(Counts, straumr_bench::window::Closed), Failure> {
         if self.is_bare() {
             let socket = TcpStream::connect(self.address).map_err(failed)?;
             #[expect(clippy::disallowed_methods, reason = "Linux takes it either way")]
             socket.set_nodelay(true).map_err(failed)?;
             let socket = TimedSocket::new(socket).map_err(failed)?;
-            return block_on(measure(&mut Blocking(socket), work, phases));
+            return block_on(measure(&mut Blocking(socket), work, setup));
         }
         let tunnel = self.connector.connect_blocking(&self.target);
         let tunnel = tunnel.map_err(|e| WithCauses(&e).to_string())?;
-        block_on(measure(&mut Blocking(tunnel), work, phases))
+        block_on(measure(&mut Blocking(tunnel), work, setup))
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let path = args.string("path")?;
     let api = args.string("api")?;
     let direction = args.string("direction")?;
@@ -329,18 +332,20 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .ok_or_else(|| args.reject("--chunks: no work, or too much"))?;
     let in_memory = path.starts_with("memory");
 
-    let (_, mut phases) = isolate::start(args, None, markers)?;
+    args.finish()?;
+
     let mut peer = Peer::start(Duration::ZERO)?;
     let before = peer.counts()?;
     let routes = match &*path {
-        "connect" => through(&format!("http://127.0.0.1:{}", peer.ports.proxy))?,
-        _ => Route::Direct,
+        "connect" => through(&format!("http://127.0.0.1:{}", peer.ports.proxy.0))?,
+        "socket" | "direct" | "memory" | "memory-tunnel" => Route::Direct,
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     let mut connector = ProxyConnector::new(Resolver::routes(vec![routes]));
     if in_memory {
         connector = connector.with_network(Arc::new(Memory));
     }
-    let origin = peer.ports.origin;
+    let origin = peer.ports.origin.0;
     let way = Way {
         connector,
         target: Target::new("http", "127.0.0.1", origin).map_err(|e| e.to_string())?,
@@ -353,26 +358,28 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         total,
         peer: !in_memory,
     };
-    let (counts, window) = match &*api {
-        "async" => block_on(way.over_async(work, &mut phases))?,
-        "blocking" => way.over_blocking(work, &mut phases)?,
-        _ => crate::runtime::current()
+    let (counts, measured) = match &*api {
+        "async" => block_on(way.over_async(work, setup))?,
+        "blocking" => way.over_blocking(work, setup)?,
+        "tokio-current" => crate::runtime::current()
             .enable_all()
             .build()
             .map_err(failed)?
-            .block_on(way.over_tokio(work, &mut phases))?,
+            .block_on(way.over_tokio(work, setup))?,
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     if !in_memory {
         // The warm-up and the window.
         let route = if way.path == "connect" {
-            "connect"
+            super::peer::Route::Connect
         } else {
-            "direct"
+            super::peer::Route::Direct
         };
         peer.counts()?.all_by(&before, route, 2)?;
     }
     peer.finish()?;
-    phases.finish(report);
+    let seconds = measured.duration().as_secs_f64();
+    let finished = measured.finish(report);
     report.describe(field::PATH, way.path);
     report.describe(field::API, api);
     report.describe(field::DIRECTION, direction);
@@ -382,10 +389,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::CALLS, counts.calls);
     report.measure(field::PARTIAL_CALLS, counts.partial);
     report.measure(field::PENDING_POLLS, counts.pending);
-    let seconds = window.as_secs_f64();
     report.measure(field::NS_PER_CALL, seconds * 1e9 / counts.calls as f64);
     if !in_memory {
         report.measure(field::MB_PER_S, total as f64 / 1e6 / seconds);
     }
-    Ok(())
+    Ok(finished)
 }

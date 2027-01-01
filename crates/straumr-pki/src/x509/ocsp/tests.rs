@@ -400,7 +400,7 @@ fn handmade_der(hash: Oid<'_>, single_exts: &[Extension], response_exts: &[Exten
 
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
     let mut sr = cert_id;
-    sr.extend_from_slice(&encode_tlv(tag::context_primitive::<0>(), &[])); // good [0] IMPLICIT NULL
+    sr.extend_from_slice(&encode_tlv(tag::Tag::primitive::<0>(), &[])); // good [0] IMPLICIT NULL
     sr.extend_from_slice(&now.to_generalized_time(TimeField::Time).unwrap()); // thisUpdate
     if !single_exts.is_empty() {
         sr.extend_from_slice(&encode_context::<1>(&ext_block(single_exts)));
@@ -465,7 +465,7 @@ fn a_damaged_sct_list_is_told_apart_from_none() {
     list.value = encode_octet_string(&[0, 0]);
     let damaged = handmade_response(core::slice::from_ref(&list), &[]).unwrap();
     let fault = Error::Malformed(Fault::EmptySctList);
-    assert_eq!(damaged.responses()[0].sct_list(), Err(fault));
+    assert_eq!(damaged.responses()[0].sct_list(), Err(fault.clone()));
     assert_eq!(damaged.check_extensions(), Err(OcspError::Row(0, fault)));
     list.critical = true;
     assert_eq!(
@@ -610,13 +610,13 @@ fn the_name_of_a_responder_is_a_name() {
     };
     let with = |id: Oid<'_>, value: &[u8]| {
         let attribute = encode_sequence(&[&encode_oid(id)[..], value].concat());
-        encode_sequence(&encode_tlv(tag::SET, &attribute))
+        encode_sequence(&encode_tlv(tag::Tag::SET, &attribute))
     };
     let private = straumr_crypto::oid!(1, 2, 3, 4);
     let foreign = with(private, &encode_sequence(&encode_null()));
     // What is not read hides nothing after it in the same name.
     let rdns = Reader::only_sequence(&foreign).unwrap().remaining();
-    let hiding = encode_sequence(&[rdns, &encode_tlv(tag::SET, &[])].concat());
+    let hiding = encode_sequence(&[rdns, &encode_tlv(tag::Tag::SET, &[])].concat());
     for fine in [
         issuer.subject_der().as_bytes(),
         &foreign,
@@ -628,11 +628,11 @@ fn the_name_of_a_responder_is_a_name() {
         (Vec::new(), None),
         (encode_integer(&[1]), None),
         (
-            encode_sequence(&encode_tlv(tag::SET, &[])),
+            encode_sequence(&encode_tlv(tag::Tag::SET, &[])),
             Some(NameRule::EmptyRdn),
         ),
         (
-            with(oid::COMMON_NAME, &encode_tlv(tag::UTF8_STRING, b"\n")),
+            with(oid::COMMON_NAME, &encode_tlv(tag::Tag::UTF8_STRING, b"\n")),
             Some(NameRule::Control),
         ),
         (
@@ -727,7 +727,10 @@ fn a_broken_row_says_what_is_wrong_with_it() {
 #[test]
 fn unknown_response_status_rejected() {
     // ENUMERATED 4 is reserved per the RFC 6960 ASN.1 module.
-    let body = encode_sequence(&encode_tlv(0x0a, &[4]));
+    let body = encode_sequence(&encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0x0a>(),
+        &[4],
+    ));
     assert_eq!(
         OcspResponse::from_der(body),
         Err(OcspError::Invalid(Error::Malformed(
@@ -747,7 +750,10 @@ fn an_unsuccessful_answer_is_told_as_what_it_is() {
         SigRequired,
         Unauthorized,
     ] {
-        let body = encode_sequence(&encode_tlv(0x0a, &[status as u8]));
+        let body = encode_sequence(&encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x0a>(),
+            &[status as u8],
+        ));
         assert_eq!(
             OcspResponse::from_der(body),
             Err(OcspError::Unsuccessful(status))
@@ -760,7 +766,7 @@ fn an_unsuccessful_answer_is_told_as_what_it_is() {
 fn a_response_has_a_body_if_it_is_successful_and_then_alone() {
     use straumr_crypto::der::Error::TrailingData;
     let good = handmade_response(&[], &[]).unwrap();
-    let status = |code| encode_tlv(0x0a, &[code]);
+    let status = |code| encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x0a>(), &[code]);
     let mut fields = Reader::only_sequence(good.to_der()).unwrap();
     fields.read_enumerated().unwrap();
     let body = fields.remaining();

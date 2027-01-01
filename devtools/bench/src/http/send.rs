@@ -26,7 +26,7 @@
 //! async-io reactor.
 
 use super::{ANSWER, PAYLOAD, Peer, Wire, config, finish};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use straumr_bench::figure::field;
@@ -62,18 +62,22 @@ struct Shape {
 
 impl Shape {
     fn new(url: String, fields: u64, body: BodyKind) -> Result<Self, Failure> {
-        let mut template = Request::get(&url).map_err(|e| format!("{url}: {e}"))?;
+        let mut template = Request::get(&url)
+            .build()
+            .map_err(|e| format!("{url}: {e}"))?;
         for i in 0..fields {
             template = template
+                .into_builder()
                 .header(
                     &format!("x-bench-field-{i:02}"),
                     format!("value-{i:02}-0123456789abcdef"),
                 )
+                .build()
                 .map_err(|e| format!("header {i}: {e}"))?;
         }
         Ok(Self {
             url,
-            headers: template.headers,
+            headers: template.headers().clone(),
             body,
         })
     }
@@ -83,29 +87,35 @@ impl Shape {
             BodyKind::None => Method::GET,
             BodyKind::Sized | BodyKind::Expect => Method::POST,
         };
-        let mut request =
-            Request::new(method, &self.url).map_err(|e| format!("{}: {e}", self.url))?;
-        request.headers = self.headers.clone();
+        let mut request = Request::builder(method, &self.url).headers(self.headers.clone());
         if self.body != BodyKind::None {
-            request.body = Body::bytes(&PAYLOAD[..]);
+            request = request.body(Body::bytes(&PAYLOAD[..]));
         }
-        request.expect_continue = self.body == BodyKind::Expect;
-        Ok(request)
+        if self.body == BodyKind::Expect {
+            request = request.expect_continue();
+        }
+        request
+            .build()
+            .map_err(|e| format!("{}: {e}", self.url).into())
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let wire = Wire::parse(args)?;
     let fields = args.u64("headers")?;
     let body = match args.choice("body", super::SEND_BODIES)?.as_str() {
         "sized" => BodyKind::Sized,
         "expect" => BodyKind::Expect,
-        _ => BodyKind::None,
+        "none" => BodyKind::None,
+        _ => return Err(args.reject("unknown send body")),
     };
     let requests = args.u64("requests")?;
     args.finish()?;
 
-    let mut phases = Phases::start(markers);
     let peer = Peer::start(wire, "--send", body.name())?;
     let shape = Shape::new(peer.url("/"), fields, body)?;
     let dialed = Arc::new(AtomicU64::new(0));
@@ -117,16 +127,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let dialed_setup = dialed.load(Relaxed);
 
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..requests {
         exchange(&client, &shape, wire, &mut sink)?;
     }
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
     let dialed_window = dialed.load(Relaxed) - dialed_setup;
 
     drop(client);
     peer.finish()?;
-    phases.finish(report);
+    let finished = measured.finish(report);
     report.describe(field::ASKED_PROTOCOL, wire.name());
     report.measure(field::HEADERS, fields);
     report.describe(field::BODY, body.name());
@@ -145,7 +156,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         field::US_PER_REQUEST,
         window.as_secs_f64() * 1e6 / requests as f64,
     );
-    Ok(())
+    Ok(finished)
 }
 
 /// One request built from `shape`, sent, and its response read to the end.

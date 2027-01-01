@@ -220,7 +220,13 @@ fn signing_includes_the_issuer_key_identifier() {
         let extension = aki.next().unwrap();
         assert!(aki.next().is_none());
         assert!(!extension.critical);
-        assert_eq!(extension.value, encode_sequence(&encode_tlv(0x80, ski)));
+        assert_eq!(
+            extension.value,
+            encode_sequence(&encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0x80>(),
+                ski
+            ))
+        );
     };
     let local = build().sign_with_rng(&signer, &mut signing_rng()).unwrap();
     check(local, signer_ski(&signer).as_bytes());
@@ -505,7 +511,11 @@ fn wire_crl(serials: &[&[u8]]) -> Vec<u8> {
         .unwrap();
     let mut list = Vec::new();
     for body in serials {
-        let entry = [encode_tlv(0x02, body), rdate.clone()].concat();
+        let entry = [
+            encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x02>(), body),
+            rdate.clone(),
+        ]
+        .concat();
         list.extend_from_slice(&encode_sequence(&entry));
     }
     let mut tbs = Vec::new();
@@ -586,11 +596,22 @@ fn lookups_over_an_unsorted_list() {
 #[test]
 fn a_received_serial_is_minimal_and_unsigned() {
     let read = |body: &[u8]| CertificateRevocationList::from_der(wire_crl(&[body]));
-    let malformed = Error::Der(straumr_crypto::der::Error::Malformed);
-    for body in [&[][..], &[0x80], &[0xff, 0x7f], &[0, 0x7f], &[0, 0]] {
+    use straumr_crypto::der::Fault::{EmptyInteger, NegativeInteger, NonMinimalInteger};
+    for (body, fault) in [
+        (&[][..], EmptyInteger),
+        (&[0x80], NegativeInteger),
+        (&[0xff, 0x7f], NegativeInteger),
+        (&[0, 0x7f], NonMinimalInteger),
+        (&[0, 0], NonMinimalInteger),
+    ] {
+        let malformed = Error::Der(straumr_crypto::der::Error::At {
+            position: 2,
+            expected: Some(straumr_crypto::der::tag::INTEGER),
+            fault,
+        });
         assert_eq!(
             read(body),
-            Err(CrlError::Entry(0, malformed)),
+            Err(CrlError::Entry(0, malformed.clone())),
             "{body:02x?}"
         );
     }
@@ -715,7 +736,7 @@ fn serials_alike_in_their_first_octets_are_told_apart() {
         let twice = Error::Malformed(Fault::CrlDuplicateSerial);
         assert_eq!(
             CertificateRevocationList::from_der(wire_crl(&wire)),
-            Err(CrlError::Invalid(twice)),
+            Err(CrlError::Invalid(twice.clone())),
             "{body:02x?}"
         );
         assert_eq!(prepare(&wire).err(), Some(twice), "{body:02x?}");
@@ -738,7 +759,7 @@ fn what_is_refused_before_a_serial_listed_twice() {
         CertificateRevocationList::from_der(crl_der_with_splices(&list, &extension, &[]))
     };
     let twice = Error::Malformed(Fault::CrlDuplicateSerial);
-    assert_eq!(read(false), Err(CrlError::Invalid(twice)));
+    assert_eq!(read(false), Err(CrlError::Invalid(twice.clone())));
     assert_eq!(read(true), Err(CrlError::UnsupportedExtension(id.into())));
 
     assert!(matches!(
@@ -808,7 +829,7 @@ fn rejects_unknown_revocation_reason() {
     let rdate = Time::utc(2026, 1, 2, 0, 0, 0)
         .to_der_choice(TimeField::Time)
         .unwrap();
-    let enumerated = encode_tlv(0x0a, &[0xff]);
+    let enumerated = encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x0a>(), &[0xff]);
     let mut ext_body = encode_oid(oid::CRL_REASON_CODE);
     ext_body.extend_from_slice(&encode_octet_string(&enumerated));
     let ext = encode_sequence(&ext_body);
@@ -862,7 +883,10 @@ fn rejects_duplicate_crl_entry_extension() {
     // One entry carrying cRLReason TWICE: keyCompromise then unspecified.
     let reason_ext = |code: u8| {
         let mut body = encode_oid(oid::CRL_REASON_CODE);
-        body.extend_from_slice(&encode_octet_string(&encode_tlv(0x0a, &[code])));
+        body.extend_from_slice(&encode_octet_string(&encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x0a>(),
+            &[code],
+        )));
         encode_sequence(&body)
     };
     let exts = encode_sequence(&[reason_ext(1), reason_ext(0)].concat());
@@ -906,7 +930,10 @@ fn rejects_duplicate_crl_entry_extension() {
 fn ext(oid_arcs: Oid<'_>, critical: bool, value: &[u8]) -> Vec<u8> {
     let mut body = encode_oid(oid_arcs);
     if critical {
-        body.extend_from_slice(&encode_tlv(0x01, &[0xff])); // BOOLEAN TRUE
+        body.extend_from_slice(&encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x01>(),
+            &[0xff],
+        )); // BOOLEAN TRUE
     }
     body.extend_from_slice(&encode_octet_string(value));
     encode_sequence(&body)
@@ -942,7 +969,7 @@ fn crl_der_with_splices(before: &[u8], exts: &[u8], after: &[u8]) -> Vec<u8> {
     if !exts.is_empty() {
         // crlExtensions [0] EXPLICIT Extensions.
         let extensions = encode_sequence(exts);
-        tbs_body.extend_from_slice(&encode_tlv(tag::context::<0>(), &extensions));
+        tbs_body.extend_from_slice(&encode_tlv(tag::Tag::context::<0>(), &extensions));
     }
     tbs_body.extend_from_slice(after);
     let tbs = encode_sequence(&tbs_body);
@@ -1057,7 +1084,7 @@ fn rejects_critical_issuing_distribution_point() {
 #[test]
 fn rejects_noncritical_issuing_distribution_point() {
     // IssuingDistributionPoint { onlyContainsCACerts [2] BOOLEAN TRUE }.
-    let idp = encode_sequence(&encode_tlv(tag::context::<2>(), &[0xff]));
+    let idp = encode_sequence(&encode_tlv(tag::Tag::context::<2>(), &[0xff]));
     let der = crl_der_with_extensions(&ext(straumr_crypto::oid!(2, 5, 29, 28), false, &idp));
     assert_eq!(
         CertificateRevocationList::from_der(der),
@@ -1101,7 +1128,7 @@ fn a_broken_field_of_a_crl_is_named() {
     let good = Time::utc(2026, 1, 1, 0, 0, 0)
         .to_der_choice(TimeField::Time)
         .unwrap();
-    let bad = encode_tlv(tag::UTC_TIME, b"261301000000Z");
+    let bad = encode_tlv(tag::Tag::UTC_TIME, b"261301000000Z");
     let read = |issuer: &DistinguishedName, broken: Option<TimeField>| {
         let date = |field| if broken == Some(field) { &bad } else { &good };
         let entry = [encode_integer(&[7]), date(RevocationDate).clone()].concat();

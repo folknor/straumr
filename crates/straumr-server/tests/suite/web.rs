@@ -2,34 +2,35 @@
 use crate::support;
 
 mod body_limits;
-#[cfg(any(feature = "compression", feature = "files"))]
-mod coding;
 #[cfg(feature = "multipart")]
 mod parts;
+#[cfg(any(feature = "compression", feature = "files"))]
+mod response_coding;
 #[cfg(feature = "files")]
 mod static_files;
 
-#[cfg(any(feature = "compression", all(feature = "files", any(unix, windows))))]
-use futures_lite::AsyncReadExt;
-use futures_lite::{future::block_on, io::Cursor};
+use futures_lite::future::block_on;
 use std::sync::Arc;
-use straumr_http_core::h1::{ServerConn, ServerEvent};
 use straumr_server::{
-    BodyLimit, OwnedRequestHead, Response,
-    web::{forwarded::*, headers::*, *},
+    OwnedRequestHead, Response,
+    web::{App, Config, blocking},
 };
 use support::Running;
 fn fails() -> Response {
     panic!("test handler panic")
 }
 fn head(fields: &str) -> OwnedRequestHead {
-    let mut c = ServerConn::new();
-    let msg = format!("GET /path?q=a%2Bb HTTP/1.1\r\nHost: example\r\n{fields}\r\n");
-    assert_eq!(c.feed(msg.as_bytes()), msg.len());
-    let ServerEvent::Request(h) = c.poll().unwrap() else {
-        panic!()
-    };
-    h.to_owned()
+    let fields = fields.lines().map(|line| {
+        let (name, value) = line.split_once(':').unwrap();
+        (name, value.trim_ascii().as_bytes())
+    });
+    OwnedRequestHead::build(
+        &straumr_server::Method::GET,
+        "/path?q=a%2Bb",
+        std::iter::once(("Host", b"example".as_slice())).chain(fields),
+        &Default::default(),
+    )
+    .unwrap()
 }
 /// The same answer in memory and from the blocking server.
 fn wire(app: &Arc<App>, msg: &str) -> String {
@@ -50,6 +51,10 @@ fn wire(app: &Arc<App>, msg: &str) -> String {
     out
 }
 mod admission;
+mod credentials;
 mod forwarding;
+mod handoff;
+mod lifecycle;
 mod requests;
 mod responses;
+mod workers;

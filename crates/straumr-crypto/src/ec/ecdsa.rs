@@ -54,7 +54,7 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveParams<L>>(
     c: &Engine<C, L>,
     d: &Scalar<C, L>,
     hash: &[u8],
-) -> Result<Signature<C, L>, crate::rng::ReseedRequired> {
+) -> Result<Signature<C, L>, crate::rng::NonceExhausted> {
     let n = C::N;
     let bits = C::N_BITS;
     let z = Order::digest(hash);
@@ -153,6 +153,31 @@ pub(super) mod tests {
             );
         });
         assert_eq!(masks, 2);
+    }
+
+    #[test]
+    fn rfc6979_limits_rejected_candidates() {
+        for last in [false, true] {
+            let mut calls = 0;
+            let result = crate::rng::rfc6979::<crate::hash::Sha256, _>(
+                b"key",
+                b"digest",
+                &mut [0; 32],
+                |_| {
+                    calls += 1;
+                    (last && calls == 128).then_some(())
+                },
+            );
+            assert_eq!(calls, 128);
+            assert_eq!(
+                result,
+                if last {
+                    Ok(())
+                } else {
+                    Err(crate::rng::NonceExhausted)
+                }
+            );
+        }
     }
 
     #[test]

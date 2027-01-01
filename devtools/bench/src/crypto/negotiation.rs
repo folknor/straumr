@@ -3,7 +3,7 @@
 
 use super::signature::key_name;
 use super::{Identity, put_kernels};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use straumr_bench::figure::field;
 use straumr_crypto::ec::CurveId;
 use straumr_pki::{CertificateReason, IssuerPolicy};
@@ -92,7 +92,7 @@ fn pick<'a, T>(
     let chosen = args.choice(name, &names)?;
     all.iter()
         .find(|item| of(item) == chosen)
-        .ok_or_else(|| format!("unknown --{name}"))
+        .ok_or_else(|| format!("unknown --{name}").into())
 }
 
 /// Everything until neither end has more to say, alerts included.
@@ -166,7 +166,8 @@ fn check(
         return Err(format!(
             "it ended otherwise: client {:?}, server {:?}",
             exchange.client, exchange.server
-        ));
+        )
+        .into());
     }
     Ok((c.handshake_info(), s.handshake_info()))
 }
@@ -246,7 +247,9 @@ impl Setting<'_> {
         if let Some(client) = self.client {
             builder = builder.identity(client.own.clone());
         }
-        builder.build().map_err(|e| format!("client config: {e:?}"))
+        builder
+            .build()
+            .map_err(|e| format!("client config: {e:?}").into())
     }
 
     fn server_config(&self) -> Result<ServerConfig, Failure> {
@@ -270,33 +273,37 @@ impl Setting<'_> {
                 .map_err(|e| format!("roots: {e:?}"))?,
             );
         }
-        builder.build().map_err(|e| format!("server config: {e:?}"))
+        builder
+            .build()
+            .map_err(|e| format!("server config: {e:?}").into())
     }
 
     /// The first handshake against what was asked for. The others are held to it.
     fn check_first(&self, settled: &Settled) -> Outcome {
         let (Some(client), Some(server)) = settled else {
-            return Err("an end that completed does not say what it settled".to_owned());
+            return Err("an end that completed does not say what it settled"
+                .to_owned()
+                .into());
         };
         let same = |a: &HandshakeInfo, b: &HandshakeInfo| {
             (a.version(), a.cipher_suite(), a.group(), a.retried())
                 == (b.version(), b.cipher_suite(), b.group(), b.retried())
         };
         if !same(client, server) {
-            return Err(format!("the ends disagree: {client:?}, {server:?}"));
+            return Err(format!("the ends disagree: {client:?}, {server:?}").into());
         }
         if client.version() != self.versions.agreed {
-            return Err(format!("negotiated {:?}", client.version()));
+            return Err(format!("negotiated {:?}", client.version()).into());
         }
         if let Some(group) = self.group
             && (client.group() != group || client.retried())
         {
-            return Err(format!("not {group:?} at once: {client:?}"));
+            return Err(format!("not {group:?} at once: {client:?}").into());
         }
         if client.peer_signature_scheme().is_none()
             || server.peer_signature_scheme().is_some() != self.client_auth
         {
-            return Err(format!("not authenticated as asked: {server:?}"));
+            return Err(format!("not authenticated as asked: {server:?}").into());
         }
         Ok(())
     }
@@ -312,13 +319,17 @@ fn groups(list: &[NamedGroup]) -> String {
     names.join(":")
 }
 
-pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub(super) fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let versions_of = pick(args, "versions", VERSIONS, |v| v.name)?;
     let (group_name, group) = *pick(args, "group", GROUPS, |g| g.0)?;
     let (ending_name, ending) = *pick(args, "outcome", ENDINGS, |e| e.0)?;
     let client_auth = args.string("client-auth")? == "yes";
     let count = args.u64("count")?;
-    let mut phases = Phases::start(markers);
+
     let (client_root, client_leaf) = (args.path("client-root")?, args.path("client-leaf")?);
     let key = args.path("key")?;
     let server = Identity::load(&args.path("root")?, &args.path("leaf")?, &key)?;
@@ -350,7 +361,8 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
             "the client offers {} and the server {}",
             versions(client_config.offer().versions()),
             versions(server_config.versions())
-        ));
+        )
+        .into());
     }
 
     let mut wire = Vec::new();
@@ -404,11 +416,11 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     put_kernels(report);
 
     let (mut client_bytes, mut server_bytes, mut retried) = (0u64, 0u64, 0u64);
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         let (exchange, settled) = handshake()?;
         if settled != first {
-            return Err(format!("not as the first: {settled:?}, {first:?}"));
+            return Err(format!("not as the first: {settled:?}, {first:?}").into());
         }
         client_bytes += exchange.client_bytes;
         server_bytes += exchange.server_bytes;
@@ -418,11 +430,11 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
                 .is_some_and(straumr_tls::tls::HandshakeInfo::retried),
         );
     }
-    phases.close_window();
+    let measured = measuring.close();
     report.measure(field::COUNT, count);
     report.measure(field::RETRIED, retried);
     report.measure(field::CLIENT_BYTES, client_bytes);
     report.measure(field::SERVER_BYTES, server_bytes);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }

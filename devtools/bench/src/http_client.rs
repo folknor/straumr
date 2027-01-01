@@ -34,7 +34,11 @@ mod peer_h2;
 mod stale;
 mod stats;
 
-use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
+use straumr_bench::wire::Transport;
+
+use straumr_bench::wire::Version;
+
+use crate::common::{Args, Failure, Outcome, Report};
 use crate::process::{Process as Child, SpawnPeer as _};
 use futures_lite::{AsyncRead, AsyncWrite};
 use stats::{Snapshot, Span};
@@ -43,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
@@ -60,12 +64,7 @@ use straumr_tls::{
 use tokio::sync::{Semaphore, watch};
 
 #[path = "generated/http_client.rs"]
-mod commands;
-
-/// This family's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;
 
 /// Longer than any run.
 const LONG: Duration = crate::common::DISTANT;
@@ -80,16 +79,6 @@ fn reply_limit() -> Duration {
 const WARMUP: u64 = 100;
 
 use crate::runtime::Driver;
-
-impl Driver {
-    async fn sleep(self, time: Duration) {
-        if self == Self::Blocking {
-            std::thread::sleep(time);
-        } else {
-            tokio::time::sleep(time).await;
-        }
-    }
-}
 
 /// Runs a future that never has to wait, since what it calls blocks.
 fn ready<F: Future>(work: F) -> F::Output {
@@ -237,7 +226,7 @@ impl Agent {
             Driver::Blocking => BlockingClient::try_new(config).map(Self::Blocking),
             Driver::TokioMulti | Driver::TokioCurrent => Client::try_tokio(config).map(Self::Tokio),
         };
-        client.map_err(|e| format!("client: {}", straumr_proxy::WithCauses(&e)))
+        client.map_err(|e| format!("client: {}", straumr_proxy::WithCauses(&e)).into())
     }
 
     async fn send(&self, request: Request) -> straumr_http::Result<Answer> {
@@ -274,13 +263,13 @@ impl Answer {
     fn check(&self, wire: Wire) -> Outcome {
         let response = self.response();
         if response.status != StatusCode::OK {
-            return Err(format!("the peer answered {}", response.status));
+            return Err(format!("the peer answered {}", response.status).into());
         }
         if response.protocol != wire.protocol() {
-            return Err(format!("the response came over {:?}", response.protocol));
+            return Err(format!("the response came over {:?}", response.protocol).into());
         }
-        if response.handshake.is_some() != wire.tls {
-            return Err("TLS is not as it was asked for".to_owned());
+        if response.handshake.is_some() != wire.transport.encrypted() {
+            return Err("TLS is not as it was asked for".to_owned().into());
         }
         Ok(())
     }
@@ -302,7 +291,7 @@ impl Answer {
         if at == content.len() {
             Ok(at)
         } else {
-            Err(format!("a body of {at} bytes, not {}", content.len()))
+            Err(format!("a body of {at} bytes, not {}", content.len()).into())
         }
     }
 }
@@ -311,38 +300,29 @@ impl Answer {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Wire {
-    h2: bool,
-    tls: bool,
+    version: Version,
+    transport: Transport,
 }
 
 impl Wire {
     /// `--protocol h1|h2 --tls no|yes`.
     fn parse(args: &mut Args) -> Result<Self, Failure> {
         Ok(Self {
-            h2: args.string("protocol")? == "h2",
-            tls: args.string("tls")? == "yes",
+            version: Version::parse(args)?,
+            transport: Transport::parse(args)?,
         })
     }
 
     fn policy(self) -> ProtocolPolicy {
-        match (self.h2, self.tls) {
-            (false, _) => ProtocolPolicy::Http1,
-            (true, true) => ProtocolPolicy::NegotiateHttp2OverTls,
-            (true, false) => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        }
+        self.version.policy(self.transport)
     }
-
     fn protocol(self) -> HttpProtocol {
-        if self.h2 {
-            HttpProtocol::Http2
-        } else {
-            HttpProtocol::Http1
-        }
+        self.version.protocol()
     }
 
     fn put(self, report: &mut Report) {
-        report.describe(field::ASKED_PROTOCOL, if self.h2 { "h2" } else { "h1" });
-        report.describe(field::TLS, if self.tls { "yes" } else { "no" });
+        report.describe(field::ASKED_PROTOCOL, self.version.name());
+        report.describe(field::TLS, self.transport.name());
     }
 }
 
@@ -369,7 +349,7 @@ fn identity(
     leaf: &Path,
     key: &Path,
 ) -> Result<(tls::Identity, RootCertStore), Failure> {
-    let der = read_fixture(key)?;
+    let der = straumr_bench::fixture::Fixture::Object.read(key)?;
     let parsed = PrivateKeyReadOptions::new()
         .read_der(&der)
         .map(|loaded| loaded.key)
@@ -378,14 +358,17 @@ fn identity(
         AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
         AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
         AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_) => {
-            return Err(format!("{}: not an RSA or ECDSA key", key.display()));
+            return Err(format!("{}: not an RSA or ECDSA key", key.display()).into());
         }
     };
-    let own = tls::Identity::new(vec![read_fixture(leaf)?], signer)
-        .map_err(|e| format!("identity: {e:?}"))?;
+    let own = tls::Identity::new(
+        vec![straumr_bench::fixture::Fixture::Object.read(leaf)?],
+        signer,
+    )
+    .map_err(|e| format!("identity: {e:?}"))?;
     let mut roots = RootCertStore::new();
     roots
-        .add_der(read_fixture(root)?)
+        .add_der(straumr_bench::fixture::Fixture::Object.read(root)?)
         .map_err(|e| format!("root certificate: {e:?}"))?;
     Ok((own, roots))
 }
@@ -407,8 +390,8 @@ impl Peer {
     fn start(wire: Wire, files: &Files, script: &[(&str, String)]) -> Result<Self, Failure> {
         let mut command = crate::process::Role::HttpClientPeer.command()?;
         command.args(["--protocol"]);
-        command.arg(if wire.h2 { "h2" } else { "h1" });
-        if wire.tls {
+        command.arg(wire.version.name());
+        if wire.transport.encrypted() {
             command.arg("--root").arg(&files.root);
             command.arg("--leaf").arg(&files.leaf);
             command.arg("--key").arg(&files.key);
@@ -421,7 +404,7 @@ impl Peer {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn_peer()
-            .map_err(|e| format!("cannot start the peer: {e}"))?;
+            .map_err(|e| crate::common::Class::Peer.error(format!("cannot start the peer: {e}")))?;
         let stdin = child.stdin.take();
         let (rounds, gathered) = watch::channel(0);
         let snapshots = child.lines(move |line| {
@@ -431,53 +414,41 @@ impl Peer {
             }
             true
         })?;
-        // Made first, so that its drop reaps the child if that never listens.
-        let mut peer = Self {
+        // The child guard reaps even if the greeting fails.
+        let line = snapshots.next("HTTP peer greeting", reply_limit())?;
+        let (port, heads) = greeting(&line)?;
+        Ok(Self {
             child,
             stdin,
-            port: 0,
-            heads: String::new(),
+            port,
+            heads: heads.to_owned(),
             snapshots,
             gathered,
-        };
-        let line = peer.line()?;
-        let mut words = line.split(' ');
-        (peer.port, peer.heads) = match (words.next(), words.next(), words.next(), words.next()) {
-            (Some("port"), Some(port), Some("heads"), Some(heads)) => (
-                port.parse().map_err(|e| format!("{line:?}: {e}"))?,
-                heads.to_owned(),
-            ),
-            _ => return Err(format!("the peer said {line:?}, not its port")),
-        };
-        Ok(peer)
+        })
     }
 
-    fn line(&self) -> Result<String, Failure> {
-        self.snapshots.next("HTTP peer greeting", reply_limit())
-    }
-
-    /// What the peer has counted, once it has read `resets` resets altogether.
-    /// The client has to run meanwhile, so nothing here blocks a runtime.
+    /// The client must keep making progress while waiting for peer counters.
     async fn snapshot(&mut self, resets: u64, driver: Driver) -> Result<Snapshot, Failure> {
         let stdin = self.stdin.as_mut().ok_or("the peer has no stdin")?;
         writeln!(stdin, "snapshot {resets}").map_err(|e| format!("the peer: {e}"))?;
         let begun = Instant::now();
         loop {
-            match self.snapshots.0.try_recv() {
-                Ok(line) => return Snapshot::parse(&line?),
-                Err(mpsc::TryRecvError::Empty) if begun.elapsed() < reply_limit() => {
+            match self.snapshots.poll("HTTP peer counts")? {
+                Some(line) => return Snapshot::parse(&line),
+                None if begun.elapsed() < reply_limit() => {
                     driver.sleep(Duration::from_micros(200)).await;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    return Err("timed out waiting for HTTP peer counts".into());
-                }
-                Err(e) => return Err(format!("waiting for HTTP peer counts: {e}")),
+                None => return Err("timed out waiting for HTTP peer counts".into()),
             }
         }
     }
 
     fn url(&self, wire: Wire) -> String {
-        let scheme = if wire.tls { "https" } else { "http" };
+        let scheme = if wire.transport.encrypted() {
+            "https"
+        } else {
+            "http"
+        };
         format!("{scheme}://localhost:{}/", self.port)
     }
 }
@@ -666,7 +637,7 @@ impl Bench {
     /// The default configuration for this wire, with `localhost` pinned, no
     /// decoding, and the counting connector.
     fn config(&self, files: &Files) -> Result<Config, Failure> {
-        let policy = if self.wire.tls {
+        let policy = if self.wire.transport.encrypted() {
             let (_, roots) = identity(&files.root, &files.leaf, &files.key)?;
             TlsPolicy::with_trust(Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?)
                 .with_client_policy(crate::pki::load_client_policy())
@@ -717,7 +688,9 @@ impl Bench {
 }
 
 fn get(url: &str) -> Result<Request, Failure> {
-    Request::get(url).map_err(|e| format!("{url}: {e}"))
+    Request::get(url)
+        .build()
+        .map_err(|e| format!("{url}: {e}").into())
 }
 
 /// The counts of a window, from both ends.
@@ -729,7 +702,10 @@ struct Edge {
 impl Bench {
     fn edge(&mut self, resets: u64) -> Result<Edge, Failure> {
         let driver = self.engine.driver;
-        let snapshot = self.engine.run(self.peer.snapshot(resets, driver))?;
+        let snapshot = self
+            .engine
+            .run(self.peer.snapshot(resets, driver))
+            .map_err(|e| e.at(crate::common::Class::Peer))?;
         Ok(Edge {
             tally: self.dials.tally(),
             snapshot,
@@ -737,14 +713,42 @@ impl Bench {
     }
 
     /// Puts the client's counts, and returns the peer's.
-    fn span(&self, from: Edge, to: Edge, report: &mut Report) -> Result<Span, Failure> {
+    fn span(&self, from: &Edge, to: Edge, report: &mut Report) -> Result<Span, Failure> {
         to.tally.since(from.tally).put(report);
-        let span = Span::new(from.snapshot, to.snapshot)?;
+        let span = Span::new(&from.snapshot, to.snapshot)?;
         span.put_cpu(report)?;
         Ok(span)
     }
 }
 
 fn count(args: &mut Args, name: &str) -> Result<usize, Failure> {
-    usize::try_from(args.u64(name)?).map_err(|e| e.to_string())
+    usize::try_from(args.u64(name)?).map_err(|e| e.to_string().into())
+}
+
+pub(crate) fn greeting(line: &str) -> Result<(u16, &str), Failure> {
+    let invalid =
+        || crate::common::Class::Peer.error(format!("invalid HTTP peer greeting {line:?}"));
+    let (port, heads) = line
+        .strip_prefix("port ")
+        .and_then(|rest| rest.split_once(" heads "))
+        .ok_or_else(invalid)?;
+    let port = port.parse().ok().filter(|&n| n != 0).ok_or_else(invalid)?;
+    if !heads
+        .strip_prefix("fnv-")
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid());
+    }
+    Ok((port, heads))
+}
+#[test]
+fn origin_greeting_requires_a_port_and_digest() {
+    assert!(greeting("port 1 heads fnv-0123456789abcdef").is_ok());
+    for line in [
+        "port 0 heads fnv-0123456789abcdef",
+        "port 90 heads ",
+        "port 90 heads fnv-0123456789abcdef trailing",
+    ] {
+        assert!(greeting(line).is_err());
+    }
 }

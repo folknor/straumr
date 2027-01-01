@@ -77,7 +77,13 @@ impl RouteError {
             Self::Timeout { step, limit, .. } => {
                 (Some(*step), Cause::Timeout(*limit), Retry::Timeout)
             }
-            Self::ProxyTlsSetup(_) => (Some(Step::ProxyTls), Cause::Invalid, Final),
+            Self::ProxyTlsSetup(e) => {
+                let cause = match e.fault() {
+                    straumr_dial::tls::TlsSetupFault::Policy => Cause::Invalid,
+                    fault => Cause::LocalTls(fault.io_kind()),
+                };
+                (Some(Step::ProxyTls), cause, Final)
+            }
             Self::ProxyTls(source) => (
                 Some(Step::ProxyTls),
                 Cause::ProxyTls(straumr_tls::failure_cause(source)),
@@ -98,6 +104,9 @@ impl RouteError {
         )
     }
     pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
+        if let Self::ProxyTlsSetup(e) = self {
+            return Some((TlsPeer::Proxy, e.tls()?));
+        }
         if let Self::ProxyTls(source) = self {
             return Some((TlsPeer::Proxy, straumr_tls::tls::Error::of(source)?));
         }

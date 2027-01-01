@@ -7,6 +7,7 @@ pub(super) enum ExchangeEvent<'a> {
     Head {
         status: straumr_http_core::Status,
         headers: HeaderMap,
+        drain: Option<std::num::NonZeroU64>,
         end: bool,
     },
     Data {

@@ -14,7 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{INPUT_LIMIT, corpus::save, target::Target};
+use crate::{
+    INPUT_LIMIT,
+    cli::{Command as Action, Outcome},
+    corpus::save,
+    target::Target,
+};
 
 pub(crate) const WORKER: &str = "STRAUMR_FUZZ_CHECKPOINT";
 /// `INDEX/COUNT` of a worker that does one part of the work.
@@ -59,6 +64,51 @@ impl Checkpoint {
             u64::MAX => Self::Finished,
             sequence => Self::Running(InputId(sequence)),
         })
+    }
+}
+
+// Only the first word may be observed live. A shorter successor leaves
+// trailing bytes, so decode exactly the published length after reaping.
+#[derive(Debug, PartialEq)]
+struct Frame<'a> {
+    seed: bool,
+    name: &'a str,
+    input: &'a [u8],
+}
+
+impl<'a> Frame<'a> {
+    fn encode(&self, buffer: &mut Vec<u8>) {
+        buffer.clear();
+        buffer.push(u8::from(self.seed));
+        buffer.extend((self.input.len() as u64).to_le_bytes());
+        buffer.extend(self.name.as_bytes());
+        buffer.push(0);
+        buffer.extend(self.input);
+    }
+
+    fn publish(&self, file: &mut File, sequence: InputId, buffer: &mut Vec<u8>) -> io::Result<()> {
+        self.encode(buffer);
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(buffer)?;
+        Checkpoint::Running(sequence).write(file)
+    }
+
+    fn decode(bytes: &'a [u8]) -> Option<Self> {
+        let (&flag, rest) = bytes.split_first()?;
+        let seed = match flag {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let (length, rest) = rest.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_le_bytes(*length)).ok()?;
+        let mut fields = rest.splitn(2, |b| *b == 0);
+        let name = std::str::from_utf8(fields.next()?).ok()?;
+        if !crate::target::valid_name(name) {
+            return None;
+        }
+        let input = fields.next()?.get(..len)?;
+        Some(Self { seed, name, input })
     }
 }
 
@@ -121,18 +171,16 @@ impl Watch {
         let Some(file) = &mut self.file else {
             return Ok(run());
         };
+        if self.sequence.0 >= u64::MAX - 1 {
+            return Err(io::Error::other("checkpoint sequence exhausted"));
+        }
         self.sequence.0 += 1;
-        let frame = &mut self.buffer;
-        frame.clear();
-        frame.push(u8::from(seed));
-        frame.extend((input.len() as u64).to_le_bytes());
-        frame.extend(target.name.as_bytes());
-        frame.push(0);
-        frame.extend(input);
-        // Clearing the previous sequence left the cursor just after it.
-        // Publish last so a partial write can never masquerade as an input.
-        file.write_all(frame)?;
-        Checkpoint::Running(self.sequence).write(file)?;
+        Frame {
+            seed,
+            name: target.name,
+            input,
+        }
+        .publish(file, self.sequence, &mut self.buffer)?;
         let result = run();
         Checkpoint::Idle.write(file)?;
         Ok(result)
@@ -183,7 +231,7 @@ pub(crate) fn supervise(
     root: &Path,
     args: &[&str],
     cpus: &[&str],
-    timed: Option<(&str, u64)>,
+    report: Option<(&str, Action)>,
     run: impl FnOnce(&mut Watch) -> io::Result<()>,
 ) -> io::Result<()> {
     if let Some(path) = env::var_os(WORKER) {
@@ -195,12 +243,11 @@ pub(crate) fn supervise(
             .and_then(|name| name.split_once('-'))
             .and_then(|(pid, _)| pid.parse().ok())
             .ok_or_else(|| io::Error::other("invalid worker checkpoint"))?;
-        let mut file = File::options().write(true).open(path)?;
+        let file = File::options().write(true).open(path)?;
         // Both processes now have independent cursors. Neither needs the
         // name again, even for recovery after killing the worker.
         fs::remove_file(path)?;
         follow_supervisor(parent)?;
-        file.seek(SeekFrom::Start(8))?;
         let mut watch = Watch {
             file: Some(file),
             ..Watch::default()
@@ -220,12 +267,12 @@ pub(crate) fn supervise(
     let mut command = Command::new(env::current_exe()?);
     command.args(args);
     if cpus.is_empty() || env::var_os(CPU).is_some() {
-        return launch(root, &mut command, timed, INPUT_LIMIT);
+        return launch(root, &mut command, report, INPUT_LIMIT);
     }
     for (index, cpu) in cpus.iter().enumerate() {
         command.env(CPU, cpu);
         command.env(PART, format!("{index}/{}", cpus.len()));
-        launch(root, &mut command, timed, INPUT_LIMIT)?;
+        launch(root, &mut command, report, INPUT_LIMIT)?;
     }
     Ok(())
 }
@@ -233,7 +280,7 @@ pub(crate) fn supervise(
 fn launch(
     root: &Path,
     command: &mut Command,
-    timed: Option<(&str, u64)>,
+    report: Option<(&str, Action)>,
     limit: Duration,
 ) -> io::Result<()> {
     let dir = root.join("artifacts");
@@ -252,7 +299,7 @@ fn launch(
         #[cfg(not(target_os = "linux"))]
         command.stdin(std::process::Stdio::piped());
         let mut child = command.env(WORKER, &path).spawn()?;
-        let result = monitor(&mut child, &mut file, &dir, timed, limit, Instant::now);
+        let result = monitor(&mut child, &mut file, &dir, report, limit, Instant::now);
         if result.is_err() {
             // A read error must not leave the worker running either.
             let _kill = child.kill();
@@ -272,7 +319,7 @@ fn monitor(
     child: &mut Child,
     file: &mut File,
     dir: &Path,
-    timed: Option<(&str, u64)>,
+    report: Option<(&str, Action)>,
     limit: Duration,
     now: impl Fn() -> Instant,
 ) -> io::Result<()> {
@@ -284,9 +331,9 @@ fn monitor(
             return match Checkpoint::read(file)? {
                 Checkpoint::Finished if status.success() => Ok(()),
                 Checkpoint::Running(_)
-                    if timed.is_none() || status.code() != Some(REPORTED_ERROR) =>
+                    if report.is_none() || status.code() != Some(REPORTED_ERROR) =>
                 {
-                    recover(file, dir, timed, &reason)
+                    recover(file, dir, report, &reason)
                 }
                 _ => Err(io::Error::other(reason)),
             };
@@ -303,7 +350,7 @@ fn monitor(
                 return Err(io::Error::other("worker advanced during timeout"));
             }
             let reason = format!("watchdog stopped worker after {limit:?}");
-            return recover(file, dir, timed, &reason);
+            return recover(file, dir, report, &reason);
         }
         thread::sleep(TICK);
     }
@@ -312,43 +359,27 @@ fn monitor(
 fn recover(
     file: &mut File,
     dir: &Path,
-    timed: Option<(&str, u64)>,
+    report: Option<(&str, Action)>,
     reason: &str,
 ) -> io::Result<()> {
-    let mut seed_check = [0];
-    file.read_exact(&mut seed_check)?;
-    let mut length = [0; 8];
-    file.read_exact(&mut length)?;
-    let len = usize::try_from(u64::from_le_bytes(length)).map_err(io::Error::other)?;
-    let mut rest = Vec::new();
-    file.read_to_end(&mut rest)?;
-    let mut fields = rest.splitn(2, |b| *b == 0);
-    let name = fields.next().unwrap_or_default();
-    let bytes = fields
-        .next()
-        .ok_or_else(|| io::Error::other("missing checkpoint name"))?;
-    let name = std::str::from_utf8(name).map_err(io::Error::other)?;
-    let input = bytes
-        .get(..len)
-        .ok_or_else(|| io::Error::other("short checkpoint"))?;
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(8))?;
+    file.read_to_end(&mut bytes)?;
+    let Frame { seed, name, input } = Frame::decode(&bytes)
+        .filter(|frame| report.is_none_or(|(target, _)| frame.name == target))
+        .ok_or_else(|| io::Error::other("invalid checkpoint frame"))?;
     let saved = match save(&dir.join(name), input) {
         Ok(path) => format!("input in {path}"),
         Err(error) => format!("could not save input: {error}"),
     };
     let message = format!("{name}: {reason}, {saved}");
-    if let Some((target, seed)) = timed {
-        // The child's last diagnostic may have ended mid-line.
-        println!();
-        crate::cli::terminal(
-            target,
-            seed,
-            if seed_check[0] == 1 {
-                "seeds"
-            } else {
-                "failed"
-            },
-            &message,
-        );
+    if let Some((target, command)) = report {
+        let outcome = if seed {
+            Outcome::Seeds
+        } else {
+            Outcome::Failed
+        };
+        outcome.terminal(command, target, &message);
     }
     Err(io::Error::other(message))
 }
@@ -357,6 +388,29 @@ fn recover(
 mod tests {
     use super::*;
     use crate::{Seed, execution::check_seeds};
+
+    #[test]
+    fn frame_keeps_only_the_published_input() {
+        let mut bytes = Vec::new();
+        for seed in [false, true] {
+            let frame = Frame {
+                seed,
+                name: "test_1",
+                input: &[0, 42],
+            };
+            frame.encode(&mut bytes);
+            for end in 0..bytes.len() {
+                assert_eq!(Frame::decode(&bytes[..end]), None);
+            }
+            bytes.extend([1; 30]);
+            assert_eq!(Frame::decode(&bytes), Some(frame));
+            bytes[0] = 2;
+            assert_eq!(Frame::decode(&bytes), None);
+            bytes[0] = 0;
+            bytes[9] = b'/';
+            assert_eq!(Frame::decode(&bytes), None);
+        }
+    }
 
     #[test]
     fn seed_checkpoint_write_error_is_a_harness_error() {

@@ -93,7 +93,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
             ..Config::default()
         })
         .unwrap();
-        let request = Request::get("https://localhost/").unwrap();
+        let request = Request::get("https://localhost/").build().unwrap();
         drop(client.send(request).unwrap());
         eventually("the wait for the idle time", || {
             clock.waiting(straumr_test_support::Wait::One(IDLE))

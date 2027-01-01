@@ -559,6 +559,12 @@ pub(crate) const fn field_size(name: usize, value: usize) -> usize {
 }
 
 impl HeaderField<'_> {
+    /// Bytes for this field in HTTP/1 including separator and line ending.
+    #[must_use]
+    pub fn line_len(&self) -> usize {
+        crate::field_line::field_line_len(self.name, self.value)
+    }
+
     /// The size RFC 9113 counts for this field: name, value, and 32.
     #[must_use]
     pub const fn size(&self) -> usize {

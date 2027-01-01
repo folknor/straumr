@@ -93,15 +93,30 @@ fn start_with(
     };
     let held = hold.clone();
     let mut app = App::default();
-    app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| answer());
-    app.blocking_route(Method::GET, "/watch", BodyLimit(0), move |req| {
-        *WATCHED.lock().unwrap() = Some(req.info().clone());
-        answer()
-    });
-    app.blocking_route(Method::GET, "/slow", BodyLimit(0), move |_| {
-        held();
-        answer()
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| answer()),
+    );
+    app.routes.add(
+        Method::GET,
+        "/watch",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |req| {
+            *WATCHED.lock().unwrap() = Some(req.info().clone());
+            answer()
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/slow",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            held();
+            answer()
+        }),
+    );
     let stats;
     let running = match kind {
         Kind::Blocking => {
@@ -444,9 +459,12 @@ fn an_accept_hook_makes_room() {
         }
     }
     let mut app = App::default();
-    app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
-        Response::text(FinalStatus::OK, "done")
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(|_| Response::text(FinalStatus::OK, "done")),
+    );
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = runtime::Server::new(app).with_events(tx);
     server.admission = full(1, straumr_base::time::Timeout::After(GRACE));

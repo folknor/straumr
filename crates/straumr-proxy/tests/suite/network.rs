@@ -167,7 +167,7 @@ pub(crate) fn client(connector: HttpConnector) -> BlockingClient {
     .unwrap()
 }
 pub(crate) fn get(url: &str) -> Request {
-    Request::get(url).unwrap()
+    Request::get(url).build().unwrap()
 }
 
 pub(crate) fn own(error: &dyn std::error::Error) -> &Error {

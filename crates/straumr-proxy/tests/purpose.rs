@@ -125,7 +125,9 @@ fn each_handshake_says_whose_it_is() {
         .with_origin_tls(only(ProtocolVersion::TLSv1_3, &origin_trust));
     let application = client(connector);
     let url = format!("https://localhost:{}/", origin.port());
-    let response = application.send(Request::get(&url).unwrap()).unwrap();
+    let response = application
+        .send(Request::get(&url).build().unwrap())
+        .unwrap();
     assert_eq!(response.text().unwrap(), "origin");
     drop(application);
 
@@ -196,7 +198,8 @@ fn a_refused_server_of_a_script() {
     let script = secure_script(config);
     let url = format!("https://localhost:{}/", script.address().port());
     let resolver = Resolver::pac_url(&url).with_pac_tls(stranger);
-    let sent = client(ProxyConnector::new(resolver)).send(Request::get("https://o.test/").unwrap());
+    let sent = client(ProxyConnector::new(resolver))
+        .send(Request::get("https://o.test/").build().unwrap());
     let error = sent.err().unwrap();
 
     let events = told(2, is_failure);
@@ -287,7 +290,7 @@ fn a_client_in_a_reader_of_settings() {
         .environment([("", ""); 0])
         .lookup_timeout(straumr_base::time::Timeout::After(Duration::from_secs(20)))
         .settings(SettingsSource::reader(move |_| {
-            let asked = Request::get(&format!("http://{origin}/")).unwrap();
+            let asked = Request::get(&format!("http://{origin}/")).build().unwrap();
             let answer = BlockingClient::default().send(asked).unwrap();
             assert_eq!(answer.text().unwrap(), "origin");
             Ok(None)

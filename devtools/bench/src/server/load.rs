@@ -36,8 +36,8 @@
 
 mod app;
 mod bodies;
-mod cancel;
 mod client;
+straumr_bench::control_words!(Signal { Ready="ready", Go="go", Held="held", Release="release", Done="done", Probe="probe", End="end" });
 mod connect;
 mod h1;
 mod h2;
@@ -48,16 +48,16 @@ mod stats;
 mod upload;
 mod wire;
 
-use crate::common::{Args, Failure, Markers, Outcome, Report};
+use straumr_bench::wire::Transport;
+
+use straumr_bench::wire::Version;
+
+use crate::common::{Args, Failure, Report};
 use std::path::PathBuf;
 use straumr_bench::figure::field;
 
 #[path = "../generated/server_load.rs"]
-mod commands;
-
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;
 
 /// The most content of a request or a reply.
 const MAX_SIZE: u64 = 64 << 20;
@@ -69,8 +69,8 @@ struct Common {
     cpus: pin::Split,
     driver: Driver,
     cores: usize,
-    h2: bool,
-    tls: bool,
+    version: Version,
+    transport: Transport,
     root: PathBuf,
     leaf: PathBuf,
     key: PathBuf,
@@ -86,8 +86,8 @@ impl Common {
             cpus,
             driver,
             cores,
-            h2: args.string("protocol")? == "h2",
-            tls: args.string("tls")? == "yes",
+            version: Version::parse(args)?,
+            transport: Transport::parse(args)?,
             root: args.path("root")?,
             leaf: args.path("leaf")?,
             key: args.path("key")?,
@@ -97,8 +97,8 @@ impl Common {
         let driver = self.driver.name();
         report.describe(field::DRIVER, driver);
         report.measure(field::CORES, self.cores);
-        report.describe(field::ASKED_PROTOCOL, if self.h2 { "h2" } else { "h1" });
-        report.describe(field::TLS, if self.tls { "yes" } else { "no" });
+        report.describe(field::ASKED_PROTOCOL, self.version.name());
+        report.describe(field::TLS, self.transport.name());
     }
 }
 
@@ -146,7 +146,7 @@ impl Standing {
 }
 
 fn size(value: u64) -> Result<usize, Failure> {
-    usize::try_from(value).map_err(|e| e.to_string())
+    usize::try_from(value).map_err(|e| e.to_string().into())
 }
 
 /// What a request has for a body.

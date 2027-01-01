@@ -474,3 +474,8 @@ WRITES_PER_MIB = "writes_per_mib Derived PerMib"
 RUNTIME = "runtime Derived Label"
 PLANNED_WORKERS = "runtime_workers Derived Count"
 CLOCK_WORKERS = "clock_workers Derived Count"
+
+KNOB_PAGE = "knob_page Observed Count"
+KNOB_TOLERANCE = "knob_tolerance_ms Observed Millis"
+KNOB_MIN_LENGTH = "knob_min_length Observed Bytes"
+LATENCY_RESOLUTION = "latency_resolution Observed Label"

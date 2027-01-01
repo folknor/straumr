@@ -96,7 +96,7 @@ impl Reply {
     /// use straumr_server::{BodyLimit, web::{App, Reply, sse}};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route(straumr_server::Method::GET, "/clock", BodyLimit(0), |req| {
+    /// app.routes.add(straumr_server::Method::GET, "/clock", BodyLimit(0), straumr_server::web::Handler::blocking(|req| {
     ///     let info = req.info().clone();
     ///     Reply::events(move |out| {
     ///         while !info.wait_stop(Duration::from_secs(1)) {
@@ -105,7 +105,7 @@ impl Reply {
     ///         }
     ///         Ok(())
     ///     })
-    /// });
+    /// }));
     /// ```
     pub fn events(
         producer: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
@@ -137,12 +137,12 @@ impl Reply {
     /// use straumr_server::{BodyLimit, web::{App, Reply, sse}};
     ///
     /// let mut app = App::default();
-    /// app.route(straumr_server::Method::GET, "/count", BodyLimit(0), |_| async {
+    /// app.routes.add(straumr_server::Method::GET, "/count", BodyLimit(0), straumr_server::web::Handler::future(|_| async {
     ///     Reply::sse_chunks(stream::unfold(0, |n| async move {
     ///         // This would wait for something to tell.
     ///         (n < 3).then(|| (Ok(sse::Event::new(&n.to_string()).encode()), n + 1))
     ///     }))
-    /// });
+    /// }));
     /// ```
     pub fn sse_chunks<S, B>(stream: S) -> Self
     where

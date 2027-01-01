@@ -216,7 +216,7 @@ features = [
     "straumr-http/webpki-roots", "straumr-http/public-suffix",
 ]
 lib_tests = true
-tests = ["diagnostics", "dials", "driver", "goodbye", "protocols", "replay", "tls_errors"]
+tests = ["dials", "driver", "goodbye", "protocols", "replay", "tls_errors"]
 skip = ["body::", "decode::", "resume::", "scheduler::"]
 parallel = { budget = 32 }
 
@@ -551,7 +551,7 @@ message = "declare it in the limits.rs of its layer, or except it here if a wire
 [[textlint]]
 name = "pki-limits-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)) ='
-except = ['const (?:USER: u32 = 0|ADMIN: u32 = 1|SYSTEM: u32 = 2);', 'const DEFINED: u16 = 0 \$\(\| Self::from_bit\(KeyUsageBit::', '= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
+except = ['const (?:USER: u32 = 0|ADMIN: u32 = 1|SYSTEM: u32 = 2);', 'const DEFINED: u16 = 0 \$\(\| Self::from_bit\(KeyUsageBit::', '= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst REVOCATION_MILLIS: u32 = \{', '\bconst \w+: u32 = 0x']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/signature_registry/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 exclude = ["crates/straumr-pki/src/*/limits.rs"]
@@ -619,6 +619,15 @@ message = "name what the file takes from its parent"
 
 # The same for the handshakes. A peer that misbehaves is made in `connection/tests`, out of what an
 # honest one sent, and no engine has a mode for it.
+[[textlint]]
+name = "keep-lints-in-test-builds"
+pattern = '''\bcfg_attr\s*\([^\]]*\bnot\s*\([^\]]*\btest\b[^\]]*\b(?:warn|deny|forbid)\s*\(|\bcfg_attr\s*\([^\]]*\btest\b[^\]]*\b(?:allow|expect)\s*\([^\]]*\bclippy\s*::\s*(?:expect_used|panic|todo|unimplemented|unreachable|unwrap_used)\b'''
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+require_live_paths = true
+region = "code"
+multiline = true
+message = "keep the library under the same lints in test builds and put test helpers under #[cfg(test)]"
+
 [[textlint]]
 name = "tls-no-test-switches"
 pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
@@ -2007,15 +2016,6 @@ test_code = "skip"
 message = "use straumr_base::base64"
 
 [[textlint]]
-name = "core-foundation-owner"
-pattern = '\bfn\s+(?:CFArrayGetCount|CFArrayGetTypeID|CFArrayGetValueAtIndex|CFBooleanGetTypeID|CFDataCreate|CFDataGetTypeID|CFDictionaryGetCount|CFDictionaryGetTypeID|CFDictionaryGetValue|CFEqual|CFErrorGetCode|CFErrorGetDomain|CFGetTypeID|CFNumberGetTypeID|CFStringGetTypeID|CFPropertyListCreateWithData|CFRelease|CFStringCreateWithBytes)\s*\('
-require_live_paths = true
-paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/cf.rs"]
-region = "code"
-message = "use straumr_base::cf"
-
-[[textlint]]
 name = "calendar-owner"
 pattern = '\b(?:146_?09[67]|719_?468)\b'
 require_live_paths = true
@@ -2639,7 +2639,7 @@ message = "a layer uses only those before it, by the module that owns the item: 
 name = "tests-in-modules"
 pattern = '^#\[(?:::tokio::)?test\]'
 require_live_paths = true
-paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs", "crates/straumr-proxy/src/**/*.rs", "crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
+paths = ["crates/straumr-http/src/**/*.rs", "crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs", "crates/straumr-proxy/src/**/*.rs", "crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
 exclude = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/src/**/*_tests.rs"]
 region = "code"
 message = "put it into `mod tests`, or into a file tests.rs or *_tests.rs"

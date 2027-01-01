@@ -142,7 +142,7 @@ impl KeyUsageBits {
         let unused = last.trailing_zeros().to_le_bytes()[0];
         let value = [unused, first, second];
         let len = if second == 0 { 2 } else { 3 };
-        encode_tlv(tag::BIT_STRING, &value[..len])
+        encode_tlv(tag::Tag::BIT_STRING, &value[..len])
     }
 }
 

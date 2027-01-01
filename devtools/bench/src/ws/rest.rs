@@ -12,7 +12,7 @@
 use super::peer::{self, Peer};
 use super::shape::{self, Content, Flow, Plan, Side};
 use super::wire::{Counted, Counts};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use crate::common::{Origin, Unit};
 use std::io::Read as _;
 use std::sync::Arc;
@@ -57,7 +57,8 @@ impl Quiet {
             traffic: match traffic.as_str() {
                 "ping" => Traffic::Ping,
                 "messages" => Traffic::Messages,
-                _ => Traffic::Silent,
+                "silent" => Traffic::Silent,
+                _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
             },
             connections: args.u64("connections")?,
             interval: args.u64("interval")?,
@@ -108,26 +109,37 @@ struct Received {
 }
 
 /// The sum over all connections: reads, empty reads, writes, what they received.
-type Sums = [u64; 6];
-
-fn sums(counts: &[Arc<Counts>], received: &Received) -> Sums {
-    let mut sums = [0; 6];
-    for counts in counts {
-        for (sum, count) in sums.iter_mut().zip(counts.now()) {
-            *sum += count;
-        }
-    }
-    let [_, _, _, messages, pings, pongs] = &mut sums;
-    *messages = received.messages.load(Ordering::Relaxed);
-    *pings = received.pings.load(Ordering::Relaxed);
-    *pongs = received.pongs.load(Ordering::Relaxed);
-    sums
+struct Sums {
+    calls: super::wire::Calls,
+    messages: u64,
+    pings: u64,
+    pongs: u64,
 }
-
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn sums(counts: &[Arc<Counts>], received: &Received) -> Sums {
+    let mut calls = super::wire::Calls::default();
+    for counter in counts {
+        let now = counter.now();
+        calls.reads += now.reads;
+        calls.empty += now.empty;
+        calls.writes += now.writes;
+    }
+    Sums {
+        calls,
+        messages: received.messages.load(Ordering::Relaxed),
+        pings: received.pings.load(Ordering::Relaxed),
+        pongs: received.pongs.load(Ordering::Relaxed),
+    }
+}
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let peer_command = crate::process::Role::WsBlockingPeer.with_plan(args)?;
     if !cfg!(target_os = "linux") {
-        return Err("ws-blocking-idle requires Linux process counters in /proc".to_owned());
+        return Err("ws-blocking-idle requires Linux process counters in /proc"
+            .to_owned()
+            .into());
     }
     let quiet = Quiet::parse(args)?;
     let read_timeout = args.u64("read-timeout")?;
@@ -135,7 +147,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let seconds = args.u64("seconds")?;
     args.finish()?;
 
-    let mut phases = Phases::start(markers);
     let mut peer = Peer::start(peer_command)?;
     let before = resident_kib()?;
     let received = Arc::new(Received::default());
@@ -182,7 +193,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     std::thread::sleep(Duration::from_secs(1));
     let at_rest = resident_kib()?;
 
-    phases.open_window();
+    let measuring = setup.open();
     let start = sums(&counts, &received);
     let ticks = cpu_ticks()?;
     peer.next()?;
@@ -195,15 +206,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .iter()
         .filter(|thread| !thread.is_finished())
         .count();
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
     let resident = resident_kib()?;
     let offered: u64 = counts
         .iter()
         .map(|count| count.offered.load(Ordering::Relaxed))
         .sum();
-    for (sum, start) in sums.iter_mut().zip(start) {
-        *sum -= start;
-    }
+    sums.calls = sums.calls.since(start.calls);
+    sums.messages -= start.messages;
+    sums.pings -= start.pings;
+    sums.pongs -= start.pongs;
 
     over.store(true, Ordering::SeqCst);
     peer.finish(report)?;
@@ -212,7 +225,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .join()
             .map_err(|_| "a connection's thread panicked".to_owned())??;
     }
-    phases.finish(report);
+    let finished = measured.finish(report);
     report.describe(field::SIDE, quiet.side.name());
     report.describe(field::TRAFFIC, quiet.traffic());
     for (name, value) in quiet.numbers() {
@@ -244,7 +257,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::OFFERED_BYTES_PER_CONNECTION, offered / connections);
     report.measure(field::CPU_TICKS, ticks);
     let connection_seconds = connections as f64 * window.as_secs_f64();
-    let [reads, empty_reads, writes, messages, pings, pongs] = sums;
+    let Sums {
+        calls:
+            super::wire::Calls {
+                reads,
+                empty: empty_reads,
+                writes,
+            },
+        messages,
+        pings,
+        pongs,
+    } = sums;
     for (name, count) in [
         ("reads", reads),
         ("empty_reads", empty_reads),
@@ -261,7 +284,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::MESSAGES_RECEIVED, messages);
     report.measure(field::PINGS_ANSWERED, pings);
     report.measure(field::KEEPALIVE_PONGS, pongs);
-    Ok(())
+    Ok(finished)
 }
 
 /// Reads until the connection ends, and sends messages back.
@@ -275,7 +298,7 @@ fn serve(ws: &mut WebSocket<Counted<TimedSocket>>, received: &Received) -> Outco
             Ok(Message::Ping(_)) => &received.pings,
             Ok(Message::Pong(_)) => &received.pongs,
             Err(e) if e.is_timeout() => continue,
-            other => return Err(format!("a connection ended: {other:?}")),
+            other => return Err(format!("a connection ended: {other:?}").into()),
         };
         let _before = counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -421,7 +444,7 @@ async fn converse(
             }
             read = from.read_buf(&mut buf) => {
                 if read.map_err(gone)? == 0 {
-                    return Err("a measured connection closed".to_owned());
+                    return Err("a measured connection closed".to_owned().into());
                 }
                 let now = Instant::now();
                 let mut at = 0;

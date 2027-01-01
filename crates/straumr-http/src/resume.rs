@@ -1,9 +1,9 @@
 //! Resume from server-confirmed offsets only. The application owns persistence,
 //! retries, provider session creation and the identity of the local file.
 //!
-//! What makes a request here fails as the methods of [`Request`] do, and
-//! [`Error::unprocessed`] is true. What reads an answer, [`acknowledged`] and
-//! [`next_expected`], says nothing of the request behind it.
+//! Build the pinned request with [`RequestBuilder::build`]. For a construction error,
+//! [`Error::unprocessed`] is true. What reads an answer, [`drive::acknowledged`] and
+//! [`graph::next_expected`], says nothing of the request behind it.
 use super::*;
 use crate::error::Unbuilt;
 use std::num::NonZeroU64;
@@ -14,12 +14,7 @@ fn failed(reason: ResumeError) -> Error {
 fn decimal(s: &str) -> Option<u64> {
     straumr_http_core::grammar::parse_decimal(s.as_bytes())
 }
-/// Range units are case-insensitive (RFC 9110 section 14.1). Keep the
-/// rest of each field's grammar and the validator byte-exact.
-fn byte_range(value: &str, separator: char) -> Option<&str> {
-    let (unit, range) = value.split_once(separator)?;
-    unit.eq_ignore_ascii_case("bytes").then_some(range)
-}
+use straumr_http_core::range::{ByteRange, ContentRange};
 /// The value of a field that is there once. An entity tag can have bytes that are
 /// no text, so nothing is said of them here.
 fn single(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
@@ -30,10 +25,6 @@ fn single(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
 }
 fn text(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     std::str::from_utf8(single(headers, name)?).ok()
-}
-fn is_identity(headers: &HeaderMap, name: HeaderName) -> bool {
-    let identity = straumr_http_core::ContentCoding::Identity.token();
-    text(headers, name).is_some_and(|coding| coding.eq_ignore_ascii_case(identity))
 }
 /// A position confirmed by the server, or supplied from persisted state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,62 +63,33 @@ impl From<ResumeRequest> for Outgoing {
 /// A fixed download, upload or probe. Send directly with either client.
 ///
 /// ```compile_fail
-/// use straumr_http::{Body, resume::{probe, CompleteLength}};
-/// let mut pin = probe("https://example.org/", CompleteLength(2)).unwrap();
-/// pin.body = Body::bytes("xx");
+/// use straumr_http::{Body, resume::{drive::probe, CompleteLength}};
+/// let mut pin = probe("https://example.org/", CompleteLength(2));
+/// pin.body(Body::bytes("xx"));
 /// ```
 ///
 /// ```compile_fail
 /// use straumr_http::resume::{download, ByteOffset};
-/// let mut pin = download("https://example.org/", ByteOffset(2), "\"tag\"").unwrap();
-/// pin.url.set_path("/other");
+/// let mut pin = download("https://example.org/", ByteOffset(2), "\"tag\"");
+/// pin.query(&[("x","y")]);
 /// ```
 pub struct ResumeRequest(Outgoing);
 impl ResumeRequest {
     pub fn headers(&self) -> &HeaderMap {
         &self.0.request.headers
     }
-    pub fn header(mut self, name: &str, value: impl HeaderInput) -> Result<Self> {
-        if [RANGE, IF_RANGE, ACCEPT_ENCODING, CONTENT_RANGE]
-            .iter()
-            .any(|field| field.as_str().eq_ignore_ascii_case(name))
-        {
-            return Err(Unbuilt::Invalid(BuildError::PinnedHeader).into());
-        }
-        self.0.request = self.0.request.header(name, value)?;
+    pub fn into_builder(self) -> RequestBuilder<(), Self> {
+        RequestBuilder::detached(Ok(self))
+    }
+}
+impl crate::builder::State for ResumeRequest {
+    const PINNED: bool = true;
+    fn request(&self) -> &Request {
+        &self.0.request
+    }
+    fn change(mut self, step: impl FnOnce(Request) -> Result<Request>) -> Result<Self> {
+        self.0.request = step(self.0.request)?;
         Ok(self)
-    }
-    pub fn bearer(mut self, token: &str) -> Result<Self> {
-        self.0.request = self.0.request.bearer(token)?;
-        Ok(self)
-    }
-    pub fn basic(mut self, user: &str, password: &str) -> Result<Self> {
-        self.0.request = self.0.request.basic(user, password)?;
-        Ok(self)
-    }
-    pub fn timeout(mut self, timeout: impl Into<straumr_base::time::Timeout>) -> Self {
-        self.0.request.timeout = Some(timeout.into());
-        self
-    }
-    pub fn head_timeout(mut self, timeout: impl Into<straumr_base::time::Timeout>) -> Self {
-        self.0.request.head_timeout = Some(timeout.into());
-        self
-    }
-    pub fn never_index_target(mut self) -> Self {
-        self.0.request.never_index_target = true;
-        self
-    }
-    pub fn expect_continue(mut self) -> Self {
-        self.0.request.expect_continue = true;
-        self
-    }
-    pub fn decoded_limit(mut self, limit: DecodedBytes) -> Self {
-        self.0.request.decoded_limit = Some(limit);
-        self
-    }
-    pub fn replay(mut self, replay: Replay) -> Self {
-        self.0.request.replay = Some(replay);
-        self
     }
 }
 impl std::fmt::Debug for ResumeRequest {
@@ -141,49 +103,8 @@ pub(crate) struct Download {
     etag: HeaderValue,
     total: Option<CompleteLength>,
 }
-/// Also pin the complete length learned from the original response.
-pub fn download_sized(
-    url: &str,
-    offset: ByteOffset,
-    etag: impl HeaderInput,
-    total: CompleteLength,
-) -> Result<ResumeRequest> {
-    if offset.0 >= total.0 {
-        return Err(Unbuilt::Invalid(BuildError::ResumeOffset).into());
-    }
-    pinned(url, offset, etag, Some(total))
-}
-/// Reject a 200 restart before returning any bytes to an appending caller.
-/// Supply the strong ETag as received, including quotes and any non-text bytes.
-pub fn download(url: &str, offset: ByteOffset, etag: impl HeaderInput) -> Result<ResumeRequest> {
-    pinned(url, offset, etag, None)
-}
-fn pinned(
-    url: &str,
-    offset: ByteOffset,
-    etag: impl HeaderInput,
-    total: Option<CompleteLength>,
-) -> Result<ResumeRequest> {
-    let etag = etag
-        .header_value()
-        .ok()
-        .filter(|v| straumr_http_core::StrongTag::parse(v.as_bytes()).is_some())
-        .ok_or(Unbuilt::Invalid(BuildError::EntityTag))?;
-    let mut r = Request::get(url)?
-        .range(offset.0, None)?
-        .header(
-            "accept-encoding",
-            straumr_http_core::ContentCoding::Identity.token(),
-        )?
-        .header("if-range", &etag)?;
-    let resume = Some(Download {
-        offset,
-        etag,
-        total,
-    });
-    r.redirects = Some(Redirect::Manual);
-    Ok(ResumeRequest(Outgoing { request: r, resume }))
-}
+mod download;
+pub use download::{download, download_sized};
 impl Download {
     pub(super) fn expected(&self, status: straumr_http_core::Status, h: &HeaderMap) -> Result<u64> {
         self.length(status, h).map_err(failed)
@@ -199,7 +120,7 @@ impl Download {
         if single(h, ETAG) != Some(self.etag.as_bytes()) {
             return Err(ResumeError::EntityTag);
         }
-        if h.contains_key(CONTENT_ENCODING) && !is_identity(h, CONTENT_ENCODING) {
+        if decode::is_coded(h) {
             return Err(ResumeError::ContentEncoding);
         }
         if h.get_all(CONTENT_TYPE).iter().any(|value| {
@@ -209,30 +130,18 @@ impl Download {
         }) {
             return Err(ResumeError::Multipart);
         }
-        let (a, b, total) = text(h, CONTENT_RANGE)
-            .and_then(|range| {
-                let (range, total) = byte_range(range, ' ')?.split_once('/')?;
-                let (a, b) = range.split_once('-')?;
-                Some((
-                    ByteOffset(decimal(a)?),
-                    decimal(b)?,
-                    CompleteLength(decimal(total)?),
-                ))
-            })
+        let field = text(h, CONTENT_RANGE)
+            .and_then(ContentRange::parse)
             .ok_or(ResumeError::ContentRange)?;
-        let span = Span::bounds(
-            a,
-            ByteOffset(b.checked_add(1).ok_or(ResumeError::ContentRange)?),
-            total,
-        )
-        .ok_or(ResumeError::ContentRange)?;
-        if span.start != self.offset || span.end_exclusive.0 != total.0 {
+        let total = CompleteLength(field.total().ok_or(ResumeError::ContentRange)?);
+        let span = field.span().ok_or(ResumeError::ContentRange)?;
+        if span.start() != self.offset.0 || span.end_inclusive() + 1 != total.0 {
             return Err(ResumeError::ContentRange);
         }
         if self.total.is_some_and(|n| n != total) {
             return Err(ResumeError::CompleteLength);
         }
-        let len = span.end_exclusive.0 - span.start.0;
+        let len = span.count();
         if h.contains_key(CONTENT_LENGTH) && text(h, CONTENT_LENGTH).and_then(decimal) != Some(len)
         {
             return Err(ResumeError::ContentLength);
@@ -241,29 +150,13 @@ impl Download {
     }
 }
 
-/// A nonempty part of a representation of known size.
-struct Span {
-    start: ByteOffset,
-    end_exclusive: ByteOffset,
-}
-impl Span {
-    fn new(start: ByteOffset, size: u64, total: CompleteLength) -> Option<Self> {
-        Self::bounds(start, ByteOffset(start.0.checked_add(size)?), total)
-    }
-    fn bounds(start: ByteOffset, end_exclusive: ByteOffset, total: CompleteLength) -> Option<Self> {
-        (start < end_exclusive && end_exclusive.0 <= total.0).then_some(Self {
-            start,
-            end_exclusive,
-        })
-    }
-}
-
-fn put(url: &str, range: String, body: Body) -> Result<ResumeRequest> {
-    let mut request = Request::new(Method::PUT, url)?
-        .header("content-range", range)?
-        .body(body);
-    request.redirects = Some(Redirect::Manual);
-    Ok(ResumeRequest(request.into()))
+fn put(url: &str, range: String, body: Body) -> RequestBuilder<(), ResumeRequest> {
+    let request = Request::builder(Method::PUT, url)
+        .header("content-range", range)
+        .body(body)
+        .redirects(Redirect::Manual)
+        .build();
+    RequestBuilder::detached(request.map(|r| ResumeRequest(r.into())))
 }
 /// Redirects stay manual so a 308 can be interpreted by the caller.
 pub fn upload(
@@ -271,99 +164,25 @@ pub fn upload(
     offset: ByteOffset,
     total: CompleteLength,
     chunk: Body,
-) -> Result<ResumeRequest> {
-    let span = chunk
+) -> RequestBuilder<(), ResumeRequest> {
+    let Some(span) = chunk
         .length()
-        .and_then(|size| Span::new(offset, size, total))
-        .ok_or(Unbuilt::Invalid(BuildError::UploadChunk))?;
-    put(
-        url,
-        format!(
-            "bytes {}-{}/{}",
-            span.start.0,
-            span.end_exclusive.0 - 1,
-            total.0
-        ),
-        chunk,
-    )
-}
-/// A pinned empty PUT asking how much the server has stored.
-pub fn probe(url: &str, total: CompleteLength) -> Result<ResumeRequest> {
-    put(url, format!("bytes */{}", total.0), Body::empty())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Prefix {
-    Empty,
-    Confirmed(NonZeroU64),
-}
-impl Prefix {
-    pub fn next_offset(self) -> ByteOffset {
-        ByteOffset(match self {
-            Self::Empty => 0,
-            Self::Confirmed(n) => n.get(),
-        })
-    }
-}
-
-/// Google Drive style acknowledgement. A missing Range on a 308 confirms
-/// an empty prefix. Any other status is refused.
-pub fn acknowledged(response: &Response, total: CompleteLength) -> Result<Prefix> {
-    parse_acknowledgement(response.status, &response.headers, total)
-}
-/// The same check on the status and headers of a response held separately.
-pub fn parse_acknowledgement(
-    status: StatusCode,
-    headers: &HeaderMap,
-    total: CompleteLength,
-) -> Result<Prefix> {
-    if status != StatusCode::PERMANENT_REDIRECT {
-        return Err(failed(ResumeError::UploadStatus(status)));
-    }
-    if headers.contains_key(LOCATION) {
-        return Err(failed(ResumeError::Location));
-    }
-    if !headers.contains_key(RANGE) {
-        return Ok(Prefix::Empty);
-    }
-    text(headers, RANGE)
-        .and_then(|range| decimal(byte_range(range, '=')?.strip_prefix("0-")?)?.checked_add(1))
-        .filter(|n| *n <= total.0)
-        .and_then(NonZeroU64::new)
-        .map(Prefix::Confirmed)
-        .ok_or_else(|| failed(ResumeError::Offset))
-}
-/// This says nothing about bytes after the first gap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EarliestGap {
-    pub start: ByteOffset,
-}
-
-/// Graph can report multiple gaps. Resume at the earliest one.
-pub fn next_expected(json: &serde_json::Value, total: CompleteLength) -> Result<EarliestGap> {
-    let gaps = json["nextExpectedRanges"].as_array();
-    let start = |gap: &serde_json::Value| {
-        let (a, b) = gap.as_str()?.split_once('-')?;
-        let start = decimal(a)?;
-        let ends = b.is_empty() || (start..total.0).contains(&decimal(b)?);
-        (start < total.0 && ends).then_some(start)
+        .and_then(|size| ByteRange::new(offset.0, size))
+        .and_then(|span| ContentRange::part(span, Some(total.0)))
+    else {
+        return RequestBuilder::detached(Err(Unbuilt::Invalid(BuildError::UploadChunk).into()));
     };
-    gaps.and_then(|gaps| {
-        gaps.iter().try_fold(None, |next: Option<u64>, gap| {
-            let start = start(gap)?;
-            Some(Some(next.map_or(start, |next| next.min(start))))
-        })
-    })
-    .flatten()
-    .map(|start| EarliestGap {
-        start: ByteOffset(start),
-    })
-    .ok_or_else(|| failed(ResumeError::Offset))
+    put(url, span.to_string(), chunk)
 }
-
+// Keep the provider grammars independently callable by parsers and fuzz tests.
+// Neither is part of validating a download or constructing a generic span.
+pub mod drive;
+pub mod graph;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drive::*;
+    use graph::*;
     #[test]
     fn uploads_keep_their_range_and_allow_credentials() {
         for make in [
@@ -374,12 +193,31 @@ mod tests {
                     CompleteLength(2),
                     Body::bytes("a"),
                 )
+                .build()
             },
-            || probe("https://a/", CompleteLength(2)),
+            || probe("https://a/", CompleteLength(2)).build(),
         ] {
-            let pin = make().unwrap().bearer("token").unwrap();
+            assert!(
+                make()
+                    .unwrap()
+                    .into_builder()
+                    .append_header("CoNtEnT-RaNgE", "bytes */1")
+                    .build()
+                    .is_err()
+            );
+            let pin = make()
+                .unwrap()
+                .into_builder()
+                .bearer("token")
+                .build()
+                .unwrap();
             assert!(pin.headers()[AUTHORIZATION].is_sensitive());
-            assert!(pin.header("Content-Range", "bytes */1").is_err());
+            assert!(
+                pin.into_builder()
+                    .header("Content-Range", "bytes */1")
+                    .build()
+                    .is_err()
+            );
         }
         assert!(
             parse_acknowledgement(StatusCode::OK, &HeaderMap::new(), CompleteLength(2)).is_err()
@@ -390,6 +228,7 @@ mod tests {
             CompleteLength(u64::MAX),
             Body::bytes("x"),
         )
+        .build()
         .unwrap();
         assert_eq!(
             last.headers()[CONTENT_RANGE],
@@ -399,7 +238,9 @@ mod tests {
 
     #[test]
     fn open_range_and_acknowledgement_boundaries() {
-        let req = download("https://a/", ByteOffset(u64::MAX), "\"one\"").unwrap();
+        let req = download("https://a/", ByteOffset(u64::MAX), "\"one\"")
+            .build()
+            .unwrap();
         assert_eq!(req.headers()[RANGE], "bytes=18446744073709551615-");
         let mut h = HeaderMap::new();
         assert_eq!(
@@ -423,7 +264,7 @@ mod tests {
     #[test]
     fn resume_preserves_non_text_tags() {
         let raw = b"\"\x80\"";
-        let req = download("https://a/", ByteOffset(1), raw).unwrap();
+        let req = download("https://a/", ByteOffset(1), raw).build().unwrap();
         let pin = req.0.resume.as_ref().unwrap();
         let mut fields = HeaderMap::new();
         fields.insert(ETAG, HeaderValue::from_bytes(raw).unwrap());
@@ -432,14 +273,18 @@ mod tests {
             pin.length(straumr_http_core::status::PARTIAL_CONTENT, &fields),
             Ok(2)
         );
-        assert!(download("https://a/", ByteOffset(1), b"W/\"\x80\"").is_err());
+        assert!(
+            download("https://a/", ByteOffset(1), b"W/\"\x80\"")
+                .build()
+                .is_err()
+        );
     }
 
     proptest::proptest! {
         #[test]
         fn intervals_require_exact_coverage(a in 0u64..u64::MAX, b in proptest::num::u64::ANY,
             total in proptest::num::u64::ANY, offset in proptest::num::u64::ANY) {
-            let req = download("https://a/",ByteOffset(offset),"\"one\"").unwrap();
+            let req = download("https://a/",ByteOffset(offset),"\"one\"").build().unwrap();
             let pin = req.0.resume.unwrap();
             let mut h = HeaderMap::new();
             h.insert(ETAG,HeaderValue::from_static("\"one\""));
@@ -455,8 +300,9 @@ mod tests {
     #[test]
     fn a_response_that_does_not_continue_says_why() {
         // The tag has a byte that is no ASCII text.
-        let pin =
-            download_sized("https://a/", ByteOffset(3), "\"\u{e9}\"", CompleteLength(6)).unwrap();
+        let pin = download_sized("https://a/", ByteOffset(3), "\"\u{e9}\"", CompleteLength(6))
+            .build()
+            .unwrap();
         let pin = pin.0.resume.unwrap();
         let good: &[(HeaderName, &[u8])] = &[
             (ETAG, "\"\u{e9}\"".as_bytes()),
@@ -488,6 +334,17 @@ mod tests {
         ] {
             assert_eq!(pin.length(partial, &with(name, value)), Err(reason));
         }
+        let mut list = with(CONTENT_ENCODING, b", Identity, ,");
+        list.append(CONTENT_ENCODING, HeaderValue::from_static("identity,"));
+        assert_eq!(pin.length(partial, &list), Ok(3));
+        for value in [&b"identity, gzip"[..], b"unknown", b"\xff"] {
+            let mut fields = list.clone();
+            fields.append(CONTENT_ENCODING, HeaderValue::from_bytes(value).unwrap());
+            assert_eq!(
+                pin.length(partial, &fields),
+                Err(ResumeError::ContentEncoding)
+            );
+        }
         let whole = with(CONTENT_LENGTH, b"3");
         assert_eq!(
             pin.length(straumr_http_core::status::OK, &whole),
@@ -513,6 +370,7 @@ mod tests {
     #[test]
     fn the_range_unit_is_case_insensitive_in_both_directions() {
         let pin = download_sized("https://a/", ByteOffset(3), "\"tag\"", CompleteLength(6))
+            .build()
             .unwrap()
             .0
             .resume
@@ -564,6 +422,7 @@ mod tests {
             CompleteLength(5),
             Body::empty(),
         )
+        .build()
         .err()
         .unwrap();
         assert_eq!(error.kind(), ErrorKind::Invalid);

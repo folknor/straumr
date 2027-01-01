@@ -6,7 +6,7 @@
 use super::content::Content;
 use super::stats::Latencies;
 use super::{Agent, Bench, Driver, Engine, Files, Gate, Wire, count, get};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Report};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -80,7 +80,11 @@ impl Caller {
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
@@ -89,9 +93,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let callers = count(args, "callers")?;
     let connections = args.u64("connections")?;
     args.finish()?;
-    crate::common::sample_budget::<u64>(args, connections, 1)?;
+    straumr_bench::stats::sample_budget::<u64>(args, connections, 1)?;
 
-    let mut phases = Phases::start(markers);
     let mut bench = Bench::start(driver, wire, &files, &[], false)?;
     let mut config = bench.config(&files)?;
     // Each request then has a connection of its own, also in HTTP/2, where no
@@ -138,10 +141,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let before = bench.edge(0)?;
     let resolved = known.0.load(Relaxed);
 
-    phases.open_window();
+    let measuring = setup.open();
     bench.engine.run(gate.pass());
     let found = bench.engine.join(crew)?;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let resolved = known.0.load(Relaxed) - resolved;
     let after = bench.edge(0)?;
@@ -162,27 +166,31 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let each = making.as_secs_f64() * 1e6 / connections as f64;
     report.measure(field::CLIENT_NEW_US, each);
     latencies.put(report, "")?;
-    let span = bench.span(before, after, report)?;
-    span.put(report, &["accepted", "requests"]);
+    let span = bench.span(&before, after, report)?;
+    super::stats::put!(span, report, accepted, requests);
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
-pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn create(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let trust = args.string("trust")?;
     let clients = args.u64("clients")?;
     args.finish()?;
 
-    let mut phases = Phases::start(markers);
     let engine = Engine::new(driver)?;
     let policy = match trust.as_str() {
         "mozilla" => TlsPolicy::with_trust(
             Trust::roots(RootCertStore::mozilla()).map_err(|e| format!("roots: {e:?}"))?,
         ),
         "unchecked" => TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates()),
-        _ => TlsPolicy::default(),
+        "default" => TlsPolicy::default(),
+        _ => return Err(args.reject("unknown trust policy")),
     };
     // A policy that cannot be used is refused here, or the check that is
     // measured does not take place at all.
@@ -195,7 +203,9 @@ pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         ..Config::default()
     };
     if Agent::new(driver, config(&broken)).is_ok() {
-        return Err("a client was made with a TLS policy that cannot be used".to_owned());
+        return Err("a client was made with a TLS policy that cannot be used"
+            .to_owned()
+            .into());
     }
     let make = |n: u64| {
         for _ in 0..n {
@@ -205,16 +215,17 @@ pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     };
     engine.run(async { make(clients.min(1000)) })?;
 
-    phases.open_window();
+    let measuring = setup.open();
     engine.run(async { make(clients) })?;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     engine.report(report);
     drop(engine);
-    phases.finish(report);
+    let finished = measured.finish(report);
     report.describe(field::TRUST, trust);
     report.measure(field::CLIENTS, clients);
     let each = window.as_secs_f64() * 1e6 / clients as f64;
     report.measure(field::US_PER_CLIENT, each);
-    Ok(())
+    Ok(finished)
 }

@@ -119,7 +119,7 @@ impl Object {
                     hash.clone(),
                     encode_integer(&[7]),
                 ];
-                let good = encode_tlv(tag::context_primitive::<0>(), &[]);
+                let good = encode_tlv(tag::Tag::primitive::<0>(), &[]);
                 let rows = list(&[&encode_sequence(&id.concat()), &good, &generalized, entry]);
                 let responder = encode_context::<2>(&hash);
                 [version, &responder, &generalized, &rows, field].concat()
@@ -127,7 +127,10 @@ impl Object {
         };
         let signed = encode_sequence(
             &[
-                encode_tlv(self.tag, &fields),
+                encode_tlv(
+                    straumr_crypto::der::tag::Tag::new(self.tag).unwrap(),
+                    &fields,
+                ),
                 self.outer.clone(),
                 self.signature.clone(),
                 self.tail.clone(),
@@ -161,13 +164,13 @@ impl Object {
             Kind::Certificate => {
                 let cert = crate::x509::CertificateInspection::from_der(der.clone())?;
                 let read = cert.check_well_formed();
-                if let Err(error) = read {
+                if let Err(error) = read.clone() {
                     assert_eq!(Certificate::from_der(der.clone()).err(), Some(error));
                 }
                 if !self.field.is_empty() {
-                    assert_eq!(cert.extensions().err(), read.err());
-                    assert_eq!(cert.ca_status().err(), read.err());
-                    assert_eq!(cert.subject_alt_names().err(), read.err());
+                    assert_eq!(cert.extensions().err(), read.clone().err());
+                    assert_eq!(cert.ca_status().err(), read.clone().err());
+                    assert_eq!(cert.subject_alt_names().err(), read.clone().err());
                 }
                 read
             }
@@ -233,9 +236,12 @@ impl Place {
         let wrapped = |number| {
             [
                 &straumr_crypto::der::encode_tlv(
-                    straumr_crypto::der::tag::ShortTag::new(number)
-                        .unwrap()
-                        .constructed(),
+                    straumr_crypto::der::tag::Tag::new(
+                        straumr_crypto::der::tag::ShortTag::new(number)
+                            .unwrap()
+                            .constructed(),
+                    )
+                    .unwrap(),
                     list,
                 )[..],
                 after,
@@ -253,7 +259,7 @@ impl Place {
         match self {
             Self::Certificate => field(Kind::Certificate, wrapped(3)),
             Self::Request => {
-                let values = encode_tlv(tag::SET, list);
+                let values = encode_tlv(tag::Tag::SET, list);
                 let id = encode_oid(oid::EXTENSION_REQUEST);
                 let attribute = encode_sequence(&[id, values].concat());
                 field(
@@ -322,7 +328,7 @@ fn a_list_of_extensions_is_the_same_everywhere() {
         ),
         (
             "critical in another spelling",
-            odd(&[&encode_tlv(tag::BOOLEAN, &[1]), &value]),
+            odd(&[&encode_tlv(tag::Tag::BOOLEAN, &[1]), &value]),
             NoDer,
         ),
         (
@@ -333,7 +339,7 @@ fn a_list_of_extensions_is_the_same_everywhere() {
         ("no value", odd(&[]), NoDer),
         ("no OCTET STRING", odd(&[&null]), NoDer),
         ("more after the value", odd(&[&value, &null]), NoDer),
-        ("no SEQUENCE", encode_tlv(tag::SET, &plain(1)), NoDer),
+        ("no SEQUENCE", encode_tlv(tag::Tag::SET, &plain(1)), NoDer),
         (
             "no extension after one",
             [plain(1), null.clone()].concat(),
@@ -367,7 +373,7 @@ fn a_list_of_extensions_is_the_same_everywhere() {
     ] {
         let list = encode_sequence(&list);
         let answers = PLACES.map(|place| place.with(&list, &[]).read());
-        for (place, answer) in PLACES.into_iter().zip(answers) {
+        for (place, answer) in PLACES.into_iter().zip(answers.clone()) {
             let expected = match expected {
                 Fine => Ok(()),
                 Breaks(rule) => {
@@ -380,7 +386,18 @@ fn a_list_of_extensions_is_the_same_everywhere() {
                 )),
                 NoDer => {
                     assert!(matches!(answer, Err(Error::Der(_))), "{what} in {place:?}");
-                    answers[0]
+                    let mut same = answers[0].clone();
+                    // The wrappers have different lengths. Compare the rule and tag
+                    // at the BOOLEAN in each reader's own input.
+                    if let (
+                        Err(Error::Der(straumr_crypto::der::Error::At { position, .. })),
+                        Err(Error::Der(straumr_crypto::der::Error::At { position: at, .. })),
+                    ) = (&mut same, &answer)
+                    {
+                        assert!(*at >= *position);
+                        *position = *at;
+                    }
+                    same
                 }
             };
             assert_eq!(answer, expected, "{what} in {place:?}");
@@ -411,9 +428,12 @@ fn a_list_of_extensions_is_the_same_everywhere() {
             };
             *target = [
                 straumr_crypto::der::encode_tlv(
-                    straumr_crypto::der::tag::ShortTag::new(number)
-                        .unwrap()
-                        .constructed(),
+                    straumr_crypto::der::tag::Tag::new(
+                        straumr_crypto::der::tag::ShortTag::new(number)
+                            .unwrap()
+                            .constructed(),
+                    )
+                    .unwrap(),
                     &null,
                 ),
                 field,
@@ -500,8 +520,8 @@ fn an_envelope_is_the_same_everywhere() {
             "{kind:?}"
         );
         for signature in [
-            encode_tlv(tag::BIT_STRING, &[1, 2]),
-            encode_tlv(tag::BIT_STRING, &[]),
+            encode_tlv(tag::Tag::BIT_STRING, &[1, 2]),
+            encode_tlv(tag::Tag::BIT_STRING, &[]),
             encode_octet_string(&[1]),
             Vec::new(),
         ] {

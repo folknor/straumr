@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 use crate::system::VerifierError;
 use crate::system::{
-    Extra, PlatformCall, PlatformError,
+    Extras, PlatformCall, PlatformError,
     machine::{PathVerifier, PlatformPath, Server},
     macos::decision::{self as macos_decide, Evaluation},
 };
@@ -313,7 +313,10 @@ fn recorded(trust: &Retained<Trust>, server: &Server<'_>) -> Option<macos_decide
 
 /// The certificates of the path of an evaluated `trust`, from the leaf up. The
 /// server was accepted, so what fails here is ours.
-fn evaluated(trust: &Retained<Trust>, server: &Server<'_>) -> Result<Vec<Vec<u8>>, VerifierError> {
+fn evaluated(
+    trust: &Retained<Trust>,
+    server: &Server<'_>,
+) -> Result<crate::pki::bounded::Chain, VerifierError> {
     // SAFETY: trust is a live, evaluated SecTrust. A certificate got from it is
     // borrowed and used while `trust` lives. Its data is an owned CFData, whose
     // pointer is valid for its length. A certificate is never empty.
@@ -323,28 +326,24 @@ fn evaluated(trust: &Retained<Trust>, server: &Server<'_>) -> Result<Vec<Vec<u8>
         if certificates == 0 {
             return Err(failed(PlatformCall::SecTrustGetCertificateCount));
         }
-        let mut meter = crate::pki::Collection::default();
-        meter.room(certificates).map_err(CertificateError::from)?;
-        (0..count)
-            .map(|index| {
-                let cert =
-                    Borrowed::from_owner(trust, SecTrustGetCertificateAtIndex(trust.get(), index))
-                        .ok_or_else(|| failed(PlatformCall::SecTrustGetCertificateAtIndex))?;
-                let unread = || failed(PlatformCall::SecCertificateCopyData);
-                let data =
-                    Retained::adopt(SecCertificateCopyData(cert.get())).ok_or_else(unread)?;
-                let length = usize::try_from(CFDataGetLength(data.get())).map_err(|_| unread())?;
-                let bytes = CFDataGetBytePtr(data.get());
-                if length == 0 || bytes.is_null() {
-                    return Err(unread());
-                }
-                let der = core::slice::from_raw_parts(bytes, length);
-                meter
-                    .charge(length, || server.sent.first_sent(der))
-                    .map_err(CertificateError::from)?;
-                Ok(der.to_vec())
-            })
-            .collect()
+        let mut paths = crate::pki::bounded::Builder::default();
+        paths.room(certificates)?;
+        let mut next = paths.begin()?;
+        for index in 0..count {
+            let cert =
+                Borrowed::from_owner(trust, SecTrustGetCertificateAtIndex(trust.get(), index))
+                    .ok_or_else(|| failed(PlatformCall::SecTrustGetCertificateAtIndex))?;
+            let unread = || failed(PlatformCall::SecCertificateCopyData);
+            let data = Retained::adopt(SecCertificateCopyData(cert.get())).ok_or_else(unread)?;
+            let length = usize::try_from(CFDataGetLength(data.get())).map_err(|_| unread())?;
+            let bytes = CFDataGetBytePtr(data.get());
+            if length == 0 || bytes.is_null() {
+                return Err(unread());
+            }
+            let der = core::slice::from_raw_parts(bytes, length);
+            next.push(der, &server.sent)?;
+        }
+        Ok(paths.finish().single().expect("one chain"))
     }
 }
 
@@ -354,7 +353,7 @@ impl PathVerifier for Verifier {
     fn accepted_path<'a>(
         &self,
         server: &Server<'_>,
-        extras: &'a [Extra],
+        extras: &'a Extras,
     ) -> Result<PlatformPath<'a>, VerifierError> {
         let sent = server.chain().as_slice();
         let leaf = server.chain().leaf();
@@ -375,7 +374,7 @@ impl PathVerifier for Verifier {
         // Trust settings belong to this evaluation. Retained certificate handles
         // are thread-local here, whereas the verifier is shared across threads.
         let (given, anchors): (Vec<_>, Vec<_>) = macos_decide::anchors(
-            extras,
+            &extras.roots,
             leaf,
             time.instant(),
             extra_certificate,

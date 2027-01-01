@@ -22,9 +22,8 @@
 //! A question that they do not know, or profiles in another order than they were
 //! listed in, fails the run.
 
-use super::isolate;
 use crate::common::Unit;
-use crate::common::{Args, Failure, Markers, Outcome, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -36,7 +35,7 @@ use straumr_proxy::{Origin, PacSource, Resolver, Route, SystemSettings, Target, 
 const WARMUP: u64 = 5;
 
 /// The one directory of `PATH`, below the scratch one.
-const HELPERS: &str = "helpers";
+use straumr_bench::mount::HELPERS;
 /// What the helpers note: a word for each start.
 const STARTS: &str = "starts";
 /// The kinds of start. `other` is a question that they do not know.
@@ -74,7 +73,9 @@ impl Fakes<'_> {
             )
         };
         if self.starts.contains('\'') {
-            return Err("the scratch directory has a quote in its name".to_owned());
+            return Err("the scratch directory has a quote in its name"
+                .to_owned()
+                .into());
         }
         Ok(format!(
             "#!{}\nnote() {{ printf '%s\\n' \"$1\" >>'{}'; }}\nother() {{ note other; exit 2; }}\n{body}{end}",
@@ -122,7 +123,8 @@ impl Fakes<'_> {
         let eligible = match self.answer {
             "first" => "*".to_owned(),
             "last" => id(self.profiles),
-            _ => "-".to_owned(),
+            "gnome" | "none" | "idle" => "-".to_owned(),
+            _ => return Err("unknown settings answer".into()),
         };
         self.frame(&format!(
             "ids='{ids}'\n\
@@ -161,9 +163,9 @@ impl Fakes<'_> {
 
 fn install(dir: &Path, name: &str, text: &str) -> Outcome {
     let path = dir.join(name);
-    crate::common::write_new(&path, text.as_bytes())
+    straumr_bench::scratch::write_new(&path, text.as_bytes())
         .and_then(|()| std::fs::set_permissions(&path, PermissionsExt::from_mode(0o700)))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 /// How often each kind of start was noted.
@@ -185,32 +187,38 @@ fn is_expected(answer: &str, profiles: u64, target: &Target, read: &SystemSettin
     let winner = match answer {
         "first" => 1,
         "last" => profiles,
-        _ => {
+        "gnome" | "none" | "idle" => {
             let routes = read.manual(target);
             let proxied = routes.is_ok_and(|routes| matches!(routes[..], [Route::Proxy(_)]));
             return rules.origin == Origin::Gnome
                 && !rules.uses_pac()
                 && proxied == (answer == "gnome");
         }
+        _ => return false,
     };
     rules.origin == Origin::NetworkManager
         && !rules.auto_detect()
         && matches!(&rules.pac, Some(PacSource::Location(url)) if **url == script_url(winner))
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let answer = args.string("answer")?;
     let profiles = args.u64("profiles")?;
     let linger = args.u64("linger-ms")?;
     let reads = args.u64("reads")?;
 
-    let (scratch, mut phases) = isolate::start(args, Some(HELPERS), markers)?;
+    let scratch = args.mounted()?;
+
     let shell = args.string("helper-shell")?;
     let sleep = args.string("helper-sleep")?;
     args.finish()?;
     let dir = scratch.join(HELPERS);
     let log = scratch.join(STARTS);
-    crate::common::write_new(&log, b"").map_err(|e| format!("{}: {e}", log.display()))?;
+    straumr_bench::scratch::write_new(&log, b"").map_err(|e| format!("{}: {e}", log.display()))?;
     let noted = log
         .to_str()
         .ok_or("non-Unicode helper log path")?
@@ -241,7 +249,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .map_err(|e| format!("reading the settings: {}", WithCauses(&e)))?
             .ok_or("there are no settings")?;
         if !is_expected(&answer, profiles, &target, &settings) {
-            return Err(format!("other settings than arranged: {settings:?}"));
+            return Err(format!("other settings than arranged: {settings:?}").into());
         }
         Ok(())
     };
@@ -251,14 +259,15 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let before = starts(&noted)?;
 
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..reads {
         read()?;
     }
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let after = starts(&noted)?;
-    phases.finish(report);
+    let finished = measured.finish(report);
     let mut all = 0;
     for (kind, (after, before)) in KINDS.iter().zip(after.iter().zip(before)) {
         let count = after - before;
@@ -271,10 +280,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         );
     }
     if after[KINDS.len() - 1] > 0 {
-        return Err("a helper was asked something that it does not know".to_owned());
+        return Err("a helper was asked something that it does not know"
+            .to_owned()
+            .into());
     }
     if all < reads {
-        return Err(format!("{reads} readings with {all} starts"));
+        return Err(format!("{reads} readings with {all} starts").into());
     }
     report.describe(field::ANSWER, answer);
     report.measure(field::PROFILES, profiles);
@@ -289,5 +300,5 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         field::OVERHEAD_MS_PER_START,
         per(ms - (linger * all) as f64, all),
     );
-    Ok(())
+    Ok(finished)
 }

@@ -48,31 +48,42 @@ async fn slow_reader_silence_and_truncation() {
             let (s, mut peer) = tokio::io::duplex(512);
             let mut app = App::default();
             let peers = peers.clone();
-            app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-                let peers = peers.clone();
-                async move {
-                    match kind {
-                        0 => Reply::tokio(
-                            straumr_server::FinalStatus::OK,
-                            None,
-                            tokio::io::repeat(7),
-                        ),
-                        1 => {
-                            let (tx, reply) = runtime::sse();
-                            peers.start(async move {
-                                // Far longer than it may be silent. It would end well after that.
-                                paused::pass(Duration::from_secs(1)).await;
-                                drop(tx);
-                            });
-                            reply
+            app.routes.add(
+                straumr_server::Method::GET,
+                "/",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let peers = peers.clone();
+                    async move {
+                        match kind {
+                            0 => Reply::tokio(
+                                straumr_server::FinalStatus::OK,
+                                None,
+                                tokio::io::repeat(7),
+                            ),
+                            1 => {
+                                let (tx, reply) = runtime::sse();
+                                peers.start(async move {
+                                    // Far longer than it may be silent. It would end well after that.
+                                    paused::pass(Duration::from_secs(1)).await;
+                                    drop(tx);
+                                });
+                                reply
+                            }
+                            2 => Reply::tokio(
+                                straumr_server::FinalStatus::OK,
+                                Some(100),
+                                &b"short"[..],
+                            ),
+                            _ => Reply::tokio(
+                                straumr_server::FinalStatus::OK,
+                                Some(2),
+                                &b"excess"[..],
+                            ),
                         }
-                        2 => {
-                            Reply::tokio(straumr_server::FinalStatus::OK, Some(100), &b"short"[..])
-                        }
-                        _ => Reply::tokio(straumr_server::FinalStatus::OK, Some(2), &b"excess"[..]),
                     }
-                }
-            });
+                }),
+            );
             peer.write_all(GET).await.unwrap();
             let cfg = Config {
                 transport: straumr_server::TransportConfig {
@@ -113,25 +124,30 @@ async fn shutdown_during_upload_and_upgrade() {
     for ws in [false, true] {
         let (entered, mut running) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::default();
-        app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-            let entered = entered.clone();
-            async {
-                let head = Response::switching_protocols("websocket");
-                Reply::takeover_tokio(head, |up| async move {
-                    let _held = up;
-                    entered.send(()).unwrap();
-                    std::future::pending().await
-                })
-            }
-        });
-        app.route(
+        app.routes.add(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let entered = entered.clone();
+                async {
+                    let head = Response::switching_protocols("websocket");
+                    Reply::takeover_tokio(head, |up| async move {
+                        let _held = up;
+                        entered.send(()).unwrap();
+                        std::future::pending().await
+                    })
+                }
+            }),
+        );
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(10),
-            |r| async move {
+            straumr_server::web::Handler::future(|r| async move {
                 drop(r.body().collect(BodyLimit(10)).await);
                 Response::new(straumr_server::FinalStatus::OK)
-            },
+            }),
         );
         let mut server = Server::new(app);
         server.admission.drain_timeout = straumr_base::time::Timeout::After(SHORT);
@@ -175,20 +191,25 @@ async fn shutdown_during_upload_and_upgrade() {
 async fn idle_and_handshake_do_not_block_drain() {
     straumr_test_support::with_peers(async |peers| {
         let mut app = App::default();
-        app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |r| {
-            let peers = peers.clone();
-            async move {
-                let stop = r.info().stop.clone();
-                let (mut tx, reply) = runtime::sse();
-                peers.start(async move {
-                    stop.stopped().await;
-                    tx.write_all(sse::Event::new("bye").encode().as_bytes())
-                        .await
-                        .unwrap();
-                });
-                reply
-            }
-        });
+        app.routes.add(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |r| {
+                let peers = peers.clone();
+                async move {
+                    let stop = r.info().stop.clone();
+                    let (mut tx, reply) = runtime::sse();
+                    peers.start(async move {
+                        stop.stopped().await;
+                        tx.write_all(sse::Event::new("bye").encode().as_bytes())
+                            .await
+                            .unwrap();
+                    });
+                    reply
+                }
+            }),
+        );
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = oneshot::channel();
@@ -231,14 +252,19 @@ async fn a_stopped_server_closes_its_listeners_before_it_drains() {
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let mut app = App::default();
     let (seen, gate) = (Arc::clone(&entered), Arc::clone(&release));
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        let (seen, gate) = (Arc::clone(&seen), Arc::clone(&gate));
-        async move {
-            seen.notify_one();
-            gate.notified().await;
-            Response::new(straumr_server::FinalStatus::NO_CONTENT)
-        }
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let (seen, gate) = (Arc::clone(&seen), Arc::clone(&gate));
+            async move {
+                seen.notify_one();
+                gate.notified().await;
+                Response::new(straumr_server::FinalStatus::NO_CONTENT)
+            }
+        }),
+    );
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
@@ -311,15 +337,15 @@ async fn unix_listener() {
         std::io::ErrorKind::AddrInUse
     );
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        |r| async move {
+        straumr_server::web::Handler::future(|r| async move {
             assert!(matches!(r.info().connection.peer, Peer::Unix));
             assert_eq!(r.info().connection.listener.0, 7);
             Response::new(straumr_server::FinalStatus::NO_CONTENT).close()
-        },
+        }),
     );
     let (tx, rx) = oneshot::channel();
     let mut server = Server::new(app);
@@ -341,7 +367,7 @@ async fn cancelled_demand_and_error_latch() {
         let (mut peer, s) = tokio::io::duplex(2048);
         let mut app = App::default();
         app.permissive_cors();
-        app.layer(move |r, next| async move {
+        app.routes.layer(move |r, next| async move {
             use straumr_server::{BodyError, UploadLimit};
             let reply = next.run(r).await;
             match test {
@@ -357,11 +383,11 @@ async fn cancelled_demand_and_error_latch() {
             }
             reply
         });
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(4096),
-            move |mut r| async move {
+            straumr_server::web::Handler::future(move |mut r| async move {
                 use futures_lite::AsyncReadExt;
                 if test == 0 {
                     let mut byte = [0; 1];
@@ -381,7 +407,7 @@ async fn cancelled_demand_and_error_latch() {
                     straumr_server::FinalStatus::BAD_REQUEST,
                     "application rejected framing",
                 )
-            },
+            }),
         );
         peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
             .await
@@ -425,9 +451,14 @@ async fn cancelled_demand_and_error_latch() {
 async fn separate_idle_timer() {
     let (mut peer, s) = tokio::io::duplex(512);
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT)
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        }),
+    );
     let cfg = Config {
         exchange: straumr_server::ExchangeConfig {
             head_timeouts: straumr_server::HeadTimeouts {
@@ -469,11 +500,11 @@ async fn stalled_upload_never_fakes_eof() {
     straumr_test_support::with_peers(async |peers| {
         let mut app = App::default();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(100),
-            move |r| {
+            straumr_server::web::Handler::future(move |r| {
                 let peers = peers.clone();
                 let tx = tx.clone();
                 async move {
@@ -484,7 +515,7 @@ async fn stalled_upload_never_fakes_eof() {
                     });
                     std::future::pending::<Response>().await
                 }
-            },
+            }),
         );
         let (mut peer, s) = tokio::io::duplex(1024);
         let task = tokio::spawn(async move {
@@ -515,29 +546,32 @@ async fn stalled_upload_never_fakes_eof() {
 async fn request_budget_covers_upload_and_handler_but_not_subscription() {
     straumr_test_support::with_peers(async |peers| {
         let mut app = App::default();
-        app.layer(|r, next| async move {
+        app.routes.layer(|r, next| async move {
             let reply = next.run(r).await;
             assert_eq!(reply.timed_out(), reply.response().status() == 503);
             reply.header("x-observed", "yes")
         });
         app.request_timeout(straumr_base::time::Timeout::After(SHORT));
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(1024),
-            |r| async move {
+            straumr_server::web::Handler::future(|r| async move {
                 r.body().collect(BodyLimit(1024)).await.unwrap();
                 Response::new(straumr_server::FinalStatus::NO_CONTENT)
-            },
+            }),
         );
-        app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| {
-            std::future::pending::<Response>()
-        });
-        app.route(
+        app.routes.add(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| std::future::pending::<Response>()),
+        );
+        app.routes.add(
             straumr_server::Method::GET,
             "/alerts/json",
             BodyLimit(0),
-            move |_| {
+            straumr_server::web::Handler::future(move |_| {
                 let (mut tx, rx) = tokio::io::duplex(64);
                 peers.start(async move {
                     paused::pass(SHORT * 2).await;
@@ -550,7 +584,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
                         rx,
                     )
                 }
-            },
+            }),
         );
         for (request, status) in [
             ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 503),
@@ -603,25 +637,30 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let ready = std::sync::Arc::<_>::clone(&release);
         let asked = std::sync::atomic::AtomicBool::new(false);
-        app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-            let peers = peers.clone();
-            let ready = std::sync::Arc::<_>::clone(&ready);
-            let first = !asked.swap(true, std::sync::atomic::Ordering::Relaxed);
-            async move {
-                if first {
-                    let (mut tx, reply) = runtime::sse();
-                    peers.start(async move {
-                        ready.notified().await;
-                        tx.shutdown().await.unwrap();
-                    });
-                    reply
-                } else {
-                    Response::new(straumr_server::FinalStatus::NO_CONTENT)
-                        .close()
-                        .into()
+        app.routes.add(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let peers = peers.clone();
+                let ready = std::sync::Arc::<_>::clone(&ready);
+                let first = !asked.swap(true, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    if first {
+                        let (mut tx, reply) = runtime::sse();
+                        peers.start(async move {
+                            ready.notified().await;
+                            tx.shutdown().await.unwrap();
+                        });
+                        reply
+                    } else {
+                        Response::new(straumr_server::FinalStatus::NO_CONTENT)
+                            .close()
+                            .into()
+                    }
                 }
-            }
-        });
+            }),
+        );
         let mut server = Server::new(app);
         let stats = server.stats();
         server.config.transport.clocks.monotonic = Some(clock.handle());
@@ -689,18 +728,18 @@ async fn erroring_download_never_commits_the_final_block() {
         (Some(0), "HEAD"),
     ] {
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::GET,
             "/",
             BodyLimit(0),
-            move |_| async move {
+            straumr_server::web::Handler::future(move |_| async move {
                 let bytes: &[u8] = if len == Some(0) { b"" } else { b"abc" };
                 Reply::reader(
                     straumr_server::Head::new(straumr_server::FinalStatus::OK).close(),
                     len,
                     Read::chain(bytes, Failed),
                 )
-            },
+            }),
         );
         let (mut peer, s) = tokio::io::duplex(1024);
         peer.write_all(format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes())
@@ -742,11 +781,13 @@ async fn zero_linger_still_finishes_the_response() {
         .await
         .unwrap();
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(10),
-        |_| async { Response::new(straumr_server::FinalStatus::FORBIDDEN) },
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(straumr_server::FinalStatus::FORBIDDEN)
+        }),
     );
     let config = Config {
         transport: straumr_server::TransportConfig {
@@ -822,11 +863,11 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     let a = first.local_addr().unwrap();
     let b = second.local_addr().unwrap();
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        |r| async move {
+        straumr_server::web::Handler::future(|r| async move {
             Response::text(
                 straumr_server::FinalStatus::OK,
                 &format!(
@@ -835,7 +876,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
                     r.info().connection.id.unwrap()
                 ),
             )
-        },
+        }),
     );
     let mut server = Server::new(app);
     server.listener = straumr_server::ListenerId(8);
@@ -907,9 +948,14 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
     }
     let app = || {
         let mut app = App::default();
-        app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-            Response::new(straumr_server::FinalStatus::NO_CONTENT)
-        });
+        app.routes.add(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Response::new(straumr_server::FinalStatus::NO_CONTENT)
+            }),
+        );
         app
     };
     let listener = std::net::TcpListener::loopback();
@@ -958,15 +1004,15 @@ async fn mixed_listeners_share_slots_and_shutdown() {
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        |r| async move {
+        straumr_server::web::Handler::future(|r| async move {
             assert!(matches!(r.info().connection.peer, Peer::Unix));
             assert_eq!(r.info().connection.listener.0, 1);
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
-        },
+        }),
     );
     let mut server = Server::new(app);
     server.admission.max_connections = 1;
@@ -1126,9 +1172,14 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
         }
     }
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT)
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        }),
+    );
     let mut server = Server::new(app);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
@@ -1215,10 +1266,15 @@ async fn local_listener_removes_its_path_while_it_drains() {
     let local = runtime::Local::bind(&path).await.unwrap();
     let mut app = App::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
-        tx.try_send(req.info().stop.clone()).unwrap();
-        std::future::pending::<Response>()
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |req| {
+            tx.try_send(req.info().stop.clone()).unwrap();
+            std::future::pending::<Response>()
+        }),
+    );
     let (stop, shutdown) = oneshot::channel();
     let task = tokio::spawn(local.serve(Server::new(app), async { shutdown.await.unwrap() }));
     let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();
@@ -1264,14 +1320,24 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
     ] {
         for local in [false, true] {
             let mut app = App::default();
-            app.route(Method::GET, "/large", BodyLimit(0), |_| async {
-                Response::new(FinalStatus::OK).body(vec![0; LARGE])
-            });
-            app.route(Method::GET, "/up", BodyLimit(0), |_| async {
-                Reply::takeover_tokio(demo(), |mut up| async move {
-                    up.stream.write_all(&vec![0; LARGE]).await
-                })
-            });
+            app.routes.add(
+                Method::GET,
+                "/large",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(|_| async {
+                    Response::new(FinalStatus::OK).body(vec![0; LARGE])
+                }),
+            );
+            app.routes.add(
+                Method::GET,
+                "/up",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(|_| async {
+                    Reply::takeover_tokio(demo(), |mut up| async move {
+                        up.stream.write_all(&vec![0; LARGE]).await
+                    })
+                }),
+            );
             let (tx, events) = std::sync::mpsc::sync_channel(8);
             let mut server = Server::new(app).with_events(tx);
             #[cfg(feature = "h2")]
@@ -1324,4 +1390,46 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
             assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         }
     }
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn both_entries_require_a_timer_only_for_the_default_clock() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for configured in [false, true] {
+            let mut server = Server::new(App::default());
+            if configured {
+                server.config.transport.clocks.monotonic = Some(HandClock::new().handle());
+            }
+            let (stream, peer) = tokio::io::duplex(256);
+            drop(peer);
+            let served = runtime::serve_connection(
+                runtime::Opening::new(server.config.clone()).cleartext(stream),
+                &App::default(),
+                ContextInfo::default(),
+                Default::default(),
+            )
+            .await;
+            let listener = server.tcp(TcpListener::loopback(), async {}).await;
+            if configured {
+                assert!(matches!(served, Ok(None)));
+                listener.unwrap();
+            } else {
+                let Err(error) = served else {
+                    panic!("connection started without a timer")
+                };
+                assert_eq!(error.phase, straumr_server::Phase::Setup);
+                assert_eq!(error.cause, straumr_server::FailureCause::Internal);
+                for error in [error.error, listener.unwrap_err()] {
+                    assert!(error.get_ref().is_some_and(
+                        <dyn std::error::Error + Send + Sync>::is::<straumr_host::TokioUnavailable>
+                    ));
+                }
+            }
+        }
+    });
 }

@@ -83,9 +83,9 @@ fn san_dns_parser_rejects_inet_aton_forms_and_empty_labels() {
     assert!(!crate::ident::looks_like_ip_literal("123.example"));
     assert!(!crate::ident::looks_like_ip_literal("example.com."));
     assert!(!crate::ident::looks_like_ip_literal("0xg"));
-    assert!(!crate::ident::has_empty_dns_label("example.com."));
-    assert!(crate::ident::has_empty_dns_label("example.com.."));
-    assert!(crate::ident::has_empty_dns_label(""));
+    assert!(!crate::x509::presented::has_empty_dns_label("example.com."));
+    assert!(crate::x509::presented::has_empty_dns_label("example.com.."));
+    assert!(crate::x509::presented::has_empty_dns_label(""));
 }
 
 #[test]

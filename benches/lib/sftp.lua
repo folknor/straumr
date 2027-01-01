@@ -29,4 +29,13 @@ function plan.target_for(p)
     return writes and (p.target or plan.target) or "none"
 end
 
+function plan.preflight(params)
+    if params.sftp_server ~= nil then
+        local r = binary_with({ program = params.sftp_server, deadline = 10 }, "-h")
+        if r.start_error then
+            fail("sftp-server cannot run at " .. params.sftp_server .. ": " .. r.start_error)
+        end
+    end
+end
+
 return plan

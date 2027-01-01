@@ -413,7 +413,7 @@ fn request(data: &[u8], marks: &mut Marks) {
     let verified = request.verify_self_signed();
     let issued = verified
         .as_ref()
-        .map_err(|e| straumr_pki::issue::IssueError::Invalid(*e))
+        .map_err(|e| straumr_pki::issue::IssueError::Invalid(e.clone()))
         .and_then(|proof| {
             straumr_pki::issue::Issuer::from_certificate(
                 &CERTIFICATES.ca,

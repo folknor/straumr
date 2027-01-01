@@ -482,7 +482,7 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
         let Event::PkiCertificateRejected { index, cause, .. } = *event else {
             panic!("{event:?}");
         };
-        let rule = Some(crate::x509::Error::Der(
+        let rule = Some(straumr_pki::x509::ReportedError::Der(
             straumr_crypto::der::Error::Truncated,
         ));
         assert_eq!(

@@ -21,7 +21,7 @@ pub struct CertificateRef<'a> {
 }
 
 /// Why a certificate was not read strictly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AdmissionError {
     Fields(Error),
     Key(Error),

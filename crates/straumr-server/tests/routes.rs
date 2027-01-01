@@ -82,16 +82,38 @@ fn check(app: &App, log: &Log, cases: &[Case<'_>]) {
 fn only_the_layers_of_the_route_that_matches_run() {
     let log = Log::default();
     let mut app = App::default();
-    app.blocking_route(Method::GET, "/open", NONE, log.handler("open"));
-    app.blocking_route(Method::GET, "/news", NONE, log.handler("read"))
+    app.routes.add(
+        Method::GET,
+        "/open",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("open")),
+    );
+    app.routes
+        .add(
+            Method::GET,
+            "/news",
+            NONE,
+            straumr_server::web::Handler::blocking(log.handler("read")),
+        )
         .sync_layer(log.key("reader"));
-    app.blocking_route(Method::POST, "/news", NONE, log.handler("write"))
+    app.routes
+        .add(
+            Method::POST,
+            "/news",
+            NONE,
+            straumr_server::web::Handler::blocking(log.handler("write")),
+        )
         .sync_layer(log.key("admin"));
     let mut internal = Routes::default();
     internal.sync_layer(log.key("internal"));
-    internal.blocking_route(Method::GET, "/a", NONE, log.handler("a"));
-    app.mount("/internal", internal);
-    app.sync_layer(log.pass("app"));
+    internal.add(
+        Method::GET,
+        "/a",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("a")),
+    );
+    app.routes.mount("/internal", internal);
+    app.routes.sync_layer(log.pass("app"));
     check(
         &app,
         &log,
@@ -150,17 +172,27 @@ fn nested_sets_check_from_the_outside_in() {
     };
     let mut attachments = Routes::default();
     let seen = log.clone();
-    attachments.blocking_route(Method::GET, "/", NONE, move |req| {
-        seen.add("list");
-        Response::text(FinalStatus::OK, req.param("id").unwrap().as_str())
-    });
+    attachments.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::blocking(move |req| {
+            seen.add("list");
+            Response::text(FinalStatus::OK, req.param("id").unwrap().as_str())
+        }),
+    );
     let seen = log.clone();
     attachments
-        .blocking_route(Method::GET, "/:name", NONE, move |req| {
-            seen.add("one");
-            let part = |key| req.param(key).unwrap().as_str().to_owned();
-            Response::text(FinalStatus::OK, &format!("{} {}", part("id"), part("name")))
-        })
+        .add(
+            Method::GET,
+            "/:name",
+            NONE,
+            straumr_server::web::Handler::blocking(move |req| {
+                seen.add("one");
+                let part = |key| req.param(key).unwrap().as_str().to_owned();
+                Response::text(FinalStatus::OK, &format!("{} {}", part("id"), part("name")))
+            }),
+        )
         .sync_layer(log.pass("route 1"))
         .sync_layer(log.pass("route 2"));
     // After the routes, and they are covered all the same.
@@ -170,17 +202,17 @@ fn nested_sets_check_from_the_outside_in() {
     let mut resources = Routes::default();
     resources.sync_layer(log.pass("outer"));
     resources.mount("/consignments/:id/attachments", attachments);
-    resources.blocking_route(
+    resources.add(
         Method::GET,
         "/consignments/:id",
         NONE,
-        log.handler("resource"),
+        straumr_server::web::Handler::blocking(log.handler("resource")),
     );
     resources.sync_layer(field("x-service"));
 
     let mut app = App::default();
-    app.mount("/", resources);
-    app.sync_layer(log.pass("app"));
+    app.routes.mount("/", resources);
+    app.routes.sync_layer(log.pass("app"));
 
     let list = "/consignments/7/attachments";
     let one = "/consignments/7/attachments/x";
@@ -258,17 +290,52 @@ fn a_more_specific_route_brings_its_own_layers() {
     let log = Log::default();
     let mut closed = Routes::default();
     closed.sync_layer(log.key("key"));
-    closed.blocking_route(Method::GET, "/all", NONE, log.handler("all"));
-    closed.blocking_route(Method::GET, "/", NONE, log.handler("root"));
-    closed.blocking_route(Method::GET, "/x/:id", NONE, log.handler("get"));
+    closed.add(
+        Method::GET,
+        "/all",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("all")),
+    );
+    closed.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("root")),
+    );
+    closed.add(
+        Method::GET,
+        "/x/:id",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("get")),
+    );
     let mut open = Routes::default();
-    open.blocking_route(Method::POST, "/:id", NONE, log.handler("post"));
-    open.blocking_route(Method::HEAD, "/:id", NONE, log.handler("head"));
-    open.blocking_route(Method::HEAD, "/x/:name", NONE, log.handler("exact"));
-    open.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
+    open.add(
+        Method::POST,
+        "/:id",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("post")),
+    );
+    open.add(
+        Method::HEAD,
+        "/:id",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("head")),
+    );
+    open.add(
+        Method::HEAD,
+        "/x/:name",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("exact")),
+    );
+    open.add(
+        Method::GET,
+        "/*rest",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("rest")),
+    );
     let mut app = App::default();
-    app.mount("/news", closed);
-    app.mount("/news", open);
+    app.routes.mount("/news", closed);
+    app.routes.mount("/news", open);
     check(
         &app,
         &log,
@@ -297,14 +364,18 @@ fn a_set_that_cannot_be_mounted_leaves_nothing_behind() {
     let set = |routes: &[(Method, &str)]| {
         let mut set = Routes::default();
         for (method, path) in routes {
-            set.blocking_route(method.clone(), path, NONE, |_| {
-                Response::new(FinalStatus::OK)
-            });
+            set.add(
+                method.clone(),
+                path,
+                NONE,
+                straumr_server::web::Handler::blocking(|_| Response::new(FinalStatus::OK)),
+            );
         }
         set
     };
     let mut app = App::default();
-    app.mount("/a/:id", set(&[(Method::GET, "/"), (Method::GET, "/x")]));
+    app.routes
+        .mount("/a/:id", set(&[(Method::GET, "/"), (Method::GET, "/x")]));
     for (prefix, routes, told) in [
         ("/b/", &[][..], r#""/b/": slash at the end of a prefix"#),
         ("", &[], r#""": invalid route pattern"#),
@@ -333,7 +404,7 @@ fn a_set_that_cannot_be_mounted_leaves_nothing_behind() {
             r#"GET "/a/:id": duplicate route"#,
         ),
     ] {
-        let error = app.try_mount(prefix, set(routes)).unwrap_err();
+        let error = app.routes.try_mount(prefix, set(routes)).unwrap_err();
         let identified = match &error {
             MountError::Prefix { prefix, reason } => format!("{prefix:?}: {reason}"),
             MountError::Route(error) => {
@@ -358,7 +429,7 @@ fn a_set_that_cannot_be_mounted_leaves_nothing_behind() {
         }
     }
     // Another method of the same shape, with a name of its own.
-    app.mount("/a/:other", set(&[(Method::POST, "/")]));
+    app.routes.mount("/a/:other", set(&[(Method::POST, "/")]));
     assert_eq!(ask(&app, "POST /a/1", "").response().status(), 200);
     assert_eq!(ask(&app, "GET /a/1", "").response().status(), 200);
 }
@@ -367,14 +438,20 @@ fn a_set_that_cannot_be_mounted_leaves_nothing_behind() {
 #[should_panic(expected = "duplicate route")]
 fn mount_panics_on_a_duplicate() {
     let mut app = App::default();
-    app.route(Method::GET, "/a/b", NONE, |_| async {
-        Response::new(FinalStatus::OK)
-    });
+    app.routes.add(
+        Method::GET,
+        "/a/b",
+        NONE,
+        straumr_server::web::Handler::future(|_| async { Response::new(FinalStatus::OK) }),
+    );
     let mut set = Routes::default();
-    set.route(Method::GET, "/b", NONE, |_| async {
-        Response::new(FinalStatus::OK)
-    });
-    app.mount("/a", set);
+    set.add(
+        Method::GET,
+        "/b",
+        NONE,
+        straumr_server::web::Handler::future(|_| async { Response::new(FinalStatus::OK) }),
+    );
+    app.routes.mount("/a", set);
 }
 
 /// A check of a set comes before the 413 of its route, whoever sent the body.
@@ -383,16 +460,26 @@ fn a_body_over_the_limit_meets_all_the_layers_and_no_handler() {
     let log = Log::default();
     let mut set = Routes::default();
     set.sync_layer(log.key("key"));
-    set.blocking_route(Method::POST, "/", BodyLimit(3), log.handler("handler"));
+    set.add(
+        Method::POST,
+        "/",
+        BodyLimit(3),
+        straumr_server::web::Handler::blocking(log.handler("handler")),
+    );
     let made = log.pass("larger");
-    set.blocking_route(Method::POST, "/made", BodyLimit(3), log.handler("handler"))
-        .sync_layer(move |mut req, next| {
-            req.replace_content(vec![0; 4], None).unwrap();
-            made(req, next)
-        });
+    set.add(
+        Method::POST,
+        "/made",
+        BodyLimit(3),
+        straumr_server::web::Handler::blocking(log.handler("handler")),
+    )
+    .sync_layer(move |mut req, next| {
+        req.replace_content(vec![0; 4], None).unwrap();
+        made(req, next)
+    });
     let mut app = App::default();
-    app.sync_layer(log.pass("app"));
-    app.mount("/up", set);
+    app.routes.sync_layer(log.pass("app"));
+    app.routes.mount("/up", set);
     for (path, size, key, status, ran) in [
         ("/up", 3, "key", 200, &["app", "key", "handler"][..]),
         ("/up", 4, "key", 413, &["app", "key"]),
@@ -414,14 +501,23 @@ fn refusals_of_every_layer_have_the_cors_headers() {
     let refuse = |status| move |_: Request, _: SyncNext| Response::new(status);
     let mut set = Routes::default();
     set.sync_layer(refuse(FinalStatus::UNAUTHORIZED));
-    set.blocking_route(Method::GET, "/", NONE, |_| Response::new(FinalStatus::OK));
+    set.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::blocking(|_| Response::new(FinalStatus::OK)),
+    );
     let mut app = App::default();
     app.permissive_cors();
-    app.mount("/set", set);
-    app.blocking_route(Method::GET, "/route", NONE, |_| {
-        Response::new(FinalStatus::OK)
-    })
-    .sync_layer(refuse(FinalStatus::TOO_MANY_REQUESTS));
+    app.routes.mount("/set", set);
+    app.routes
+        .add(
+            Method::GET,
+            "/route",
+            NONE,
+            straumr_server::web::Handler::blocking(|_| Response::new(FinalStatus::OK)),
+        )
+        .sync_layer(refuse(FinalStatus::TOO_MANY_REQUESTS));
     for (line, status) in [
         ("GET /set", 401),
         ("GET /route", 429),
@@ -446,27 +542,52 @@ fn a_rewritten_path_is_the_only_one() {
     let log = Log::default();
     let mut set = Routes::default();
     set.sync_layer(log.key("key"));
-    set.blocking_route(Method::GET, "/", NONE, log.handler("root"));
-    set.blocking_route(Method::GET, "/x/:id", NONE, |req| {
-        assert_eq!(req.param("id").unwrap().as_str(), "a%2f");
-        Response::text(FinalStatus::OK, req.head().target())
-    });
+    set.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("root")),
+    );
+    set.add(
+        Method::GET,
+        "/x/:id",
+        NONE,
+        straumr_server::web::Handler::blocking(|req| {
+            assert_eq!(req.param("id").unwrap().as_str(), "a%2f");
+            Response::text(FinalStatus::OK, req.head().target())
+        }),
+    );
     let mut app = App::default();
     app.rewrite_path(trim);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let paths = Arc::clone(&seen);
-    app.sync_layer(move |req, next| {
+    app.routes.sync_layer(move |req, next| {
         let path = req.head().path().to_owned();
         paths.lock().unwrap().push(path);
         next.run(req)
     });
-    app.mount("/in", set);
-    app.blocking_route(Method::GET, "/", NONE, log.handler("top"));
-    app.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
-    app.blocking_route(Method::POST, "/up", BodyLimit(9), |req| {
-        let body = req.body().blocking().collect(BodyLimit(9))?;
-        Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
-    });
+    app.routes.mount("/in", set);
+    app.routes.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("top")),
+    );
+    app.routes.add(
+        Method::GET,
+        "/*rest",
+        NONE,
+        straumr_server::web::Handler::blocking(log.handler("rest")),
+    );
+    app.routes.add(
+        Method::POST,
+        "/up",
+        BodyLimit(9),
+        straumr_server::web::Handler::blocking(|req| {
+            let body = req.body().blocking().collect(BodyLimit(9))?;
+            Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
+        }),
+    );
     let last = || seen.lock().unwrap().pop().unwrap();
     for (line, status, path, ran) in [
         ("GET /in", 401, "/in", &["key"][..]),
@@ -501,7 +622,12 @@ fn a_rewritten_path_is_the_only_one() {
 fn paths_are_rewritten_in_order_and_by_every_app() {
     let mut inner = App::default();
     inner.rewrite_path(|path| path.replace("/c", "/d").into());
-    inner.blocking_route(Method::GET, "/d", NONE, |_| FinalStatus::NO_CONTENT);
+    inner.routes.add(
+        Method::GET,
+        "/d",
+        NONE,
+        straumr_server::web::Handler::blocking(|_| FinalStatus::NO_CONTENT),
+    );
     let mut app = App::default();
     app.rewrite_path(|path| {
         assert!(!path.contains('?'));
@@ -511,14 +637,24 @@ fn paths_are_rewritten_in_order_and_by_every_app() {
         assert!(!path.is_empty(), "that is a slash");
         path.replace("/b", "/c").into()
     });
-    app.blocking_route(Method::GET, "/", NONE, |_| FinalStatus::OK);
-    app.route(Method::GET, "/c", NONE, {
-        let inner = Arc::new(inner);
-        move |req| {
-            let inner = Arc::clone(&inner);
-            async move { inner.call(req).await }
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::blocking(|_| FinalStatus::OK),
+    );
+    app.routes.add(
+        Method::GET,
+        "/c",
+        NONE,
+        straumr_server::web::Handler::future({
+            let inner = Arc::new(inner);
+            move |req| {
+                let inner = Arc::clone(&inner);
+                async move { inner.call(req).await }
+            }
+        }),
+    );
     for (line, status) in [
         ("GET /v1/b?q", 204),
         ("GET /b", 204),
@@ -539,7 +675,7 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
         app.rewrite_path(|path| [path, "/more"].concat().into());
         app.rewrite_path(move |_| to.into());
         app.rewrite_path(|_| unreachable!("the last one was none"));
-        app.sync_layer(|req, next| {
+        app.routes.sync_layer(|req, next| {
             assert_eq!(req.head().target(), "/a?q");
             let reply = next.run(req);
             let error = reply.error().unwrap();
@@ -553,7 +689,12 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
             assert_eq!(error.cause, straumr_server::UsageError::InvalidTarget);
             reply
         });
-        app.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
+        app.routes.add(
+            Method::GET,
+            "/*rest",
+            NONE,
+            straumr_server::web::Handler::blocking(log.handler("rest")),
+        );
         let reply = ask(&app, "GET /a?q", "");
         assert_eq!(reply.response().status(), 500, "{to}");
         assert_eq!(reply.body_bytes(), Some(&b""[..]));
@@ -595,22 +736,30 @@ fn a_rewrite_that_exceeds_the_line_ceiling_keeps_the_refusal() {
 #[test]
 fn mounted_routes_run_under_the_workers_of_their_app() {
     let plain = |set: &mut Routes| {
-        set.blocking_route(Method::GET, "/", NONE, |_| Response::new(FinalStatus::OK));
+        set.add(
+            Method::GET,
+            "/",
+            NONE,
+            straumr_server::web::Handler::blocking(|_| Response::new(FinalStatus::OK)),
+        );
     };
     let mut handler = Routes::default();
     plain(&mut handler);
     let mut layer = Routes::default();
     layer.sync_layer(|req, next| next.run(req));
-    layer.route(Method::GET, "/", NONE, |_| async {
-        Response::new(FinalStatus::OK)
-    });
+    layer.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::future(|_| async { Response::new(FinalStatus::OK) }),
+    );
     let mut both = Routes::default();
     both.sync_layer(|req, next| next.run(req));
     plain(&mut both);
     let mut app = App::default();
-    app.mount("/handler", handler);
-    app.mount("/layer", layer);
-    app.mount("/both", both);
+    app.routes.mount("/handler", handler);
+    app.routes.mount("/layer", layer);
+    app.routes.mount("/both", both);
     for (workers, status) in [(0, 503), (1, 200)] {
         app.max_workers(workers);
         for path in ["/handler", "/layer", "/both"] {
@@ -639,7 +788,7 @@ fn values_go_from_a_layer_to_the_handler_and_back() {
     let marks = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&marks);
     let mut app = App::default();
-    app.sync_layer(move |req, next| {
+    app.routes.sync_layer(move |req, next| {
         let reply = next.run(req);
         let mark = reply.value::<Mark>().map(|mark| mark.0);
         seen.lock().unwrap().push(mark.ok());
@@ -650,12 +799,27 @@ fn values_go_from_a_layer_to_the_handler_and_back() {
         let response = Response::text(FinalStatus::OK, tenant.0);
         Ok(Reply::from(response).with_value(Mark("full")))
     };
-    tenant(app.blocking_route(Method::GET, "/with", NONE, handler));
-    app.blocking_route(Method::GET, "/without", NONE, handler);
-    app.route(Method::GET, "/io", NONE, |mut req| async move {
-        let tenant: Tenant = req.values.remove()?;
-        std::io::Result::Ok(Response::text(FinalStatus::OK, tenant.0))
-    });
+    tenant(app.routes.add(
+        Method::GET,
+        "/with",
+        NONE,
+        straumr_server::web::Handler::blocking(handler),
+    ));
+    app.routes.add(
+        Method::GET,
+        "/without",
+        NONE,
+        straumr_server::web::Handler::blocking(handler),
+    );
+    app.routes.add(
+        Method::GET,
+        "/io",
+        NONE,
+        straumr_server::web::Handler::future(|mut req| async move {
+            let tenant: Tenant = req.values.remove()?;
+            std::io::Result::Ok(Response::text(FinalStatus::OK, tenant.0))
+        }),
+    );
     let reply = app.call_blocking(request("GET /with", ""));
     assert_eq!(reply.response().status(), 200);
     assert_eq!(*marks.lock().unwrap(), [Some("full")]);
@@ -674,20 +838,28 @@ fn values_go_from_a_layer_to_the_handler_and_back() {
 #[test]
 fn values_go_along_to_another_app() {
     let mut inner = App::default();
-    inner.sync_layer(|req, next| {
+    inner.routes.sync_layer(|req, next| {
         let known = req.value::<Tenant>().map(|tenant| tenant.0);
         assert_eq!(known.ok(), Some("a"));
         assert!(req.param("outer").is_none());
         next.run(req)
     });
-    inner.route(Method::GET, "/x", NONE, |_| async {
-        Reply::from(Response::new(FinalStatus::OK)).with_value(Mark("inner"))
-    });
+    inner.routes.add(
+        Method::GET,
+        "/x",
+        NONE,
+        straumr_server::web::Handler::future(|_| async {
+            Reply::from(Response::new(FinalStatus::OK)).with_value(Mark("inner"))
+        }),
+    );
     let inner = Arc::new(inner);
     let mut app = App::default();
-    let route = app.blocking_route(Method::GET, "/:outer", NONE, move |req| {
-        inner.call_blocking(req)
-    });
+    let route = app.routes.add(
+        Method::GET,
+        "/:outer",
+        NONE,
+        straumr_server::web::Handler::blocking(move |req| inner.call_blocking(req)),
+    );
     tenant(route);
     let reply = app.call_blocking(request("GET /x", ""));
     assert_eq!(reply.value::<Mark>().unwrap().0, "inner");
@@ -700,14 +872,20 @@ fn values_go_along_to_another_app() {
 #[test]
 fn the_values_of_a_reply_outlive_its_response() {
     let mut app = App::default();
-    app.route(Method::POST, "/", BodyLimit(2), |mut req| async move {
-        // It hides the failure of the upload.
-        let _failed = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut Vec::new()).await;
-        Reply::from(Response::new(FinalStatus::OK)).with_value(Mark("full"))
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(2),
+        straumr_server::web::Handler::future(|mut req| async move {
+            // It hides the failure of the upload.
+            let _failed =
+                futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut Vec::new()).await;
+            Reply::from(Response::new(FinalStatus::OK)).with_value(Mark("full"))
+        }),
+    );
     let seen = Arc::new(Mutex::new(None));
     let marks = Arc::clone(&seen);
-    app.sync_layer(move |req, next| {
+    app.routes.sync_layer(move |req, next| {
         let reply = next.run(req);
         let mark = reply.value::<Mark>().ok().map(|mark| mark.0);
         *marks.lock().unwrap() = Some((reply.response().status().as_u16(), mark));
@@ -736,10 +914,15 @@ fn a_406_keeps_what_is_known_and_drops_the_body() {
     let held = Arc::clone(&source);
     let mut app = App::default();
     app.compress(straumr_server::web::Compression::default());
-    app.blocking_route(Method::GET, "/", NONE, move |_| {
-        let head = straumr_server::Head::new(FinalStatus::OK).header("vary", "x");
-        Reply::reader(head, None, Held(Arc::clone(&held))).with_value(Mark("full"))
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        NONE,
+        straumr_server::web::Handler::blocking(move |_| {
+            let head = straumr_server::Head::new(FinalStatus::OK).header("vary", "x");
+            Reply::reader(head, None, Held(Arc::clone(&held))).with_value(Mark("full"))
+        }),
+    );
     let request = Request::build(Method::GET, "/")
         .header("host", "a")
         .header("accept-encoding", "identity;q=0");
@@ -758,23 +941,81 @@ fn route_registration_fails_atomically_for_every_handler_kind() {
     let parallel = straumr_server::web::Concurrency::new(1);
     for kind in 0..4 {
         let mut app = App::default();
-        app.route(Method::GET, "/:old", NONE, |_| async {
-            Response::new(FinalStatus::NO_CONTENT)
-        });
+        app.routes.add(
+            Method::GET,
+            "/:old",
+            NONE,
+            straumr_server::web::Handler::future(|_| async {
+                Response::new(FinalStatus::NO_CONTENT)
+            }),
+        );
         for path in ["invalid", "/:a/:a", "/:new"] {
             let response = || Response::new(FinalStatus::OK);
             let result = match kind {
-                0 => app.try_route(Method::GET, path, NONE, move |_| async move { response() }),
-                1 => app.try_blocking_route(Method::GET, path, NONE, move |_| response()),
-                2 => app.try_sync_route(Method::GET, path, NONE, &parallel, move |_| response()),
-                _ => app.try_collected_route(Method::GET, path, NONE, &parallel, move |_, _| {
-                    response()
-                }),
+                0 => app.routes.try_add(
+                    Method::GET,
+                    path,
+                    NONE,
+                    straumr_server::web::Handler::future(move |_| async move { response() }),
+                ),
+                1 => app.routes.try_add(
+                    Method::GET,
+                    path,
+                    NONE,
+                    straumr_server::web::Handler::blocking(move |_| response()),
+                ),
+                2 => app.routes.try_add(
+                    Method::GET,
+                    path,
+                    NONE,
+                    straumr_server::web::Handler::limited(&parallel, move |_| response()),
+                ),
+                _ => app.routes.try_add(
+                    Method::GET,
+                    path,
+                    NONE,
+                    straumr_server::web::Handler::collected_bytes(&parallel, move |_, _| {
+                        response()
+                    }),
+                ),
             };
             let error = result.err().unwrap();
             assert_eq!(error.pattern, path);
             assert_eq!(ask(&app, "GET /one", "").response().status(), 204);
             assert_eq!(ask(&app, "GET /one/two", "").response().status(), 404);
         }
+    }
+}
+
+#[cfg(all(feature = "json", feature = "extract"))]
+#[test]
+fn collected_typed_handlers_keep_the_content_declaration() {
+    use straumr_server::web::{
+        Concurrency, Handler,
+        extract::{Json, typed_blocking},
+    };
+    let mut app = App::default();
+    app.routes
+        .add(
+            Method::POST,
+            "/",
+            BodyLimit(8),
+            Handler::collected(
+                &Concurrency::new(1),
+                typed_blocking(&(), |Json(n): Json<u32>| {
+                    assert_eq!(n, 42);
+                    FinalStatus::OK
+                }),
+            ),
+        )
+        .any_content_coding();
+    for (coding, expected) in [("identity", 200), ("gzip", 415)] {
+        let request = straumr_server::web::Request::build(Method::POST, "/")
+            .header("host", "a")
+            .header("content-type", "application/json")
+            .header("content-encoding", coding)
+            .body("42")
+            .unwrap();
+        assert_eq!(app.call_blocking(request).response().status(), expected);
     }
 }

@@ -372,7 +372,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
-            let clock = straumr_host::TokioClock::from(runtime.handle().clone());
+            let clock = straumr_host::TokioClock::try_new(runtime.handle().clone()).unwrap();
             let clocks = Clocks {
                 monotonic: Some(Arc::new(clock)),
                 ..Clocks::default()

@@ -73,7 +73,7 @@ impl OcspSingleResponse {
         self.sct_extension
             .as_ref()
             .map(Option::as_ref)
-            .map_err(|e| *e)
+            .map_err(Clone::clone)
     }
 }
 
@@ -282,7 +282,7 @@ impl<'a> Basic<'a> {
             if extension.id == oid::ID_PKIX_OCSP_NONCE {
                 nonce = read_nonce(extension.value).map(Some);
                 if extension.critical {
-                    nonce?;
+                    nonce.clone()?;
                 }
             } else if extension.critical {
                 // RFC 5280 §4.2, which RFC 6960 inherits: who cannot process a critical
@@ -425,6 +425,17 @@ impl OcspResponse {
         self.signed.evidence().verify(key)
     }
 
+    pub(crate) fn admit_signature<'a>(
+        &'a self,
+        key: &'a AnyPublicKey,
+        policy: &SignaturePolicy,
+    ) -> Result<crate::x509::Admitted<'a>, crate::x509::AdmissionFailure> {
+        self.signed
+            .input()
+            .admit(key, policy)
+            .map_err(crate::x509::AdmissionFailure::Policy)
+    }
+
     /// Verify the response signature under the given key and signature policy.
     /// This alone does not establish that the signer is authorized.
     pub fn verify_signature_with_policy(
@@ -432,7 +443,9 @@ impl OcspResponse {
         key: &AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<(), Unverified> {
-        self.signed.evidence().verify_with_policy(key, policy)
+        self.admit_signature(key, policy)?
+            .verify()
+            .map_err(Unverified::Failed)
     }
 
     /// `producedAt` - when the responder generated the response.
@@ -466,8 +479,8 @@ impl OcspResponse {
             |named| {
                 let embedded = named.first()?;
                 let error = match embedded.cert {
-                    Ok(responder) => responder.fault?,
-                    Err(error) => error.x509(),
+                    Ok(responder) => responder.fault.clone()?,
+                    Err(error) => error.clone().x509(),
                 };
                 Some(OcspError::Embedded(embedded.index, error))
             },
@@ -492,7 +505,7 @@ impl OcspResponse {
         self.nonce
             .as_ref()
             .map(Option::as_deref)
-            .map_err(|error| *error)
+            .map_err(Clone::clone)
     }
 
     /// Iterates over all matching rows in wire order for inspection.
@@ -622,7 +635,7 @@ impl OcspResponse {
     ) -> Result<Vec<Embedded<'_>>, (EmbeddedIndex, Error)> {
         if !issuer_matches
             && self.certs.is_empty()
-            && let Some((index, error)) = self.unreadable
+            && let Some((index, error)) = self.unreadable.clone()
         {
             return Err((index, error));
         }

@@ -40,7 +40,7 @@ fn signature() -> Vec<u8> {
 }
 
 fn date() -> Vec<u8> {
-    encode_tlv(tag::GENERALIZED_TIME, b"20260101000000Z")
+    encode_tlv(tag::Tag::GENERALIZED_TIME, b"20260101000000Z")
 }
 
 fn crl(budget: ParseBudget) {
@@ -97,7 +97,7 @@ fn ocsp(hash_len: usize) {
     }
     id.extend(encode_integer(&[1]));
     let mut single = encode_sequence(&id);
-    single.extend(encode_tlv(tag::context_primitive::<0>(), &[]));
+    single.extend(encode_tlv(tag::Tag::primitive::<0>(), &[]));
     single.extend(date());
     let row = encode_sequence(&single);
     let response = |n| {

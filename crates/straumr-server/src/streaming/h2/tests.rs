@@ -46,22 +46,27 @@ impl Input {
 #[test]
 fn a_request_made_from_the_head_of_an_open_stream_has_the_body_it_is_given() {
     let mut app = App::default();
-    app.route(Method::POST, "/", BodyLimit(9), |req| async move {
-        let head = req.into_head();
-        assert_eq!(
-            head.view().body_size(),
-            straumr_http_core::BodySize::Unmeasured
-        );
-        for body in ["", "abc"] {
-            let made = Request::new(head.clone(), body.into()).unwrap();
-            assert_eq!(made.head().content_length(), Some(body.len() as u64));
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        crate::web::Handler::future(|req| async move {
+            let head = req.into_head();
             assert_eq!(
-                made.head().body_size(),
-                straumr_http_core::BodySize::known(body.len() as u64)
+                head.view().body_size(),
+                straumr_http_core::BodySize::Unmeasured
             );
-        }
-        Response::new(FinalStatus::OK)
-    });
+            for body in ["", "abc"] {
+                let made = Request::new(head.clone(), body.into()).unwrap();
+                assert_eq!(made.head().content_length(), Some(body.len() as u64));
+                assert_eq!(
+                    made.head().body_size(),
+                    straumr_http_core::BodySize::known(body.len() as u64)
+                );
+            }
+            Response::new(FinalStatus::OK)
+        }),
+    );
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client
         .send_request(&parts(Method::POST), AfterHeaders::More)
@@ -83,11 +88,16 @@ fn a_request_made_from_the_head_of_an_open_stream_has_the_body_it_is_given() {
 #[test]
 fn an_exchange_in_memory_speaks_what_the_input_does() {
     let mut app = App::default();
-    app.route(Method::GET, "/a", BodyLimit(0), |req| async move {
-        assert_eq!(req.head().header("host"), None);
-        let host = req.head().host().unwrap().as_bytes().to_vec();
-        Response::new(FinalStatus::OK).body(host)
-    });
+    app.routes.add(
+        Method::GET,
+        "/a",
+        BodyLimit(0),
+        crate::web::Handler::future(|req| async move {
+            assert_eq!(req.head().header("host"), None);
+            let host = req.head().host().unwrap().as_bytes().to_vec();
+            Response::new(FinalStatus::OK).body(host)
+        }),
+    );
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let mut ask = |path: &str| {
         let parts = RequestParts {
@@ -164,9 +174,14 @@ fn memory_sources_ignore_silence_on_both_protocols() {
         }
     }
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        crate::streaming::Reply::stream(FinalStatus::OK, Some(1), Delayed(0))
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            crate::streaming::Reply::stream(FinalStatus::OK, Some(1), Delayed(0))
+        }),
+    );
     let mut cfg = clocked();
     cfg.silence = straumr_base::time::Timeout::After(Duration::ZERO);
     cfg.http2 = Some(Http2::default().with_prior_knowledge(true));
@@ -228,9 +243,14 @@ pub(in crate::streaming) fn parts(method: Method) -> RequestParts<'static> {
 #[test]
 fn a_byte_of_progress_does_not_renew_the_time() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::OK).body(vec![7; 200_000])
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            Response::new(FinalStatus::OK).body(vec![7; 200_000])
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
@@ -293,9 +313,14 @@ fn a_byte_of_progress_does_not_renew_the_time() {
 #[test]
 fn a_stream_window_that_takes_one_byte_still_expires() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::OK).body(vec![7; 200_000])
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            Response::new(FinalStatus::OK).body(vec![7; 200_000])
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.transport.write_timeout = Duration::from_secs(10).into();
@@ -338,10 +363,15 @@ fn a_stream_window_that_takes_one_byte_still_expires() {
 fn a_paused_reply_can_wait_for_the_connection_and_socket() {
     for socket in [true, false] {
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            crate::streaming::Reply::from(Response::new(FinalStatus::OK).body(vec![7; 200_000]))
-                .write_timeout(Timeout::Off)
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(|_| async {
+                crate::streaming::Reply::from(Response::new(FinalStatus::OK).body(vec![7; 200_000]))
+                    .write_timeout(Timeout::Off)
+            }),
+        );
         let (info, threads) = (ContextInfo::default(), Threads::shared());
         let mut cfg = clocked();
         cfg.transport.write_timeout = Duration::from_secs(10).into();
@@ -381,17 +411,22 @@ fn a_paused_socket_resumes_and_the_next_reply_expires_despite_one_byte() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let first = AtomicBool::new(true);
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let pause = first.swap(false, Ordering::Relaxed);
-        async move {
-            let reply = crate::streaming::Reply::from(Response::new(FinalStatus::OK));
-            if pause {
-                reply.write_timeout(Timeout::Off)
-            } else {
-                reply
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(move |_| {
+            let pause = first.swap(false, Ordering::Relaxed);
+            async move {
+                let reply = crate::streaming::Reply::from(Response::new(FinalStatus::OK));
+                if pause {
+                    reply.write_timeout(Timeout::Off)
+                } else {
+                    reply
+                }
             }
-        }
-    });
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.transport.write_timeout = Duration::from_secs(10).into();
@@ -433,9 +468,14 @@ fn a_paused_socket_resumes_and_the_next_reply_expires_despite_one_byte() {
 #[test]
 fn a_client_without_a_window_buys_no_time_with_pings() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::OK).body(vec![7; 200_000])
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            Response::new(FinalStatus::OK).body(vec![7; 200_000])
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.transport.write_timeout = Duration::from_secs(10).into();
@@ -474,19 +514,24 @@ fn a_reply_can_wait_for_its_window_without_extending_the_next_reply() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut app = App::default();
     let count = AtomicUsize::new(0);
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let n = count.fetch_add(1, Ordering::Relaxed);
-        async move {
-            let reply = crate::streaming::Reply::from(
-                Response::new(FinalStatus::OK).body(vec![7; 100_000]),
-            );
-            match n {
-                0 => reply.write_timeout(straumr_base::time::Timeout::Off),
-                1 => reply.write_timeout(Duration::from_secs(2)),
-                _ => reply,
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(move |_| {
+            let n = count.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let reply = crate::streaming::Reply::from(
+                    Response::new(FinalStatus::OK).body(vec![7; 100_000]),
+                );
+                match n {
+                    0 => reply.write_timeout(straumr_base::time::Timeout::Off),
+                    1 => reply.write_timeout(Duration::from_secs(2)),
+                    _ => reply,
+                }
             }
-        }
-    });
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.transport.write_timeout = Duration::from_secs(10).into();
@@ -529,10 +574,15 @@ fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
     for case in [Case::Window, Case::Socket, Case::Behind, Case::Trickle] {
         let (events, source) = async_channel::unbounded::<Vec<u8>>();
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let source = Box::pin(source.clone()).map(Ok);
-            async { crate::streaming::Reply::chunks(FinalStatus::OK, None, source) }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(move |_| {
+                let source = Box::pin(source.clone()).map(Ok);
+                async { crate::streaming::Reply::chunks(FinalStatus::OK, None, source) }
+            }),
+        );
         let (info, threads) = (ContextInfo::default(), Threads::shared());
         let mut cfg = clocked();
         cfg.silence = Timeout::Off;
@@ -604,9 +654,14 @@ fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
 #[test]
 fn a_window_that_comes_just_in_time_counts() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::OK).body(vec![7; 200_000])
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            Response::new(FinalStatus::OK).body(vec![7; 200_000])
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let cfg = clocked();
     // Whichever turn it comes in.
@@ -1031,14 +1086,19 @@ fn served(conn: &mut Conn<'_>) -> Vec<u32> {
 #[test]
 fn the_urgent_go_first_and_equals_take_turns() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        let head = FinalStatus::OK;
-        crate::streaming::Reply::chunks(
-            head,
-            None,
-            futures_lite::stream::pending::<io::Result<&[u8]>>(),
-        )
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            let head = FinalStatus::OK;
+            crate::streaming::Reply::chunks(
+                head,
+                None,
+                futures_lite::stream::pending::<io::Result<&[u8]>>(),
+            )
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = Script::open();
@@ -1102,10 +1162,15 @@ fn the_urgent_go_first_and_equals_take_turns() {
 #[test]
 fn a_connection_that_waits_has_no_block_for_input() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        let pieces = futures_lite::stream::pending::<io::Result<&[u8]>>();
-        crate::streaming::Reply::chunks(FinalStatus::OK, None, pieces)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            let pieces = futures_lite::stream::pending::<io::Result<&[u8]>>();
+            crate::streaming::Reply::chunks(FinalStatus::OK, None, pieces)
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = Script::open();

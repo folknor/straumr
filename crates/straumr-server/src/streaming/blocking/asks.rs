@@ -19,8 +19,9 @@ pub(super) enum Ask {
     /// server stops or wants its place.
     Idle {
         times: Times,
-        /// Or when there is room, for what TLS still owes the peer.
-        room: bool,
+        /// None for a timed retry after interruption, otherwise input
+        /// and possibly room for what TLS still owes the peer.
+        room: Option<bool>,
     },
     /// A parked session is to run again when there is input. This also has whatever can have
     /// ended the wait before it began: the session was `rung`, its output failed on
@@ -45,6 +46,7 @@ pub(super) enum Ask {
         input: bool,
         room: bool,
         wake: straumr_base::time::Deadline,
+        retry: bool,
         told: bool,
         /// Something went either way since the last time it asked.
         moved: bool,

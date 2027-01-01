@@ -58,7 +58,10 @@ fn name_constraints_rejects_non_contiguous_ip_mask() {
 fn an_ip_subtree_has_a_mask_as_wide_as_the_address() {
     let read = |value: &[u8]| {
         let mut out = NameSubtrees::default();
-        let body = subtree_of(&straumr_crypto::der::encode_tlv(0x87, value), &[]);
+        let body = subtree_of(
+            &straumr_crypto::der::encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x87>(), value),
+            &[],
+        );
         parse_subtrees(ConstraintList::Permitted, &body, &mut out).map(|()| out.ip)
     };
     let v4 = [192, 0, 2, 0, 0xff, 0xff, 0xff, 0];
@@ -102,7 +105,10 @@ fn an_ip_subtree_has_a_mask_as_wide_as_the_address() {
 #[test]
 fn a_broken_subtree_says_in_which_list_it_is() {
     use straumr_crypto::der::encode_tlv;
-    let good = subtree_of(&encode_tlv(0x82, b"a.example"), &[]);
+    let good = subtree_of(
+        &encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x82>(), b"a.example"),
+        &[],
+    );
     let mapped = core::net::Ipv4Addr::new(10, 0, 0, 0)
         .to_ipv6_mapped()
         .octets();
@@ -114,9 +120,12 @@ fn a_broken_subtree_says_in_which_list_it_is() {
     ] {
         let read = |subtrees: &[u8]| {
             let value = encode_sequence(&straumr_crypto::der::encode_tlv(
-                straumr_crypto::der::tag::ShortTag::new(number)
-                    .unwrap()
-                    .constructed(),
+                straumr_crypto::der::tag::Tag::new(
+                    straumr_crypto::der::tag::ShortTag::new(number)
+                        .unwrap()
+                        .constructed(),
+                )
+                .unwrap(),
                 subtrees,
             ));
             parse_name_constraints(&value).err()
@@ -125,34 +134,60 @@ fn a_broken_subtree_says_in_which_list_it_is() {
         assert_eq!(read(&[]), Some(list.breaks(ConstraintRule::Empty)));
         let text = ConstraintRule::Text;
         for (base, trailing, rule) in [
-            (encode_tlv(0x82, b"a\0"), &[][..], text(TextName::Dns)),
-            (encode_tlv(0x81, b"a\n"), &[], text(TextName::Email)),
-            (encode_tlv(0x86, b"\xc3\xa9"), &[], text(TextName::Uri)),
-            (encode_tlv(0x89, b"x"), &[], ConstraintRule::Form),
             (
-                encode_tlv(0x87, &[10, 0, 0, 0]),
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x82>(), b"a\0"),
+                &[][..],
+                text(TextName::Dns),
+            ),
+            (
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x81>(), b"a\n"),
+                &[],
+                text(TextName::Email),
+            ),
+            (
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x86>(), b"\xc3\xa9"),
+                &[],
+                text(TextName::Uri),
+            ),
+            (
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x89>(), b"x"),
+                &[],
+                ConstraintRule::Form,
+            ),
+            (
+                encode_tlv(
+                    straumr_crypto::der::tag::Tag::fixed::<0x87>(),
+                    &[10, 0, 0, 0],
+                ),
                 &[],
                 ConstraintRule::AddressLength,
             ),
             (
-                encode_tlv(0x87, &[10, 0, 0, 0, 0xff, 0, 0xff, 0]),
+                encode_tlv(
+                    straumr_crypto::der::tag::Tag::fixed::<0x87>(),
+                    &[10, 0, 0, 0, 0xff, 0, 0xff, 0],
+                ),
                 &[],
                 ConstraintRule::Mask,
             ),
-            (encode_tlv(0x87, &host), &[], ConstraintRule::MappedAddress),
             (
-                encode_tlv(0x87, &network),
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x87>(), &host),
+                &[],
+                ConstraintRule::MappedAddress,
+            ),
+            (
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x87>(), &network),
                 &[],
                 ConstraintRule::MappedAddress,
             ),
             // A minimum, spelled out, and a maximum.
             (
-                encode_tlv(0x82, b"a"),
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x82>(), b"a"),
                 &[0x80, 1, 0],
                 ConstraintRule::Trailing,
             ),
             (
-                encode_tlv(0x82, b"a"),
+                encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x82>(), b"a"),
                 &[0x81, 1, 5],
                 ConstraintRule::Trailing,
             ),
@@ -164,7 +199,10 @@ fn a_broken_subtree_says_in_which_list_it_is() {
         }
         let name = org_name(tag::UTF8_STRING, "Co\u{0}rp");
         assert_eq!(
-            read(&subtree_of(&encode_tlv(0xa4, &name), &[])),
+            read(&subtree_of(
+                &encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0xa4>(), &name),
+                &[]
+            )),
             Some(field.breaks(NameRule::Control))
         );
     }
@@ -262,11 +300,14 @@ fn org_name(tag_byte: u8, value: &str) -> alloc::vec::Vec<u8> {
     let atv = encode_sequence(
         &[
             encode_oid(oid::ORGANIZATION),
-            encode_string(tag_byte, value),
+            encode_string(
+                straumr_crypto::der::tag::TextTag::new(tag_byte).unwrap(),
+                value,
+            ),
         ]
         .concat(),
     );
-    encode_sequence(&encode_tlv(tag::SET, &atv))
+    encode_sequence(&encode_tlv(tag::Tag::SET, &atv))
 }
 
 /// Every evaluable form lands in its own list, verbatim; the forms the
@@ -278,18 +319,51 @@ fn name_constraint_subtrees_split_by_form() {
     let other_name = encode_context::<0>(
         &[
             encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
-            encode_context::<0>(&encode_tlv(tag::UTF8_STRING, b"u@corp")),
+            encode_context::<0>(&encode_tlv(tag::Tag::UTF8_STRING, b"u@corp")),
         ]
         .concat(),
     );
     let body = [
-        subtree_of(&encode_tlv(0x81, b".Example.COM"), &[]),
-        subtree_of(&encode_tlv(0x82, b"example.com"), &[]),
-        subtree_of(&encode_tlv(0xA4, &name), &[]),
-        subtree_of(&encode_tlv(0x86, b"host.example"), &[]),
-        subtree_of(&encode_tlv(0x87, &[10, 0, 0, 0, 255, 0, 0, 0]), &[]),
+        subtree_of(
+            &encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0x81>(),
+                b".Example.COM",
+            ),
+            &[],
+        ),
+        subtree_of(
+            &encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0x82>(),
+                b"example.com",
+            ),
+            &[],
+        ),
+        subtree_of(
+            &encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0xA4>(), &name),
+            &[],
+        ),
+        subtree_of(
+            &encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0x86>(),
+                b"host.example",
+            ),
+            &[],
+        ),
+        subtree_of(
+            &encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0x87>(),
+                &[10, 0, 0, 0, 255, 0, 0, 0],
+            ),
+            &[],
+        ),
         subtree_of(&other_name, &[]),
-        subtree_of(&encode_tlv(0x88, &[0x2b, 0x06, 0x01]), &[]),
+        subtree_of(
+            &encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+                &[0x2b, 0x06, 0x01],
+            ),
+            &[],
+        ),
         subtree_of(&encode_context::<3>(&encode_sequence(&[])), &[]),
         subtree_of(&encode_context::<5>(&encode_sequence(&[])), &[]),
     ]
@@ -324,7 +398,13 @@ fn name_constraint_subtrees_split_by_form() {
     // Through the extension body, into the two lists.
     let nc_body = encode_sequence(
         &[
-            encode_context::<0>(&subtree_of(&encode_tlv(0x81, b"corp.example"), &[])),
+            encode_context::<0>(&subtree_of(
+                &encode_tlv(
+                    straumr_crypto::der::tag::Tag::fixed::<0x81>(),
+                    b"corp.example",
+                ),
+                &[],
+            )),
             encode_context::<1>(&subtree_of(&other_name, &[])),
         ]
         .concat(),
@@ -346,7 +426,13 @@ fn name_constraint_subtrees_split_by_form() {
     let mut out = NameSubtrees::default();
     parse_subtrees(
         ConstraintList::Permitted,
-        &subtree_of(&encode_tlv(0xA4, &encode_sequence(&[])), &[]),
+        &subtree_of(
+            &encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+                &encode_sequence(&[]),
+            ),
+            &[],
+        ),
         &mut out,
     )
     .unwrap();
@@ -357,7 +443,10 @@ fn name_constraint_subtrees_split_by_form() {
 #[test]
 fn name_constraint_subtree_rejects_minimum_and_maximum() {
     use straumr_crypto::der::encode_tlv;
-    let base = encode_tlv(0x82, b"example.com");
+    let base = encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0x82>(),
+        b"example.com",
+    );
     // minimum [0] = 1
     assert!(
         parse_subtrees(
@@ -400,7 +489,7 @@ fn name_constraint_subtree_rejects_malformed_directory_name() {
     use straumr_crypto::der::{encode_sequence, encode_tlv, tag};
     let bad = [
         // Not a SEQUENCE at all.
-        encode_tlv(0x04, b"x"),
+        encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x04>(), b"x"),
         // Two Names.
         [
             org_name(tag::UTF8_STRING, "a"),
@@ -410,11 +499,17 @@ fn name_constraint_subtree_rejects_malformed_directory_name() {
         // An RDN that is not a SET.
         encode_sequence(&encode_sequence(&[])),
         // An empty SET (SIZE (1..MAX)).
-        encode_sequence(&encode_tlv(tag::SET, &[])),
+        encode_sequence(&encode_tlv(tag::Tag::SET, &[])),
         // A value with an unsupported string tag (BOOLEAN).
         encode_sequence(&encode_tlv(
-            tag::SET,
-            &encode_sequence(&[encode_oid(oid::ORGANIZATION), encode_tlv(0x01, &[0xff])].concat()),
+            tag::Tag::SET,
+            &encode_sequence(
+                &[
+                    encode_oid(oid::ORGANIZATION),
+                    encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x01>(), &[0xff]),
+                ]
+                .concat(),
+            ),
         )),
         // A control character in the value.
         org_name(tag::UTF8_STRING, "Co\u{0}rp"),
@@ -424,7 +519,10 @@ fn name_constraint_subtree_rejects_malformed_directory_name() {
         alloc::vec![],
     ];
     for name in bad {
-        let body = subtree_of(&encode_tlv(0xA4, &name), &[]);
+        let body = subtree_of(
+            &encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0xA4>(), &name),
+            &[],
+        );
         assert!(
             parse_subtrees(
                 ConstraintList::Permitted,
@@ -436,7 +534,13 @@ fn name_constraint_subtree_rejects_malformed_directory_name() {
         );
     }
     // A primitive [4] is not how an EXPLICIT Name is encoded.
-    let body = subtree_of(&encode_tlv(0x84, &org_name(tag::UTF8_STRING, "Corp")), &[]);
+    let body = subtree_of(
+        &encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x84>(),
+            &org_name(tag::UTF8_STRING, "Corp"),
+        ),
+        &[],
+    );
     assert!(
         parse_subtrees(
             ConstraintList::Permitted,
@@ -458,7 +562,10 @@ fn name_constraint_subtree_rejects_bad_ia5_and_unknown_tags() {
             b"a\n".as_slice(),
             b"\xc3\xa9".as_slice(),
         ] {
-            let body = subtree_of(&encode_tlv(t, bad), &[]);
+            let body = subtree_of(
+                &encode_tlv(straumr_crypto::der::tag::Tag::new(t).unwrap(), bad),
+                &[],
+            );
             assert!(
                 parse_subtrees(
                     ConstraintList::Permitted,
@@ -471,7 +578,10 @@ fn name_constraint_subtree_rejects_bad_ia5_and_unknown_tags() {
         }
     }
     for t in [0x89u8, 0x80, 0xA1, 0xA2, 0xA6, 0xA7, 0xA8] {
-        let body = subtree_of(&encode_tlv(t, b"x"), &[]);
+        let body = subtree_of(
+            &encode_tlv(straumr_crypto::der::tag::Tag::new(t).unwrap(), b"x"),
+            &[],
+        );
         assert!(
             parse_subtrees(
                 ConstraintList::Permitted,

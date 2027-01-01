@@ -1,6 +1,10 @@
 //! What the generator's two versions of HTTP share: a connection, its input, and
 //! the bytes of a request.
 
+use straumr_bench::wire::Transport;
+
+use straumr_bench::wire::Version;
+
 use super::stats::{Count, Histogram};
 use super::{Sends, Shape, Wants, h1::H1, h2::H2};
 use crate::common::Failure;
@@ -124,7 +128,7 @@ impl Expected {
 /// A request, ready to send in either version.
 pub struct Prepared {
     pub shape: Shape,
-    pub tls: bool,
+    pub transport: Transport,
     /// All of it for HTTP/1.1.
     pub h1: Vec<u8>,
     /// The body alone, for HTTP/2.
@@ -134,7 +138,7 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    pub fn new(shape: Shape, tls: bool) -> Self {
+    pub fn new(shape: Shape, transport: Transport) -> Self {
         let fill = vec![FILL; shape.sent];
         let (body, form) = match shape.sends {
             Sends::Nothing => (Vec::new(), None),
@@ -183,7 +187,7 @@ impl Prepared {
         Self {
             expected: Expected::new(&shape),
             shape,
-            tls,
+            transport,
             h1,
             body,
             form,
@@ -195,7 +199,7 @@ impl Prepared {
 #[derive(Clone)]
 pub struct Target {
     pub address: SocketAddr,
-    pub h2: bool,
+    pub version: Version,
     /// Offers one protocol, that of the run.
     pub tls: Option<ClientTarget>,
 }
@@ -239,23 +243,14 @@ impl Target {
             .map_err(straumr_tls::StreamError::into_io)
             .map_err(failed("the TLS handshake"))?;
         let agreed = stream.connection().alpn_selected();
-        if agreed != Some(alpn(self.h2)) {
-            return Err(format!("the server chose the protocol {agreed:?}"));
+        if agreed != Some(self.version.protocol().alpn()) {
+            return Err(format!("the server chose the protocol {agreed:?}").into());
         }
         Ok(Dialed {
             io: Box::new(stream),
             connect,
             handshake: start.elapsed() - connect,
         })
-    }
-}
-
-pub fn alpn(h2: bool) -> &'static [u8] {
-    use straumr_http_core::HttpProtocol;
-    if h2 {
-        HttpProtocol::Http2.alpn()
-    } else {
-        HttpProtocol::Http1.alpn()
     }
 }
 
@@ -266,8 +261,8 @@ pub enum Conn {
 }
 
 impl Conn {
-    pub fn new(io: Box<dyn Io>, h2: bool) -> Self {
-        if h2 {
+    pub fn new(io: Box<dyn Io>, version: Version) -> Self {
+        if version == Version::H2 {
             Self::H2(Box::new(H2::new(io)))
         } else {
             Self::H1(Box::new(H1::new(io)))

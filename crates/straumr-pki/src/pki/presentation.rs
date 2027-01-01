@@ -90,20 +90,20 @@ pub(crate) struct SuppliedPath<'a> {
 impl<'a> Presentation<'a> {
     pub(crate) fn supplied(
         &'a self,
-        path: &'a [Vec<u8>],
+        path: &'a super::bounded::Chain,
         anchor: &'a super::TrustAnchor,
-    ) -> Result<Option<SuppliedPath<'a>>, Fault> {
-        super::Collection::check(path.iter(), |_, cert| self.first_sent(cert))?;
+    ) -> Option<SuppliedPath<'a>> {
+        let path = path.entries();
         let bound = path.first() == self.chain.first()
             && path
                 .last()
                 .is_some_and(|last| crate::CertSha256::of_der(last) == anchor.cert_sha256)
             && (1..path.len()).all(|i| !path[..i].contains(&path[i]));
-        Ok(bound.then_some(SuppliedPath {
+        bound.then_some(SuppliedPath {
             sent: self,
             path,
             anchor,
-        }))
+        })
     }
 }
 

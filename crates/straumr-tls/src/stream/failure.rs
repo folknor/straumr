@@ -141,6 +141,15 @@ impl<'a> StreamFailure<'a> {
     pub fn transport_loss(&self) -> bool {
         matches!(self, Self::Transport(_) | Self::Truncated(_))
     }
+    /// Whether this stream failed locally. An earlier panic says nothing
+    /// about whose code panicked. It still happened on this host.
+    pub fn local(&self) -> bool {
+        match self {
+            Self::Closed | Self::Wait(_) | Self::EarlierPanic => true,
+            Self::Tls(e) => e.class() == crate::tls::TlsFailureClass::Local,
+            Self::Transport(_) | Self::Truncated(_) | Self::Unmarked => false,
+        }
+    }
     pub fn of(error: &'a io::Error) -> Self {
         if let Some(tls) = Error::of(error) {
             return if matches!(tls, Error::Truncated) {
@@ -312,6 +321,14 @@ mod tests {
         use crate::model::TlsCause;
         assert_eq!(failure_cause(&Failure::Panicked.error()), TlsCause::Unknown);
         assert_eq!(failure_cause(&closed()), TlsCause::Closed);
+        for error in [
+            closed(),
+            Failure::Panicked.error(),
+            wait(io::Error::other("wait")),
+        ] {
+            assert!(StreamFailure::of(&error).local());
+            assert!(!StreamFailure::of(&Failure::terminal(error).error()).local());
+        }
         for error in [
             Failure::Panicked.error(),
             closed(),

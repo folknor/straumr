@@ -24,23 +24,24 @@ mod session;
 mod sessions;
 mod transfer;
 
-use crate::common::{Args, Markers, Outcome, Report};
+use crate::common::{Args, Report};
 use straumr_bench::figure::field;
 
 #[path = "generated/sftp.rs"]
-mod commands;
+pub(crate) mod commands;
 
-/// This family's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
-
-fn sftp_decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn sftp_decode(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let arm = args.string("arm")?;
     report.describe(field::ARM, arm.as_str());
-    if arm == "decoder" {
-        decode::run(args, report, markers)
-    } else {
-        session::run(args, report, markers)
+    // One byte budget makes these arms comparable. Only the decoder
+    // accepts packet and feed options, checked in the generated plan.
+    match arm.as_str() {
+        "decoder" => decode::run(args, report, setup),
+        "session" => session::run(args, report, setup),
+        _ => Err(args.reject("unknown SFTP decode arm")),
     }
 }

@@ -1,12 +1,12 @@
 //! `nameConstraints` (RFC 5280 §4.2.1.10): the subtrees that an issuer writes, and those that are
 //! read. What it means for a name to be within one is for the validation of paths.
 use super::{Extension, Kind};
-use crate::ident::{ComparableHost, UriAuthority};
 use crate::x509::fault::{ConstraintList, ConstraintRule, NameField, TextName};
 use crate::x509::general_name::{
     GeneralName, GeneralNameForm, GeneralNameForms, ia5_name, ip_address,
 };
 use crate::x509::names::host_base;
+use crate::x509::presented::{ComparableHost, UriAuthority};
 use crate::x509::{DnsBase, EmailBase, Error, Fault, Mailbox, Name, UriBase};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -509,12 +509,12 @@ pub fn name_constraints(
     if !permitted.is_empty() {
         let subtrees = encode_subtrees(ConstraintList::Permitted, permitted)?;
         // permittedSubtrees [0] IMPLICIT GeneralSubtrees → constructed context 0xA0.
-        body.extend_from_slice(&encode_tlv(tag::context::<0>(), &subtrees));
+        body.extend_from_slice(&encode_tlv(tag::Tag::context::<0>(), &subtrees));
     }
     if !excluded.is_empty() {
         let subtrees = encode_subtrees(ConstraintList::Excluded, excluded)?;
         // excludedSubtrees [1] IMPLICIT GeneralSubtrees → constructed context 0xA1.
-        body.extend_from_slice(&encode_tlv(tag::context::<1>(), &subtrees));
+        body.extend_from_slice(&encode_tlv(tag::Tag::context::<1>(), &subtrees));
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Names.oid()),
@@ -532,7 +532,11 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
         if !valid {
             return Err(list.breaks(ConstraintRule::InvalidBase));
         }
-        Ok(encode_tlv(tag as u8, value.as_bytes()))
+        Ok(encode_tlv(
+            straumr_crypto::der::tag::Tag::new(tag as u8)
+                .ok_or_else(|| list.breaks(ConstraintRule::InvalidBase))?,
+            value.as_bytes(),
+        ))
     };
     for n in names {
         let base = match n {
@@ -557,7 +561,10 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
                 GeneralNameForm::Uri,
                 !matches!(HostSubtree::from(s.as_str()), HostSubtree::Invalid),
             )?,
-            Subtree::Directory(name) => encode_tlv(GeneralNameForm::Directory as u8, name.to_der()),
+            Subtree::Directory(name) => encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Directory as u8 }>(),
+                name.to_der(),
+            ),
             Subtree::Ip(network) => {
                 network.check_base().map_err(|rule| list.breaks(rule))?;
                 let mut bytes = match network.address() {
@@ -569,7 +576,10 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
                     let ones = prefix.saturating_sub(i * 8).min(8);
                     bytes.push((0xff00_u16 >> ones).to_le_bytes()[0]);
                 }
-                encode_tlv(GeneralNameForm::Ip as u8, &bytes)
+                encode_tlv(
+                    straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Ip as u8 }>(),
+                    &bytes,
+                )
             }
         };
         out.extend_from_slice(&encode_sequence(&base));

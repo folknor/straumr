@@ -7,6 +7,8 @@ use straumr_http_core::ContentCoding;
 
 mod brotli;
 mod gzip;
+mod negotiation;
+pub(crate) use negotiation::Plan;
 
 /// The content coding that a client was undoing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,9 @@ pub(crate) static ACCEPTED_CODINGS: std::sync::LazyLock<String> = std::sync::Laz
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyCoding {
     Identity,
+    /// The client removes the coding, length and digests of the coded bytes.
+    /// Validators still identify the origin representation for revalidation.
+    /// Never combine them with a decoded byte offset in an If-Range request.
     Decoded(ContentCoding),
     Untouched(Undecoded),
 }
@@ -68,19 +73,26 @@ pub enum Undecoded {
     Unreadable,
 }
 
+fn elements(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(CONTENT_ENCODING)
+        .into_iter()
+        .flat_map(|value| straumr_http_core::grammar::list_elements(value.as_bytes()))
+}
+pub(crate) fn is_coded(headers: &HeaderMap) -> bool {
+    ContentCoding::is_coded(elements(headers))
+}
 /// Count all fields as one list. Identity adds no transformation.
 fn coding(headers: &HeaderMap) -> std::result::Result<Option<DecoderKind>, Undecoded> {
     let mut found = None;
-    for value in headers.get_all(CONTENT_ENCODING) {
-        for token in straumr_http_core::grammar::list_elements(value.as_bytes()) {
-            let token = std::str::from_utf8(token).map_err(|_| Undecoded::Unreadable)?;
-            let known = ContentCoding::parse(token).ok_or(Undecoded::Unknown)?;
-            let Some(codec) = decoder_for(known) else {
-                continue;
-            };
-            if found.replace(codec).is_some() {
-                return Err(Undecoded::Stacked);
-            }
+    for token in elements(headers) {
+        let token = std::str::from_utf8(token).map_err(|_| Undecoded::Unreadable)?;
+        let known = ContentCoding::parse(token).ok_or(Undecoded::Unknown)?;
+        let Some(codec) = decoder_for(known) else {
+            continue;
+        };
+        if found.replace(codec).is_some() {
+            return Err(Undecoded::Stacked);
         }
     }
     Ok(found)
@@ -111,13 +123,11 @@ impl ResponsePlan {
         } else {
             Undecoded::Disabled
         };
-        Self(Representation::Pass(
-            if matches!(coding(headers), Ok(None)) {
-                BodyCoding::Identity
-            } else {
-                BodyCoding::Untouched(why)
-            },
-        ))
+        Self(Representation::Pass(if !is_coded(headers) {
+            BodyCoding::Identity
+        } else {
+            BodyCoding::Untouched(why)
+        }))
     }
 
     pub(crate) fn open(
@@ -166,6 +176,12 @@ fn decode(
     exchange: crate::model::HttpExchange,
     coding: DecoderKind,
 ) -> Reader {
+    // Origin validators and range coordinates still identify the coded
+    // representation. Never use an offset in decoded bytes to resume it.
+    // A digest alongside the decoded stream would authenticate other bytes.
+    for name in straumr_http_core::fields::DIGESTS {
+        headers.remove(name);
+    }
     headers.remove(CONTENT_LENGTH);
     headers.remove(CONTENT_ENCODING);
     Box::new(Decoded {
@@ -178,7 +194,7 @@ fn decode(
 
 // Bound history per decoder independently of the response byte budget.
 const ZSTD_LIMITS: DecodeLimits =
-    match DecodeLimits::DEFAULT.with_max_window_log(crate::limits::ZSTD_WINDOW_LOG) {
+    match DecodeLimits::DEFAULT.with_max_window_log(crate::tuning::decode::ZSTD_WINDOW_LOG) {
         Ok(limits) => limits,
         Err(_) => panic!("invalid decoder window"),
     };
@@ -248,13 +264,15 @@ struct Input {
     source: Reader,
     buffer: Box<[u8]>,
     unread: std::ops::Range<usize>,
+    fills: u8,
 }
 impl Input {
     fn new(source: Reader) -> Self {
         Self {
             source,
-            buffer: vec![0; crate::limits::DECODE_BUFFER].into(),
+            buffer: vec![0; crate::tuning::decode::DECODE_BUFFER].into(),
             unread: 0..0,
+            fills: 0,
         }
     }
     /// What is here already.
@@ -264,6 +282,12 @@ impl Input {
     /// Reads only if nothing is here. It is empty at the end of the body.
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<Result<&[u8]>> {
         if self.unread.is_empty() {
+            // One decoder poll can swallow many buffers without emitting a byte.
+            if self.fills == crate::tuning::decode::DECODE_TURNS {
+                straumr_base::time::repoll(cx.waker());
+                return Poll::Pending;
+            }
+            self.fills += 1;
             self.unread = 0..ready!(self.source.poll_read(cx, &mut self.buffer))?;
         }
         Poll::Ready(Ok(self.buffered()))
@@ -289,6 +313,7 @@ impl BodySource for Decoded {
         if out.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        self.input.fills = 0;
         // Only the framed reader can confirm an empty body. Peek without
         // consuming anything, so even a one-byte prefix goes to the decoder.
         loop {
@@ -387,29 +412,17 @@ impl Decoder for Zstd {
     }
 }
 
-/// Count encoded input independently of the expansion limit. Periodically
-/// yield even when a decoder consumes input without emitting a single byte.
+/// Count encoded input independently of the expansion limit.
 fn bounded(source: Reader, WireBytes(left): WireBytes) -> Reader {
-    Box::new(Bounded {
-        source,
-        left,
-        turns: 0,
-    })
+    Box::new(Bounded { source, left })
 }
 struct Bounded {
     source: Reader,
     left: u64,
-    turns: u8,
 }
 impl BodySource for Bounded {
     fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
         let s = self;
-        if s.turns == crate::limits::DECODE_TURNS {
-            s.turns = 0;
-            straumr_base::time::repoll(cx.waker());
-            return Poll::Pending;
-        }
-        s.turns += 1;
         let max = crate::body::budget::probe_size(s.left, out.len());
         let n = ready!(s.source.poll_read(cx, &mut out[..max]))?;
         s.left = s
@@ -483,19 +496,32 @@ mod tests {
         let wake = Arc::new(Wake(AtomicUsize::new(0)));
         let waker = std::task::Waker::from(std::sync::Arc::clone(&wake));
         let mut cx = Context::from_waker(&waker);
-        let mut source = bounded(bytes(b""), WireBytes(0));
-        let mut read = || source.poll_read(&mut cx, &mut [0]);
-        for _ in 0..crate::limits::DECODE_TURNS {
-            assert!(matches!(read(), Poll::Ready(Ok(0))));
+        let n = usize::from(crate::tuning::decode::DECODE_TURNS) + 1;
+        let mut plain = bounded(bytes(&vec![0; n + 1]), WireBytes(n as u64));
+        for _ in 0..n {
+            assert!(matches!(
+                plain.poll_read(&mut cx, &mut [0]),
+                Poll::Ready(Ok(1))
+            ));
         }
-        assert!(read().is_pending());
+        assert_eq!(wake.0.load(Ordering::Relaxed), 0);
+        assert!(
+            matches!(plain.poll_read(&mut cx,&mut [0]),Poll::Ready(Err(e)) if e.kind()==ErrorKind::Limit(LimitKind::WireBody))
+        );
+        // Concatenated empty frames need input but produce no output.
+        let frame = [0x28u8, 0xb5, 0x2f, 0xfd, 0, 0, 1, 0, 0];
+        let input = frame.repeat(n * crate::tuning::decode::DECODE_BUFFER / frame.len() + 1);
+        let mut decoded = reader(&mut map(&["zstd"]), bytes(&input), connection());
+        assert!(decoded.poll_read(&mut cx, &mut [0]).is_pending());
         assert_eq!(wake.0.load(Ordering::Relaxed), 1);
-        assert!(read().is_ready());
+        assert!(matches!(
+            decoded.poll_read(&mut cx, &mut [0]),
+            Poll::Ready(Ok(0))
+        ));
     }
-
     #[test]
     fn settings_zstd_window() {
-        let mib = (1usize << crate::limits::ZSTD_WINDOW_LOG) >> 20;
+        let mib = (1usize << crate::tuning::decode::ZSTD_WINDOW_LOG) >> 20;
         assert!(include_str!("../README.md").contains(&format!("windows up to {mib} MiB")));
         let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x70, 1, 0, 0];
         let mut body = reader(&mut map(&["zstd"]), bytes(&frame), connection());
@@ -509,6 +535,22 @@ mod tests {
         let mut body = reader(&mut map(&["zstd"]), bytes(&frame), connection());
         let error = block_on(body.read_to_end(&mut Vec::new())).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::DecoderWindow));
+    }
+
+    #[test]
+    fn decoded_bytes_lose_digests_but_keep_origin_validators() {
+        for (encoding, decoded) in [("gzip", true), ("unknown", false)] {
+            let mut headers = map(&[encoding]);
+            for name in straumr_http_core::fields::DIGESTS {
+                headers.insert(name, HeaderValue::from_static("digest"));
+            }
+            headers.insert("etag", HeaderValue::from_static("\"tag\""));
+            drop(reader(&mut headers, bytes(b""), connection()));
+            for name in straumr_http_core::fields::DIGESTS {
+                assert_eq!(headers.contains_key(name), !decoded);
+            }
+            assert!(headers.contains_key("etag"));
+        }
     }
 
     #[test]

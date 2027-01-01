@@ -8,27 +8,23 @@ use straumr_base::wipe::Zeroizing;
 
 pub use straumr_http_core::HeaderInput;
 
-/// Request framing and authority come exclusively from the body and URL.
-///
-/// A method here that fails says so of a request that was never sent:
-/// [`Error::unprocessed`] is true of its error. To hear of the first mistake only when
-/// the request is sent, start with [`Client::get`] and the like, which give a
-/// [`RequestBuilder`].
-pub struct Request<T = Url> {
-    pub method: Method,
-    pub url: T,
-    pub headers: HeaderMap,
-    pub body: Body,
+/// A finished request. Framing and authority come from its body and URL.
+/// Use [Self::into_builder] to add a signature after inspecting the fields.
+pub struct Request {
+    pub(crate) method: Method,
+    pub(crate) url: Url,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Body,
     // None means: that of the configuration
-    pub timeout: Option<straumr_base::time::Timeout>,
+    pub(crate) timeout: Option<straumr_base::time::Timeout>,
     // None means: that of the configuration
-    pub head_timeout: Option<straumr_base::time::Timeout>,
-    pub expect_continue: bool,
-    pub redirects: Option<Redirect>,
+    pub(crate) head_timeout: Option<straumr_base::time::Timeout>,
+    pub(crate) expect_continue: bool,
+    pub(crate) redirects: Option<Redirect>,
     /// Override [`Config::replay`], for the redirects that are followed as well.
-    pub replay: Option<Replay>,
+    pub(crate) replay: Option<Replay>,
     /// Override the default decoded response size for this redirect chain.
-    pub decoded_limit: Option<DecodedBytes>,
+    pub(crate) decoded_limit: Option<DecodedBytes>,
     /// Over HTTP/2, send `:path`, which includes the query, and `:authority`
     /// as never-indexed literals (RFC 7541 section 7.1.3). A proxy that
     /// forwards them has to keep them so. For a URL that is itself a
@@ -38,7 +34,7 @@ pub struct Request<T = Url> {
     /// It stays set for every redirect that is followed, and a redirect whose
     /// `Location` arrived marked that way sets it. It changes nothing on
     /// HTTP/1.1, and nothing about who sees the URL.
-    pub never_index_target: bool,
+    pub(crate) never_index_target: bool,
 }
 /// Bytes that are overwritten when they are dropped. They never move, since the buffer
 /// has room for all of them from the start.
@@ -81,19 +77,6 @@ impl std::fmt::Debug for DebugHeaders<'_> {
     }
 }
 
-#[test]
-fn debug_bounds_repeated_headers() {
-    let mut map = HeaderMap::new();
-    let key = http::HeaderName::from_bytes(&[b'x'; 1024]).unwrap();
-    for _ in 0..1000 {
-        map.append(key.clone(), HeaderValue::from_static("sentinel"));
-    }
-    let preview = DebugHeaders(&map);
-    for text in [format!("{preview:?}"), format!("{preview:#?}")] {
-        assert!(text.len() < 512 && text.contains("992 omitted") && !text.contains("sentinel"));
-    }
-}
-
 /// Shows the names of the headers, no values, and not the URL.
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,26 +87,75 @@ impl std::fmt::Debug for Request {
     }
 }
 
+pub(crate) struct HopRequest {
+    pub method: Method,
+    pub url: OriginHost,
+    pub headers: HeaderMap,
+    pub body: Body,
+    pub head_timeout: Option<Timeout>,
+    pub expect_continue: bool,
+    pub never_index_target: bool,
+    pub decoded_limit: Option<DecodedBytes>,
+}
 impl Request {
-    pub(crate) fn map_url<T, E>(
+    pub fn builder(method: Method, url: &str) -> RequestBuilder {
+        RequestBuilder::new((), method, url)
+    }
+    pub fn get(url: &str) -> RequestBuilder {
+        Self::builder(Method::GET, url)
+    }
+    pub fn into_builder(self) -> RequestBuilder {
+        RequestBuilder::detached(Ok(self))
+    }
+    pub(crate) fn into_hop(
         self,
-        f: impl FnOnce(Url) -> std::result::Result<T, E>,
-    ) -> std::result::Result<Request<T>, E> {
-        Ok(Request {
+        f: impl FnOnce(Url) -> std::result::Result<OriginHost, InvalidOrigin>,
+    ) -> std::result::Result<HopRequest, InvalidOrigin> {
+        Ok(HopRequest {
             url: f(self.url)?,
             method: self.method,
             headers: self.headers,
             body: self.body,
-            timeout: self.timeout,
             head_timeout: self.head_timeout,
             expect_continue: self.expect_continue,
-            redirects: self.redirects,
-            replay: self.replay,
             decoded_limit: self.decoded_limit,
             never_index_target: self.never_index_target,
         })
     }
-    pub fn new(method: Method, url: &str) -> Result<Self> {
+    pub fn method(&self) -> &Method {
+        &self.method
+    }
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+    pub fn body(&self) -> &Body {
+        &self.body
+    }
+    pub fn timeout(&self) -> Option<straumr_base::time::Timeout> {
+        self.timeout
+    }
+    pub fn head_timeout(&self) -> Option<straumr_base::time::Timeout> {
+        self.head_timeout
+    }
+    pub fn expect_continue(&self) -> bool {
+        self.expect_continue
+    }
+    pub fn redirects(&self) -> Option<Redirect> {
+        self.redirects
+    }
+    pub fn replay(&self) -> Option<Replay> {
+        self.replay
+    }
+    pub fn decoded_limit(&self) -> Option<DecodedBytes> {
+        self.decoded_limit
+    }
+    pub fn never_index_target(&self) -> bool {
+        self.never_index_target
+    }
+    pub(crate) fn start(method: Method, url: &str) -> Result<Self> {
         let url = Url::parse(url).map_err(|e| Unbuilt::Construction(ConstructionError::Url(e)))?;
         Ok(Self {
             method,
@@ -139,12 +171,15 @@ impl Request {
             never_index_target: false,
         })
     }
-    pub fn get(url: &str) -> Result<Self> {
-        Self::new(Method::GET, url)
-    }
-    /// Replaces all fields of this name. Keeps a header value's sensitivity
+
+    /// Keeps a header value's sensitivity
     /// and marks credentials sensitive even if the caller did not.
-    pub fn header(mut self, name: &str, value: impl HeaderInput) -> Result<Self> {
+    pub(crate) fn field<S: crate::builder::State>(
+        mut self,
+        name: &str,
+        value: impl HeaderInput,
+        mode: Insertion,
+    ) -> Result<Self> {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
             // A valid token rejected by http exceeds its representation.
             if straumr_http_core::grammar::is_token(name.as_bytes()) {
@@ -153,10 +188,13 @@ impl Request {
                 Unbuilt::Invalid(BuildError::HeaderName)
             }
         })?;
+        if S::PINNED && [RANGE, IF_RANGE, ACCEPT_ENCODING, CONTENT_RANGE].contains(&name) {
+            return Err(Unbuilt::Invalid(BuildError::PinnedHeader).into());
+        }
         let value = value
             .header_value()
             .map_err(|_| Unbuilt::Invalid(BuildError::HeaderValue))?;
-        self.insert_field(name, value, Insertion::Replace)?;
+        self.insert_field(name, value, mode)?;
         Ok(self)
     }
     fn insert_field(
@@ -174,9 +212,9 @@ impl Request {
         }
         .map_err(|_| Unbuilt::HeaderMap.into())
     }
-    /// Each replaces the fields of its name, as [`Self::header`] does. Several values of
+    /// Each replaces the fields of its name, as [`RequestBuilder::header`] does. Several values of
     /// one name in `fields` stay together, in their order.
-    pub fn headers(mut self, fields: HeaderMap) -> Result<Self> {
+    pub(crate) fn set_headers(mut self, fields: HeaderMap) -> Result<Self> {
         let mut last = None;
         for (name, value) in fields {
             // Only the first value of a name comes with it.
@@ -195,15 +233,15 @@ impl Request {
         }
         Ok(self)
     }
-    /// Sets `authorization`, as [`Self::header`] does. What this allocates for the token is
+    /// Sets `authorization`, as [`RequestBuilder::header`] does. What this allocates for the token is
     /// overwritten when the last clone of the value goes. Sending the request copies it into
     /// buffers that are not.
-    pub fn bearer(self, token: &str) -> Result<Self> {
+    pub(crate) fn bearer(self, token: &str) -> Result<Self> {
         self.authorization([b"Bearer ", token.as_bytes()])
     }
     /// Sets `authorization`. The copies that this makes of the login are overwritten, as with
     /// [`Self::bearer`].
-    pub fn basic(self, user: &str, password: &str) -> Result<Self> {
+    pub(crate) fn basic(self, user: &str, password: &str) -> Result<Self> {
         if user.contains(':')
             || user
                 .bytes()
@@ -227,7 +265,7 @@ impl Request {
         self.insert_field(AUTHORIZATION, value, Insertion::Replace)?;
         Ok(self)
     }
-    pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
+    pub(crate) fn query(mut self, fields: &impl Serialize) -> Result<Self> {
         let q = serde_urlencoded::to_string(fields)
             .map_err(|e| Unbuilt::Construction(ConstructionError::Query(e)))?;
         if !q.is_empty() {
@@ -239,48 +277,47 @@ impl Request {
         }
         Ok(self)
     }
-    pub fn body(mut self, body: Body) -> Self {
+    pub(crate) fn set_body(mut self, body: Body) -> Self {
         self.body = body;
         self
     }
-    pub fn json(self, value: &impl Serialize) -> Result<Self> {
-        self.body(Body::bytes(
+    pub(crate) fn json(self, value: &impl Serialize) -> Result<Self> {
+        self.set_body(Body::bytes(
             serde_json::to_vec(value)
                 .map_err(|e| Unbuilt::Construction(ConstructionError::Json(e)))?,
         ))
-        .header("content-type", "application/json")
+        .field::<Request>("content-type", "application/json", Insertion::Replace)
     }
-    pub fn form(self, value: &impl Serialize) -> Result<Self> {
-        self.body(Body::bytes(
+    pub(crate) fn form(self, value: &impl Serialize) -> Result<Self> {
+        self.set_body(Body::bytes(
             serde_urlencoded::to_string(value)
                 .map_err(|e| Unbuilt::Construction(ConstructionError::Form(e)))?,
         ))
-        .header("content-type", "application/x-www-form-urlencoded")
+        .field::<Request>(
+            "content-type",
+            "application/x-www-form-urlencoded",
+            Insertion::Replace,
+        )
     }
-    pub fn multipart(self, form: Multipart) -> Result<Self> {
+    pub(crate) fn multipart(self, form: Multipart) -> Result<Self> {
         let (body, content_type) = form.finish()?;
-        self.body(body).header("content-type", content_type)
+        self.set_body(body)
+            .field::<Request>("content-type", content_type, Insertion::Replace)
     }
-    pub fn range(self, start: u64, end: Option<u64>) -> Result<Self> {
-        self.header(
+    pub(crate) fn range(self, start: u64, end: Option<u64>) -> Result<Self> {
+        self.field::<Request>(
             "range",
-            range_field(start, end).ok_or(Unbuilt::Invalid(BuildError::Range))?,
+            straumr_http_core::range::range_field(start, end)
+                .ok_or(Unbuilt::Invalid(BuildError::Range))?,
+            Insertion::Replace,
         )
     }
 }
 
 #[derive(Clone, Copy)]
-enum Insertion {
+pub(crate) enum Insertion {
     Replace,
     Append,
-}
-
-fn range_field(start: u64, end: Option<u64>) -> Option<String> {
-    match end {
-        Some(last) if last < start => None,
-        Some(last) => Some(format!("bytes={start}-{last}")),
-        None => Some(format!("bytes={start}-")),
-    }
 }
 
 pub(crate) enum Singleton<'a> {
@@ -380,18 +417,38 @@ impl std::fmt::Debug for ConstructionError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_bounds_repeated_headers() {
+        let mut map = HeaderMap::new();
+        let key = http::HeaderName::from_bytes(&[b'x'; 1024]).unwrap();
+        for _ in 0..1000 {
+            map.append(key.clone(), HeaderValue::from_static("sentinel"));
+        }
+        let preview = DebugHeaders(&map);
+        for text in [format!("{preview:?}"), format!("{preview:#?}")] {
+            assert!(text.len() < 512 && text.contains("992 omitted") && !text.contains("sentinel"));
+        }
+    }
     use super::*;
     #[test]
     fn rejected_field_names_distinguish_capacity_from_syntax() {
-        let get = || Request::get("https://example.org").unwrap();
+        let get = || Request::get("https://example.org");
         let name = "a".repeat(65535);
-        get().header(&name, "").unwrap();
+        get().header(&name, "").build().unwrap();
         assert_eq!(
-            get().header(&format!("{name}b"), "").unwrap_err().kind(),
+            get()
+                .header(&format!("{name}b"), "")
+                .build()
+                .unwrap_err()
+                .kind(),
             ErrorKind::Limit(LimitKind::HeaderMap)
         );
         assert_eq!(
-            get().header(&format!("{name} "), "").unwrap_err().kind(),
+            get()
+                .header(&format!("{name} "), "")
+                .build()
+                .unwrap_err()
+                .kind(),
             ErrorKind::Invalid
         );
     }
@@ -401,11 +458,11 @@ mod tests {
         fields.append(AUTHORIZATION, HeaderValue::from_static("one"));
         fields.append(AUTHORIZATION, HeaderValue::from_static("two"));
         let req = Request::get("https://example.org")
-            .unwrap()
             .bearer("old")
+            .build()
             .unwrap();
         assert!(req.headers[AUTHORIZATION].is_sensitive());
-        let req = req.headers(fields).unwrap();
+        let req = req.into_builder().headers(fields).build().unwrap();
         let values = req
             .headers
             .get_all(AUTHORIZATION)

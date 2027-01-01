@@ -10,7 +10,7 @@
 
 use super::transport::{Adapter, Counted, Counts, Raw};
 use super::{Identity, Options, client_config, failed, server_config};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Args, Failure, Outcome, Report, millis};
 use crate::common::{Origin, Unit};
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
@@ -22,7 +22,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_base::entropy::EntropySource;
 use straumr_bench::figure::field;
-use straumr_bench::procfs::threads_with_prefix;
+use straumr_bench::procfs::threads;
 use straumr_tls::TlsStream;
 use straumr_tls::signature_registry::SignatureScheme;
 use straumr_tls::tls::{
@@ -58,9 +58,14 @@ enum Signer {
 }
 
 #[derive(Clone, Copy)]
+enum Role {
+    Client,
+    Server,
+}
+#[derive(Clone, Copy)]
 struct Setup {
     driver: Driver,
-    client: bool,
+    role: Role,
     signer: Signer,
     blocks: bool,
     wait: Duration,
@@ -79,7 +84,11 @@ impl Setup {
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    timing: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = args.string("driver")?;
     let side = args.string("side")?;
     let client_auth = args.string("client-auth")? == "yes";
@@ -93,19 +102,25 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         driver: match driver.as_str() {
             "blocking" => Driver::Blocking,
             "tokio-io" => Driver::Tokio,
-            _ => Driver::Futures,
+            "futures-io" => Driver::Futures,
+            _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
         },
-        client: side == "client",
+        role: match side.as_str() {
+            "client" => Role::Client,
+            "server" => Role::Server,
+            _ => return Err(args.reject("invalid side")),
+        },
         signer: match signer.as_str() {
             "in-process" => Signer::InProcess,
             "polled" => Signer::Polled,
-            _ => Signer::Descriptor,
+            "descriptor" => Signer::Descriptor,
+            _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
         },
         blocks: verifier == "blocking",
         wait: Duration::from_micros(wait_us),
     };
-    crate::common::sample_budget::<Duration>(args, count, setup.samples(concurrent))?;
-    let mut phases = Phases::start(markers);
+    straumr_bench::stats::sample_budget::<Duration>(args, count, setup.samples(concurrent))?;
+
     let identity = Identity::from_args(args)?;
     args.finish()?;
     if client_auth && identity.client.is_none() {
@@ -128,12 +143,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     .build()
     .map_err(|e| e.to_string())?;
     crate::runtime::observed(report, runtime.metrics().num_workers());
-    let warm = all(
-        &runtime,
-        vec![warm],
-        straumr_base::time::Timeout::Off,
-        |_| {},
-    )?;
+    let (warm, _) = all(&runtime, vec![warm], straumr_base::time::Timeout::Off, None)?;
     warm.expect_all(1)?;
     drop(warm);
     let checks = Arc::new(Checks::new());
@@ -142,14 +152,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         let share = count / concurrent + u64::from(i < count % concurrent);
         slots.push(Slot::new(&identity, &options, setup, share, &checks)?);
     }
-    let threads_before = threads_with_prefix("")?;
+    let threads_before = threads()?;
     let mut stuck = (abandoned > 0)
         .then(|| Stuck::start(&runtime, &identity, &options, setup, abandoned))
         .transpose()?;
-    let threads_at_start = threads_with_prefix("")?;
+    let threads_at_start = threads()?;
 
     // Opened when the workers may begin, by whoever lets them.
-    let ended = all(
+    let (ended, measured) = all(
         &runtime,
         slots,
         if abandoned > 0 {
@@ -157,15 +167,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         } else {
             straumr_base::time::Timeout::Off
         },
-        |open| {
-            if open {
-                phases.open_window();
-            } else {
-                phases.close_window();
-            }
-        },
+        Some(timing),
     )?;
-    let threads_at_end = threads_with_prefix("")?;
+    let measured = measured.ok_or("missing connection window")?;
+    let threads_at_end = threads()?;
     if let Some(stuck) = &mut stuck {
         stuck.end(threads_before)?;
     }
@@ -188,8 +193,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if let Some(stuck) = stuck {
         stuck.put(report);
     }
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 // ---- the peer ----
@@ -357,8 +362,8 @@ impl HandshakeSigner for Device {
         }))
     }
 
-    fn public_key_spki(&self) -> Option<Vec<u8>> {
-        self.key.public_key_spki()
+    fn public_key(&self) -> Result<Option<straumr_crypto::keys::AnyPublicKey>, tls::SignerFailure> {
+        self.key.public_key()
     }
 }
 
@@ -429,11 +434,11 @@ impl Ends {
     fn new(
         identity: &Identity,
         options: &Options<'_>,
-        client: bool,
+        role: Role,
         signer: Option<Arc<dyn HandshakeSigner>>,
         verifier: Option<Arc<dyn CertificateVerifier>>,
     ) -> Result<Self, Failure> {
-        let party = if client {
+        let party = if matches!(role, Role::Client) {
             identity.client.as_ref()
         } else {
             Some(&identity.server)
@@ -446,7 +451,7 @@ impl Ends {
             verifier,
             ..*options
         };
-        Ok(if client {
+        Ok(if matches!(role, Role::Client) {
             let own = client_config(identity, &judging, |mut builder| {
                 if let Some(signing) = signing {
                     builder = builder.identity(signing);
@@ -518,7 +523,7 @@ impl Slot {
             late: Vec::with_capacity(if setup.device() { room } else { 0 }),
             ..Asked::default()
         }));
-        let party = if setup.client {
+        let party = if matches!(setup.role, Role::Client) {
             identity.client.as_ref()
         } else {
             Some(&identity.server)
@@ -543,7 +548,7 @@ impl Slot {
             None
         };
         Ok(Self {
-            ends: Ends::new(identity, options, setup.client, signer, verifier)?,
+            ends: Ends::new(identity, options, setup.role, signer, verifier)?,
             driver: setup.driver,
             count,
             last_read,
@@ -682,13 +687,10 @@ impl Tally {
     fn completed(&mut self, stream: TlsStream<Io>, started: Instant) -> Outcome {
         let transport = &stream.get_ref().0;
         if !transport.raw.peer.is_handshake_complete() {
-            return Err("a stream opened before its peer was done".to_owned());
+            return Err("a stream opened before its peer was done".to_owned().into());
         }
         if stream.connection().negotiated_group() != Some(GROUP) {
-            return Err(format!(
-                "negotiated {:?}",
-                stream.connection().negotiated_group()
-            ));
+            return Err(format!("negotiated {:?}", stream.connection().negotiated_group()).into());
         }
         self.counts = self.counts.plus(transport.counts);
         self.latencies.push(started.elapsed());
@@ -709,8 +711,8 @@ fn all(
     runtime: &tokio::runtime::Runtime,
     slots: Vec<Slot>,
     patience: straumr_base::time::Timeout,
-    mut window: impl FnMut(bool),
-) -> Result<Ended, Failure> {
+    timing: Option<straumr_bench::window::Setup>,
+) -> Result<(Ended, Option<straumr_bench::window::Closed>), Failure> {
     let blocking = slots.first().is_some_and(|s| s.driver == Driver::Blocking);
     if blocking {
         let mut results = Vec::with_capacity(slots.len());
@@ -718,7 +720,7 @@ fn all(
         let go = std::sync::Barrier::new(slots.len() + 1);
         let release = OnceLock::new();
         let release_at = || *release.get_or_init(Instant::now);
-        std::thread::scope(|scope| {
+        let measuring = std::thread::scope(|scope| {
             let workers: Vec<_> = slots
                 .iter()
                 .map(|slot| {
@@ -731,20 +733,21 @@ fn all(
                 })
                 .collect();
             ready.wait();
-            window(true);
+            let measuring = timing.map(straumr_bench::window::Setup::open);
             release_at();
             go.wait();
             results.extend(workers.into_iter().map(std::thread::ScopedJoinHandle::join));
+            measuring
         });
-        window(false);
+        let measured = measuring.map(straumr_bench::window::Open::close);
         let mut ended = Vec::new();
         for (slot, result) in slots.into_iter().zip(results) {
             let tally = result.map_err(|_| "a worker panicked".to_owned())??;
             ended.push(slot.found(tally));
         }
-        return Ok(Ended::sum(ended));
+        return Ok((Ended::sum(ended), measured));
     }
-    let ended = runtime.block_on(async {
+    let (ended, measured) = runtime.block_on(async {
         let (release, released) = tokio::sync::watch::channel(None);
         let ready = Arc::new(tokio::sync::Barrier::new(slots.len() + 1));
         let workers: Vec<_> = slots
@@ -766,19 +769,18 @@ fn all(
             .collect();
         let mut ended = Vec::with_capacity(workers.len());
         ready.wait().await;
-        window(true);
+        let measuring = timing.map(straumr_bench::window::Setup::open);
         release.send_replace(Some(Instant::now()));
         for worker in workers {
             ended.push(worker.await);
         }
-        window(false);
-        ended
+        (ended, measuring.map(straumr_bench::window::Open::close))
     });
     let ended = ended
         .into_iter()
         .map(|slot| slot.map_err(|e| e.to_string())?)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Ended::sum(ended))
+    Ok((Ended::sum(ended), measured))
 }
 
 impl Ended {
@@ -825,7 +827,8 @@ impl Ended {
             Err(format!(
                 "{} of {count} handshakes completed",
                 self.tally.latencies.len()
-            ))
+            )
+            .into())
         }
     }
 
@@ -838,12 +841,13 @@ impl Ended {
         if completed + tally.refused + tally.timed_out + tally.not_run == count {
             Ok(())
         } else {
-            Err(format!("{count} handshakes are not accounted for"))
+            Err(format!("{count} handshakes are not accounted for").into())
         }
     }
 
     fn put(&self, report: &mut Report, checks: &Checks) {
         let tally = &self.tally;
+        report.describe(field::LATENCY_RESOLUTION, "exact");
         report.measure(field::OBSERVED_HANDSHAKES, tally.latencies.len());
         report.measure(field::REFUSED, tally.refused);
         report.measure(field::TIMED_OUT, tally.timed_out);
@@ -853,8 +857,8 @@ impl Ended {
             ("read_to_verify_entry", &self.entries),
             ("signer_done_to_resume", &self.asked.late),
         ] {
-            for (point, percent) in [("p50", 50), ("p99", 99), ("max", 100)] {
-                if let Some(at) = percentile(of, percent) {
+            for (point, per_mille) in straumr_bench::stats::EXTREMES {
+                if let Some(at) = straumr_bench::stats::quantile(of, per_mille) {
                     report.number(
                         &format!("{name}_{point}_us"),
                         Origin::Derived,
@@ -881,11 +885,6 @@ impl Ended {
             report.number(name, Origin::Observed, Unit::Count, value);
         }
     }
-}
-
-/// Of a sorted list.
-fn percentile(sorted: &[Duration], percent: usize) -> Option<Duration> {
-    crate::common::quantile(sorted, percent as u64 * 10).copied()
 }
 
 // ---- abandoned checks ----
@@ -964,7 +963,7 @@ impl Stuck {
             drain: Duration::ZERO,
         };
         let verifier: Arc<dyn CertificateVerifier> = Arc::clone(&gate) as _;
-        let ends = Ends::new(identity, options, setup.client, None, Some(verifier))?;
+        let ends = Ends::new(identity, options, setup.role, None, Some(verifier))?;
         let last_read = Arc::new(Mutex::new(Instant::now()));
         let refused = runtime.block_on(async {
             let refused = Arc::new(AtomicU64::new(0));
@@ -1017,7 +1016,7 @@ impl Stuck {
         self.gate.open();
         loop {
             let left = self.gate.left.load(Relaxed);
-            self.drained = threads_with_prefix("")?;
+            self.drained = threads()?;
             self.drain = opened.elapsed();
             let over = left == self.gate.entered.load(Relaxed) && self.drained <= threads_before;
             if over || self.drain > DRAIN {
@@ -1046,7 +1045,7 @@ impl Drop for Stuck {
 }
 
 #[test]
-fn peer_tls_conflicting_choices_are_usage_errors() {
+fn tls_conflicting_choices_are_usage_errors() {
     let words = [
         "--driver",
         "blocking",
@@ -1082,7 +1081,7 @@ fn peer_tls_conflicting_choices_are_usage_errors() {
     .map(std::ffi::OsString::from);
     let mut args = Args::parse(&words).unwrap();
     let result = crate::plan::preflight("tls-connect", &mut args, &mut Report::default());
-    assert!(result.unwrap_err().contains("a client signs"));
+    assert!(result.unwrap_err().to_string().contains("a client signs"));
     assert_eq!(args.failure_code(), std::process::ExitCode::from(2));
 }
 
@@ -1094,7 +1093,7 @@ mod tests {
     fn sample_budget_includes_callbacks_and_merge() {
         let mut setup = Setup {
             driver: Driver::Blocking,
-            client: false,
+            role: Role::Server,
             signer: Signer::InProcess,
             blocks: false,
             wait: Duration::ZERO,
@@ -1123,8 +1122,11 @@ mod tests {
     #[test]
     fn percentiles_are_entries_of_the_list() {
         let list: Vec<_> = (1..=200).map(Duration::from_micros).collect();
-        let at = |percent| percentile(&list, percent).map(|d| d.as_micros());
-        assert_eq!((at(50), at(99), at(100)), (Some(100), Some(198), Some(200)));
-        assert_eq!(percentile(&[], 50), None);
+        let at = |percent| straumr_bench::stats::quantile(&list, percent).map(Duration::as_micros);
+        assert_eq!(
+            (at(500), at(990), at(1000)),
+            (Some(100), Some(198), Some(200))
+        );
+        assert_eq!(straumr_bench::stats::quantile::<Duration>(&[], 500), None);
     }
 }

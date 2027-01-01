@@ -1,6 +1,17 @@
 pub(crate) mod budget;
+mod content;
+pub(crate) use content::{Content, Producer};
+mod length;
+use length::Checked;
+mod multipart;
+pub use multipart::Multipart;
+#[cfg(feature = "blocking")]
+mod blocking;
+#[cfg(feature = "blocking")]
+pub use blocking::ReaderService;
+
 use super::*;
-use crate::error::Unbuilt;
+
 use futures_lite::{AsyncRead, Stream};
 #[cfg(feature = "blocking")]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -9,7 +20,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use straumr_base::entropy::{EntropySource, OsRng};
+
 #[cfg(feature = "blocking")]
 use straumr_base::wakers::QuietWaker;
 use straumr_base::{nothing_locked, panics::Contained};
@@ -104,32 +115,6 @@ impl BodySource for Unread {
     }
 }
 
-/// Bounded admission to dedicated reader threads. Clones share both limits.
-#[cfg(feature = "blocking")]
-#[derive(Clone)]
-pub struct ReaderService(Arc<crate::offload::Places>);
-
-#[cfg(feature = "blocking")]
-impl ReaderService {
-    /// A running reader owns a pipe. A waiting reader owns only a registration.
-    pub fn new(running: std::num::NonZeroUsize, waiting: std::num::NonZeroUsize) -> Self {
-        Self(crate::offload::Places::bounded(
-            running.get(),
-            waiting.get(),
-        ))
-    }
-}
-
-#[cfg(feature = "blocking")]
-impl Default for ReaderService {
-    fn default() -> Self {
-        static SHARED: std::sync::OnceLock<ReaderService> = std::sync::OnceLock::new();
-        SHARED
-            .get_or_init(|| Self::new(64.try_into().unwrap(), 1024.try_into().unwrap()))
-            .clone()
-    }
-}
-
 /// A replayable byte string or a one-shot reader. A declared length is checked
 /// against EOF including a final read for excess bytes.
 pub struct Body {
@@ -139,79 +124,6 @@ enum Source {
     Bytes(Given),
     Stream(Reader, Option<u64>),
 }
-/// A checked zero-length reader needs no upload but remains a one-shot source.
-pub(crate) enum Content {
-    Bytes(Given),
-    VerifiedEmpty,
-    Stream(Reader, Option<std::num::NonZeroU64>),
-}
-impl Content {
-    pub(crate) fn length(&self) -> Option<u64> {
-        match self {
-            Self::Bytes(b) => Some(b.len() as u64),
-            Self::VerifiedEmpty => Some(0),
-            Self::Stream(_, n) => n.map(std::num::NonZeroU64::get),
-        }
-    }
-    fn replay_bytes(&self) -> Option<Given> {
-        match self {
-            Self::Bytes(bytes) => Some(bytes.clone()),
-            Self::VerifiedEmpty | Self::Stream(..) => None,
-        }
-    }
-    pub(crate) fn again(&self) -> Option<Self> {
-        self.replay_bytes().map(Self::Bytes)
-    }
-    pub(crate) fn redirect(&self) -> Option<Body> {
-        Some(Body {
-            source: Source::Bytes(self.replay_bytes()?),
-        })
-    }
-    pub(crate) fn open(self) -> Option<Producer> {
-        Some(Producer(match self {
-            Self::Bytes(b) if !b.is_empty() => Producing::Bytes(Unread::new(b)),
-            Self::Stream(source, n) => {
-                Producing::Stream(Checked::new(source, n.map(std::num::NonZeroU64::get)))
-            }
-            _ => return None,
-        }))
-    }
-}
-
-/// Only the source can certify that a nonempty block is the last one.
-pub(crate) struct Producer(Producing);
-enum Producing {
-    Bytes(Unread),
-    Stream(Checked),
-}
-pub(crate) struct Block {
-    pub size: usize,
-    pub last: bool,
-}
-impl Producer {
-    pub(crate) fn poll_block(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<Result<Block>> {
-        debug_assert!(!buf.is_empty());
-        let block = match &mut self.0 {
-            Producing::Bytes(bytes) => Block {
-                size: bytes.take(buf),
-                last: bytes.is_empty(),
-            },
-            Producing::Stream(reader) => {
-                let size = std::task::ready!(reader.poll_read(cx, buf))?;
-                Block {
-                    size,
-                    last: size == 0 || (reader.left == Some(0) && reader.last.is_none()),
-                }
-            }
-        };
-        Poll::Ready(Ok(block))
-    }
-}
-
 impl Body {
     pub fn empty() -> Self {
         Self::bytes(Vec::new())
@@ -237,49 +149,6 @@ impl Body {
         Self {
             source: Source::Stream(Box::new(source), length),
         }
-    }
-    #[cfg(feature = "blocking")]
-    /// Isolate potentially blocking reads from every socket pump.
-    pub fn reader(reader: impl io::Read + Send + 'static, length: Option<u64>) -> Self {
-        Self::reader_on(ReaderService::default(), reader, length)
-    }
-
-    #[cfg(feature = "blocking")]
-    /// Charge the service on first read, including a zero-length probe. A full
-    /// queue gives [`LocalKind::ReaderAdmission`] with [`io::ErrorKind::QuotaExceeded`].
-    /// A thread that could not start gives [`LocalKind::ReaderThread`] with the OS error.
-    pub fn reader_on(
-        service: ReaderService,
-        reader: impl io::Read + Send + 'static,
-        length: Option<u64>,
-    ) -> Self {
-        Self::reader_thread(service, reader, length, NamedThread::new(ThreadRole::Read))
-    }
-
-    #[cfg(feature = "blocking")]
-    fn reader_thread(
-        service: ReaderService,
-        reader: impl io::Read + Send + 'static,
-        length: Option<u64>,
-        thread: NamedThread,
-    ) -> Self {
-        let reader: BlockingSource = Contained::new(Box::new(reader));
-        let start = Box::pin(async move {
-            let place = service
-                .0
-                .take_reporting(|| {})
-                .await
-                .map_err(|e| Error::reader_refused(LocalKind::ReaderAdmission, e))?;
-            Pipe::start(thread, reader, place)
-                .map_err(|e| Error::reader_refused(LocalKind::ReaderThread, e))
-        });
-        Self::sourced(
-            Blocking {
-                source: Startup::Waiting(start),
-                waker: QuietWaker::new(),
-            },
-            length,
-        )
     }
     #[cfg(feature = "tokio")]
     pub fn tokio(
@@ -361,7 +230,7 @@ impl<S: Stream<Item = io::Result<Bytes>> + Send> BodySource for Chunks<S> {
         if self.chunk.is_some() {
             return Poll::Ready(Ok(self.hand_over(out)));
         }
-        for _ in 0..crate::limits::EMPTY_CHUNKS {
+        for _ in 0..crate::tuning::body::EMPTY_CHUNKS {
             let Some(stream) = &mut self.stream else {
                 return Poll::Ready(Ok(0));
             };
@@ -385,380 +254,6 @@ impl<S: Stream<Item = io::Result<Bytes>> + Send> BodySource for Chunks<S> {
         // drive the other requests.
         straumr_base::time::repoll(cx.waker());
         Poll::Pending
-    }
-}
-
-#[cfg(feature = "blocking")]
-type BlockingSource = Contained<Box<dyn io::Read + Send>>;
-
-#[cfg(feature = "blocking")]
-type Counted = std::result::Result<usize, straumr_base::BadCount>;
-
-#[cfg(feature = "blocking")]
-struct Fill {
-    bytes: Vec<u8>,
-    // A cancelled read may leave an error or panic with a panicking destructor.
-    outcome: Contained<Option<std::thread::Result<io::Result<Counted>>>>,
-    finished: Option<BlockingSource>,
-}
-
-#[cfg(feature = "blocking")]
-struct Pipe {
-    request: std::sync::mpsc::SyncSender<Vec<u8>>,
-    reply: Pin<Box<async_channel::Receiver<Fill>>>,
-    buffer: Option<Vec<u8>>,
-    available: std::ops::Range<usize>,
-    finished: Option<BlockingSource>,
-}
-
-#[cfg(feature = "blocking")]
-impl Pipe {
-    fn start(
-        thread: NamedThread,
-        mut reader: BlockingSource,
-        place: crate::offload::Place,
-    ) -> io::Result<Self> {
-        // One buffer moves back and forth. Only the next poll can ask for
-        // another read, so cancellation cannot start speculative work.
-        let (request, work) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-        let (send, reply) = async_channel::bounded(1);
-        thread.spawn(move || {
-            let _place = place;
-            while let Ok(mut bytes) = work.recv() {
-                // panic: resume in the waiting task, or contain on cancellation.
-                let outcome = catch_unwind(AssertUnwindSafe(|| -> io::Result<Counted> {
-                    nothing_locked();
-                    let n = reader.read(&mut bytes)?;
-                    Ok(straumr_base::Transfer::Read.check(bytes.len(), n))
-                }));
-                let more = match &outcome {
-                    Ok(Ok(Ok(n))) => *n != 0,
-                    Ok(Err(e)) => e.kind() == io::ErrorKind::Interrupted,
-                    Ok(Ok(Err(_))) | Err(_) => false,
-                };
-                let mut fill = Fill {
-                    bytes,
-                    outcome: Contained::new(Some(outcome)),
-                    finished: None,
-                };
-                if !more {
-                    fill.finished = Some(reader);
-                    let _sent = send.try_send(fill);
-                    break;
-                }
-                if send.try_send(fill).is_err() {
-                    break;
-                }
-            }
-        })?;
-        Ok(Self {
-            request,
-            reply: Box::pin(reply),
-            buffer: Some(vec![0; crate::limits::BLOCKING_READER_BUFFER]),
-            available: 0..0,
-            finished: None,
-        })
-    }
-
-    /// The thread answers every request until it gives its reader back. If it is gone before
-    /// that, the fault is ours and not the reader's.
-    fn poll(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize>> {
-        // After a failure `Checked` asks no more.
-        if self.finished.is_some() {
-            return Poll::Ready(Ok(0));
-        }
-        if self.available.is_empty() {
-            if let Some(bytes) = self.buffer.take() {
-                self.request
-                    .try_send(bytes)
-                    .map_err(|_| Error::invariant())?;
-            }
-            let mut fill = std::task::ready!(self.reply.as_mut().poll_next(cx))
-                .ok_or_else(|| Error::invariant())?;
-            self.finished = fill.finished;
-            self.buffer = Some(fill.bytes);
-            let result = fill
-                .outcome
-                .take()
-                .expect("one receiver")
-                // panic: resume the reader panic in the task waiting for this read.
-                .unwrap_or_else(|panic| resume_unwind(panic));
-            match result {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    straumr_base::panics::discard(error);
-                    return straumr_host::stream::come_again(cx);
-                }
-                Err(error) => return Poll::Ready(Err(Error::reader(error))),
-                Ok(count) => self.available = 0..count.map_err(Error::impossible_count)?,
-            }
-        }
-        let n = buf.len().min(self.available.len());
-        let start = self.available.start;
-        self.available.start += n;
-        buf[..n].copy_from_slice(&self.buffer.as_ref().expect("filled buffer")[start..start + n]);
-        Poll::Ready(Ok(n))
-    }
-}
-
-#[cfg(feature = "blocking")]
-enum Startup {
-    Waiting(Pin<Box<dyn Future<Output = Result<Pipe>> + Send>>),
-    Running(Pipe),
-    Refused,
-}
-#[cfg(feature = "blocking")]
-struct Blocking {
-    source: Startup,
-    waker: QuietWaker,
-}
-#[cfg(feature = "blocking")]
-impl BodySource for Blocking {
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let Self { source, waker } = self;
-        let mut cx = Context::from_waker(waker.of(cx.waker()));
-        if let Startup::Waiting(start) = source {
-            match std::task::ready!(start.as_mut().poll(&mut cx)) {
-                Ok(pipe) => *source = Startup::Running(pipe),
-                Err(error) => {
-                    *source = Startup::Refused;
-                    return Poll::Ready(Err(error));
-                }
-            }
-        }
-        match source {
-            Startup::Running(pipe) => pipe.poll(&mut cx, buf),
-            // `Checked` asks no more after the refusal.
-            _ => Poll::Ready(Err(Error::invariant())),
-        }
-    }
-}
-
-struct Checked {
-    source: Reader,
-    left: Option<u64>,
-    last: Option<u8>,
-    health: Health,
-}
-/// A source that has given an error can say next that it has ended, and a body that is cut short
-/// must never look whole.
-enum Health {
-    Ready,
-    /// If a read begins like this, the one before it panicked.
-    Polling,
-    /// Every later read gives this as well.
-    Failed(Error),
-}
-impl Checked {
-    fn new(source: Reader, left: Option<u64>) -> Self {
-        Self {
-            source,
-            left,
-            last: None,
-            health: Health::Ready,
-        }
-    }
-}
-impl BodySource for Checked {
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        match &self.health {
-            Health::Ready => {}
-            Health::Polling => {
-                return Poll::Ready(Err(Error::request_body(RequestBodyFailure::Panicked)));
-            }
-            Health::Failed(error) => return Poll::Ready(Err(error.clone())),
-        }
-        self.health = Health::Polling;
-        let read = self.poll_checked(cx, buf);
-        self.health = match &read {
-            Poll::Ready(Err(error)) => Health::Failed(error.clone()),
-            _ => Health::Ready,
-        };
-        read
-    }
-}
-impl Checked {
-    fn poll_checked(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize>> {
-        // Do not put the last promised byte on the wire until EOF has
-        // confirmed the length. Otherwise a fast final could mask an
-        // overlong file, including a file embedded in a multipart body.
-        let Some(left) = self.left else {
-            return self.source.poll_read(cx, buf);
-        };
-        let missed = |mismatch| {
-            Poll::Ready(Err(Error::request_body(RequestBodyFailure::Length(
-                mismatch,
-            ))))
-        };
-        if left == 0 && self.last.is_none() {
-            let n = std::task::ready!(self.source.poll_read(cx, &mut [0]))?;
-            return if n == 0 {
-                Poll::Ready(Ok(0))
-            } else {
-                missed(BodyMismatch::Long)
-            };
-        }
-        if self.last.is_none() {
-            let n = std::task::ready!(self.source.poll_read(cx, buf))?;
-            if n == 0 {
-                return missed(BodyMismatch::Short);
-            }
-            if n as u64 > left {
-                return missed(BodyMismatch::Long);
-            }
-            self.left = Some(left - n as u64);
-            if (n as u64) < left {
-                return Poll::Ready(Ok(n));
-            }
-            self.last = Some(buf[n - 1]);
-            if n > 1 {
-                return Poll::Ready(Ok(n - 1));
-            }
-        }
-        let n = std::task::ready!(self.source.poll_read(cx, &mut [0]))?;
-        if n != 0 {
-            return missed(BodyMismatch::Long);
-        }
-        buf[0] = self.last.take().unwrap();
-        self.source = Box::new(Parts::default());
-        Poll::Ready(Ok(1))
-    }
-}
-
-/// Streaming multipart/form-data with per-part length enforcement.
-///
-/// Its methods do not fail. The first part that cannot be sent takes the place of all
-/// others, and [`Request::multipart`] returns the error, which is about a request
-/// that was never sent, as those of [`Request`].
-///
-/// Names and file names are written as browsers do it, by the HTML standard: `"` is `%22`,
-/// CR is `%0D` and LF is `%0A`, and nothing else is escaped, neither a backslash nor `%` itself. So a
-/// server cannot tell `"` from `%22`. Every line break in a name, though not in a file name, becomes
-/// CR LF first. Any other control character is a mistake.
-#[must_use]
-pub struct Multipart {
-    entropy: Arc<dyn EntropySource>,
-    parts: Result<Vec<(String, Body)>>,
-}
-impl Default for Multipart {
-    fn default() -> Self {
-        Self {
-            entropy: Arc::new(OsRng),
-            parts: Ok(Vec::new()),
-        }
-    }
-}
-impl Multipart {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    /// Draws the boundary between the parts from `source` instead of the system's
-    /// [`OsRng`], once, in [`Request::multipart`]. Whoever can predict it can end a part
-    /// from inside its content.
-    // A setting of the client would come too late. The boundary is in the content type,
-    // and a request is complete before a client sees it, so that an application can look
-    // at its fields or sign them.
-    pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
-        self.entropy = source;
-        self
-    }
-    pub fn text(self, name: &str, value: impl Into<Vec<u8>>) -> Self {
-        // The conversion is the caller's, and has no use any more.
-        if self.parts.is_err() {
-            return self;
-        }
-        self.part(
-            name,
-            None,
-            "text/plain; charset=utf-8",
-            Body::bytes(value.into()),
-        )
-    }
-    pub fn part(mut self, name: &str, filename: Option<&str>, mime: &str, body: Body) -> Self {
-        self.parts = self.parts.and_then(|mut parts| {
-            parts.push((Self::head(name, filename, mime)?, body));
-            Ok(parts)
-        });
-        self
-    }
-    fn head(name: &str, filename: Option<&str>, mime: &str) -> Result<String> {
-        // A server that knows no escapes would take a quote behind a backslash for the end of
-        // the name, and what follows for parameters.
-        fn quote(s: &str) -> Result<String> {
-            if s.chars()
-                .any(|c| c.is_control() && !matches!(c, '\r' | '\n'))
-            {
-                return Err(Unbuilt::Invalid(BuildError::PartName).into());
-            }
-            Ok(s.replace('"', "%22")
-                .replace('\r', "%0D")
-                .replace('\n', "%0A"))
-        }
-        let name = name
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\n', "\r\n");
-        HeaderValue::from_str(mime).map_err(|_| Unbuilt::Invalid(BuildError::PartType))?;
-        let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(&name)?);
-        if let Some(file) = filename {
-            head.push_str(&format!("; filename=\"{}\"", quote(file)?));
-        }
-        head.push_str(&format!("\r\nContent-Type: {mime}\r\n\r\n"));
-        Ok(head)
-    }
-    pub(crate) fn finish(self) -> Result<(Body, String)> {
-        let given = self.parts?;
-        let mut salt = [0; 16];
-        self.entropy
-            .try_fill(&mut salt)
-            .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::EntropyEvent::EntropyUnavailable);
-            })
-            .map_err(Unbuilt::Random)?;
-        let boundary = format!("straumr-{:032x}", u128::from_le_bytes(salt));
-        let mut len = Some(0u64);
-        let mut parts = std::collections::VecDeque::new();
-        for (head, body) in given {
-            let prefix = format!("--{boundary}\r\n{head}").into_bytes();
-            len = len
-                .zip(body.length())
-                .and_then(|(n, m)| n.checked_add(m)?.checked_add(prefix.len() as u64 + 2));
-            let bytes = |bytes| -> Reader { Box::new(Unread::new(bytes)) };
-            parts.extend([
-                bytes(Given::new(prefix)),
-                body.open(),
-                bytes(Given::new(&b"\r\n"[..])),
-            ]);
-        }
-        let end = format!("--{boundary}--\r\n").into_bytes();
-        len = len.and_then(|n| n.checked_add(end.len() as u64));
-        parts.push_back(Box::new(Unread::new(Given::new(end))));
-        Ok((
-            Body::sourced(Parts(parts), len),
-            format!("multipart/form-data; boundary={boundary}"),
-        ))
-    }
-}
-#[derive(Default)]
-struct Parts(std::collections::VecDeque<Reader>);
-impl BodySource for Parts {
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        while let Some(r) = self.0.front_mut() {
-            let n = std::task::ready!(r.poll_read(cx, buf))?;
-            if n != 0 {
-                return Poll::Ready(Ok(n));
-            }
-            self.0.pop_front();
-        }
-        Poll::Ready(Ok(0))
     }
 }
 
@@ -969,7 +464,7 @@ pub(crate) mod tests {
 
     #[test]
     fn empty_upload_chunks_yield_without_ending_the_body() {
-        let count = crate::limits::EMPTY_CHUNKS;
+        let count = crate::tuning::body::EMPTY_CHUNKS;
         let empty = std::iter::repeat_with(|| Ok(Bytes::new())).take(count);
         let data = [Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))];
         let chunks = futures_lite::stream::iter(empty.chain(data));
@@ -1141,7 +636,7 @@ mod blocking_tests {
     fn a_blocking_upload_reuses_the_buffer_across_partial_reads() {
         let bytes: Vec<_> = (0..=255)
             .cycle()
-            .take(2 * crate::limits::BLOCKING_READER_BUFFER + 7)
+            .take(2 * crate::tuning::body::BLOCKING_READER_BUFFER + 7)
             .collect();
         let mut reader =
             Body::reader(io::Cursor::new(bytes.clone()), Some(bytes.len() as u64)).open();

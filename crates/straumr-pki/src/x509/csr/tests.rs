@@ -229,7 +229,7 @@ fn csr_requested_extensions_are_capped() {
         let count = csr.map(|csr| csr.extension_requests().len());
         // Nobody signs what is refused, and for the same reason.
         let created = CertificationRequest::create_with_extensions(&signer, &name, &exts);
-        assert_eq!(created.err(), count.err());
+        assert_eq!(created.err(), count.clone().err());
         count
     };
     let cap = crate::x509::ParseLimit::Extensions.max();
@@ -284,7 +284,10 @@ fn csr_rejects_duplicate_requested_extension() {
     let second = subject_alt_name(&[dns("b.example")]).unwrap();
     // One that cannot be read does not hide that there is another.
     let foreign = Extension {
-        value: encode_sequence(&encode_tlv(0x88, &[0x2b, 6, 1])),
+        value: encode_sequence(&encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+            &[0x2b, 6, 1],
+        )),
         ..second.clone()
     };
     for first in [subject_alt_name(&[dns("a.example")]).unwrap(), foreign] {
@@ -336,7 +339,7 @@ fn csr_extension_request_rejects_loose_structure() {
         ext_body.extend_from_slice(ext_tail);
         let ext = encode_sequence(&ext_body);
         let exts = encode_sequence(&[ext, exts_tail.to_vec()].concat());
-        let values = encode_tlv(tag::SET, &[exts, set_tail.to_vec()].concat());
+        let values = encode_tlv(tag::Tag::SET, &[exts, set_tail.to_vec()].concat());
         let attr = encode_sequence(&[encode_oid(oid::EXTENSION_REQUEST), values].concat());
         let cri = encode_sequence(
             &[
@@ -403,10 +406,10 @@ fn csr_attribute_sets_have_der_order_and_exact_framing() {
     };
     let attr = |id, values: &[u8]| {
         let id = OidBuf::from_arcs(&[1, 2, id]).unwrap();
-        encode_sequence(&[encode_oid(id.as_oid()), encode_tlv(tag::SET, values)].concat())
+        encode_sequence(&[encode_oid(id.as_oid()), encode_tlv(tag::Tag::SET, values)].concat())
     };
     for id in oid::of_any_size() {
-        let values = encode_tlv(tag::SET, &encode_integer(&[1]));
+        let values = encode_tlv(tag::Tag::SET, &encode_integer(&[1]));
         let unknown = encode_sequence(&[encode_oid(id.as_oid()), values].concat());
         assert!(read(&encode_context::<0>(&unknown)).unwrap().is_empty());
     }
@@ -432,7 +435,7 @@ fn csr_attribute_sets_have_der_order_and_exact_framing() {
         encode_sequence(
             &[
                 encode_oid(oid::EXTENSION_REQUEST),
-                encode_tlv(tag::SET, &encode_sequence(extensions)),
+                encode_tlv(tag::Tag::SET, &encode_sequence(extensions)),
             ]
             .concat(),
         )
@@ -500,9 +503,8 @@ fn a_request_with_an_unknown_key_can_be_looked_at() {
     assert_eq!(*csr.subject(), name);
     assert_eq!(csr.signature_algorithm_oid(), unknown);
     assert!(csr.public_key().is_none());
-    assert_eq!(
-        csr.verify_self_signed().unwrap_err(),
-        Error::UnsupportedAlgorithm
+    assert!(
+        matches!(csr.verify_self_signed(),Err(Error::UnknownKeyAlgorithm(id)) if id.oid()==unknown)
     );
 }
 

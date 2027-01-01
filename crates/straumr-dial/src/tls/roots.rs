@@ -11,11 +11,12 @@
 use crate::telemetry::Event;
 use crate::{
     locks::RootsLock,
-    offload::{self, Places, Sender, Shared},
+    offload::{self, Admission, Group, Place, Places, Sender, Shared},
 };
 use std::{
     io,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
+    task::{Poll, Waker},
 };
 use straumr_diagnostics::report;
 use straumr_pki::{RootCertStore, RootsError};
@@ -29,18 +30,18 @@ type Attempt = Shared<Result<RootCertStore, RootsError>>;
 /// A limit for a group of policies, in addition to the process limit of 16
 /// configured root loads. Share clones to isolate one slow group of sources.
 #[derive(Clone)]
-pub struct RootPool(Arc<Places>);
+pub struct RootPool(Arc<Group>);
 impl RootPool {
     /// Limit simultaneous loads in this group.
     pub fn new(limit: std::num::NonZeroUsize) -> Self {
-        Self(Places::new(limit.get()))
+        Self(Group::bounded(limit.get(), crate::socket::tuning::WAITERS))
     }
 }
 
 /// Shared by a policy and its clones, and by no other policy: one that is made after the
 /// roots have changed must not get what a load before that has read.
 pub(super) struct Configured {
-    current: RootsLock<Option<Arc<Attempt>>>,
+    current: RootsLock<Option<Flight>>,
     places: Arc<Places>,
     group: Option<RootPool>,
     source: Arc<dyn Fn() -> Result<RootCertStore, RootsError> + Send + Sync>,
@@ -52,9 +53,47 @@ impl Default for Configured {
     }
 }
 
-enum Turn {
-    Join(Arc<Attempt>, bool),
-    Begin(Claim, bool),
+// Keep the outcome even if all callers leave. Only callers keep the
+// pending start alive, so the last cancellation also leaves the pool.
+struct Flight {
+    attempt: Arc<Attempt>,
+    pending: Weak<RootsLock<Option<Start>>>,
+}
+
+struct Start {
+    admission: Admission,
+    claim: Claim,
+    retry: bool,
+}
+
+struct Turn {
+    attempt: Arc<Attempt>,
+    pending: Option<Arc<RootsLock<Option<Start>>>>,
+    waiting: bool,
+}
+
+enum Action {
+    Join(io::Result<Option<Arc<Result<RootCertStore, RootsError>>>>),
+    Begin(Start, io::Result<Place>),
+}
+
+impl Turn {
+    fn start(&self) -> Poll<Action> {
+        let Some(pending) = &self.pending else {
+            return Poll::Pending;
+        };
+        // The pool wakes the callers of this attempt, never the start
+        // itself. Its waker cannot keep a pool registration alive.
+        let mut wake = Some(straumr_base::wakers::CallerWaker::from(Waker::from(
+            Arc::clone(&self.attempt),
+        )));
+        let mut slot = pending.lock();
+        let Some(start) = slot.as_mut() else {
+            return Poll::Pending;
+        };
+        let place = std::task::ready!(start.admission.poll(&mut wake));
+        Poll::Ready(Action::Begin(slot.take().unwrap(), place))
+    }
 }
 
 /// The duty to say what comes of an attempt.
@@ -84,21 +123,39 @@ impl Configured {
 
     fn turn(&self) -> Turn {
         let mut current = self.current.lock();
-        if let Some(attempt) = &*current {
-            let seen = attempt.peek();
+        if let Some(flight) = &*current {
+            let seen = flight.attempt.peek();
             if seen.is_none() || matches!(&seen,Some(Some(o)) if o.is_ok()) {
-                return Turn::Join(Arc::clone(attempt), seen.is_none());
+                return Turn {
+                    attempt: Arc::clone(&flight.attempt),
+                    pending: flight.pending.upgrade(),
+                    waiting: seen.is_none(),
+                };
             }
         }
         let (claim, attempt) = offload::shared();
-        let before = current.replace(Arc::clone(&attempt));
-        // From here on somebody can wait for it, whatever becomes of this caller.
-
+        let start = Start {
+            claim,
+            retry: current.is_some(),
+            admission: Admission::new(
+                Arc::clone(&self.places),
+                self.group.as_ref().map(|pool| Arc::clone(&pool.0)),
+            ),
+        };
+        let pending = Arc::new(RootsLock::new(Some(start)));
+        let before = current.replace(Flight {
+            attempt: Arc::clone(&attempt),
+            pending: Arc::downgrade(&pending),
+        });
         drop(current);
         // Its failure has a cause, which can be anybody's.
-        let retry = before.is_some();
         drop(before);
-        Turn::Begin(claim, retry)
+        Turn {
+            attempt,
+            pending: Some(pending),
+            // Another caller may start the load while this one waits.
+            waiting: true,
+        }
     }
 
     /// Once the load has begun it is finished, also when every caller has given up, and its
@@ -109,15 +166,23 @@ impl Configured {
         load: impl FnOnce() -> Result<RootCertStore, RootsError> + Send + 'static,
     ) -> io::Result<RootCertStore> {
         loop {
-            match self.turn() {
-                Turn::Join(attempt, waiting) => {
-                    // A full list refuses just this caller. The load is still
-                    // under way and the caller never joined it. Waiting has
-                    // released the lock before an observer can ask again.
-                    let outcome = attempt.wait().await.inspect_err(|e| {
+            let turn = self.turn();
+            let mut shared = Box::pin(turn.attempt.wait());
+            // Register before looking for capacity. A release after the
+            // look will wake every caller, even if the first never returns.
+            let action = std::future::poll_fn(|cx| {
+                if let Poll::Ready(outcome) = shared.as_mut().poll(cx) {
+                    return Poll::Ready(Action::Join(outcome));
+                }
+                turn.start()
+            })
+            .await;
+            match action {
+                Action::Join(result) => {
+                    let outcome = result.inspect_err(|e| {
                         report!(Event::DialRootJoinRefused { kind: e.kind() });
                     })?;
-                    if waiting {
+                    if turn.waiting {
                         report!(Event::DialRootJoined {
                             abandoned: outcome.is_none()
                         });
@@ -126,24 +191,22 @@ impl Configured {
                         return (*outcome).clone().map_err(io::Error::from);
                     }
                 }
-                Turn::Begin(claim, retry) => {
-                    let mut queued = false;
-                    // On refusal, release the claim and any permit before reporting.
-                    // An observer can synchronously ask for these same roots.
-                    let attempt = async {
-                        // Acquire the narrower permit first so a group never reserves
-                        // the entire process budget while waiting for itself.
-                        let group = match &self.group {
-                            Some(pool) => Some(pool.0.take_reporting(|| queued = true).await?),
-                            None => None,
-                        };
-                        let place = self.places.take_reporting(|| queued = true).await?;
-                        let waited = queued;
+                Action::Begin(
+                    Start {
+                        admission,
+                        claim,
+                        retry,
+                    },
+                    place,
+                ) => {
+                    let queued = admission.queued();
+                    drop(admission);
+                    let attempt = async move {
+                        let place = place?;
                         let settle = move |outcome: Option<&Result<RootCertStore, RootsError>>| {
                             if let Some(result) = outcome.cloned() {
                                 claim.put(Arc::new(result));
                             }
-                            drop(group);
                         };
                         // Worker diagnostics are gathered until permits and the shared result
                         // have settled, even if the initiating future has been dropped.
@@ -159,14 +222,17 @@ impl Configured {
                                 Err(_) => Some(io::ErrorKind::Other),
                             };
                             report!(Event::DialRootLoad {
-                                queued: waited,
+                                queued,
                                 retry,
                                 failure
                             });
                             // panic: The offload promise carries the payload to the caller.
                             outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                         };
-                        offload::run(place, work, settle).await
+                        let worker = offload::run(place, work, settle);
+                        // The thread is started before dropping a foreign waker.
+                        drop(shared);
+                        worker.await
                     };
                     let outcome = attempt.await.inspect_err(|e| {
                         report!(Event::DialRootLoad {
@@ -189,10 +255,19 @@ mod tests {
     use std::sync::mpsc;
     use straumr_test_support::{patience, watched};
 
+    fn group_place(group: &RootPool) -> impl Future<Output = io::Result<Place>> {
+        let mut admission = Admission::new(Places::new(1), Some(Arc::clone(&group.0)));
+        std::future::poll_fn(move |cx| {
+            admission.poll(&mut Some(straumr_base::wakers::CallerWaker::new(
+                cx.waker(),
+            )))
+        })
+    }
+
     #[test]
     fn policies_wait_for_their_group_before_taking_global_capacity() {
         let group = RootPool::new(std::num::NonZeroUsize::MIN);
-        let held = group.0.try_take().unwrap();
+        let held = block_on(group_place(&group)).unwrap();
         let mut roots = Configured::limited(group);
         roots.places = Places::new(1);
         block_on(async {
@@ -205,9 +280,95 @@ mod tests {
     }
 
     #[test]
+    fn any_caller_can_start_one_queued_load_and_all_share_its_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Default)]
+        struct Bell(AtomicBool);
+        impl std::task::Wake for Bell {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for group_full in [false, true] {
+            let group = RootPool(Group::bounded(1, 1));
+            let mut roots = Configured::limited(group.clone());
+            roots.places = Places::bounded(1, 1);
+            let held = if group_full {
+                block_on(group_place(&group)).unwrap()
+            } else {
+                roots.places.try_take().unwrap()
+            };
+            let mut parked = Box::pin(roots.get(|| panic!("parked")));
+            assert!(block_on(poll_once(&mut parked)).is_none());
+            let mut live = Box::pin(roots.get(fails));
+            let bell = Arc::<Bell>::default();
+            let waker = Waker::from(Arc::clone(&bell));
+            assert!(
+                live.as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            if !group_full {
+                // A group place is still available to other policies. Move
+                // the shared registration to that queue and back again.
+                let other = block_on(poll_once(group_place(&group))).unwrap().unwrap();
+                assert!(block_on(poll_once(&mut live)).is_none());
+                drop(other);
+                assert!(
+                    live.as_mut()
+                        .poll(&mut std::task::Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            assert!(!bell.0.load(Ordering::SeqCst));
+            drop(held);
+            assert!(bell.0.load(Ordering::SeqCst));
+            is_the_failure(block_on(live));
+            block_on(roots.get(works)).unwrap();
+            let (result, events) = straumr_diagnostics::gather(|| block_on(parked));
+            is_the_failure(result);
+            assert_eq!(events, [Event::DialRootJoined { abandoned: false }]);
+        }
+    }
+
+    #[test]
+    fn the_last_cancellation_leaves_the_pool_queue() {
+        let roots = Configured::within(Places::bounded(1, 1));
+        let _held = roots.places.try_take().unwrap();
+        let mut first = Box::pin(roots.get(works));
+        let mut other = Box::pin(roots.get(works));
+        assert!(block_on(poll_once(&mut first)).is_none());
+        assert!(block_on(poll_once(&mut other)).is_none());
+        drop(first);
+        assert!(
+            matches!(block_on(poll_once(roots.places.take())), Some(Err(e)) if offload::refused(&e))
+        );
+        drop(other);
+        assert!(block_on(poll_once(roots.places.take())).is_none());
+    }
+
+    fn capacity(result: io::Result<RootCertStore>) {
+        let error = result.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(
+            super::super::TlsSetupError::roots(error).fault(),
+            super::super::TlsSetupFault::Worker(straumr_tls::TlsWorkerFault::Capacity)
+        );
+    }
+
+    #[test]
     fn a_full_shared_load_reports_only_the_refused_caller() {
         let roots = Configured::within(Places::new(1));
-        let Turn::Begin(claim, false) = roots.turn() else {
+        let Poll::Ready(Action::Begin(
+            Start {
+                claim,
+                retry: false,
+                ..
+            },
+            Ok(_place),
+        )) = roots.turn().start()
+        else {
             panic!("first caller owns the load");
         };
         let mut waiting = Vec::new();
@@ -219,7 +380,7 @@ mod tests {
         let (result, events) = straumr_diagnostics::gather(|| {
             block_on(poll_once(roots.get(works))).expect("full shared load")
         });
-        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
+        capacity(result);
         assert_eq!(
             events,
             [Event::DialRootJoinRefused {
@@ -239,17 +400,17 @@ mod tests {
 
     #[test]
     fn full_queues_report_once_with_the_wait_and_retry_history() {
-        let group = RootPool(Places::bounded(1, 1));
+        let group = RootPool(Group::bounded(1, 1));
         let mut roots = Configured::within(Places::bounded(1, 0));
         roots.group = Some(group.clone());
         let _global = roots.places.try_take().unwrap();
-        let held = group.0.try_take().unwrap();
-        let mut waiter = Box::pin(group.0.take());
+        let held = block_on(group_place(&group)).unwrap();
+        let mut waiter = Box::pin(group_place(&group));
         assert!(block_on(poll_once(&mut waiter)).is_none());
 
         // The first attempt cannot even join the group queue.
         let (result, events) = straumr_diagnostics::gather(|| block_on(roots.get(works)));
-        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
+        capacity(result);
         assert_eq!(
             events,
             [Event::DialRootLoad {
@@ -269,7 +430,7 @@ mod tests {
                 poll_once(&mut retry).await.expect("process queue is full")
             })
         });
-        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
+        capacity(result);
         assert_eq!(
             events,
             [Event::DialRootLoad {
@@ -278,8 +439,8 @@ mod tests {
                 failure: Some(io::ErrorKind::QuotaExceeded),
             }]
         );
-        assert!(group.0.try_take().is_some());
-        assert!(matches!(roots.turn(), Turn::Begin(_, true)));
+        assert!(block_on(poll_once(group_place(&group))).unwrap().is_ok());
+        assert!(roots.turn().pending.unwrap().lock().as_ref().unwrap().retry);
     }
 
     fn fails() -> Result<RootCertStore, RootsError> {

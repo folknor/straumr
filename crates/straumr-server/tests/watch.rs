@@ -30,7 +30,7 @@ impl Log {
     fn app(&self) -> App {
         let log = self.clone();
         let mut app = App::default();
-        app.sync_layer(move |mut req, next| {
+        app.routes.sync_layer(move |mut req, next| {
             req.watch(log.watcher("a"));
             next.run(req)
         });
@@ -75,21 +75,31 @@ fn a_watcher_sees_what_is_read_and_when_that_is_all() {
     let log = Log::default();
     let mut app = log.app();
     let limit = BodyLimit(9);
-    app.route(Method::POST, "/all", limit, |req| async move {
-        let body = req.body().collect(BodyLimit(9)).await?;
-        Ok::<_, BodyError>(Response::new(FinalStatus::OK).body(body))
-    });
+    app.routes.add(
+        Method::POST,
+        "/all",
+        limit,
+        straumr_server::web::Handler::future(|req| async move {
+            let body = req.body().collect(BodyLimit(9)).await?;
+            Ok::<_, BodyError>(Response::new(FinalStatus::OK).body(body))
+        }),
+    );
     for (path, n) in [("/none", 0), ("/some", 2), ("/exact", 3), ("/end", 4)] {
         let log = log.clone();
-        app.blocking_route(Method::POST, path, limit, move |mut req| {
-            let mut byte = [0];
-            for _ in 0..n {
-                block_on(req.reader().read(&mut byte)).unwrap();
-            }
-            // What is told of the end is told by now, and not with the drop.
-            log.add("handler".into());
-            Response::new(FinalStatus::OK)
-        });
+        app.routes.add(
+            Method::POST,
+            path,
+            limit,
+            straumr_server::web::Handler::blocking(move |mut req| {
+                let mut byte = [0];
+                for _ in 0..n {
+                    block_on(req.reader().read(&mut byte)).unwrap();
+                }
+                // What is told of the end is told by now, and not with the drop.
+                log.add("handler".into());
+                Response::new(FinalStatus::OK)
+            }),
+        );
     }
     let of = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
     let short = of(&["handler", r#"a "ab""#]);
@@ -129,12 +139,17 @@ fn a_watcher_sees_what_is_read_and_when_that_is_all() {
 fn a_body_that_is_over_has_ended_or_not() {
     let log = Log::default();
     let mut app = log.app();
-    app.blocking_route(Method::POST, "/", BodyLimit(2), |req| {
-        req.body()
-            .blocking()
-            .collect(BodyLimit(2))
-            .map(|_| FinalStatus::OK)
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(2),
+        straumr_server::web::Handler::blocking(|req| {
+            req.body()
+                .blocking()
+                .collect(BodyLimit(2))
+                .map(|_| FinalStatus::OK)
+        }),
+    );
     let nothing = [r#"a finish"#, r#"a """#];
     for (path, body, status, told) in [
         ("/", "", 200, &nothing[..]),
@@ -161,14 +176,19 @@ fn a_body_that_is_over_has_ended_or_not() {
     assert_eq!(log.take(), [r#"a "ab""#]);
     // Neither is what a client has not sent.
     let told = log.clone();
-    app.blocking_route(Method::POST, "/cut", BodyLimit(2), move |mut req| {
-        let mut byte = [0];
-        let first = block_on(req.reader().read(&mut byte)).unwrap();
-        let second = block_on(req.reader().read(&mut byte));
-        // The watcher is gone with the read that failed, and not with the body.
-        told.add(format!("{first} {}", second.is_err()));
-        FinalStatus::OK
-    });
+    app.routes.add(
+        Method::POST,
+        "/cut",
+        BodyLimit(2),
+        straumr_server::web::Handler::blocking(move |mut req| {
+            let mut byte = [0];
+            let first = block_on(req.reader().read(&mut byte)).unwrap();
+            let second = block_on(req.reader().read(&mut byte));
+            // The watcher is gone with the read that failed, and not with the body.
+            told.add(format!("{first} {}", second.is_err()));
+            FinalStatus::OK
+        }),
+    );
     let out = wire(&app, "/cut", "Content-Length: 2", "a");
     assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
     assert_eq!(log.take(), [r#"a "a""#, "1 true"]);
@@ -181,7 +201,7 @@ fn watchers_follow_the_body_wherever_it_goes() {
     let log = Log::default();
     let mut inner = App::default();
     let seen = log.clone();
-    inner.sync_layer(move |mut req, next| {
+    inner.routes.sync_layer(move |mut req, next| {
         let mut first = [0; 2];
         // There is no body if the limit has taken it.
         let _read = block_on(req.reader().read_exact(&mut first));
@@ -189,13 +209,21 @@ fn watchers_follow_the_body_wherever_it_goes() {
         next.run(req)
     });
     let one = Concurrency::new(1);
-    inner.collected_route(Method::POST, "/", BodyLimit(5), &one, |_, body| {
-        Response::new(FinalStatus::OK).body(body)
-    });
+    inner.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(5),
+        straumr_server::web::Handler::collected_bytes(&one, |_, body| {
+            Response::new(FinalStatus::OK).body(body)
+        }),
+    );
     let mut app = log.app();
-    app.blocking_route(Method::POST, "/", BodyLimit(9), move |req| {
-        inner.call_blocking(req)
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::blocking(move |req| inner.call_blocking(req)),
+    );
     let reply = app.call_blocking(post("/", "abcde"));
     assert_eq!(reply.body_bytes(), Some(&b"cde"[..]));
     let told = ["a finish", "b finish", r#"a "abcde""#, r#"b "cde""#];
@@ -215,19 +243,29 @@ fn watchers_go_with_a_body_that_is_decoded() {
     let log = Log::default();
     let mut app = log.app();
     let seen = log.clone();
-    app.blocking_route(Method::POST, "/json", BodyLimit(9), move |mut req| {
-        let sum: Vec<u32> = req.json_blocking(BodyLimit(9))?;
-        req.watch(seen.watcher("late"));
-        assert_eq!(sum, [1, 2]);
-        Ok::<_, BodyError>(FinalStatus::OK)
-    });
-    app.blocking_route(Method::POST, "/form", BodyLimit(99), |mut req| {
-        let mut form = req.multipart(Default::default())?;
-        let part = form.next_blocking()?.unwrap();
-        assert_eq!(part.text_blocking(BodyLimit(9))?, "x");
-        assert!(form.next_blocking()?.is_none());
-        Ok::<_, BodyError>(FinalStatus::OK)
-    });
+    app.routes.add(
+        Method::POST,
+        "/json",
+        BodyLimit(9),
+        straumr_server::web::Handler::blocking(move |mut req| {
+            let sum: Vec<u32> = req.json_blocking(BodyLimit(9))?;
+            req.watch(seen.watcher("late"));
+            assert_eq!(sum, [1, 2]);
+            Ok::<_, BodyError>(FinalStatus::OK)
+        }),
+    );
+    app.routes.add(
+        Method::POST,
+        "/form",
+        BodyLimit(99),
+        straumr_server::web::Handler::blocking(|mut req| {
+            let mut form = req.multipart(Default::default())?;
+            let part = form.next_blocking()?.unwrap();
+            assert_eq!(part.text_blocking(BodyLimit(9))?, "x");
+            assert!(form.next_blocking()?.is_none());
+            Ok::<_, BodyError>(FinalStatus::OK)
+        }),
+    );
     let form = "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--b--\r\n";
     for (path, kind, body, late) in [
         ("/json", "application/json", "[1, 2]", &[r#"late """#][..]),

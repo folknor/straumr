@@ -9,6 +9,10 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
 use std::time::Instant;
+use straumr_bench::wire::h2::{
+    ACK, DATA, END_HEADERS, END_STREAM, GOAWAY, HEADERS, PADDED, PING, PRIORITY, RST_STREAM,
+    SETTINGS, WINDOW_UPDATE, header,
+};
 use straumr_http_core::H2_PREFACE;
 use straumr_http_core::h2::frame::INITIAL_HEADER_TABLE_SIZE;
 use straumr_http_core::h2::hpack::{Decoder, HeaderList};
@@ -24,20 +28,6 @@ const FIRST_WINDOW: i64 = 65_535;
 const FRAME: usize = 16 * 1024;
 /// Bytes to have ready for the socket at once.
 const OUTPUT: usize = 64 * 1024;
-
-const DATA: u8 = 0;
-const HEADERS: u8 = 1;
-const RST_STREAM: u8 = 3;
-const SETTINGS: u8 = 4;
-const PING: u8 = 6;
-const GOAWAY: u8 = 7;
-const WINDOW_UPDATE: u8 = 8;
-
-const END_STREAM: u8 = 1;
-const ACK: u8 = 1;
-const END_HEADERS: u8 = 4;
-const PADDED: u8 = 8;
-const PRIORITY: u8 = 0x20;
 
 pub struct H2 {
     io: Box<dyn Io>,
@@ -145,10 +135,7 @@ impl H2 {
     }
 
     fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
-        let len = number(payload.len()).to_be_bytes();
-        self.out.extend_from_slice(len.get(1..).unwrap_or_default());
-        self.out.extend_from_slice(&[kind, flags]);
-        self.out.extend_from_slice(&stream.to_be_bytes());
+        header(&mut self.out, payload.len(), kind, flags, stream);
         self.out.extend_from_slice(payload);
     }
     fn grant(&mut self, stream: u32, n: usize) {
@@ -182,12 +169,16 @@ impl H2 {
             .map(|(_, name, value)| straumr_http_core::FIELD_OVERHEAD + name.len() + value.len())
             .sum();
         if table as u64 > u64::from(INITIAL_HEADER_TABLE_SIZE) {
-            return Err(format!("request needs {table} bytes of HPACK table space"));
+            return Err(format!("request needs {table} bytes of HPACK table space").into());
         }
         // Pseudo-fields come first.
         literal.sort_by_key(|(index, ..)| (*index > 14, *index));
         let method = if get { 0x82 } else { 0x83 };
-        let scheme = if what.tls { 0x87 } else { 0x86 };
+        let scheme = if what.transport.encrypted() {
+            0x87
+        } else {
+            0x86
+        };
         let mut first = vec![method, scheme];
         if what.shape.path == "/" {
             first.push(0x84);
@@ -206,7 +197,7 @@ impl H2 {
     fn open(&mut self, run: &mut Run<'_>, depth: usize) -> Result<(), Failure> {
         while self.streams.len() < depth && run.left > 0 {
             if self.goaway {
-                return Err("the server has said goodbye".to_owned());
+                return Err("the server has said goodbye".to_owned().into());
             }
             let id = self.next;
             self.next = id.checked_add(2).ok_or("out of streams")?;
@@ -350,8 +341,8 @@ impl H2 {
     async fn turn(&mut self) -> Result<(), Failure> {
         match self.exchange().await {
             Ok(true) => Ok(()),
-            Ok(false) => Err("the connection ended before a reply did".to_owned()),
-            Err(e) => Err(format!("an HTTP/2 connection: {e}")),
+            Ok(false) => Err("the connection ended before a reply did".to_owned().into()),
+            Err(e) => Err(format!("an HTTP/2 connection: {e}").into()),
         }
     }
 
@@ -362,7 +353,7 @@ impl H2 {
         };
         let len = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
         if len > FRAME {
-            return Err(format!("a frame of {len} bytes"));
+            return Err(format!("a frame of {len} bytes").into());
         }
         let stream = u32::from_be_bytes([d & 0x7f, e, f, g]);
         Ok((self.input.rest().len() >= 9 + len).then_some(Frame {
@@ -388,7 +379,7 @@ impl H2 {
                         Some(run) => self.reply(run, &frame, payload),
                         // A refusal can be followed by a reset.
                         None if frame.kind == RST_STREAM => Ok(()),
-                        None => Err(format!("a frame of type {} for nobody", frame.kind)),
+                        None => Err(format!("a frame of type {} for nobody", frame.kind).into()),
                     };
                     self.input = input;
                     done?;
@@ -404,7 +395,7 @@ impl H2 {
                     let payload = self.input.rest().get(at).unwrap_or_default();
                     let code = word(payload.get(4..).unwrap_or_default())?;
                     if code != 0 {
-                        return Err(format!("the server ended the connection with {code}"));
+                        return Err(format!("the server ended the connection with {code}").into());
                     }
                     self.goaway = true;
                 }
@@ -428,7 +419,7 @@ impl H2 {
                 }
                 // Types that nobody knows are to be ignored, but the server has no
                 // reason to send one, nor a CONTINUATION or a push.
-                kind => return Err(format!("a frame of type {kind}")),
+                kind => return Err(format!("a frame of type {kind}").into()),
             }
             self.input.take(9 + frame.len);
         }
@@ -444,7 +435,8 @@ impl H2 {
                 1 if value < INITIAL_HEADER_TABLE_SIZE => {
                     return Err(format!(
                         "prepared requests need the initial HPACK table, got {value}"
-                    ));
+                    )
+                    .into());
                 }
                 3 => self.max_streams = super::size(value.into())?,
                 4 => {
@@ -468,21 +460,18 @@ impl H2 {
             return if frame.kind == RST_STREAM && frame.stream < self.next {
                 Ok(())
             } else {
-                Err(format!(
-                    "a frame of type {} for stream {}",
-                    frame.kind, frame.stream
-                ))
+                Err(format!("a frame of type {} for stream {}", frame.kind, frame.stream).into())
             };
         };
         let expected = &run.what.expected;
         match frame.kind {
             RST_STREAM => {
                 let code = word(payload)?;
-                return Err(format!("the server reset a request with {code}"));
+                return Err(format!("the server reset a request with {code}").into());
             }
             HEADERS => {
                 if frame.flags & END_HEADERS == 0 {
-                    return Err("a field block in parts".to_owned());
+                    return Err("a field block in parts".to_owned().into());
                 }
                 let mut block = unpadded(frame.flags, payload)?;
                 if frame.flags & PRIORITY != 0 {
@@ -492,7 +481,7 @@ impl H2 {
                     .decode(block, &mut self.fields)
                     .map_err(|e| format!("a field block: {e}"))?;
                 if stream.status != 0 {
-                    return Err("trailers".to_owned());
+                    return Err("trailers".to_owned().into());
                 }
                 let fields = self.fields.complete().ok_or("incomplete field section")?;
                 stream.status = number_of(fields.get(":status")).ok_or("no status")?;
@@ -503,14 +492,14 @@ impl H2 {
                         None => None,
                     };
                     if length != expected.sized.then_some(expected.len) {
-                        return Err(format!("a reply with a length of {length:?}"));
+                        return Err(format!("a reply with a length of {length:?}").into());
                     }
                 }
             }
             _ => {
                 let content = unpadded(frame.flags, payload)?;
                 if stream.status == 200 && !expected.holds(stream.received, content) {
-                    return Err("a reply has other content".to_owned());
+                    return Err("a reply has other content".to_owned().into());
                 }
                 stream.received += content.len();
                 stream.owed += payload.len();
@@ -543,7 +532,7 @@ impl H2 {
             self.digest(None)?;
         }
         if depth > self.max_streams {
-            return Err(format!("the server takes {} streams", self.max_streams));
+            return Err(format!("the server takes {} streams", self.max_streams).into());
         }
         Ok(())
     }
@@ -612,15 +601,15 @@ impl H2 {
 fn finish(run: &mut Run<'_>, stream: &Stream, expected: &Expected) -> Result<(), Failure> {
     match (stream.status, run.progress) {
         (200, _) if stream.sent < run.what.body.len() => {
-            return Err("an answer to half an upload".to_owned());
+            return Err("an answer to half an upload".to_owned().into());
         }
         (200, _) if stream.received != expected.len => {
-            return Err(format!("a reply of {} bytes", stream.received));
+            return Err(format!("a reply of {} bytes", stream.received).into());
         }
         (200, None) => {}
         // If it is refused, the rest of the body is not wanted, and never sent.
         (status, Some(progress)) if progress.over(status) => {}
-        (status, _) => return Err(format!("the server answered {status}")),
+        (status, _) => return Err(format!("the server answered {status}").into()),
     }
     run.got.times.record(run.now - stream.since);
     run.got.done = Some(run.now);
@@ -643,7 +632,7 @@ fn unpadded(flags: u8, payload: &[u8]) -> Result<&[u8], Failure> {
     rest.len()
         .checked_sub(usize::from(*padding))
         .and_then(|n| rest.get(..n))
-        .ok_or_else(|| "more padding than frame".to_owned())
+        .ok_or_else(|| "more padding than frame".to_owned().into())
 }
 
 #[test]
@@ -652,7 +641,7 @@ fn prepared_paths_decode_on_first_and_repeated_requests() {
     for len in [126, 127, 128, 255, 256] {
         let mut shape = Shape::get(0);
         shape.path = format!("/{}", "p".repeat(len - 1));
-        let what = Prepared::new(shape, false);
+        let what = Prepared::new(shape, straumr_bench::wire::Transport::Clear);
         let mut h2 = H2::new(Box::new(tokio::io::duplex(64).0));
         for _ in 0..2 {
             let block = h2.request_block(&what).unwrap();
@@ -674,6 +663,9 @@ fn prepared_request_cannot_evict_its_own_entries() {
     let mut shape = super::Shape::get(0);
     shape.path = "/".repeat(usize::try_from(INITIAL_HEADER_TABLE_SIZE).unwrap());
     let mut h2 = H2::new(Box::new(tokio::io::duplex(64).0));
-    assert!(h2.request_block(&Prepared::new(shape, false)).is_err());
+    assert!(
+        h2.request_block(&Prepared::new(shape, straumr_bench::wire::Transport::Clear))
+            .is_err()
+    );
     assert!(h2.block.is_none());
 }

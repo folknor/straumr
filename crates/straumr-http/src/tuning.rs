@@ -17,6 +17,19 @@ pub(crate) mod pool {
     pub(crate) const KNOWN_PATH_BYTES: usize = 1024;
 }
 pub(crate) mod session {
+    /// Socket read buffer and maximum HTTP/1 refill threshold.
+    pub(crate) const READ_BLOCK: usize = 16 * 1024;
+    /// Scratch space per upload.
+    pub(crate) const UPLOAD_BLOCK: usize = 16 * 1024;
+    /// Pause admission and uploads at this output queue depth.
+    pub(crate) const OUTPUT_HIGH_WATER: usize = 16 * 1024;
+    /// The same depth on HTTP/2, where DATA has to fit with its frame header. Without room for
+    /// that, each full block of an upload leaves a few bytes behind for a frame and a write of
+    /// their own.
+    #[cfg(feature = "h2")]
+    pub(crate) const H2_OUTPUT_HIGH_WATER: usize =
+        OUTPUT_HIGH_WATER + straumr_http_core::h2::frame::HEADER_LEN;
+
     // One poll's worth of work also bounds the interval between deadline
     // checks when a transport repeatedly yields partway through a poll.
     pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
@@ -27,4 +40,23 @@ pub(crate) mod session {
     pub(crate) const FAREWELL_BYTES: usize = 1024 * 1024;
 
     pub(crate) const SHUTDOWN_STEPS: usize = 32;
+}
+pub(crate) mod body {
+    // The upload allowance is per reader.
+    pub(crate) const EMPTY_CHUNKS: usize = 32;
+    /// Maximum decoded chunk and body budget probe.
+    pub(crate) const CHUNK: usize = 16 * 1024;
+    // Local work boundaries for blocking adaptation and cooperative polling.
+    #[cfg(feature = "blocking")]
+    pub(crate) const BLOCKING_READER_BUFFER: usize = 32 * 1024;
+}
+pub(crate) mod decode {
+    pub(crate) const DECODE_TURNS: u8 = 16;
+    pub(crate) const ZSTD_WINDOW_LOG: u8 = 24;
+
+    pub(crate) const DECODE_BUFFER: usize = 8 * 1024;
+}
+pub(crate) mod redirect {
+    pub(crate) const GRACE: std::time::Duration = std::time::Duration::from_millis(10);
+    pub(crate) const BYTES: u64 = 8 * 1024;
 }

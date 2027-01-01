@@ -30,11 +30,27 @@ use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::WallClock;
 use straumr_host::SystemClock;
 
+/// Report at the draw, whether the engine or a device asks. A shared borrow
+/// already implements the generator traits used by the cryptography.
+#[derive(Clone)]
+pub(crate) struct ConfigRng(Arc<dyn EntropySource>);
+
+/// For a [`HandshakeSigner`](super::HandshakeSigner), which is given the source itself. The
+/// failure is reported where it was asked for bytes: an error that a signer returns need
+/// not be about this source, and one that copes without it returns none.
+impl EntropySource for ConfigRng {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
+        self.0.try_fill(dest).inspect_err(|_| {
+            straumr_diagnostics::report!(straumr_diagnostics::EntropyEvent::EntropyUnavailable);
+        })
+    }
+}
+
 /// What a client and a server can both be told.
 #[derive(Clone)]
 pub(crate) struct Common {
     pub(crate) clock: Arc<dyn WallClock>,
-    pub(crate) rng: Arc<dyn EntropySource>,
+    pub(crate) rng: ConfigRng,
     pub(crate) record_size_limit: Option<RecordSizeLimit>,
     pub(crate) require_extended_master_secret: bool,
     pub(crate) key_log: Option<Arc<dyn KeyLog>>,
@@ -44,7 +60,7 @@ impl Default for Common {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            rng: Arc::new(OsRng),
+            rng: ConfigRng(Arc::new(OsRng)),
             record_size_limit: None,
             require_extended_master_secret: true,
             key_log: None,
@@ -401,7 +417,7 @@ impl ClientConfig {
             common.require_extended_master_secret = required;
         }
         if let Some(source) = entropy {
-            common.rng = source;
+            common.rng = ConfigRng(source);
         }
         if let Some(clock) = clock {
             common.clock = clock;
@@ -451,7 +467,7 @@ impl ClientConfig {
 
     /// Where its randomness comes from.
     pub fn entropy_source(&self) -> &Arc<dyn EntropySource> {
-        &self.engines.common.rng
+        &self.engines.common.rng.0
     }
 
     /// Whether a TLS 1.2 server must negotiate Extended Master Secret; see
@@ -567,7 +583,7 @@ impl ServerConfig {
 
     /// Where its randomness comes from.
     pub fn entropy_source(&self) -> &Arc<dyn EntropySource> {
-        &self.engines.common.rng
+        &self.engines.common.rng.0
     }
 }
 
@@ -607,7 +623,7 @@ macro_rules! common_settings {
             /// (e.g. a TPM/HSM RNG) instead of the system's
             /// [`OsRng`][straumr_base::entropy::OsRng]. See [`EntropySource`].
             pub fn rng(mut self, source: Arc<dyn EntropySource>) -> Self {
-                self.settings.common.rng = source;
+                self.settings.common.rng = ConfigRng(source);
                 self
             }
 

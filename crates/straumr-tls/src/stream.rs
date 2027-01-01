@@ -206,11 +206,13 @@ impl<S> TlsStream<S> {
     }
     /// The error of a constructor, which nobody can ask for again.
     fn never_opened(self, error: io::Error) -> io::Error {
-        let failure = self.input.into_failure().or(self.output.into_failure());
+        let failure = straumr_base::ambient::foreign(|| {
+            self.input.into_failure().or(self.output.into_failure())
+        });
         match failure {
             Some(failure) => {
                 // It shares the original.
-                drop(error);
+                straumr_base::panics::let_go(error);
                 failure.into_original()
             }
             None => error,

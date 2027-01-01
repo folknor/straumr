@@ -24,12 +24,7 @@ local contract = require("catalog")("sftp-list")
 local plan = require("sftp")
 
 function preflight(params)
-    if params.sftp_server ~= nil then
-        local r = binary_with({ program = params.sftp_server, deadline = 10 }, "-h")
-        if r.start_error then
-            fail("sftp-server cannot run at " .. params.sftp_server .. ": " .. r.start_error)
-        end
-    end
+    plan.preflight(params)
 end
 
 function validate(params, keys)
@@ -48,7 +43,7 @@ function bench(params, keys)
     end
     -- One more page is the end.
     if params.transport == "io"
-        and child.server_listing_pages ~= child.lists * (math.ceil(child.entries / 100) + 1) then
+        and child.server_listing_pages ~= child.lists * (math.ceil(child.entries / (child.knob_page or 100)) + 1) then
         fail("the listings took " .. child.server_listing_pages .. " pages")
     end
     result.derive(child, "ns_per_entry", child.window_ms * 1e6 / (child.lists * child.entries))

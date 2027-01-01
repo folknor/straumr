@@ -373,8 +373,9 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   fails for an empty store. Settings that are known before the roots are loaded can be
   checked with `ClientConfig::builder_without_trust(...).check()`, which cannot be built.
 - **`straumr-http`:** `TlsPolicy::default()` captures the configured root locations at
-  construction. It reads them lazily on the first TLS connection and fails before dialling with
-  `ErrorKind::TlsSetup`. The `RootsError` is the payload of the `io::Error` behind that.
+  construction. It reads them lazily on the first TLS connection. If the source fails,
+  the dial stops with `ErrorKind::TlsSetup` and `TlsSetupError::Roots` carries the `RootsError`.
+  If no worker can load them or return a result, the kind is `ErrorKind::Local(LocalKind::TlsWorker(why))`.
   Clones share the roots once they are loaded. Connections that wait for the same
   load share its failure too. The next connection after that loads again, without a pause: a
   source that has been repaired is used from then on, and one that stays broken is read
@@ -629,8 +630,9 @@ CRLs are opt-in per issuer via `CrlStore`. Use `add_der` or `add_pem` for one
 list, or `add` for one that you have read. Each returns `CrlError` on failure.
 For a bundle, `add_all_pem` reports admitted lists, new
 lists and the zero-based candidate index and cause of every refusal.
-Count X509 CRL blocks and all blocks with damaged boundaries. The latter
-can conceal a list even when its label is unreadable. Check the skipped blocks
+Count a block if either boundary names a CRL, including an unsupported CRL
+label, or if damage could conceal one. A broken block clearly belonging to a
+key or certificate takes no position. Check the skipped blocks
 even on success. If no list was admitted, it returns `PemCrlsError` and
 leaves the store unchanged.
 

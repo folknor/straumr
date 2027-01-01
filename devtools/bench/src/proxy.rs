@@ -22,8 +22,6 @@ mod down;
 #[cfg(target_os = "linux")]
 mod http;
 #[cfg(target_os = "linux")]
-mod isolate;
-#[cfg(target_os = "linux")]
 mod open;
 #[cfg(all(target_os = "linux", feature = "pac"))]
 mod pac;
@@ -36,28 +34,9 @@ mod support;
 #[cfg(target_os = "linux")]
 mod tunnel;
 
-use crate::common::{Args, Markers, Outcome, Report};
-#[cfg(target_os = "linux")]
-use straumr_bench::figure::field;
-
 #[cfg(target_os = "linux")]
 #[path = "generated/proxy.rs"]
-mod commands;
+pub(crate) mod commands;
 
-/// This family's subcommands.
-#[cfg(target_os = "linux")]
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    let result = commands::run(name, args, report, markers)?;
-    if result.is_ok() && name != "proxy-peer" {
-        report.describe(field::ISOLATION, "linux_net_mount");
-    }
-    Some(result)
-}
-
-/// This family's subcommands.
 #[cfg(not(target_os = "linux"))]
-pub fn run(name: &str, _: &mut Args, _: &mut Report, _: &Markers) -> Option<Outcome> {
-    use straumr_proxy as _;
-    name.starts_with("proxy-")
-        .then(|| Err("the proxy benches need the namespaces of Linux".to_owned()))
-}
+use straumr_proxy as _;

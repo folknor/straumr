@@ -4,10 +4,14 @@
 use super::content::Content;
 use super::heads::{HEADS, name, value};
 use super::{Bench, Driver, Files, WARMUP, Wire, get};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Report};
 use straumr_bench::figure::field;
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
@@ -18,7 +22,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let requests = args.u64("requests")?;
     args.finish()?;
 
-    let mut phases = Phases::start(markers);
     let script = [
         ("fields", fields.to_string()),
         ("value", len.to_string()),
@@ -48,14 +51,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             let headers = &answer.response().headers;
             // The content-length is one more.
             if headers.len() != fields + 1 {
-                return Err(format!("{} fields, not {}", headers.len(), fields + 1));
+                return Err(format!("{} fields, not {}", headers.len(), fields + 1).into());
             }
             if headers
                 .get(name.as_str())
                 .map(straumr_http::http::HeaderValue::as_bytes)
                 != Some(value.as_bytes())
             {
-                return Err(format!("{name} is not {value}"));
+                return Err(format!("{name} is not {value}").into());
             }
             answer.finish(&content, &mut buf).await?;
         }
@@ -64,9 +67,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     bench.engine.run(ask(0, WARMUP))?;
     let before = bench.edge(0)?;
 
-    phases.open_window();
+    let measuring = setup.open();
     bench.engine.run(ask(WARMUP, WARMUP + requests))?;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let after = bench.edge(0)?;
     drop(agent);
@@ -79,10 +83,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.describe(field::HEADS, &bench.peer.heads);
     let each = window.as_secs_f64() * 1e6 / requests as f64;
     report.measure(field::US_PER_REQUEST, each);
-    let span = bench.span(before, after, report)?;
-    span.put(report, &["accepted", "requests"]);
-    report.measure(field::HEAD_BYTES, span.get("block_bytes") / requests);
+    let span = bench.span(&before, after, report)?;
+    super::stats::put!(span, report, accepted, requests);
+    report.measure(field::HEAD_BYTES, span.delta.block_bytes / requests);
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }

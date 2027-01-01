@@ -23,22 +23,23 @@ tls = { choices = ["no", "yes"], default = "no", help = "no: cleartext, HTTP/2 w
 [data.http_decode.identity]
 file = "devtools/bench/fixtures/json/roads.json"
 [data.http_decode.gzip]
-file = "benches/http-client/fixtures/roads.json.gz"
+file = "devtools/bench/fixtures/json/roads.json.gz"
 [data.http_decode.br]
-file = "benches/http-client/fixtures/roads.json.br"
+file = "devtools/bench/fixtures/json/roads.json.br"
 [data.http_decode.zstd]
-file = "benches/http-client/fixtures/roads.json.zst"
+file = "devtools/bench/fixtures/json/roads.json.zst"
 
 [bench.http-body]
 script_file = "../benches/http-client/http-body.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+uses = ["build", "wire_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Large bodies one after another, down or up, by body size, read size and pace of the application"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
@@ -55,12 +56,13 @@ params.peer-window = { integer = "u32", min = 1, max = 16777216, default = "1048
 script_file = "../benches/http-client/http-decode.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+uses = ["build", "wire_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "One megabyte of JSON after another in gzip, br, zstd or no coding, decoded by the client"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
@@ -74,12 +76,13 @@ params.requests = { integer = "u64", max = 9007199254740991, min = 1, default = 
 script_file = "../benches/http-client/http-callers.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+uses = ["build", "wire_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Concurrent callers on one client, with a connection each or waiting for few places"
-version = 4
-date = 2026-12-30
+version = 5
+date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
@@ -96,12 +99,13 @@ params.requests = { integer = "u64", max = 9007199254740991, min = 1, default = 
 script_file = "../benches/http-client/http-burst.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+uses = ["build", "wire_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Bursts of simultaneous requests with pauses, and the connections dialed for them"
-version = 4
-date = 2026-12-30
+version = 5
+date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 3, date = 2026-12-29, note = "Reserve request and round samples before the window and sort each series in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
@@ -117,12 +121,13 @@ params.pause-ms = { integer = "u32", min = 0, max = 50000, default = "10", help 
 script_file = "../benches/http-client/http-cancel.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+uses = ["build", "wire_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Exchanges given up by the caller or reset by either side, with frames that come too late"
-version = 4
-date = 2026-12-30
+version = 5
+date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall. The number of requests goes by the protocol unless it is given" },
@@ -140,12 +145,13 @@ params.requests = { integer = "u64", max = 9007199254740991, min = 1, help = "ex
 script_file = "../benches/http-client/http-fields.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+uses = ["build", "wire_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Small answers with many fields whose values do not repeat"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
@@ -160,12 +166,13 @@ params.requests = { integer = "u64", max = 9007199254740991, min = 1, default = 
 script_file = "../benches/http-client/http-connect.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "tls_identity", "http_client", "http_client_wire"]
+uses = ["build", "wire_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "A new connection for every request, by lookup, TLS, protocol and client"
-version = 4
-date = 2026-12-30
+version = 5
+date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
@@ -183,9 +190,10 @@ profile = "release"
 uses = ["build", "http_client"]
 rustflags = [{ from_param = "build" }]
 description = "Make and drop clients, with the check of their TLS policy"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -199,9 +207,10 @@ profile = "release"
 uses = ["build", "http_client"]
 rustflags = [{ from_param = "build" }]
 description = "Requests on connections that the server has given up without a word"
-version = 4
-date = 2026-12-30
+version = 5
+date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },

@@ -1,3 +1,5 @@
+//! Early drops and wire resets share a cancellation comparison. The plan binds additional evidence and driver restrictions to each ending.
+//!
 //! `http-cancel`: exchanges that end before their answer does.
 //!
 //! * `head`: the caller lets go of the answer once it has the head. The peer
@@ -16,12 +18,13 @@
 //! it, as if they had been on their way, once `--lag` further streams were
 //! reset on the connection.
 
+use straumr_bench::wire::Version;
+
 use super::content::Content;
-use super::peer::give_up;
 
 use super::stats::Latencies;
 use super::{Agent, Bench, Driver, Files, Gate, WARMUP, Wire, count, get};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,12 +70,14 @@ struct Found {
 impl Caller {
     /// A whole exchange, on the kind of request that the peer always answers.
     async fn complete(&self, buf: &mut [u8]) -> Outcome {
-        let request = Request::new(Method::POST, &self.url).map_err(|e| {
-            format!(
-                "building the completion request: {}",
-                straumr_proxy::WithCauses(&e)
-            )
-        })?;
+        let request = Request::builder(Method::POST, &self.url)
+            .build()
+            .map_err(|e| {
+                format!(
+                    "building the completion request: {}",
+                    straumr_proxy::WithCauses(&e)
+                )
+            })?;
         let mut answer = self.agent.send(request).await.map_err(|e| {
             format!(
                 "sending the completion request: {}",
@@ -94,12 +99,14 @@ impl Caller {
                 if send.as_mut().poll(cx).is_ready() {
                     // Nothing answers it, so it failed. If the peer has not read it, the
                     // other callers wait for a round that never fills up.
-                    give_up("--end early: a request failed before the caller dropped it");
+                    crate::common::Class::Workload
+                        .error("--end early: a request failed before the caller dropped it")
+                        .terminate(false);
                 }
                 gathered
                     .as_mut()
                     .poll(cx)
-                    .map(|round| round.map(|_| true).map_err(|e| e.to_string()))
+                    .map(|round| round.map(|_| true).map_err(|e| e.to_string().into()))
             })
             .await;
         }
@@ -113,7 +120,7 @@ impl Caller {
         let mut at = 0;
         let error = loop {
             match answer.read(buf).await {
-                Ok(0) => return Err("an answer that was cut short ended well".to_owned()),
+                Ok(0) => return Err("an answer that was cut short ended well".to_owned().into()),
                 Ok(n) => at += n as u64,
                 Err(e) => break e,
             }
@@ -163,7 +170,11 @@ impl Caller {
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
@@ -180,8 +191,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let late = args.u64("late")?;
     let lag = args.u64("lag")?;
     args.finish()?;
-    crate::common::sample_budget::<u64>(args, requests, 1)?;
-    let mut phases = Phases::start(markers);
+    straumr_bench::stats::sample_budget::<u64>(args, requests, 1)?;
+
     let mut script = vec![
         ("body", size.to_string()),
         ("ends", ends.to_owned()),
@@ -225,10 +236,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     })?;
     let before = bench.edge(0)?;
 
-    phases.open_window();
+    let measuring = setup.open();
     bench.engine.run(start.pass());
     let found = bench.engine.join(crew)?;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let (mut ended, mut completed, mut lost) = (0, 0, 0);
     for found in found {
@@ -238,7 +250,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         lost += found.lost;
     }
     // With a connection lost its resets are too, and cannot be waited for.
-    let whole = wire.h2 && lost == 0 && bench.dials.tally().dials == before.tally.dials;
+    let whole =
+        wire.version == Version::H2 && lost == 0 && bench.dials.tally().dials == before.tally.dials;
     let resets = if whole && end != End::Reset { ended } else { 0 };
     let after = bench.edge(resets)?;
     bench.engine.run(async {
@@ -247,7 +260,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     })?;
     // The last round can cost the connection too, which only that exchange notices.
     if end == End::Early && bench.dials.tally().dials != before.tally.dials {
-        return Err("--end early: the client lost its connection".to_owned());
+        return Err("--end early: the client lost its connection"
+            .to_owned()
+            .into());
     }
     drop(caller);
     bench.put(report);
@@ -264,24 +279,24 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let each = window.as_secs_f64() * 1e6 / requests as f64;
     report.measure(field::US_PER_REQUEST, each);
     latencies.put(report, "")?;
-    let span = bench.span(before, after, report)?;
-    span.put(
+    let span = bench.span(&before, after, report)?;
+    super::stats::put!(
+        span,
         report,
-        &[
-            "accepted",
-            "closed",
-            "requests",
-            "sent",
-            "resets",
-            "goaways_error",
-            "late_sent",
-            "late_old",
-            "late_lost",
-            "updates_connection",
-        ],
+        accepted,
+        closed,
+        requests,
+        sent,
+        resets,
+        goaways,
+        goaways_error,
+        late_sent,
+        late_old,
+        late_lost,
+        updates_connection,
     );
-    report.measure(field::PEER_LATE_PENDING, span.to.get("late_pending"));
+    report.measure(field::PEER_LATE_PENDING, span.to.counts.late_pending);
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }

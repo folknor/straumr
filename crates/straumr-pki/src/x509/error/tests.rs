@@ -45,7 +45,7 @@ fn a_key_is_refused_by_the_rule_that_it_breaks() {
         ),
         (PublicKeyError::X25519Length, Fault::X25519KeyLength),
     ] {
-        assert_eq!(Error::from(error), Error::Malformed(fault));
+        assert_eq!(Error::from(error.clone()), Error::Malformed(fault));
         assert_eq!(error.to_string(), fault.to_string());
     }
 }

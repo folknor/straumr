@@ -27,7 +27,7 @@ use straumr_sftp::{
 
 use super::open::{Driver, Opener, put_live, runtime, say};
 use super::server::contents;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 
 /// Which file a call takes its contents from.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,14 +78,17 @@ impl Work {
         let path = &self.written[name];
         match std::fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && n < self.names() => Ok(()),
-            result => result.map_err(|e| format!("{}: {e}", path.display())),
+            result => result.map_err(|e| format!("{}: {e}", path.display()).into()),
         }
     }
 }
 
 /// Runs `sftp-transfer`.
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let mut opener = Opener::take(args, report)?;
     opener.take_sizes(args)?;
     let direction = args.string("direction")?;
@@ -130,7 +133,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     opener.start_clock()?;
     let disk = !opener.is_io() || local == "file";
     let iteration = disk
-        .then(|| crate::common::Iteration::create(root))
+        .then(|| straumr_bench::scratch::Iteration::create(root))
         .transpose()?;
     let dir = iteration
         .as_ref()
@@ -162,7 +165,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if target == "existing" {
         // None of these contents is right for any transfer.
         for path in &written {
-            crate::common::write_new(
+            straumr_bench::scratch::write_new(
                 path,
                 &vec![0; 4096.min(usize::try_from(size).map_err(say)?)],
             )
@@ -192,16 +195,16 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
 
     opener.plan.targets = work.remote.clone().into();
-    let server = match opener.driver {
+    let (server, measured) = match opener.driver {
         Driver::Blocking => {
             let (sftp, server) = opener.blocking()?;
-            blocking::run(sftp, &opener, &work, report, &mut phases)?;
-            server
+            let measured = blocking::run(sftp, &opener, &work, report, setup)?;
+            (server, measured)
         }
         Driver::Tokio => runtime()?.block_on(async {
             let (sftp, server) = opener.tokio().await?;
-            tokio::run(sftp, &opener, &work, report, &mut phases).await?;
-            Ok::<_, Failure>(server)
+            let measured = tokio::run(sftp, &opener, &work, report, setup).await?;
+            Ok::<_, Failure>((server, measured))
         })?,
     };
     if let Some(server) = server {
@@ -220,7 +223,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             ("exclusive opens", served.exclusive, commits),
         ] {
             if count != wanted {
-                return Err(format!("the server counted {count} {what}, not {wanted}"));
+                return Err(format!("the server counted {count} {what}, not {wanted}").into());
             }
         }
         let (moved, idle) = if work.call.is_upload() {
@@ -229,15 +232,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             (served.read_bytes, served.written_bytes)
         };
         if (moved, idle) != (size * files, 0) {
-            return Err(format!(
-                "the server moved {moved} bytes, and {idle} the other way"
-            ));
+            return Err(format!("the server moved {moved} bytes, and {idle} the other way").into());
         }
     }
     opener.put_clock(report);
     check_written(&work)?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 /// Writes each file with the contents of its number.
@@ -267,19 +268,19 @@ fn check_written(work: &Work) -> Outcome {
             }
             if data[..count] != *contents(number, at, count) {
                 let path = path.display();
-                return Err(format!("{path} does not hold what was sent last"));
+                return Err(format!("{path} does not hold what was sent last").into());
             }
             at += count as u64;
         }
         if at != work.size {
-            return Err(format!("{} has {at} bytes", path.display()));
+            return Err(format!("{} has {at} bytes", path.display()).into());
         }
     }
     // A temporary file that stayed.
     if let Some(dir) = work.written.first().and_then(|path| path.parent()) {
         let found = std::fs::read_dir(dir).map_err(say)?.count();
         if found != work.written.len() {
-            return Err(format!("{found} files in {}", dir.display()));
+            return Err(format!("{found} files in {}", dir.display()).into());
         }
     }
     Ok(())
@@ -382,12 +383,12 @@ macro_rules! transfers {
             opener: &Opener,
             work: &Work,
             report: &mut Report,
-            phases: &mut Phases<'_>,
-        ) -> Outcome {
+            setup: straumr_bench::window::Setup,
+        ) -> Result<straumr_bench::window::Closed,Failure> {
             let limits = sftp.transfer_limits();
             let upload = UploadOptions::default();
             let download = DownloadOptions::default();
-            phases.open_window();
+            let measuring = setup.open();
             for n in 0..work.files {
                 let name = usize::try_from(n % work.names()).map_err(say)?;
                 let remote = &work.remote[name];
@@ -412,15 +413,16 @@ macro_rules! transfers {
                 };
                 let moved = moved.map_err(|e| format!("transfer {n}: {e}"))?.end;
                 if moved.get() != work.size {
-                    return Err(format!("transfer {n} moved {moved} bytes"));
+                    return Err(format!("transfer {n} moved {moved} bytes").into());
                 }
             }
-            phases.close_window();
+            let measured=measuring.close();
             put_live(opener, report)?;
             report.measure(field::READ_CHUNK, limits.read_bytes.get());
             report.measure(field::WRITE_CHUNK, limits.write_bytes.get());
             report.measure(field::WINDOW, limits.requests.get());
-            sftp.close() $($wait)* .map_err(say)
+            sftp.close() $($wait)* .map_err(say)?;
+            Ok(measured)
         }
     };
 }

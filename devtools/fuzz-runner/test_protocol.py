@@ -15,8 +15,22 @@ def check(binary):
     command = [binary, "--exact", "cli::tests::runner_protocol", "--nocapture"]
     os.environ["STRAUMR_REPORT_CASE"] = "inventory"
     output = subprocess.check_output(command, text=True)
-    name, = fuzz_runner.inventory("fixture", output)
-    assert name == "example_1"
+    (name,), limit = fuzz_runner.inventory("fixture", output)
+    assert limit > 0 and name == "example_1"
+    for case, action, expected in [
+        ("replay", "replay", "passed"),
+        ("minimise", "minimise", "passed"),
+        ("replay-failed", "replay", "failed"),
+        ("minimise-error", "minimise", "no result"),
+        ("replay-first", "replay", "no result"),
+        ("minimise", "replay", "no result"),
+        ("passed", "replay", "no result"),
+        ("duplicate", "replay", "no result"),
+    ]:
+        os.environ["STRAUMR_REPORT_CASE"] = case
+        with redirect_stdout(StringIO()):
+            result, notes = fuzz_runner.fuzz(command, name, Path.cwd(), action)
+        assert result == expected, (case, action, result, notes)
     for case, result, detail in [
         ("passed", "passed", "passed example_1: passed"),
         ("both-parts", "passed", "passed example_1: passed"),

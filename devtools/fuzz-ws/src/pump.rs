@@ -14,6 +14,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
+use straumr_fuzz_engine::wire::{Cue, code};
 
 use futures_lite::future;
 use straumr_base::time::{Clock, Sleep};
@@ -24,16 +25,14 @@ use straumr_http::{
 };
 
 use crate::line::{
-    Call, Came, FAULTS, Faults, Gate, Input, Last, Line, NO_REST, Parts, Said, Story, Time,
-    Virtual, loss_of, ms, read_by, read_of,
+    ANSWER, ByteCount, Call, Came, Faults, Gate, Header, Input, Last, Line, Parts, Said, Story,
+    Time, Virtual, loss_of, ms, read_by, read_of,
 };
 
 const HEAD: u64 = 6_000;
 const IDLE: u64 = 3_000;
 const TOTAL: u64 = 20_000;
 const CONTINUE: u64 = 500;
-/// `straumr_host::stream::LAST_ANSWER_TIME`.
-const ANSWER: u64 = 1_000;
 /// So many calls that cost time can go by before the pump judges a limit that is over: the step in
 /// which that happened and 32 more, with a read and either a write or a flush in each. As many again
 /// can follow in the same poll before the caller has its turn.
@@ -693,7 +692,7 @@ type Pause<'a> = Option<(&'a Virtual, u64)>;
 fn request(plan: Plan, line: &Line, asked: &Asked) -> Request {
     const URL: &str = "http://peer.invalid/";
     if !plan.expects {
-        return Request::new(Method::GET, URL).unwrap();
+        return Request::builder(Method::GET, URL).build().unwrap();
     }
     let body = Witness {
         line: line.clone(),
@@ -701,9 +700,11 @@ fn request(plan: Plan, line: &Line, asked: &Asked) -> Request {
         asked: Arc::clone(asked),
     };
     let body = Body::stream(body, Some(UPLOAD as u64));
-    let mut request = Request::new(Method::POST, URL).unwrap().body(body);
-    request.expect_continue = true;
-    request
+    Request::builder(Method::POST, URL)
+        .body(body)
+        .expect_continue()
+        .build()
+        .unwrap()
 }
 
 /// Another connection, on which nothing goes wrong.
@@ -760,7 +761,13 @@ fn pump(data: &[u8], marks: &mut Marks) {
         calls: Arc::clone(&made),
     };
     let line = Line::new(wire, Arc::new(time), faults.step()).gated(gate);
-    let known = (plan, &faults, &parts, &script.exchanges);
+    let known = (
+        plan,
+        &faults,
+        "yields become deferrals",
+        &parts,
+        &script.exchanges,
+    );
     let _known = Said(&known);
     let _story = Story(&line);
 
@@ -823,7 +830,7 @@ fn pump(data: &[u8], marks: &mut Marks) {
                 heard.push(first.await);
             }
             let again = if !plan.h2 && plan.second && heard[0].end.is_ok() {
-                let request = Request::get("http://peer.invalid/again").unwrap();
+                let request = Request::get("http://peer.invalid/again").build().unwrap();
                 Some(exchange(&client, request, &line, &made, None).await)
             } else {
                 None
@@ -947,7 +954,10 @@ impl Case<'_> {
 
     /// How much of the script was read by these calls.
     fn read(&self, calls: &[Call]) -> usize {
-        let read = calls.len().checked_sub(1).map(|last| read_by(calls, last));
+        let read = calls
+            .len()
+            .checked_sub(1)
+            .map(|last| read_by(calls, crate::line::CallNo(last)).0);
         let settings = if self.plan.h2 { SETTINGS.len() } else { 0 };
         read.unwrap_or(0).saturating_sub(settings)
     }
@@ -955,8 +965,8 @@ impl Case<'_> {
     fn surplus(&self, calls: &[Call]) -> bool {
         let complete = self.script.exchanges[0].complete;
         complete.is_some_and(|complete| {
-            let read = read_of(calls, complete);
-            read.is_some_and(|read| read_by(calls, read) > complete)
+            let read = read_of(calls, ByteCount(complete));
+            read.is_some_and(|read| read_by(calls, read) > ByteCount(complete))
         })
     }
 
@@ -1356,9 +1366,9 @@ impl Case<'_> {
                 (until..=last).contains(&asked) && asked < TOTAL,
                 "{asked} {until}"
             );
-            let answered = read_of(&self.line.calls(), head);
+            let answered = read_of(&self.line.calls(), ByteCount(head));
             assert!(
-                answered.is_none_or(|read| before <= read),
+                answered.is_none_or(|read| before <= read.0),
                 "it was answered"
             );
         }
@@ -1411,33 +1421,39 @@ impl Case<'_> {
     }
 }
 
-fn seed(
-    plan: [u8; 2],
-    sizes: &[u8],
-    faults: [u8; FAULTS],
-    answers: &[u8],
-    cuts: &[(u8, u8)],
-) -> Vec<u8> {
+fn seed(plan: [u8; 2], sizes: &[u8], faults: Header, answers: &[u8], cuts: &[(u8, u8)]) -> Vec<u8> {
     let mut seed = plan.to_vec();
     seed.push(u8::try_from(sizes.len()).unwrap());
     seed.extend(sizes);
-    seed.extend(faults);
-    seed.push(u8::try_from(answers.len()).unwrap());
-    seed.extend(answers);
-    seed.push(u8::try_from(cuts.len()).unwrap() | NO_REST);
-    seed.extend(cuts.iter().flat_map(|&(after, len)| [after, len]));
-    seed
+    faults.cuts(seed, answers, cuts, false)
 }
 
-const ANSWERS: &[u8] = &[0x20, 0x30, 0xFF, 0x70];
+const ANSWERS: &[u8] = &[
+    code(0x20, Cue::PutOff),
+    code(0x30, Cue::Interrupted),
+    code(0xFF, Cue::Take(usize::MAX)),
+    code(0x70, Cue::Take(1)),
+];
 
 type Marked = &'static [&'static str];
 fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
-    let none = [0; FAULTS];
-    let says = [3, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let none = Header::default();
+    let says = Header {
+        broken: 3,
+        after: 1,
+        ..Header::default()
+    };
     // Both streams have begun by then.
-    let later = [3, 126, 0, 0, 0, 0, 0, 0, 0, 0];
-    let breaks = [1, 20, 0, 0, 0, 0, 0, 0, 0, 0];
+    let later = Header {
+        broken: 3,
+        after: 126,
+        ..Header::default()
+    };
+    let breaks = Header {
+        broken: 1,
+        after: 20,
+        ..Header::default()
+    };
     let of = |name, plan, faults, cuts: &[(u8, u8)], marks: Marked| {
         (name, seed(plan, &[4, 40], faults, ANSWERS, cuts), marks)
     };
@@ -1459,14 +1475,22 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
         of(
             "to the end",
             [0x10, 0],
-            [0, 0, 0, 0, 1, 9, 0, 0, 0, 0],
+            Header {
+                last: 1,
+                delay: 9,
+                ..Header::default()
+            },
             &[(5, 200)],
             &["answer"],
         ),
         of(
             "cut off",
             [0, 0],
-            [0, 0, 0, 0, 1, 9, 0, 0, 0, 0],
+            Header {
+                last: 1,
+                delay: 9,
+                ..Header::default()
+            },
             &[(5, 60)],
             &["broken off"],
         ),
@@ -1501,7 +1525,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
         of(
             "an alert explains it",
             [0, 0],
-            [2, 1, 0, 0, 5, 9, 0, 0, 0, 0],
+            Header {
+                broken: 2,
+                after: 1,
+                last: 5,
+                delay: 9,
+                ..Header::default()
+            },
             &[],
             &["alert behind a loss"],
         ),
@@ -1539,14 +1569,28 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
         of(
             "no room",
             [0, 0],
-            [3, 30, 20, 200, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 3,
+                after: 30,
+                full_after: 20,
+                until: 200,
+                ..Header::default()
+            },
             &[(5, 200)],
             &["answer behind a loss"],
         ),
         of(
             "held off",
             [0, 0],
-            [3, 30, 0, 0, 0, 0, 1, 1, 20, 9],
+            Header {
+                broken: 3,
+                after: 30,
+                hold: 1,
+                from: 1,
+                repeats: 20,
+                cost: 9,
+                ..Header::default()
+            },
             &[(5, 200)],
             &["held off"],
         ),
@@ -1554,14 +1598,37 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
         // it is judged behind the end of the time without progress, but not by more than a turn.
         (
             "held off beyond the idle timeout",
-            [
-                &[0x50, 60, 0][..],
-                &[0, 0, 0, 0, 0, 0, 0, 5, 200, 4],
-                &[18, 32, 44, 255, 112, 32, 44, 255, 112],
-                &[0, 0, 0, 0, 0, 0, 4, 32, 46, 255],
-                &[0],
-            ]
-            .concat(),
+            Header {
+                from: 5,
+                repeats: 200,
+                cost: 4,
+                ..Header::default()
+            }
+            .cuts(
+                vec![0x50, 60, 0],
+                &[
+                    code(32, Cue::PutOff),
+                    code(44, Cue::Interrupted),
+                    code(255, Cue::Take(usize::MAX)),
+                    code(112, Cue::Take(1)),
+                    code(32, Cue::PutOff),
+                    code(44, Cue::Interrupted),
+                    code(255, Cue::Take(usize::MAX)),
+                    code(112, Cue::Take(1)),
+                    code(0, Cue::Yielded),
+                    code(0, Cue::Yielded),
+                    code(0, Cue::Yielded),
+                    code(0, Cue::Yielded),
+                    code(0, Cue::Yielded),
+                    code(0, Cue::Yielded),
+                    code(4, Cue::Yielded),
+                    code(32, Cue::PutOff),
+                    code(46, Cue::Interrupted),
+                    code(255, Cue::Take(usize::MAX)),
+                ],
+                &[],
+                true,
+            ),
             &["idle timeout told late"],
         ),
         of(
@@ -1624,7 +1691,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
         of(
             "out of time behind a loss",
             [0x03, 0],
-            [1, 110, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                after: 110,
+                ..Header::default()
+            },
             &[(250, 0), (250, 0), (50, 17)],
             &["head timeout behind a loss"],
         ),
@@ -1632,7 +1703,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
         of(
             "out of time with a loss",
             [0x03, 0],
-            [1, 110, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                after: 110,
+                ..Header::default()
+            },
             &[(250, 0), (250, 0), (100, 17)],
             &["head timeout behind a loss"],
         ),
@@ -1640,7 +1715,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
         of(
             "an answer with the loss",
             [0x03, 0],
-            [1, 110, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                after: 110,
+                ..Header::default()
+            },
             &[(250, 0), (250, 0), (100, 41)],
             &["body cut by a loss"],
         ),
@@ -1671,7 +1750,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
             seed(
                 [0x80, 0],
                 &[4, 40],
-                [0, 0, 115, 255, 0, 0, 0, 0, 0, 0],
+                Header {
+                    full_after: 115,
+                    until: 255,
+                    ..Header::default()
+                },
                 &[],
                 &[(60, 38), (250, 0), (60, 0), (60, 200)],
             ),

@@ -76,7 +76,9 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
             });
             let client = BlockingClient::try_new(config(Direct(policy), address)).unwrap();
             let scheme = if secure { "https" } else { "http" };
-            let request = Request::get(&format!("{scheme}://localhost/")).unwrap();
+            let request = Request::get(&format!("{scheme}://localhost/"))
+                .build()
+                .unwrap();
             let mut response = client.send(request).unwrap();
             let mut body = Vec::new();
             let error = response.read_to_end(&mut body).unwrap_err();
@@ -136,7 +138,7 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
                 ..config(Direct(policy), address)
             })
             .unwrap();
-            let request = Request::get("https://localhost/").unwrap();
+            let request = Request::get("https://localhost/").build().unwrap();
             let error = client.send(request).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::OriginTls, "{version:?} {error:?}");
             let (owner, cause) = error.tls().unwrap();
@@ -160,9 +162,10 @@ fn an_upload_brings_no_tls_error_of_another_connection() {
         Ok(Bytes::from_static(b"some")),
         Err(io::Error::from(download)),
     ]);
-    let request = Request::new(Method::PUT, "http://localhost/")
-        .unwrap()
-        .body(Body::chunks(chunks, None));
+    let request = Request::builder(Method::PUT, "http://localhost/")
+        .body(Body::chunks(chunks, None))
+        .build()
+        .unwrap();
     let client = BlockingClient::try_new(config(Direct::default(), address)).unwrap();
     let error = client.send(request).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::RequestBody);

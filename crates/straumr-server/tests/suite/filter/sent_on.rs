@@ -61,12 +61,18 @@ fn a_writer_hears_why_a_body_has_failed_that_was_sent_on() {
     ];
     let app = |len, layer: Layer, told: &mpsc::Sender<io::Error>| {
         let mut app = App::default();
-        app.layer(move |req, next| async move { layer(next.run(req).await) });
+        app.routes
+            .layer(move |req, next| async move { layer(next.run(req).await) });
         let told = told.clone();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let reply = writer(len, told.clone());
-            async { reply }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let reply = writer(len, told.clone());
+                async { reply }
+            }),
+        );
         app
     };
     for (what, len, layer) in layers {

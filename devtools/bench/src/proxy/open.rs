@@ -24,10 +24,9 @@
 //! had an open question at one time: more than the shared pool allows, or the
 //! `dns` setting did not get there. For `http` that is checked.
 
-use super::isolate;
 use super::peer::{CLOSE, Peer, ZONE, dropped, is_silent};
 use super::support::{client, config, exchange, through};
-use crate::common::{Args, Failure, Markers, Outcome, Report, millis};
+use crate::common::{Args, Failure, Report, millis};
 use crate::common::{Origin, Unit};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -44,6 +43,8 @@ use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
 /// Opens at once in a round of `dns`.
 const LANES: u16 = 64;
 /// More than the lookups that the process shares.
+// The workload must exceed the shared lookup capacity. A change to that
+// private policy should invalidate the comparison and prompt recalibration.
 const SHARED: u64 = 16;
 /// How long the name server takes for an answer.
 const DNS_DELAY: Duration = Duration::from_millis(20);
@@ -132,12 +133,17 @@ impl Lab {
 /// The shortest and the longest open.
 type Range = (Duration, Duration);
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let setting = args.string("setting")?;
-    let connector = args.string("connector")?;
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    let setting = args.choice("setting", &["resolver", "dns", "delay"])?;
+    let connector = args.choice("connector", &["http", "direct", "connect"])?;
     let rounds = args.u64("rounds")?;
 
-    let (_, mut phases) = isolate::start(args, None, markers)?;
+    args.finish()?;
+
     let mut peer = Peer::start(DNS_DELAY)?;
     let ports = peer.ports;
     let lanes = if setting == "dns" { LANES } else { 1 };
@@ -149,17 +155,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
         "delay" => {
             dial.attempt_delay = straumr_base::time::Timeout::After(ATTEMPT_DELAY);
-            is_silent(ports.pair)?;
+            is_silent(ports.pair.0)?;
         }
         _ => {}
     }
     let lab = Lab {
         port: match (&*setting, &*connector) {
-            ("delay", _) => ports.pair,
-            (_, "connect") => ports.proxy,
-            _ => ports.origin,
+            ("delay", _) => ports.pair.0,
+            (_, "connect") => ports.proxy.0,
+            _ => ports.origin.0,
         },
-        origin: ports.origin,
+        origin: ports.origin.0,
         dial,
         asked: Arc::default(),
         setting,
@@ -171,54 +177,55 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let opens = rounds * lanes.len() as u64;
     // The lanes, and this thread, which times them.
     let gate = Barrier::new(lanes.len() + 1);
-    let mut start = None;
-    let mut window = Duration::ZERO;
-    let ranges = std::thread::scope(|scope| -> Result<Vec<Range>, Failure> {
-        let gate = &gate;
-        let running: Vec<_> = lanes
-            .iter()
-            .map(|jobs| scope.spawn(move || lane(jobs, gate)))
-            .collect();
-        for round in 0..WARMUP + rounds {
-            if round == WARMUP {
-                let before = (peer.restart(), dropped(), lab.asked.load(Relaxed));
-                start = Some(before);
-                phases.open_window();
-            }
-            gate.wait();
-            gate.wait();
-        }
-        window = phases.close_window();
-        running
-            .into_iter()
-            .map(|lane| lane.join().map_err(|_| "a lane panicked".to_owned())?)
-            .collect()
-    })?;
-    let (before, drops, asked) = start.ok_or("no round was run")?;
+    let (ranges, (before, drops, asked), measured) =
+        std::thread::scope(|scope| -> Result<_, Failure> {
+            let gate = &gate;
+            let running: Vec<_> = lanes
+                .iter()
+                .map(|jobs| scope.spawn(move || lane(jobs, gate)))
+                .collect();
+            let batch = |rounds| {
+                for _ in 0..rounds {
+                    gate.wait();
+                    gate.wait();
+                }
+            };
+            batch(WARMUP);
+            let before = (peer.restart(), dropped(), lab.asked.load(Relaxed));
+            let measuring = setup.open();
+            batch(rounds);
+            let measured = measuring.close();
+            let ranges = running
+                .into_iter()
+                .map(|lane| lane.join().map_err(|_| "a lane panicked".to_owned())?)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((ranges, before, measured))
+        })?;
+    let window = measured.duration();
     let (before, drops) = (before?, dropped()? - drops?);
     let after = peer.counts()?;
     let route = if lab.connector == "connect" {
-        "connect"
+        super::peer::Route::Connect
     } else {
-        "direct"
+        super::peer::Route::Direct
     };
     after.all_by(&before, route, opens)?;
-    let accepted = after.since(&before, "accepted")?;
+    let accepted = after.accepted(&before)?;
     if accepted != opens {
-        return Err(format!("{opens} requests on {accepted} connections"));
+        return Err(format!("{opens} requests on {accepted} connections").into());
     }
-    let most = after.get("dns_most");
+    let most = after.dns_most;
     if lab.setting == "dns" && lab.connector == "http" && most <= SHARED {
-        return Err(format!("only {most} names were looked up at a time"));
+        return Err(format!("only {most} names were looked up at a time").into());
     }
     if lab.setting == "delay" {
-        is_silent(ports.pair)?;
+        is_silent(ports.pair.0)?;
         if drops < opens {
-            return Err(format!("{drops} of {opens} opens tried the silent address"));
+            return Err(format!("{drops} of {opens} opens tried the silent address").into());
         }
     }
     peer.finish()?;
-    phases.finish(report);
+    let finished = measured.finish(report);
     report.describe(field::SETTING, &lab.setting);
     report.describe(field::CONNECTOR, &lab.connector);
     report.measure(field::ROUNDS, rounds);
@@ -233,19 +240,19 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::OPEN_MS_MIN, millis(least));
     report.measure(field::OPEN_MS_MAX, millis(longest));
     report.measure(field::RESOLVER_CALLS, lab.asked.load(Relaxed) - asked);
-    for name in ["dns_a", "dns_aaaa", "dns_other", "dns_names"] {
-        report.number(
-            name,
-            Origin::Observed,
-            Unit::Count,
-            after.since(&before, name)?,
-        );
+    for (name, count) in [
+        ("dns_a", after.dns_a(&before)?),
+        ("dns_aaaa", after.dns_aaaa(&before)?),
+        ("dns_other", after.dns_other(&before)?),
+        ("dns_names", after.dns_names(&before)?),
+    ] {
+        report.number(name, Origin::Observed, Unit::Count, count);
     }
     report.measure(field::DNS_MOST, most);
     report.measure(field::SILENT_DROPS, drops);
     report.measure(field::KNOB_DNS_DELAY_MS, DNS_DELAY.as_millis());
     report.measure(field::KNOB_ATTEMPT_DELAY_MS, ATTEMPT_DELAY.as_millis());
-    Ok(())
+    Ok(finished)
 }
 
 /// Opens one connection a round, with all other lanes. A lane that has failed

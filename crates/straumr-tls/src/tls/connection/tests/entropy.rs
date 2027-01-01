@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_dates::validity;
 use crate::tls::{PrivateAuthentication, PrivateExchange};
+use straumr_crypto::rng::RngCore;
 
 #[test]
 fn client_reports_entropy_failure_during_key_generation() {

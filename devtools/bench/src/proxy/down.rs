@@ -18,33 +18,41 @@
 //! done its part for the connector once it is connected to, and its silence then
 //! is the response timeout's business.
 
-use super::isolate;
 use super::peer::{CLOSE, Peer, is_silent};
 use super::support::{Counted, Dials, client, config, exchange, through};
-use crate::common::{Args, Markers, Outcome, Report, millis};
+use crate::common::{Args, Report, millis};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
 use straumr_http::Config;
 use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let silence = args.string("silence")?;
     let deadline = args.u64("deadline-ms")?;
     let following = args.u64("following")?;
 
-    let (_, mut phases) = isolate::start(args, None, markers)?;
+    args.finish()?;
+
     let mut peer = Peer::start(Duration::ZERO)?;
     let ports = peer.ports;
     let unanswered = silence == "connect";
-    let silent = if unanswered { ports.silent } else { ports.mute };
+    let silent = if unanswered {
+        ports.silent.0
+    } else {
+        ports.mute.0
+    };
     if unanswered {
         is_silent(silent)?;
     }
     let dials = Arc::new(Dials::default());
     let routes = vec![
         through(&format!("http://127.0.0.1:{silent}"))?,
-        through(&format!("http://127.0.0.1:{}", ports.proxy))?,
+        through(&format!("http://127.0.0.1:{}", ports.proxy.0))?,
     ];
     let connector = ProxyConnector::new(Resolver::routes(routes))
         .with_network(Arc::new(Counted(Arc::clone(&dials))));
@@ -55,10 +63,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ),
         ..config(HttpConnector::new(connector))
     })?;
-    let url = format!("http://127.0.0.1:{}{CLOSE}0", ports.origin);
+    let url = format!("http://127.0.0.1:{}{CLOSE}0", ports.origin.0);
     let before = peer.counts()?;
 
-    phases.open_window();
+    let measuring = setup.open();
     let started = Instant::now();
     exchange(&client, &url)?;
     let first = started.elapsed();
@@ -78,18 +86,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
         asked = now;
     }
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let after = peer.counts()?;
-    after.all_by(&before, "connect", following + 1)?;
+    after.all_by(&before, super::peer::Route::Connect, following + 1)?;
     if unanswered {
         is_silent(silent)?;
-    } else if after.since(&before, "mute")? != asked {
-        return Err("the mute proxy was not sent a CONNECT for every dial".to_owned());
+    } else if after.mute(&before)? != asked {
+        return Err("the mute proxy was not sent a CONNECT for every dial"
+            .to_owned()
+            .into());
     }
     drop(client);
     peer.finish()?;
-    phases.finish(report);
+    let finished = measured.finish(report);
     report.describe(field::SILENCE, silence);
     report.measure(field::DEADLINE_MS, deadline);
     report.measure(field::FOLLOWING, following);
@@ -105,6 +116,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::SILENT_DIALS_FOLLOWING, asked - silent_first);
     // The number of the last of the following requests that asked it, or 0.
     report.measure(field::SILENT_LAST_ASKED_BY, last_wait);
-    report.measure(field::LIVE_DIALS, dials.to(ports.proxy));
-    Ok(())
+    report.measure(field::LIVE_DIALS, dials.to(ports.proxy.0));
+    Ok(finished)
 }

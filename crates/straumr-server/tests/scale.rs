@@ -48,9 +48,14 @@ async fn scale_idle_tokio() {
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(straumr_server::FinalStatus::NO_CONTENT)
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        }),
+    );
     let mut server = Server::new(app);
     server.admission.max_connections = 10000;
     server.config.exchange.head_timeouts.idle =
@@ -104,11 +109,11 @@ async fn scale_stream() {
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(N),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             use futures_lite::AsyncReadExt;
             let mut buf = vec![0; 32768];
             let mut total = 0;
@@ -126,7 +131,7 @@ async fn scale_stream() {
                 Some(N),
                 std::io::Read::take(std::io::repeat(17), N),
             )
-        },
+        }),
     );
     let (tx, rx) = oneshot::channel();
     let running = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use straumr_http_core::{HttpRule, OverLimit, RefusalStatus, h1::UpgradeAnswer};
+use straumr_http_core::{HttpRule, OverLimit, RefusalStatus, Response, h1::UpgradeAnswer};
 
 use crate::memory;
 use crate::model::PolicyRefusal;
@@ -42,7 +42,7 @@ pub enum RequestRefusal {
     AllocationFailed,
     /// The request method is not `GET`.
     NotGet,
-    /// The HTTP version is not 1.1.
+    /// The HTTP version lacks HTTP/1.1 semantics.
     UnsupportedHttpVersion,
     /// The target is not a path and optional query, or it begins with two slashes, which could
     /// be taken for a host.
@@ -203,7 +203,7 @@ impl RequestRefusal {
     /// Additional handshake fields for an HTTP layer supplying its own
     /// status line, empty body framing and Connection: close.
     pub fn response_fields(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        fields::refusal_fields(self.status())
+        Refusal::new(self.status(), None).handshake()
     }
 
     /// Appends the complete HTTP response refusing the request: the
@@ -219,7 +219,7 @@ impl RequestRefusal {
     /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
-        write_refusal(self.status(), None, out);
+        Refusal::new(self.status(), None).write(out);
     }
 }
 
@@ -242,19 +242,82 @@ impl RequestRefusal {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn write_refusal(status: RefusalStatus, retry_after_seconds: Option<u32>, out: &mut Vec<u8>) {
-    let required = fields::required(status);
-    // configured: at most ten decimal digits
-    let delay = retry_after_seconds.map(|seconds| seconds.to_string());
-    let all = [
-        (fields::VERSION_FIELD, fields::VERSION.as_bytes()),
-        (
-            "retry-after",
-            delay.as_deref().unwrap_or_default().as_bytes(),
-        ),
-    ];
-    let own = &all[usize::from(!required)..1 + usize::from(delay.is_some())];
-    // A second Connection field adds upgrade to the existing close option.
-    let refusal = UpgradeAnswer::refusal(status, required.then_some(fields::WEBSOCKET), own)
-        .expect("fixed fields, a decimal delay, and a protocol for 426 alone");
-    memory::append(out, refusal.size(), |room| refusal.write(room));
+    Refusal::new(status, retry_after_seconds).write(out);
+}
+
+// Every 426 must name the protocol, including one explicitly selected by
+// the caller of write_refusal. No other refusal may advertise a switch.
+struct Refusal {
+    status: RefusalStatus,
+    product: Option<&'static str>,
+    delay: Option<String>,
+}
+impl Refusal {
+    fn new(status: RefusalStatus, retry: Option<u32>) -> Self {
+        Self {
+            status,
+            product: (status == RefusalStatus::UPGRADE_REQUIRED).then_some(fields::WEBSOCKET),
+            // configured: at most ten decimal digits
+            delay: retry.map(|seconds| seconds.to_string()),
+        }
+    }
+    fn handshake(&self) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
+        self.product
+            .into_iter()
+            .flat_map(fields::switch)
+            .chain(self.version())
+    }
+    fn version(&self) -> Option<(&'static str, &'static str)> {
+        self.product
+            .map(|_| (fields::VERSION_FIELD, fields::VERSION))
+    }
+    fn fields(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+        self.version()
+            .into_iter()
+            .map(|(name, value)| (name, value.as_bytes()))
+            .chain(
+                self.delay
+                    .as_deref()
+                    .map(|delay| ("retry-after", delay.as_bytes())),
+            )
+    }
+    fn write(&self, out: &mut Vec<u8>) {
+        let mut own = [("", &b""[..]); 2];
+        let mut len = 0;
+        for field in self.fields() {
+            own[len] = field;
+            len += 1;
+        }
+        let answer = UpgradeAnswer::refusal(self.status, self.product, &own[..len])
+            .expect("fixed fields, a decimal delay, and a protocol for 426 alone");
+        memory::append(out, answer.size(), |room| answer.write(room));
+    }
+    fn response(&self) -> Response {
+        let mut response = match self.product {
+            Some(product) => Response::upgrade_required(product),
+            None => Response::new(self.status.into()),
+        }
+        .close();
+        for (name, value) in self.fields() {
+            response = response.header(name, value);
+        }
+        response
+    }
+}
+
+impl RequestRefusal {
+    /// An empty closing HTTP response. A 426 names the protocol and the
+    /// version that would be accepted (RFC 9110 section 15.5.22).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let response = straumr_ws::RequestRefusal::UnsupportedVersion.response();
+    /// assert_eq!(response.status(), 426);
+    /// assert_eq!(response.header_value("sec-websocket-version"), Some(&b"13"[..]));
+    /// ```
+    #[must_use]
+    pub fn response(&self) -> Response {
+        Refusal::new(self.status(), None).response()
+    }
 }

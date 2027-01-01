@@ -52,7 +52,7 @@ pub(in crate::system) fn anchors<'a, T>(
     let mut failed = false;
     for extra in extras {
         let index = extra.index;
-        let exact = extra.der == leaf;
+        let exact = extra.matches(leaf);
         if extra.anchor.grant(exact).is_none() {
             continue;
         }
@@ -91,16 +91,20 @@ pub(in crate::system) fn anchors<'a, T>(
 /// By whose trust macOS accepted `path`. It asks the anchors it was `given` before its own
 /// settings and roots, so a path that ends at one of them counts because of it. An extra
 /// root that was left to macOS is not among them.
-pub(in crate::system) fn accepted<'a>(path: Vec<Vec<u8>>, given: &[&'a Extra]) -> PlatformPath<'a> {
-    let supplied = given
-        .iter()
-        .find(|extra| path.last().is_some_and(|last| *last == extra.der));
+pub(in crate::system) fn accepted<'a>(
+    path: crate::pki::bounded::Chain,
+    given: &[&'a Extra],
+) -> PlatformPath<'a> {
+    let supplied = path
+        .entries()
+        .last()
+        .and_then(|last| crate::system::Extras::ending(given.iter().copied(), last));
     match supplied {
         Some(extra) => PlatformPath::Supplied {
             path,
             anchor: &extra.anchor,
         },
-        None => PlatformPath::Machine(alloc::vec![path]),
+        None => PlatformPath::Machine(path.alone()),
     }
 }
 
@@ -445,16 +449,19 @@ mod tests {
         let extras = [stand_in(1, true), stand_in(2, true)];
         let supplier = |path: &[u8], given: &[&Extra]| {
             let path: Vec<Vec<u8>> = path.iter().map(|&cert| vec![cert]).collect();
-            match accepted(path.clone(), given) {
+            let peer = [vec![9]];
+            let sent = crate::pki::Presentation::fixture(&peer, &[]).unwrap();
+            let bounded = crate::pki::bounded::Chain::check(path.clone(), &sent).unwrap();
+            match accepted(bounded, given) {
                 PlatformPath::Machine(chains) => {
-                    assert_eq!(chains, [path]);
+                    assert_eq!(chains.chains(), [path]);
                     None
                 }
                 PlatformPath::Supplied {
                     path: same,
                     anchor: by,
                 } => {
-                    assert_eq!(same, path);
+                    assert_eq!(same.entries(), path);
                     let by = extras
                         .iter()
                         .find(|e| core::ptr::eq(&raw const e.anchor, by));

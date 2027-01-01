@@ -23,7 +23,7 @@ macro_rules! choices {
                 let value = args.choice($flag, &[$($word),+])?;
                 match value.as_str() {
                     $($word => Ok(Self::$case),)+
-                    _ => Err(format!("unexpected --{} {value}", $flag)),
+                    _ => Err(format!("unexpected --{} {value}", $flag).into()),
                 }
             }
 
@@ -74,7 +74,11 @@ impl Plan {
         let depth = count("depth")?;
         let messages = args.u64("messages")?;
         if flow == Flow::Echo {
-            crate::common::sample_budget::<std::time::Duration>(args, messages / depth as u64, 1)?;
+            straumr_bench::stats::sample_budget::<std::time::Duration>(
+                args,
+                messages / depth as u64,
+                1,
+            )?;
         }
         Ok(Self {
             side,
@@ -367,7 +371,7 @@ impl Answers {
                 }
                 let (got, rest) = bytes.split_at_checked(piece.len()).ok_or(SHORT)?;
                 if !same(got, piece, key) {
-                    return Err("a message has other content".to_owned());
+                    return Err("a message has other content".to_owned().into());
                 }
                 bytes = rest;
             }
@@ -387,10 +391,7 @@ fn repeats(keys: &mut [u32]) -> Outcome {
     keys.sort_unstable();
     let pairs = keys.array_windows::<2>().filter(|[a, b]| a == b).count();
     if pairs > 2 {
-        return Err(format!(
-            "{pairs} masking keys among the first {} repeat",
-            keys.len()
-        ));
+        return Err(format!("{pairs} masking keys among the first {} repeat", keys.len()).into());
     }
     Ok(())
 }
@@ -431,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_plan_round_trips_every_choice() {
+    fn plan_round_trips_every_choice() {
         for side in [Side::Client, Side::Server] {
             for flow in [Flow::Echo, Flow::Recv, Flow::Send] {
                 for content in [Content::Text, Content::Wide, Content::Binary, Content::Ping] {

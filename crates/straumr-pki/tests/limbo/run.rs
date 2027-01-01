@@ -177,12 +177,18 @@ fn certified(leaf: &[u8], mails: &[String]) -> Result<(), String> {
 /// A refusal that says that the verifier gave up, or that is about something no case has: it
 /// is no answer to the question of the case.
 pub fn is_no_answer(reason: &CertificateReason) -> bool {
-    use straumr_pki::x509::Error::{DocumentLimit, ExtensionLimit, LimitExceeded, UnsupportedName};
+    use straumr_pki::x509::Error;
     match reason {
         CertificateReason::Limit(_)
         | CertificateReason::PathDepth
         | CertificateReason::Malformed(
-            None | Some(LimitExceeded(_) | ExtensionLimit(..) | DocumentLimit(_) | UnsupportedName),
+            None
+            | Some(
+                Error::LimitExceeded(_)
+                | Error::ExtensionLimit(..)
+                | Error::DocumentLimit(_)
+                | Error::UnsupportedName,
+            ),
         )
         | CertificateReason::OcspResponse(_)
         | CertificateReason::StapledCrl(_)
@@ -200,6 +206,9 @@ pub fn is_no_answer(reason: &CertificateReason) -> bool {
                 | E::EcSignature(_)
                 | E::Ec(_)
                 | E::MlDsa(_)
+                | E::EcdsaSigning(_)
+                | E::UnknownKeyAlgorithm(_)
+                | E::UnknownKeyCurve(_)
                 | E::RsaSigning(_)
                 | E::RsaGeneration(_)
                 | E::MlDsaSigning(_)

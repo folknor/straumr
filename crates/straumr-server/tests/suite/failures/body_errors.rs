@@ -9,7 +9,7 @@ const CAP: u64 = 256;
 /// `json`, `form` and `multipart`, sync and async, and what a layer sees.
 fn formats(seen: mpsc::Sender<Seen>) -> App {
     let mut app = App::default();
-    app.layer(move |req, next| {
+    app.routes.layer(move |req, next| {
         let seen = seen.clone();
         async move {
             let reply = next.run(req).await;
@@ -23,64 +23,84 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
         }
     });
     type Fields = HashMap<String, String>;
-    app.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
-    app.route(
+    app.routes.add(
+        Method::GET,
+        "/ok",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { ok() }),
+    );
+    app.routes.add(
         Method::POST,
         "/json",
         BodyLimit(1 << 20),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             let fields: Fields = req.json(BodyLimit(CAP)).await?;
             Ok::<_, BodyError>(ok().body(fields.len().to_string().into_bytes()))
-        },
+        }),
     );
-    app.blocking_route(Method::POST, "/sync-json", BodyLimit(1 << 20), |mut req| {
-        let fields: Fields = req.json_blocking(BodyLimit(CAP))?;
-        io::Result::Ok(ok().body(fields.len().to_string().into_bytes()))
-    });
+    app.routes.add(
+        Method::POST,
+        "/sync-json",
+        BodyLimit(1 << 20),
+        straumr_server::web::Handler::blocking(|mut req| {
+            let fields: Fields = req.json_blocking(BodyLimit(CAP))?;
+            io::Result::Ok(ok().body(fields.len().to_string().into_bytes()))
+        }),
+    );
     // Any bytes are a form of some kind, so this one asks for more.
     type Numbers = HashMap<String, u32>;
-    app.route(
+    app.routes.add(
         Method::POST,
         "/form",
         BodyLimit(1 << 20),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             let fields: Numbers = req.form(BodyLimit(CAP)).await?;
             io::Result::Ok(ok().body(fields.len().to_string().into_bytes()))
-        },
+        }),
     );
-    app.blocking_route(Method::POST, "/sync-form", BodyLimit(1 << 20), |mut req| {
-        let fields: Numbers = req.form_blocking(BodyLimit(CAP))?;
-        Ok::<_, BodyError>(ok().body(fields.len().to_string().into_bytes()))
-    });
+    app.routes.add(
+        Method::POST,
+        "/sync-form",
+        BodyLimit(1 << 20),
+        straumr_server::web::Handler::blocking(|mut req| {
+            let fields: Numbers = req.form_blocking(BodyLimit(CAP))?;
+            Ok::<_, BodyError>(ok().body(fields.len().to_string().into_bytes()))
+        }),
+    );
     let limits = Limits {
         total: BodyLimit(CAP),
         ..Limits::default()
     };
-    app.route(
+    app.routes.add(
         Method::POST,
         "/multipart",
         BodyLimit(1 << 20),
-        move |mut req| async move {
+        straumr_server::web::Handler::future(move |mut req| async move {
             let mut form = req.multipart(limits)?;
             while form.next().await?.is_some() {}
             Ok::<_, BodyError>(ok())
-        },
+        }),
     );
-    app.blocking_route(
+    app.routes.add(
         Method::POST,
         "/sync-multipart",
         BodyLimit(1 << 20),
-        move |mut req| {
+        straumr_server::web::Handler::blocking(move |mut req| {
             let mut form = req.multipart(limits)?;
             while form.next_blocking()?.is_some() {}
             io::Result::Ok(ok())
-        },
+        }),
     );
     // Its kind says nothing about the client.
-    app.route(Method::POST, "/own", BodyLimit(1 << 20), |req| async {
-        req.body().collect(BodyLimit(CAP)).await?;
-        Err::<Response, _>(io::Error::new(ErrorKind::InvalidData, "a broken database"))
-    });
+    app.routes.add(
+        Method::POST,
+        "/own",
+        BodyLimit(1 << 20),
+        straumr_server::web::Handler::future(|req| async {
+            req.body().collect(BodyLimit(CAP)).await?;
+            Err::<Response, _>(io::Error::new(ErrorKind::InvalidData, "a broken database"))
+        }),
+    );
     app
 }
 

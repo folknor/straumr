@@ -147,8 +147,12 @@ cuts an attempt short. After a full turn of consecutive interruptions, `retry_in
 the same short pause as for `WouldBlock`, bounded by the step and the time left. This keeps
 a stream that always reports interruptions from spinning with timeouts off. The count never
 ends a healthy exchange or hands a deferral to a caller that cannot resume one.
-The idle read between requests checks for recall and expiry on each interruption without a
-count. HTTP/2 bounds the rounds per poll and wakes itself for another.
+A deferral from a blocking socket means the driver can try again. A disconnect probe
+that spends its turn entirely on interruptions leaves a timed look due. The idle read
+between requests and the blocking HTTP/2 driver park for a short time after interruption,
+even on a ready socket. They still hear of shutdown and expiry, and HTTP/2 can make
+progress in the other direction. A parked session gets `WouldBlock` and the server
+arranges another look without waiting for a readiness event.
 
 In an exchange of HTTP
 the wait is below TLS, and a record that is not sent in time ends the connection. Once an
@@ -438,7 +442,15 @@ itself, on the descriptor of the signer, is `SignerFailed`.
 `TlsWorkerFault::of` recognises a full crew by `SignerWaits` or a `VerifierLimit` that is the
 direct source of `VerifierUnavailable`. Every other `Worker` is a failure to get the result.
 `straumr_dial::TlsFault` gives the same judgement to the proxy and to the client. Both worker
-faults are local, whatever the peer. The peer still identifies the TLS stream in diagnostics.
+faults are local, whatever the peer. So are the other failures that `tls::Error::class` calls
+local, including a verifier that could not check for a reason of its own. The peer still
+identifies the TLS stream in diagnostics. A closed write side, an earlier panic in the driver
+or a failed wait is local too. A bare I/O kind proves none of these.
+
+Before a dial, `TlsSetupError::fault` distinguishes the policy and its factory and root sources
+from failures of this host. Only a refusal from the queue for a root load establishes capacity.
+An operating system error starting that worker can have the same I/O kind. A failure creating
+the session retains the intended peer and TLS error.
 A timeout can carry the same evidence without changing its kind.
 
 What a peer did against TLS is `Error::Protocol`, and its `ProtocolFault` is the rule that it broke, with the
@@ -461,6 +473,15 @@ fault of the structure at all: the certificate is read, and whoever relies on it
 as an `UnsupportedExtension`. That goes for an extension that nobody here knows and for one with something in it that
 nobody here knows, such as a policy qualifier or an `otherName`. The reader only notes it. `UnsupportedName` is for a
 name that a reader has to return or compare and cannot.
+
+In a key file, `der::Error::At` names the failed rule, the expected tag where there is one and
+the zero-based start of the element in the DER input. A nested key keeps the outer coordinates.
+A bare INTEGER body starts at zero. A decrypted key has no position in the encrypted input.
+The reader reports a broken encrypted inner envelope as a decryption failure.
+
+Unknown public key algorithms and unknown named curves have distinct errors in crypto and X.509.
+Their `UnknownOid` retains the binary identifier for explicit inspection with `oid()`. Neither
+formatter prints it. The copy sent to observers keeps the distinction and omits the identifier.
 
 Text that should be PEM fails with a `PemError` of straumr-crypto, whoever reads it. A sound block of
 another kind is nobody's damage, and `OtherLabel` has its label only if it is one that the crate knows, since any other

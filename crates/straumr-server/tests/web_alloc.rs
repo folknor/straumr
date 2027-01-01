@@ -109,9 +109,14 @@ mod drive {
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::stream(FinalStatus::OK, Some(2), Cursor::new(b"ok"))
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::stream(FinalStatus::OK, Some(2), Cursor::new(b"ok"))
+            }),
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -182,9 +187,14 @@ mod drive {
 
         static BODY: [u8; BLOCK] = [b'a'; BLOCK];
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::stream(FinalStatus::OK, None, Cursor::new(&BODY))
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::stream(FinalStatus::OK, None, Cursor::new(&BODY))
+            }),
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -241,9 +251,14 @@ mod drive {
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Response::new(FinalStatus::OK).body(vec![b'a'; 3 * BLOCK])
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Response::new(FinalStatus::OK).body(vec![b'a'; 3 * BLOCK])
+            }),
+        );
         let cfg = Config {
             http2: Some(Http2::default().with_prior_knowledge(true)),
             idle_buffer_bytes: 0,
@@ -367,9 +382,14 @@ mod drive {
             measure(|| {
                 rt.block_on(async {
                     let mut app = App::default();
-                    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-                        Response::new(FinalStatus::OK).body("ok")
-                    });
+                    app.routes.add(
+                        Method::GET,
+                        "/",
+                        BodyLimit(0),
+                        straumr_server::web::Handler::future(|_| async {
+                            Response::new(FinalStatus::OK).body("ok")
+                        }),
+                    );
                     let mut server = Server::new(app);
                     server.config.http2 = Some(Http2::default().with_prior_knowledge(h2));
                     server.config.idle_buffer_bytes = retained;
@@ -447,10 +467,15 @@ mod drive {
     fn a_connection_reuses_its_response_buffers() {
         static BODY: [u8; BLOCK] = [b'a'; BLOCK];
         let mut app = App::default();
-        app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-            let response = straumr_server::Head::new(straumr_server::FinalStatus::OK);
-            Reply::stream(response, None, Cursor::new(&BODY))
-        });
+        app.routes.add(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                let response = straumr_server::Head::new(straumr_server::FinalStatus::OK);
+                Reply::stream(response, None, Cursor::new(&BODY))
+            }),
+        );
         let run = |n: usize| {
             let input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(n);
             let (out, m) = measure(|| block_on(app.exchange(&input, Config::default())));
@@ -485,7 +510,7 @@ mod drive {
             let mut app = App::default();
             for _ in 0..app_wide {
                 let ran = Arc::clone(&ran);
-                app.layer(move |req, next| {
+                app.routes.layer(move |req, next| {
                     ran.fetch_add(1, Ordering::Relaxed);
                     next.run(req)
                 });
@@ -499,8 +524,13 @@ mod drive {
                         next.run(req)
                     });
                 }
-                set.route(Method::GET, "/", BodyLimit(0), handler);
-                app.mount(path, set);
+                set.add(
+                    Method::GET,
+                    "/",
+                    BodyLimit(0),
+                    straumr_server::web::Handler::future(handler),
+                );
+                app.routes.mount(path, set);
             }
             let input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(10);
             let (out, m) = measure(|| block_on(app.exchange(&input, Config::default())));
@@ -525,14 +555,14 @@ mod drive {
     #[test]
     fn chunks_that_arrive_together_are_joined() {
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/echo",
             BodyLimit(1 << 20),
-            |r| async move {
+            straumr_server::web::Handler::future(|r| async move {
                 let data = r.body().collect(BodyLimit(128)).await.unwrap();
                 Reply::stream(straumr_server::FinalStatus::OK, None, Cursor::new(data))
-            },
+            }),
         );
         let run = |n: usize, chunk: usize| {
             let input = requests(n, chunk);
@@ -634,16 +664,21 @@ mod drive {
         for filtered in [false, true] {
             let mut app = App::default();
             let shared = shared.clone();
-            app.route(Method::GET, "/", BodyLimit(0), move |_| {
-                let reply = Reply::from(Response::new(FinalStatus::OK).body(shared.clone()));
-                let bytes = reply.body_bytes().unwrap();
-                assert!(std::ptr::eq(bytes, &*shared));
-                std::future::ready(if filtered {
-                    reply.filter_body(Same)
-                } else {
-                    reply
-                })
-            });
+            app.routes.add(
+                Method::GET,
+                "/",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let reply = Reply::from(Response::new(FinalStatus::OK).body(shared.clone()));
+                    let bytes = reply.body_bytes().unwrap();
+                    assert!(std::ptr::eq(bytes, &*shared));
+                    std::future::ready(if filtered {
+                        reply.filter_body(Same)
+                    } else {
+                        reply
+                    })
+                }),
+            );
             let output = std::rc::Rc::new(std::cell::RefCell::new(Vec::with_capacity(2 * LEN)));
             let stream = Chunks {
                 input: [b"GET / HTTP/1.0\r\nHost: a\r\n\r\n".to_vec()].into(),
@@ -675,11 +710,11 @@ mod drive {
         use super::PACKET;
         use futures_lite::AsyncReadExt;
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(1 << 20),
-            |mut r| async move {
+            straumr_server::web::Handler::future(|mut r| async move {
                 let mut buf = [0; PACKET + 1];
                 let (mut total, mut whole) = (0, 0);
                 loop {
@@ -697,7 +732,7 @@ mod drive {
                 let chunks = format!("{:03} {whole:03}", total / PACKET);
                 assert_eq!(total % PACKET, 0);
                 Response::text(straumr_server::FinalStatus::OK, &chunks)
-            },
+            }),
         );
         let run = |packets: u8| {
             let head = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";

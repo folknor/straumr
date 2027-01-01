@@ -5,9 +5,14 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     const SWITCH: &[u8] =
         b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::upgrade(Response::switching_protocols("websocket"), ())
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Reply::upgrade(Response::switching_protocols("websocket"), ())
+        }),
+    );
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
@@ -26,18 +31,18 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     // Direct callers can take state, but run no session.
     for tokio in [false, true] {
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::GET,
             "/",
             BodyLimit(0),
-            move |_| async move {
+            straumr_server::web::Handler::future(move |_| async move {
                 let head = Response::switching_protocols("websocket");
                 if tokio {
                     Reply::takeover_tokio(head, |_| async { panic!("wrong driver") })
                 } else {
                     Reply::takeover(head, |_| panic!("wrong driver"))
                 }
-            },
+            }),
         );
         let (s, mut peer) = tokio::io::duplex(1024);
         peer.write_all(SWITCH).await.unwrap();
@@ -60,11 +65,11 @@ async fn rejects_undeliverable_handoffs_before_switching() {
 async fn early_websocket_frame() {
     let (mut peer, s) = tokio::io::duplex(1024);
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        |r| async move {
+        straumr_server::web::Handler::future(|r| async move {
             let h = r.head();
             let req =
                 straumr_ws::ServerHandshake::from_request(&h.method(), h.target(), h.headers())
@@ -74,7 +79,7 @@ async fn early_websocket_frame() {
                     .header("sec-websocket-accept", req.accept_key().as_bytes()),
                 (),
             )
-        },
+        }),
     );
     peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").await.unwrap();
     let (up, ()) = runtime::serve_connection(
@@ -117,33 +122,38 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
         let mut app = App::default();
         for name in ["one", "two"] {
             let path = format!("/{name}");
-            app.route(Method::GET, &path, BodyLimit(0), move |_| async move {
-                Reply::takeover_tokio(demo(), move |up| async move {
-                    // How much of it came with the request is up to the system.
-                    let (mut stream, mut early) = (up.stream, up.leftover);
-                    while early.len() < 2 {
-                        early.push(stream.read_u8().await?);
-                    }
-                    assert_eq!(early, b"ab");
-                    if kind <= 1 {
-                        stream = stream.downcast::<TcpStream>().unwrap_err();
-                    }
-                    stream.try_set_write_timeout(straumr_base::time::Timeout::Off)?;
-                    let Err(stream) = stream.downcast::<tokio::io::DuplexStream>() else {
-                        panic!("nobody has that")
-                    };
-                    let mut stream: Box<dyn AsyncWrite + Unpin + Send> = match kind {
-                        0 | 1 => stream.downcast::<TcpStream>().unwrap(),
-                        2 => stream.downcast::<Hooked>().unwrap(),
-                        #[cfg(unix)]
-                        _ => stream.downcast::<runtime::UnixStream>().unwrap(),
-                        #[cfg(not(unix))]
-                        _ => unreachable!("no such listener"),
-                    };
-                    stream.write_all(name.as_bytes()).await?;
-                    stream.shutdown().await
-                })
-            });
+            app.routes.add(
+                Method::GET,
+                &path,
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| async move {
+                    Reply::takeover_tokio(demo(), move |up| async move {
+                        // How much of it came with the request is up to the system.
+                        let (mut stream, mut early) = (up.stream, up.leftover);
+                        while early.len() < 2 {
+                            early.push(stream.read_u8().await?);
+                        }
+                        assert_eq!(early, b"ab");
+                        if kind <= 1 {
+                            stream = stream.downcast::<TcpStream>().unwrap_err();
+                        }
+                        stream.try_set_write_timeout(straumr_base::time::Timeout::Off)?;
+                        let Err(stream) = stream.downcast::<tokio::io::DuplexStream>() else {
+                            panic!("nobody has that")
+                        };
+                        let mut stream: Box<dyn AsyncWrite + Unpin + Send> = match kind {
+                            0 | 1 => stream.downcast::<TcpStream>().unwrap(),
+                            2 => stream.downcast::<Hooked>().unwrap(),
+                            #[cfg(unix)]
+                            _ => stream.downcast::<runtime::UnixStream>().unwrap(),
+                            #[cfg(not(unix))]
+                            _ => unreachable!("no such listener"),
+                        };
+                        stream.write_all(name.as_bytes()).await?;
+                        stream.shutdown().await
+                    })
+                }),
+            );
         }
         app
     }
@@ -248,16 +258,21 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
         let mut app = App::default();
         for method in [Method::GET, Method::POST] {
             let tx = tx.clone();
-            app.route(method, "/up", BodyLimit(9), move |_| {
-                let permit = Permit(tx.clone());
-                async {
-                    Reply::takeover_tokio(demo(), |up| async move {
-                        permit.0.send("called").unwrap();
-                        let _held = (up, permit);
-                        std::future::pending().await
-                    })
-                }
-            });
+            app.routes.add(
+                method,
+                "/up",
+                BodyLimit(9),
+                straumr_server::web::Handler::future(move |_| {
+                    let permit = Permit(tx.clone());
+                    async {
+                        Reply::takeover_tokio(demo(), |up| async move {
+                            permit.0.send("called").unwrap();
+                            let _held = (up, permit);
+                            std::future::pending().await
+                        })
+                    }
+                }),
+            );
         }
         app
     };
@@ -281,7 +296,7 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
     ] {
         let mut app = app(&tx);
         if case == "another reply" {
-            app.layer(|req, next| async move {
+            app.routes.layer(|req, next| async move {
                 drop(next.run(req).await);
                 straumr_server::FinalStatus::FORBIDDEN
             });
@@ -325,10 +340,15 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
     drop(peer);
     let mut app = App::default();
     let state = tx.clone();
-    app.route(Method::GET, "/up", BodyLimit(0), move |_| {
-        let permit = Permit(state.clone());
-        async { Reply::upgrade(demo(), permit) }
-    });
+    app.routes.add(
+        Method::GET,
+        "/up",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let permit = Permit(state.clone());
+            async { Reply::upgrade(demo(), permit) }
+        }),
+    );
     let info = ContextInfo::default();
     let served = runtime::serve_connection(
         runtime::Opening::new(Config::default()).cleartext(stream),
@@ -349,11 +369,11 @@ async fn a_session_that_ends_well_as_the_drain_does_has_not_failed() {
         let (called, mut begun) = tokio::sync::mpsc::unbounded_channel::<()>();
         let time = std::sync::Arc::clone(&clock);
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::GET,
             "/up",
             BodyLimit(0),
-            move |_| {
+            straumr_server::web::Handler::future(move |_| {
                 let (called, time) = (called.clone(), std::sync::Arc::clone(&time));
                 async move {
                     Reply::takeover_tokio(demo(), move |up| async move {
@@ -367,7 +387,7 @@ async fn a_session_that_ends_well_as_the_drain_does_has_not_failed() {
                         }
                     })
                 }
-            },
+            }),
         );
         let (tx, events) = std::sync::mpsc::sync_channel(8);
         let mut server = Server::new(app).with_events(tx);

@@ -12,7 +12,7 @@ saved paths and the exact marks each must reach.
 has passed for at least the seconds asked for if nothing the target is built from has changed
 since: its package, the workspace crates that this depends on, the manifest and the lockfile of the
 workspace. The rules by which the script calls a run passed have a number, in `devtools/fuzz-runner/rules`,
-which counts as such a source: with a new number every target runs again. The script has the same number in it
+which counts as such a source: with a new number every target runs again. The runner reads the number at startup, checks it again before reuse or a run,
 and says when to take the next one. Any other change of it leaves the passes as they are.
 Reuse is for source coverage. The comparison includes inactive workspace dependencies and
 whole tracked package directories. It excludes compiler, local corpus and seed. The two Git

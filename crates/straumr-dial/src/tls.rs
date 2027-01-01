@@ -263,8 +263,8 @@ impl TlsPolicy {
     }
 
     /// Build the client session for a server name, offering these ALPN
-    /// protocols, before anything is dialled for it: whatever fails here is a
-    /// setting that cannot be used, and no peer's fault.
+    /// protocols, before anything is dialled for it. The policy can be unusable
+    /// or this host can fail to prepare the session.
     ///
     /// A factory chooses the configuration. The requested name always comes from the dialer.
     /// A factory may offer fewer protocols, or none. One that offers another is
@@ -385,7 +385,56 @@ pub enum TlsSetupError {
     Factory(io::Error),
     Session(straumr_tls::tls::Error),
 }
+/// Whose failure prevented a dial. A factory and its causes belong to
+/// the policy. Only the root loader itself can report a worker refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsSetupFault {
+    Policy,
+    Worker(straumr_tls::TlsWorkerFault),
+    Local,
+}
+impl TlsSetupFault {
+    /// For a connector reporting this failure to its client.
+    pub fn io_kind(self) -> io::ErrorKind {
+        match self {
+            Self::Policy => io::ErrorKind::InvalidInput,
+            Self::Worker(why) => why.io_kind(),
+            Self::Local => io::ErrorKind::Other,
+        }
+    }
+}
 impl TlsSetupError {
+    pub fn fault(&self) -> TlsSetupFault {
+        use straumr_tls::TlsWorkerFault;
+        match self {
+            Self::Worker(error) => TlsSetupFault::Worker(if crate::offload::refused(error) {
+                TlsWorkerFault::Capacity
+            } else {
+                TlsWorkerFault::Failure
+            }),
+            Self::Session(error) => {
+                TlsWorkerFault::of(error).map_or(TlsSetupFault::Local, TlsSetupFault::Worker)
+            }
+            Self::PolicyBesideFactory
+            | Self::TlsDisabled
+            | Self::UnofferedProtocol
+            | Self::EmptyRoots(_)
+            | Self::ManualSigner(_)
+            | Self::Config(_)
+            | Self::Roots(_)
+            | Self::Factory(_) => TlsSetupFault::Policy,
+        }
+    }
+
+    /// Only a failure of this session, never TLS of the factory itself.
+    pub fn tls(&self) -> Option<&straumr_tls::tls::Error> {
+        if let Self::Session(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+
     fn roots(error: io::Error) -> Self {
         match error.downcast() {
             Ok(e) => Self::Roots(e),
@@ -921,6 +970,36 @@ mod tests {
             .is_ok()
         );
         assert!(block_on(narrow.config(&narrow.target("a.test", &[]).unwrap())).is_ok());
+    }
+
+    #[test]
+    fn a_failed_first_draw_belongs_to_this_host() {
+        use straumr_base::entropy::{EntropyError, EntropySource};
+        struct Empty;
+        impl EntropySource for Empty {
+            fn try_fill(&self, _: &mut [u8]) -> Result<(), EntropyError> {
+                Err(EntropyError::Unavailable)
+            }
+        }
+        let policy = TlsPolicy::with_trust(unchecked()).with_entropy(Arc::new(Empty));
+        let target = policy.target("example.com", &[]).unwrap();
+        let failure = futures_lite::future::block_on(policy.client(target))
+            .err()
+            .unwrap();
+        assert_eq!(failure.fault(), TlsSetupFault::Local);
+        let error = crate::ConnectError::setup(failure);
+        assert_eq!(error.kind(), crate::ErrorKind::Local(crate::LocalKind::Tls));
+        let Some((TlsPeer::Origin, cause)) = error.tls() else {
+            panic!("missing TLS evidence");
+        };
+        assert!(matches!(cause, straumr_tls::tls::Error::Entropy(_)));
+        assert_eq!(
+            crate::TlsFault::of(&cause.clone().into_io()),
+            crate::TlsFault::Local
+        );
+        let factory = TlsSetupError::Factory(cause.clone().into_io());
+        assert_eq!(factory.fault(), TlsSetupFault::Policy);
+        assert!(factory.tls().is_none());
     }
 
     #[test]

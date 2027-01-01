@@ -3,7 +3,7 @@ use super::*;
 use crate::model::{HttpConnectionEnd, HttpFailure};
 use crate::{
     body::Reader,
-    limits::{OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
+    tuning::session::{OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
 };
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{

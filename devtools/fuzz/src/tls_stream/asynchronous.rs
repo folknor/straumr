@@ -2,13 +2,7 @@
 
 use super::*;
 
-#[derive(Default)]
-struct Flag(AtomicBool);
-impl Wake for Flag {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
+use crate::wake::Flag;
 
 /// The reader or the writer.
 struct Half {
@@ -36,7 +30,7 @@ impl Half {
         }
     }
     fn woken(&self) -> bool {
-        self.flag.0.load(Ordering::Relaxed)
+        self.flag.is_set()
     }
     fn runs(&self) -> bool {
         self.now.is_some() && self.woken()
@@ -119,7 +113,7 @@ fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
             }
             Poll::Pending => {}
         }
-        if flag.0.load(Ordering::Relaxed) {
+        if flag.is_set() {
             let world = run.world.borrow();
             let call = &world.call;
             if call.input_vain + call.output_vain == 0 {
@@ -138,7 +132,7 @@ fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
             straumr_fuzz_engine::turn();
             // One of them can still have the waker of an earlier poll.
             if fire(&run.world, Side::Output) || fire(&run.world, Side::Input) {
-                if flag.0.load(Ordering::Relaxed) {
+                if flag.is_set() {
                     break;
                 }
                 continue;
@@ -222,7 +216,7 @@ impl Tasks<'_> {
             return Arc::default();
         }
         let flag = Arc::clone(&self.halves[half].flag);
-        flag.0.store(false, Ordering::Relaxed);
+        flag.take();
         flag
     }
 
@@ -232,7 +226,7 @@ impl Tasks<'_> {
             && let Some((op, patience)) = half.ops.pop_front()
         {
             let flushes = self.run.world.borrow().flushes;
-            half.flag.0.store(true, Ordering::Relaxed);
+            half.flag.wake_by_ref();
             half.now = Some(Doing {
                 op,
                 patience,
@@ -289,7 +283,7 @@ impl Tasks<'_> {
         let (pending, changed) = self.once(&mut cx, &doing);
         if pending && half == WRITER && self.run.world.borrow().call.output_vain == 0 {
             assert!(
-                self.halves[half].flag.0.load(Ordering::Relaxed),
+                self.halves[half].flag.is_set(),
                 "writer yielded without a wake"
             );
             self.run.marks.reached("turn of a writer");

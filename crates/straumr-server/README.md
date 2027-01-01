@@ -130,7 +130,7 @@ fn upload(req: Request) -> io::Result<Response> {
 fn main() -> io::Result<()> {
     let mut app = App::default();
     app.permissive_cors();
-    app.sync_layer(|req, next| {
+    app.routes.sync_layer(|req, next| {
         if req.head().method_str() == "PUT"
             && let Err(reply) = headers::require_bearer(&req.head(), b"secret")
         {
@@ -138,10 +138,10 @@ fn main() -> io::Result<()> {
         }
         next.run(req)
     });
-    app.blocking_route(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), |req| {
+    app.routes.add(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), straumr_server::web::Handler::blocking(|req| {
         Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str())
-    });
-    app.blocking_route(straumr_server::Method::PUT, "/upload", BodyLimit(1 << 30), upload);
+    }));
+    app.routes.add(straumr_server::Method::PUT, "/upload", BodyLimit(1 << 30), straumr_server::web::Handler::blocking(upload));
 
     let mut server = Server::new(app).tcp(TcpListener::bind("127.0.0.1:8080")?);
     server.admission.max_connections = 128;
@@ -205,16 +205,20 @@ fn main() -> io::Result<()> {
   client disconnects or, on HTTP/2, cancels it.
 - **Limits on concurrency:** `Concurrency::new(parallel).queue(waiting, timeout)` lets so many run at once,
   and so many more wait, for a time you set, before the answer is 503. Give the
-  same one to as many routes as should share it: `App::collected_route` receives
+  same one to as many routes as should share it: `Handler::collected_bytes` receives
   the upload before the wait, and refuses one before it is sent if there is no
   room to wait, so that no more uploads are in memory than may run and wait.
-  `App::sync_route` leaves the upload to the handler, and
+  Use `Handler::collected` to give the remaining bytes back to a request for
+  a typed blocking handler. Its new body keeps the coding and collection caps.
+  `Handler::limited` leaves the upload to the handler, and
   `Concurrency::acquire` is for handlers and layers. A request that waits has no
   thread, unless it is behind a `sync_layer`.
 - **Compression:** `App::compress` sends the replies of an app with gzip or
   zstd, `Reply::compress` a single one. `Compression` has a minimum length and
   the media types that are worth it, by default all but images other than SVG,
-  audio, video and what is compressed already. A reply with
+  audio, video and what is compressed already. The predicate sees a checked
+  `MediaType`. Missing types pass. Malformed or repeated types skip compression
+  when the client accepts identity. A reply with
   `cache-control: no-transform`, a coding other than identity, a `last-modified` or a digest stays as it
   is, and so does one with a strong `etag`, which stands for these very bytes. A single weak
   one (`W/"..."`) is no obstacle: it says that the forms are equivalent, and the compressed form
@@ -230,11 +234,11 @@ fn main() -> io::Result<()> {
 
 ### Routes of a module, and layers for some of them
 
-`App::layer` covers everything that the app answers, except for the preflights of
+`app.routes.layer(..)` covers everything that the app answers, except for the preflights of
 `permissive_cors`. What the server answers without the app, such as a malformed head, meets no
-layer. The page of `App::layer` lists these answers and the events that tell of them. `Routes` are a set of routes with
-layers of its own, which a module makes and `App::mount` adds below a prefix. Sets
-can be mounted in sets, and `route` and its kin return the `Route`, for a layer around
+layer. The page of `Routes::layer` lists these answers and the events that tell of them. `Routes` are a set of routes with
+layers of its own, which a module makes and `Routes::mount` adds below a prefix. Sets
+can be mounted in sets. `Routes::add` and `Routes::try_add` return the `Route`, for a layer around
 that one alone:
 
 ```rust
@@ -253,21 +257,21 @@ fn orders() -> Routes {
         next.run(req)
     });
     // The root of the set is the prefix itself: /customers/7/orders.
-    routes.blocking_route(Method::GET, "/", BodyLimit(0), |req| {
+    routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::blocking(|req| {
         let tenant = req.value::<Tenant>()?;
         let customer = req.param("customer").unwrap();
         Ok::<_, NoValue>(Response::text(
             FinalStatus::OK,
             &format!("{} {}", tenant.0, customer.as_str()),
         ))
-    });
+    }));
     routes
 }
 
 # fn main() -> std::io::Result<()> {
 let mut app = App::default();
-app.blocking_route(Method::GET, "/health", BodyLimit(0), |_| Response::new(FinalStatus::OK));
-app.mount("/customers/:customer/orders", orders());
+app.routes.add(Method::GET, "/health", BodyLimit(0), straumr_server::web::Handler::blocking(|_| Response::new(FinalStatus::OK)));
+app.routes.mount("/customers/:customer/orders", orders());
 
 let request = Request::build(Method::GET, "/customers/7/orders").header("host", "localhost");
 assert_eq!(app.call_blocking(request.body("")?).response().status(), 401);
@@ -325,8 +329,8 @@ async fn rename(Path(id): Path<u64>, name: Result<Json<String>, BodyError>) -> F
 }
 let names = Arc::new(Names(vec!["Kari".into()]));
 let mut app = App::default();
-app.route(Method::GET, "/names", BodyLimit(0), typed(&names, list));
-app.route(Method::PUT, "/names/:id", BodyLimit(4096), typed(&(), rename));
+app.routes.add(Method::GET, "/names", BodyLimit(0), straumr_server::web::Handler::future(typed(&names, list)));
+app.routes.add(Method::PUT, "/names/:id", BodyLimit(4096), straumr_server::web::Handler::future(typed(&(), rename)));
 # }
 ```
 
@@ -352,9 +356,9 @@ use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reques
 
 # fn main() -> std::io::Result<()> {
 let mut app = App::default();
-app.blocking_route(Method::GET, "/hello/:name", BodyLimit(0), |req| {
+app.routes.add(Method::GET, "/hello/:name", BodyLimit(0), straumr_server::web::Handler::blocking(|req| {
     Response::text(FinalStatus::OK, req.param("name").unwrap().as_str())
-});
+}));
 let request = Request::build(Method::GET, "/hello/you").header("host", "localhost").body("")?;
 let reply = app.call_blocking(request);
 assert_eq!(reply.response().status(), 200);
@@ -371,8 +375,8 @@ returns the bytes of whole HTTP messages.
 
 ## Async with Tokio
 
-With `web` and `tokio`, the same `App` runs on Tokio tasks. `route` registers
-async handlers, while `blocking_route` and `sync_layer` offload to worker
+With `web` and `tokio`, the same `App` runs on Tokio tasks. `Handler::future` wraps
+async handlers, while `Handler::blocking` and `sync_layer` offload to worker
 threads bounded by `App::max_workers`. Pass one or more TCP listeners to
 `Server::tcp`, or mixed `runtime::Listener` values to `Server::serve`.
 
@@ -381,9 +385,9 @@ use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
 
 # async fn run(stop: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
 let mut app = App::default();
-app.route(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), |req| async move {
+app.routes.add(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), straumr_server::web::Handler::future(|req| async move {
     Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str())
-});
+}));
 let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;
 # Ok(())
@@ -406,7 +410,7 @@ print!("{}", identity.certificate_pem());
 let acceptor = Acceptor::new(identity)?;
 
 let mut app = App::default();
-app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |_| Response::text(straumr_server::FinalStatus::OK, "hello\n"));
+app.routes.add(straumr_server::Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::blocking(|_| Response::text(straumr_server::FinalStatus::OK, "hello\n")));
 
 // Threads. Plain HTTP and HTTPS side by side.
 let server = Server::new(app)
@@ -476,7 +480,7 @@ use futures_lite::{AsyncReadExt, stream};
 use straumr_server::{BodyLimit, FinalStatus, Method, Head, web::{App, Reply, Trailers}};
 
 let mut app = App::default();
-app.route(Method::POST, "/echo.Echo/Talk", BodyLimit(1 << 30), |req| async move {
+app.routes.add(Method::POST, "/echo.Echo/Talk", BodyLimit(1 << 30), straumr_server::web::Handler::future(|req| async move {
     let head = Head::new(FinalStatus::OK).header("content-type", "application/grpc");
     let messages = stream::unfold(req.body(), |mut body| async move {
         let mut block = vec![0; 8192];
@@ -488,7 +492,7 @@ app.route(Method::POST, "/echo.Echo/Talk", BodyLimit(1 << 30), |req| async move 
     });
     Reply::chunks(head, None, messages)
         .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
-});
+}));
 ```
 
 This example needs HTTP/2. On HTTP/1.1 nothing more can be read of the request
@@ -543,7 +547,7 @@ use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let mut app = App::default();
-app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
+app.routes.add(straumr_server::Method::GET, "/ws", BodyLimit(0), straumr_server::web::Handler::future(|req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     let Some(wire) = req.http1() else {
         return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
@@ -561,7 +565,7 @@ app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
         }
         Ok(())
     })
-});
+}));
 Server::new(app).tcp(listener, stop).await?;
 # Ok(())
 # }

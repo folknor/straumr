@@ -123,3 +123,126 @@ x86-64 = ["--cfg", "straumr_bench", "-Ctarget-cpu=x86-64"]
 
 [bench_params.build]
 build = { from = "data.build", default = "native", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64), or count allocations instead of timing (allocations)" }
+
+[data.tls_identity.ecdsa-p256.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
+[data.tls_identity.ecdsa-p256.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
+[data.tls_identity.ecdsa-p256.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
+[data.tls_identity.ecdsa-p256.client-root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-root.der"
+[data.tls_identity.ecdsa-p256.client-leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-leaf.der"
+[data.tls_identity.rsa2048.root.der]
+file = "devtools/bench/fixtures/tls/rsa2048/root.der"
+[data.tls_identity.rsa2048.leaf.der]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
+[data.tls_identity.rsa2048.key.p8]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
+[data.tls_identity.rsa2048.client-root.der]
+file = "devtools/bench/fixtures/tls/rsa2048/client-root.der"
+[data.tls_identity.rsa2048.client-leaf.der]
+file = "devtools/bench/fixtures/tls/rsa2048/client-leaf.der"
+[data.tls_identity.ecdsa-p384.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/root.der"
+[data.tls_identity.ecdsa-p384.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf.der"
+[data.tls_identity.ecdsa-p384.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf-key.p8"
+[data.tls_identity.ecdsa-p384.client-root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/client-root.der"
+[data.tls_identity.ecdsa-p384.client-leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/client-leaf.der"
+[data.tls_identity.rsa3072.root.der]
+file = "devtools/bench/fixtures/tls/rsa3072/root.der"
+[data.tls_identity.rsa3072.leaf.der]
+file = "devtools/bench/fixtures/tls/rsa3072/leaf.der"
+[data.tls_identity.rsa3072.key.p8]
+file = "devtools/bench/fixtures/tls/rsa3072/leaf-key.p8"
+[data.tls_identity.rsa3072.client-root.der]
+file = "devtools/bench/fixtures/tls/rsa3072/client-root.der"
+[data.tls_identity.rsa3072.client-leaf.der]
+file = "devtools/bench/fixtures/tls/rsa3072/client-leaf.der"
+[data.tls_identity.mldsa65.root.der]
+file = "devtools/bench/fixtures/tls/mldsa65/root.der"
+[data.tls_identity.mldsa65.leaf.der]
+file = "devtools/bench/fixtures/tls/mldsa65/leaf.der"
+[data.tls_identity.mldsa65.key.p8]
+file = "devtools/bench/fixtures/tls/mldsa65/leaf-key.p8"
+[data.tls_identity.mldsa65.client-root.der]
+file = "devtools/bench/fixtures/tls/mldsa65/client-root.der"
+[data.tls_identity.mldsa65.client-leaf.der]
+file = "devtools/bench/fixtures/tls/mldsa65/client-leaf.der"
+[data.wire_identity.no.ecdsa-p256.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
+[data.wire_identity.no.ecdsa-p256.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
+[data.wire_identity.no.ecdsa-p256.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
+[data.wire_identity.no.ecdsa-p256.client-root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-root.der"
+[data.wire_identity.no.ecdsa-p256.client-leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-leaf.der"
+[data.wire_identity.yes.ecdsa-p256.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
+[data.wire_identity.yes.ecdsa-p256.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
+[data.wire_identity.yes.ecdsa-p256.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
+[data.wire_identity.yes.ecdsa-p256.client-root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-root.der"
+[data.wire_identity.yes.ecdsa-p256.client-leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-leaf.der"
+[data.wire_identity.yes.rsa2048.root.der]
+file = "devtools/bench/fixtures/tls/rsa2048/root.der"
+[data.wire_identity.yes.rsa2048.leaf.der]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
+[data.wire_identity.yes.rsa2048.key.p8]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
+[data.wire_identity.yes.rsa2048.client-root.der]
+file = "devtools/bench/fixtures/tls/rsa2048/client-root.der"
+[data.wire_identity.yes.rsa2048.client-leaf.der]
+file = "devtools/bench/fixtures/tls/rsa2048/client-leaf.der"
+[data.wire_identity.yes.ecdsa-p384.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/root.der"
+[data.wire_identity.yes.ecdsa-p384.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf.der"
+[data.wire_identity.yes.ecdsa-p384.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf-key.p8"
+[data.wire_identity.yes.ecdsa-p384.client-root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/client-root.der"
+[data.wire_identity.yes.ecdsa-p384.client-leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/client-leaf.der"
+[data.wire_identity.yes.rsa3072.root.der]
+file = "devtools/bench/fixtures/tls/rsa3072/root.der"
+[data.wire_identity.yes.rsa3072.leaf.der]
+file = "devtools/bench/fixtures/tls/rsa3072/leaf.der"
+[data.wire_identity.yes.rsa3072.key.p8]
+file = "devtools/bench/fixtures/tls/rsa3072/leaf-key.p8"
+[data.wire_identity.yes.rsa3072.client-root.der]
+file = "devtools/bench/fixtures/tls/rsa3072/client-root.der"
+[data.wire_identity.yes.rsa3072.client-leaf.der]
+file = "devtools/bench/fixtures/tls/rsa3072/client-leaf.der"
+[data.wire_identity.yes.mldsa65.root.der]
+file = "devtools/bench/fixtures/tls/mldsa65/root.der"
+[data.wire_identity.yes.mldsa65.leaf.der]
+file = "devtools/bench/fixtures/tls/mldsa65/leaf.der"
+[data.wire_identity.yes.mldsa65.key.p8]
+file = "devtools/bench/fixtures/tls/mldsa65/leaf-key.p8"
+[data.wire_identity.yes.mldsa65.client-root.der]
+file = "devtools/bench/fixtures/tls/mldsa65/client-root.der"
+[data.wire_identity.yes.mldsa65.client-leaf.der]
+file = "devtools/bench/fixtures/tls/mldsa65/client-leaf.der"
+
+[bench_params.tls_identity]
+identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; tls-handshake and TLS 1.2 bulk suites require ecdsa-p256, and mldsa65 is for tls-negotiation alone" }
+root = { from = "data.tls_identity.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
+leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
+key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
+
+[bench_params.wire_identity]
+identity = { from = "data.wire_identity.{tls}", default = "ecdsa-p256", help = "the server identity (only the default is bound with --tls no)" }
+root = { from = "data.wire_identity.{tls}.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
+leaf = { from = "data.wire_identity.{tls}.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
+key = { from = "data.wire_identity.{tls}.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }

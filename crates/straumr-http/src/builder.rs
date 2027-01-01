@@ -3,8 +3,7 @@ use super::*;
 /// A request in the making, for the client that will send it. No step fails: the first
 /// mistake is kept, the steps after it do nothing, and [`send`](Self::send) or
 /// [`build`](Self::build) returns it. It is about a request that was never sent, so
-/// [`Error::unprocessed`] is true of it. The methods of [`Request`] are the same steps,
-/// each with an error of its own.
+/// [`Error::unprocessed`] is true of it.
 ///
 /// What the client refuses, such as a URL with credentials, it finds only when the
 /// request is sent.
@@ -22,87 +21,133 @@ use super::*;
 /// }
 /// ```
 #[must_use]
-pub struct RequestBuilder<C> {
+pub struct RequestBuilder<C = (), S = Request> {
     client: C,
-    request: Result<Request>,
+    request: Result<S>,
 }
-
-/// As that of [`Request`], or of the mistake.
-impl<C> std::fmt::Debug for RequestBuilder<C> {
+impl<C, S: std::fmt::Debug> std::fmt::Debug for RequestBuilder<C, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RequestBuilder")
             .field("request", &self.request)
             .finish_non_exhaustive()
     }
 }
-
+/// Only the two finished forms implement this private module's trait.
+/// The pinned form never gives out its request by value.
+pub trait State: Sized {
+    const PINNED: bool;
+    fn request(&self) -> &Request;
+    fn change(self, step: impl FnOnce(Request) -> Result<Request>) -> Result<Self>;
+}
+impl State for Request {
+    const PINNED: bool = false;
+    fn request(&self) -> &Request {
+        self
+    }
+    fn change(self, step: impl FnOnce(Request) -> Result<Request>) -> Result<Self> {
+        step(self)
+    }
+}
+impl<S> RequestBuilder<(), S> {
+    pub(crate) fn detached(request: Result<S>) -> Self {
+        Self {
+            client: (),
+            request,
+        }
+    }
+}
 impl<C> RequestBuilder<C> {
-    fn new(client: C, method: Method, url: &str) -> Self {
+    pub(crate) fn new(client: C, method: Method, url: &str) -> Self {
         Self {
             client,
-            request: Request::new(method, url),
+            request: Request::start(method, url),
         }
     }
-    fn step(self, step: impl FnOnce(Request) -> Result<Request>) -> Self {
-        Self {
-            client: self.client,
-            request: self.request.and_then(step),
-        }
-    }
-
-    /// See [`Request::header`].
-    pub fn header(self, name: &str, value: impl HeaderInput) -> Self {
-        self.step(|request| request.header(name, value))
-    }
-    /// See [`Request::headers`].
+    /// Replace each supplied name, retaining the order of its values.
     pub fn headers(self, fields: HeaderMap) -> Self {
-        self.step(|request| request.headers(fields))
-    }
-    pub fn bearer(self, token: &str) -> Self {
-        self.step(|request| request.bearer(token))
-    }
-    pub fn basic(self, user: &str, password: &str) -> Self {
-        self.step(|request| request.basic(user, password))
+        self.step(|r| r.set_headers(fields))
     }
     pub fn query(self, fields: &impl Serialize) -> Self {
-        self.step(|request| request.query(fields))
+        self.step(|r| r.query(fields))
     }
     pub fn body(self, body: Body) -> Self {
-        self.step(|request| Ok(request.body(body)))
+        self.step(|r| Ok(r.set_body(body)))
     }
     pub fn json(self, value: &impl Serialize) -> Self {
-        self.step(|request| request.json(value))
+        self.step(|r| r.json(value))
     }
     pub fn form(self, value: &impl Serialize) -> Self {
-        self.step(|request| request.form(value))
+        self.step(|r| r.form(value))
     }
-    /// A mistake in `form` is one of this request.
     pub fn multipart(self, form: Multipart) -> Self {
-        self.step(|request| request.multipart(form))
+        self.step(|r| r.multipart(form))
     }
     pub fn range(self, start: u64, end: Option<u64>) -> Self {
-        self.step(|request| request.range(start, end))
+        self.step(|r| r.range(start, end))
     }
-    /// Sets [`Request::timeout`].
-    pub fn timeout(self, timeout: impl Into<straumr_base::time::Timeout>) -> Self {
-        self.edit(|request| request.timeout = Some(timeout.into()))
+    pub fn redirects(self, mode: Redirect) -> Self {
+        self.setting(|r| r.redirects = Some(mode))
     }
-    /// For all that is a field of [`Request`] and has no method here, such as
-    /// `builder.edit(|request| request.replay = Some(Replay::Never))`. Not called after a
-    /// mistake.
-    pub fn edit(self, change: impl FnOnce(&mut Request)) -> Self {
+}
+impl<C, S: State> RequestBuilder<C, S> {
+    fn step(mut self, step: impl FnOnce(Request) -> Result<Request>) -> Self {
+        self.request = self.request.and_then(|state| state.change(step));
+        self
+    }
+    fn setting(self, change: impl FnOnce(&mut Request)) -> Self {
         self.step(|mut request| {
             change(&mut request);
             Ok(request)
         })
     }
-
-    /// The request as it is by now, or the first mistake.
-    pub fn so_far(&self) -> std::result::Result<&Request, &Error> {
-        self.request.as_ref()
+    /// Replace every field of this name. Preserve sensitivity and mark credentials sensitive.
+    pub fn header(self, name: &str, value: impl HeaderInput) -> Self {
+        self.step(|r| r.field::<S>(name, value, crate::request::Insertion::Replace))
     }
-    /// The request without its client.
-    pub fn build(self) -> Result<Request> {
+    /// Add another value without replacing earlier values.
+    pub fn append_header(self, name: &str, value: impl HeaderInput) -> Self {
+        self.step(|r| r.field::<S>(name, value, crate::request::Insertion::Append))
+    }
+    /// Set authorization. The token allocation is wiped when its last clone goes.
+    /// Sending the request copies it into buffers that are not wiped.
+    pub fn bearer(self, token: &str) -> Self {
+        self.step(|r| r.bearer(token))
+    }
+    /// Set authorization, wiping temporary copies of the login.
+    pub fn basic(self, user: &str, password: &str) -> Self {
+        self.step(|r| r.basic(user, password))
+    }
+    pub fn timeout(self, timeout: impl Into<Timeout>) -> Self {
+        self.setting(|r| r.timeout = Some(timeout.into()))
+    }
+    pub fn head_timeout(self, timeout: impl Into<Timeout>) -> Self {
+        self.setting(|r| r.head_timeout = Some(timeout.into()))
+    }
+    pub fn expect_continue(self) -> Self {
+        self.setting(|r| r.expect_continue = true)
+    }
+    pub fn replay(self, policy: Replay) -> Self {
+        self.setting(|r| r.replay = Some(policy))
+    }
+    pub fn decoded_limit(self, limit: DecodedBytes) -> Self {
+        self.setting(|r| r.decoded_limit = Some(limit))
+    }
+    /// Over HTTP/2, send `:path`, which includes the query, and `:authority`
+    /// as never-indexed literals (RFC 7541 section 7.1.3). A proxy that
+    /// forwards them has to keep them so. For a URL that is itself a
+    /// credential, such as a signed one. What an earlier request left in a
+    /// table stays there.
+    ///
+    /// It stays set for every redirect that is followed, and a redirect whose
+    /// `Location` arrived marked that way sets it. It changes nothing on
+    /// HTTP/1.1, and nothing about who sees the URL.
+    pub fn never_index_target(self) -> Self {
+        self.setting(|r| r.never_index_target = true)
+    }
+    pub fn so_far(&self) -> std::result::Result<&Request, &Error> {
+        self.request.as_ref().map(State::request)
+    }
+    pub fn build(self) -> Result<S> {
         self.request
     }
 }
@@ -199,7 +244,7 @@ mod tests {
             let builder = builder
                 .header("c d", "")
                 .json(&1)
-                .edit(|_| panic!("there is no request"));
+                .setting(|_| panic!("there is no request"));
             let error = builder.send().err().unwrap();
             assert_eq!(why(&error), Some(&reason));
         }
@@ -214,7 +259,7 @@ mod tests {
             }
         }
         let form = Multipart::new().text("\0", "").text("a", Never);
-        let request = Request::get(URL).unwrap().multipart(form);
+        let request = Request::get(URL).multipart(form).build();
         assert_eq!(why(&request.unwrap_err()), Some(&BuildError::PartName));
     }
 
@@ -231,7 +276,7 @@ mod tests {
             .query(&[("q", "1")])
             .form(&[("f", "2")])
             .timeout(Duration::from_secs(3))
-            .edit(|request| request.replay = Some(Replay::StaleConnection));
+            .replay(Replay::StaleConnection);
         assert!(!format!("{builder:?}").contains("c=d"));
         assert_eq!(builder.so_far().unwrap().method, Method::POST);
         let request = builder.build().unwrap();

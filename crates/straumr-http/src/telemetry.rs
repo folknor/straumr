@@ -7,12 +7,6 @@ use straumr_diagnostics::{
     Metadata as Meta,
 };
 use straumr_dial::HttpProtocol;
-#[test]
-fn task_termination_has_three_distinct_levels() {
-    assert_eq!(HttpFailure::TaskCancelled.level(), Level::Debug);
-    assert_eq!(HttpFailure::WorkerRefused(None).level(), Level::Warn);
-    assert_eq!(HttpFailure::TaskPanicked.level(), Level::Error);
-}
 
 impl HttpFailure {
     /// Local resource and setup failures warn. TLS retains its own severity.
@@ -150,3 +144,14 @@ straumr_diagnostics::events! {Event {
         outcome: HttpShutdown,
     } => Meta::client(Debug, connection),
 }}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn task_termination_has_three_distinct_levels() {
+        assert_eq!(HttpFailure::TaskCancelled.level(), Level::Debug);
+        assert_eq!(HttpFailure::WorkerRefused(None).level(), Level::Warn);
+        assert_eq!(HttpFailure::TaskPanicked.level(), Level::Error);
+    }
+}

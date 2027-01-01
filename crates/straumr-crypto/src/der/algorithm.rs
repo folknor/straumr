@@ -1,6 +1,8 @@
 //! `AlgorithmIdentifier`, read in one place whatever it stands in, and written in one.
 
-use super::{Error, Oid, Reader, encode_null, encode_oid, encode_sequence};
+#[cfg(test)]
+use super::encode_sequence;
+use super::{Error, Oid, Reader, encode_null, encode_oid};
 use alloc::vec::Vec;
 
 /// A borrowed `AlgorithmIdentifier`: `SEQUENCE { algorithm OID, parameters ANY OPTIONAL }`.
@@ -12,12 +14,23 @@ use alloc::vec::Vec;
 ///
 /// DER has one encoding of each, so two are equal exactly if their encodings are. Absent
 /// parameters and `NULL` are not the same.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct AlgorithmIdentifier<'a> {
+    pub(crate) oid_position: usize,
+    parameters_position: usize,
+    key: bool,
     oid: Oid<'a>,
     /// One element with its tag and length.
     parameters: Option<&'a [u8]>,
 }
+
+// Location is provenance, not part of the algorithm.
+impl PartialEq for AlgorithmIdentifier<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.oid == other.oid && self.parameters == other.parameters
+    }
+}
+impl Eq for AlgorithmIdentifier<'_> {}
 
 impl core::fmt::Debug for AlgorithmIdentifier<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -34,19 +47,30 @@ impl<'a> AlgorithmIdentifier<'a> {
         Self {
             oid,
             parameters: None,
+            oid_position: 0,
+            parameters_position: 0,
+            key: false,
         }
     }
 
     /// Reads the one that comes next.
     pub fn read(reader: &mut Reader<'a>) -> Result<Self, Error> {
         let mut fields = reader.read_sequence()?;
+        let oid_position = fields.position();
         let oid = fields.read_oid()?;
+        let parameters_position = fields.position();
         // Nobody knows their type yet, so any tag will do.
         let parameters = (!fields.is_empty())
             .then(|| fields.read_unknown().map(crate::der::DerElement::encoded))
             .transpose()?;
         fields.finish()?;
-        Ok(Self { oid, parameters })
+        Ok(Self {
+            oid,
+            parameters,
+            oid_position,
+            parameters_position,
+            key: reader.key,
+        })
     }
 
     /// Reads one that is all there is in `der`.
@@ -70,7 +94,11 @@ impl<'a> AlgorithmIdentifier<'a> {
     /// A reader over its parameters, which is empty if there are none. One element is all
     /// that can be in it.
     pub fn parameters(&self) -> Reader<'a> {
-        Reader::new(self.parameters.unwrap_or_default())
+        Reader::at(
+            self.parameters.unwrap_or_default(),
+            self.parameters_position,
+            self.key,
+        )
     }
 
     /// Fails with [`Error::TrailingData`] if there are parameters, `NULL` included.
@@ -101,6 +129,8 @@ pub enum Parameters<'a> {
     Null,
     /// One complete element of any tag.
     Element(super::DerElement<'a>),
+    /// A whole element from the encoder, already framed.
+    Encoded(&'a super::Encoded),
 }
 impl<'a> Parameters<'a> {
     /// Checks the framing of exactly one parameter element.
@@ -110,13 +140,20 @@ impl<'a> Parameters<'a> {
 }
 /// Encodes an identifier with its optional parameter element.
 pub fn algorithm_identifier(algorithm: Oid<'_>, parameters: Parameters<'_>) -> Vec<u8> {
-    let mut body = encode_oid(algorithm);
-    match parameters {
-        Parameters::Absent => {}
-        Parameters::Null => body.extend(encode_null()),
-        Parameters::Element(element) => body.extend_from_slice(element.encoded()),
+    super::Encoded::algorithm(algorithm, parameters).into_bytes()
+}
+
+impl super::Encoded {
+    pub fn algorithm(algorithm: Oid<'_>, parameters: Parameters<'_>) -> Self {
+        let mut body = encode_oid(algorithm);
+        match parameters {
+            Parameters::Encoded(element) => body.extend_from_slice(element.as_ref()),
+            Parameters::Absent => {}
+            Parameters::Null => body.extend(encode_null()),
+            Parameters::Element(element) => body.extend_from_slice(element.encoded()),
+        }
+        Self::tlv(super::tag::Tag::SEQUENCE, &body)
     }
-    encode_sequence(&body)
 }
 
 #[cfg(test)]

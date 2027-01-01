@@ -1,10 +1,10 @@
-//! The HTTP client's send path and idle connections, and the server's replies.
+//! The HTTP client's send path and idle connections.
 //!
 //! Two workloads drive `straumr_http::BlockingClient` against a loopback
 //! peer in a separate process (`http-client-peer`, this binary started
 //! again). The timers, CPU time and context switches observed in the
 //! instrument belong to the client alone. The peer prints
-//! `port N heads DIGEST` when it starts listening. It exits when stdin
+//! its port when it starts listening. It exits when stdin
 //! closes in teardown or when the measured child dies.
 //!
 //! * `http-send` (`send`): a fixed number of sequential requests of one
@@ -13,38 +13,24 @@
 //!   observation time, with the timers they arm counted through the
 //!   client's `Clock`.
 //!
-//! Two are about the server and run it in the instrument's process:
-//!
-//! * `http-reply` (`reply`): a fixed number of replies of one kind from a web
-//!   server over one connection.
-//! * `http-compress` (`compress`): a fixed number of compressed replies from
-//!   an application called without one.
-//!
-//! And one has neither: `hpack-decode` (`hpack`) decodes a field block.
+//! These two count a fixed prebuilt request and the live pool with an
+//! independent origin. The snapshot protocol and concurrent callers live
+//! in http_client, since their peer must remain responsive during load.
 
-mod clock;
-mod compress;
-mod hpack;
 mod idle;
-mod reply;
 mod send;
 
-use crate::common::{Args, Failure, Markers, Outcome, Report};
+use crate::common::{Failure, Outcome};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::io::Read as _;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use straumr_dial::{Connect, Connector, HttpProtocol, Target, Tcp};
-use straumr_http::{BlockingResponse, Config, ProtocolPolicy, StatusCode};
+use straumr_dial::{Connect, Connector, Target, Tcp};
+use straumr_http::{BlockingResponse, Config, StatusCode};
 
 #[path = "generated/http.rs"]
-mod commands;
-
-/// This family's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;
 
 /// The body every answered request gets.
 pub(crate) const ANSWER: &[u8] = b"ok";
@@ -55,45 +41,7 @@ pub(crate) const SEND_BODIES: &[&str] = &["none", "sized", "expect"];
 /// Both sides of the sized and Expect arms use this same upload.
 pub(crate) const PAYLOAD: [u8; 256] = [b'x'; 256];
 
-/// The HTTP version a workload speaks: HTTP/1.1, or HTTP/2 with prior
-/// knowledge over cleartext.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Wire {
-    H1,
-    H2,
-}
-
-impl Wire {
-    /// `--protocol h1|h2`.
-    fn parse(args: &mut Args) -> Result<Self, Failure> {
-        Ok(match args.string("protocol")?.as_str() {
-            "h2" => Self::H2,
-            _ => Self::H1,
-        })
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::H1 => "h1",
-            Self::H2 => "h2",
-        }
-    }
-
-    fn policy(self) -> ProtocolPolicy {
-        match self {
-            Self::H1 => ProtocolPolicy::Http1,
-            Self::H2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        }
-    }
-
-    fn protocol(self) -> HttpProtocol {
-        match self {
-            Self::H1 => HttpProtocol::Http1,
-            Self::H2 => HttpProtocol::Http2,
-        }
-    }
-}
-
+use straumr_bench::wire::Version as Wire;
 /// The loopback server process.
 struct Peer {
     child: Child,
@@ -111,7 +59,7 @@ impl Peer {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn_peer()
-            .map_err(|e| format!("cannot start the peer: {e}"))?;
+            .map_err(|e| crate::common::Class::Peer.error(format!("cannot start the peer: {e}")))?;
         let port = Self::port(&mut child)?;
         Ok(Self { child, port })
     }
@@ -119,11 +67,7 @@ impl Peer {
     fn port(child: &mut Child) -> Result<u16, Failure> {
         let stdout = child.lines(|_| true)?;
         let line = stdout.next("HTTP peer port", crate::process::Step::Progress.limit())?;
-        line.trim()
-            .strip_prefix("port ")
-            .and_then(|rest| rest.split_once(" heads "))
-            .and_then(|(port, _)| port.parse().ok())
-            .ok_or_else(|| format!("the peer said {line:?}, not its port"))
+        crate::http_client::greeting(&line).map(|(port, _)| port)
     }
 
     /// An `http://` URL on the peer.
@@ -157,7 +101,7 @@ impl Connector for Dialer {
 /// keepalive ping, which would add frames and wakes of its own.
 fn config(wire: Wire, dialed: &Arc<AtomicU64>) -> Config {
     Config {
-        protocol: wire.policy(),
+        protocol: wire.policy(straumr_bench::wire::Transport::Clear),
         connector: Arc::new(Dialer {
             dialed: Arc::clone(dialed),
         }),
@@ -171,15 +115,17 @@ fn config(wire: Wire, dialed: &Arc<AtomicU64>) -> Config {
 /// is reused, so reading allocates nothing of the instrument's own.
 fn finish(response: &mut BlockingResponse, wire: Wire, sink: &mut [u8]) -> Outcome {
     if response.status != StatusCode::OK {
-        return Err(format!("the peer answered {}", response.status));
+        return Err(format!("the peer answered {}", response.status).into());
     }
     if response.protocol != wire.protocol() {
-        return Err(format!("the response came over {:?}", response.protocol));
+        return Err(format!("the response came over {:?}", response.protocol).into());
     }
     let mut got = 0;
     loop {
         let Some(room) = sink.get_mut(got..).filter(|room| !room.is_empty()) else {
-            return Err("the response body is longer than the peer sends".to_owned());
+            return Err("the response body is longer than the peer sends"
+                .to_owned()
+                .into());
         };
         let n = response
             .read(room)
@@ -190,7 +136,7 @@ fn finish(response: &mut BlockingResponse, wire: Wire, sink: &mut [u8]) -> Outco
         got += n;
     }
     if sink.get(..got) != Some(ANSWER) {
-        return Err("the response body is not the peer's".to_owned());
+        return Err("the response body is not the peer's".to_owned().into());
     }
     Ok(())
 }

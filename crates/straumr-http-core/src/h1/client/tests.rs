@@ -211,6 +211,21 @@ fn test_interim_responses_are_skipped() {
 }
 
 #[test]
+fn malformed_connection_cannot_authorize_a_switch() {
+    let mut c = ClientConn::new();
+    let request = Request::get("/").header("host", "a").upgrade("feed");
+    let _sent = c.send_request(&request, &mut Vec::new()).unwrap();
+    let wire = b"HTTP/1.1 101\r\nConnection: a b, upgrade\r\nUpgrade: feed\r\n\r\n";
+    assert_eq!(c.feed(wire), wire.len());
+    assert!(matches!(
+        c.poll(),
+        Err(HttpRule::UnexpectedUpgrade(
+            crate::UpgradeRefusal::InvalidConnection
+        ))
+    ));
+}
+
+#[test]
 fn test_unrequested_upgrade_and_unsolicited_data_are_errors() {
     let mut conn = ClientConn::new();
     conn.send_request(&get(), &mut Vec::new()).unwrap();

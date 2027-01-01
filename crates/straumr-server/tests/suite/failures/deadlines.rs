@@ -23,11 +23,16 @@ fn a_deadline_checks_the_driver_even_in_a_nested_app() {
     for budget in [Duration::ZERO.into(), straumr_base::time::Timeout::Off] {
         let mut inner = App::default();
         inner.request_timeout(budget);
-        inner.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
+        inner.routes.add(
+            Method::GET,
+            "/ok",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async { ok() }),
+        );
         check(&inner.call_blocking(request()));
         let inner = Arc::new(inner);
         let mut outer = App::default();
-        outer.layer(move |req, _| {
+        outer.routes.layer(move |req, _| {
             let inner = Arc::clone(&inner);
             async move { inner.call(req).await }
         });
@@ -168,9 +173,14 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                 config.transport.linger_timeout =
                     straumr_base::time::Timeout::After(Duration::ZERO);
                 let mut app = App::default();
-                app.route(Method::POST, "/", BodyLimit(9), |req| async {
-                    req.body().collect(BodyLimit(9)).await.map(|_| ok())
-                });
+                app.routes.add(
+                    Method::POST,
+                    "/",
+                    BodyLimit(9),
+                    straumr_server::web::Handler::future(|req| async {
+                        req.body().collect(BodyLimit(9)).await.map(|_| ok())
+                    }),
+                );
                 let info = ContextInfo::default();
                 let events = EventSink::default();
                 let ended = match driver {
@@ -234,11 +244,16 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::takeover_tokio(Response::switching_protocols("demo"), |_| async {
-                Err(Cancelled::ConnectionDeadline.into())
-            })
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::takeover_tokio(Response::switching_protocols("demo"), |_| async {
+                    Err(Cancelled::ConnectionDeadline.into())
+                })
+            }),
+        );
         let (tx, events) = mpsc::sync_channel(8);
         let server = runtime::Server::new(app).with_events(tx);
         let rt = tokio::runtime::Builder::new_current_thread()

@@ -3,10 +3,7 @@
 #[cfg(doc)]
 use super::AnyPublicKey;
 use crate::algorithm_oid;
-use crate::der::{
-    AlgorithmIdentifier, Error, Oid, Reader, algorithm_identifier, encode_context, encode_integer,
-    encode_sequence, tag,
-};
+use crate::der::{AlgorithmIdentifier, Error, Oid, Reader, tag};
 use crate::hash::HashId;
 use alloc::vec::Vec;
 
@@ -116,7 +113,7 @@ impl PssParams {
         let mgf1_hash = supported_hash(&mgf1_hash)?;
         let salt_len = match written.salt_len {
             None => DEFAULT_SALT_LEN,
-            Some(body) => match crate::der::unsigned_u32(body)? {
+            Some((position, body)) => match crate::der::unsigned_at(body, position)?.as_u32() {
                 None => return Err(PssParamsError::Rule(PssRule::SaltLengthTooWide)),
                 Some(DEFAULT_SALT_LEN) => {
                     return Err(PssParamsError::Rule(PssRule::ExplicitDefaultSaltLength));
@@ -156,22 +153,20 @@ impl<S> PssParams<S> {
     /// `DEFAULT` omitted, as DER requires; the digest `AlgorithmIdentifier`s
     /// carry absent parameters per RFC 4055 §2.1). The trailer is always omitted.
     pub fn encode(&self) -> Vec<u8> {
-        let mut body = Vec::new();
-        // hashAlgorithm: a `HashId` is never the SHA-1 default.
-        let hash = algorithm_identifier(self.hash().oid(), crate::der::Parameters::Absent);
-        body.extend_from_slice(&encode_context::<0>(&hash));
-        let mgf1_hash =
-            algorithm_identifier(self.mgf1_hash().oid(), crate::der::Parameters::Absent);
-        let mgf = algorithm_identifier(
-            algorithm_oid::ID_MGF1,
-            crate::der::Parameters::element(&mgf1_hash).expect("one encoded parameter"),
-        );
-        body.extend_from_slice(&encode_context::<1>(&mgf));
+        self.element().into_bytes()
+    }
+    pub(crate) fn element(&self) -> crate::der::Encoded {
+        use crate::der::{Encoded, Fields, Parameters};
+        let mut body = Fields::default();
+        let hash = Encoded::algorithm(self.hash().oid(), Parameters::Absent);
+        body.push(&hash.explicit::<0>());
+        let mask = Encoded::algorithm(self.mgf1_hash().oid(), Parameters::Absent);
+        let mgf = Encoded::algorithm(algorithm_oid::ID_MGF1, Parameters::Encoded(&mask));
+        body.push(&mgf.explicit::<1>());
         if self.salt_len() != DEFAULT_SALT_LEN as usize {
-            let salt = encode_integer(&self.salt_len().to_be_bytes());
-            body.extend_from_slice(&encode_context::<2>(&salt));
+            body.push(&Encoded::integer(&self.salt_len().to_be_bytes()).explicit::<2>());
         }
-        encode_sequence(&body)
+        body.sequence()
     }
 }
 
@@ -226,14 +221,18 @@ struct Written<'a> {
     /// `None` if the mask is not MGF1, whose parameters are the only ones known here.
     mgf1_hash: Option<AlgorithmIdentifier<'a>>,
     /// The body of an INTEGER, which nobody has looked at yet.
-    salt_len: Option<&'a [u8]>,
+    salt_len: Option<(usize, &'a [u8])>,
     trailer_field: Option<&'a [u8]>,
 }
 
 impl<'a> Written<'a> {
     fn read(algorithm: &AlgorithmIdentifier<'a>) -> Result<Self, Error> {
         if algorithm.oid() != algorithm_oid::ID_RSASSA_PSS {
-            return Err(Error::Malformed);
+            return Err(Error::invalid(
+                algorithm.oid_position,
+                tag::OID,
+                crate::der::Fault::PssOid,
+            ));
         }
         let mut params = algorithm.parameters().read_sequence()?;
         let mut field = |number| {
@@ -241,15 +240,20 @@ impl<'a> Written<'a> {
                 .expect("fixed field number")
                 .constructed();
             (params.peek_tag() == Some(number))
-                .then(|| params.read_tlv(number))
+                .then(|| params.read_nested(number))
                 .transpose()
         };
         let [hash, mask, salt_len, trailer_field] = [field(0)?, field(1)?, field(2)?, field(3)?];
         params.finish()?;
 
         let sha1 = AlgorithmIdentifier::new(algorithm_oid::ID_SHA1);
-        let hash = hash.map_or(Ok(sha1), AlgorithmIdentifier::from_der)?;
-        let mgf1_hash = match mask.map(AlgorithmIdentifier::from_der).transpose()? {
+        let identifier = |mut field: Reader<'a>| {
+            let id = AlgorithmIdentifier::read(&mut field)?;
+            field.finish()?;
+            Ok::<_, Error>(id)
+        };
+        let hash = hash.map_or(Ok(sha1), identifier)?;
+        let mgf1_hash = match mask.map(identifier).transpose()? {
             None => Some(sha1),
             Some(mask) if mask.oid() == algorithm_oid::ID_MGF1 => {
                 let mut parameters = mask.parameters();
@@ -257,17 +261,20 @@ impl<'a> Written<'a> {
             }
             Some(_) => None,
         };
-        let integer = |body| {
-            let mut field = Reader::new(body);
+        let integer = |mut field: Reader<'a>| {
+            let position = field.position();
             let integer = field.read_integer_body()?;
             field.finish()?;
-            Ok::<_, crate::der::Error>(integer)
+            Ok::<_, crate::der::Error>((position, integer))
         };
         Ok(Self {
             hash,
             mgf1_hash,
             salt_len: salt_len.map(integer).transpose()?,
-            trailer_field: trailer_field.map(integer).transpose()?,
+            trailer_field: trailer_field
+                .map(integer)
+                .transpose()?
+                .map(|(_, bytes)| bytes),
         })
     }
 }
@@ -283,7 +290,7 @@ fn supported_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<HashId, PssPara
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::der::encode_tlv;
+    use crate::der::{algorithm_identifier, encode_context, encode_sequence, encode_tlv};
 
     #[test]
     fn supported_parameters_roundtrip() {
@@ -306,7 +313,10 @@ mod tests {
                     let wrong = algorithm_identifier(algorithm_oid::RSA_ENCRYPTION, element);
                     let wrong = AlgorithmIdentifier::from_der(&wrong).unwrap();
                     assert!(PssParams::from_algorithm(&wrong).is_err());
-                    assert!(PssParams::named_digests(&wrong).is_err());
+                    assert_eq!(
+                        PssParams::named_digests(&wrong),
+                        Err(Error::invalid(2, tag::OID, crate::der::Fault::PssOid))
+                    );
                 }
             }
         }
@@ -323,7 +333,7 @@ mod tests {
         );
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
-                encode_context::<2>(&encode_tlv(tag::INTEGER, body))
+                encode_context::<2>(&encode_tlv(tag::Tag::INTEGER, body))
             });
             let params = [encode_context::<0>(&hash), encode_context::<1>(&mgf), salt].concat();
             let der = encode_sequence(&params);
@@ -348,15 +358,16 @@ mod tests {
             read(Some(&[0, 0xff, 0xff, 0xff, 0xff])),
             Ok(u32::MAX as usize)
         );
-        let not_der = PssParamsError::Der(Error::Malformed);
+        use crate::der::Fault;
+        let not_der = |fault| PssParamsError::Der(Error::invalid(60, tag::INTEGER, fault));
         let rule = PssParamsError::Rule;
         for (salt, refused) in [
             (&[20][..], rule(PssRule::ExplicitDefaultSaltLength)),
-            (&[0, 20], not_der),
-            (&[0, 32], not_der),
-            (&[0, 0, 0x80], not_der),
-            (&[0x80], not_der),
-            (&[], not_der),
+            (&[0, 20], not_der(Fault::NonMinimalInteger)),
+            (&[0, 32], not_der(Fault::NonMinimalInteger)),
+            (&[0, 0, 0x80], not_der(Fault::NonMinimalInteger)),
+            (&[0x80], not_der(Fault::NegativeInteger)),
+            (&[], not_der(Fault::EmptyInteger)),
             (&[1, 0, 0, 0, 0], rule(PssRule::SaltLengthTooWide)),
         ] {
             assert_eq!(read(Some(salt)), Err(refused), "{salt:?}");
@@ -377,7 +388,7 @@ mod tests {
             let fields = [
                 encode_context::<0>(&digest(hash)),
                 encode_context::<1>(&mask),
-                encode_context::<2>(&encode_tlv(tag::INTEGER, salt)),
+                encode_context::<2>(&encode_tlv(tag::Tag::INTEGER, salt)),
                 encode_context::<3>(trailer),
             ];
             let params = encode_sequence(&fields.concat());
@@ -389,7 +400,7 @@ mod tests {
                 .map(|params| params.salt_len())
         };
         let (known, foreign) = (algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA1);
-        let integer = |body: &[u8]| encode_tlv(tag::INTEGER, body);
+        let integer = |body: &[u8]| encode_tlv(tag::Tag::INTEGER, body);
         assert_eq!(read(known, &[32], &integer(&[1])), Ok(32));
 
         let null = crate::der::encode_null();

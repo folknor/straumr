@@ -87,18 +87,20 @@ pub trait HandshakeSigner: Send + Sync {
         entropy: &dyn EntropySource,
     ) -> Result<Box<dyn SignOp>, SignerFailure>;
 
-    /// The DER `SubjectPublicKeyInfo` of the public half of this key, when the
-    /// signer can produce it.
+    /// The public half of this key, when the signer can produce it. A driver
+    /// reading DER should use [`straumr_crypto::keys::AnyPublicKey::parse_spki`]
+    /// and preserve any RSA-PSS restrictions. Return a [`SignerFailure`] for
+    /// a failed read or parse, even if no key was obtained.
     ///
     /// Used by [`Identity::with_signer`](super::Identity::with_signer)
     /// to verify up front that the key belongs to the leaf certificate it is
     /// installed with, instead of letting the mismatch surface as an opaque
-    /// signature failure on the peer. The default is `None` ("unknown"), which
+    /// signature failure on the peer. The default is `Ok(None)` ("unknown"), which
     /// skips the check - a device driver that can read the public key back
     /// (PKCS#11 `CKA_PUBLIC_KEY_INFO`, a TPM `ReadPublic`) should override it.
     /// [`LocalSigner`] returns it for every in-process key.
-    fn public_key_spki(&self) -> Option<Vec<u8>> {
-        None
+    fn public_key(&self) -> Result<Option<straumr_crypto::keys::AnyPublicKey>, SignerFailure> {
+        Ok(None)
     }
 }
 
@@ -134,7 +136,7 @@ pub trait SignOp: Send {
     }
 }
 
-/// A [`HandshakeSigner`] that did not sign, and why.
+/// A [`HandshakeSigner`] that failed to read its key or sign, and why.
 ///
 /// Two of them are equal if they are the same failure, reported twice. `Debug` shows the
 /// cause only if it is known to quote nothing. `source()` gives it in any case.
@@ -142,7 +144,7 @@ pub trait SignOp: Send {
 pub struct SignerFailure(Arc<dyn core::error::Error + Send + Sync>);
 
 impl SignerFailure {
-    /// The signer could not sign because of `cause`.
+    /// The signer failed because of `cause`.
     pub fn new(cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>) -> Self {
         Self(Arc::from(cause.into()))
     }
@@ -172,7 +174,7 @@ impl core::fmt::Debug for SignerFailure {
 
 impl core::fmt::Display for SignerFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("the handshake signer did not sign")
+        f.write_str("the handshake signer failed")
     }
 }
 
@@ -409,8 +411,8 @@ impl HandshakeSigner for LocalSigner {
         Ok(Box::new(ReadySignOp { sig: Some(sig) }))
     }
 
-    fn public_key_spki(&self) -> Option<Vec<u8>> {
-        self.key.public_key().map(|pk| pk.to_spki_der())
+    fn public_key(&self) -> Result<Option<straumr_crypto::keys::AnyPublicKey>, SignerFailure> {
+        Ok(self.key.public_key())
     }
 }
 

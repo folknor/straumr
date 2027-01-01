@@ -175,7 +175,7 @@ impl Wire {
         {
             match slot.read_with(|buf| (&*self.socket).read(buf)) {
                 Ok(()) => {}
-                Err(error) if crate::time::retryable(error.kind()).is_some() => {}
+                Err(error) if crate::time::retryable(&error).is_some() => {}
                 Err(error) => return Err(error),
             }
         }

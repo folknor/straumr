@@ -1,9 +1,11 @@
 //! The server's side of a run: the server, the generator as a child, and the
 //! window between them.
 
+use straumr_bench::wire::Version;
+
 use super::stats::{self, Lines};
 use super::{Common, Driver, Shape, app, pin};
-use crate::common::{Failure, Markers, Outcome, Phases, Report, millis, read_fixture};
+use crate::common::{Failure, Outcome, Report, millis};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -29,13 +31,16 @@ struct Serving {
 
 impl Serving {
     fn start(common: &Common, app: App, admission: Admission) -> Result<Self, Failure> {
-        let acceptor = common.tls.then(|| identity(common)).transpose()?;
+        let acceptor = common
+            .transport
+            .encrypted()
+            .then(|| identity(common))
+            .transpose()?;
         let mut config = Config::default();
         // Only an eviction ends a connection that is idle.
         config.exchange.head_timeouts.idle = Some(straumr_base::time::Timeout::Off);
-        config.http2 = common
-            .h2
-            .then(|| Http2::default().with_prior_knowledge(!common.tls));
+        config.http2 = (common.version == Version::H2)
+            .then(|| Http2::default().with_prior_knowledge(!common.transport.encrypted()));
         let (tx, events) = mpsc::sync_channel(1024);
         let failed = |e: io::Error| format!("starting the server: {e}");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
@@ -102,7 +107,7 @@ impl Serving {
             .map_err(|_| "the server panicked".to_owned())?
             .map_err(|e| format!("the server: {e}"))?;
         if left > 0 {
-            return Err(format!("the server gave up on {left} connections"));
+            return Err(format!("the server gave up on {left} connections").into());
         }
         let events: Vec<_> = self
             .events
@@ -121,18 +126,22 @@ impl Serving {
             return Err(format!(
                 "the server told of {} events, such as {event:?}",
                 events.len()
-            ));
+            )
+            .into());
         }
         Ok(events.len())
     }
 }
 
 fn identity(common: &Common) -> Result<Acceptor, Failure> {
-    let (leaf, key) = (read_fixture(&common.leaf)?, read_fixture(&common.key)?);
+    let (leaf, key) = (
+        straumr_bench::fixture::Fixture::Object.read(&common.leaf)?,
+        straumr_bench::fixture::Fixture::Object.read(&common.key)?,
+    );
     Identity::from_der(vec![leaf], &key)
         .map_err(io::Error::from)
         .and_then(|identity| Acceptor::new(identity).map_err(io::Error::from))
-        .map_err(|e| format!("the server's identity: {e}"))
+        .map_err(|e| format!("the server's identity: {e}").into())
 }
 
 /// The generator's process.
@@ -157,7 +166,9 @@ impl Generator {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn_peer()
-            .map_err(|e| format!("cannot start the generator: {e}"))?;
+            .map_err(|e| {
+                crate::common::Class::Peer.error(format!("cannot start the generator: {e}"))
+            })?;
         let stdin = child.stdin.take();
         let stdout = child.lines(|_| true)?;
         Ok(Self {
@@ -170,33 +181,37 @@ impl Generator {
         self.stdout
             .next("load generator", crate::process::Step::Start.limit())
     }
-    fn hear(&mut self, word: &str) -> Outcome {
+    fn hear(&mut self, signal: super::Signal) -> Outcome {
+        let word = signal.text();
         // Only the generator sees progress during the silent work interval.
-        let line = if word == "done" {
+        let line = if signal == super::Signal::Done {
             self.stdout.unbounded_next("load generator")?
         } else {
             self.line()?
         };
-        if line == word {
+        if super::Signal::parse(&line)? == signal {
             Ok(())
         } else {
-            Err(format!("the generator said {line:?}, not {word}"))
+            Err(crate::common::Class::Peer
+                .error(format!("the generator said {line:?}, not {word}")))
         }
     }
-    fn say(&mut self, word: &str) -> Outcome {
+    fn say(&mut self, signal: super::Signal) -> Outcome {
+        let word = signal.text();
         let stdin = self.stdin.as_mut().ok_or("the generator has no stdin")?;
-        writeln!(stdin, "{word}").map_err(|e| format!("telling the generator: {e}"))
+        writeln!(stdin, "{word}")
+            .map_err(|e| crate::common::Class::Peer.error(format!("telling the generator: {e}")))
     }
     fn lines(&mut self) -> Result<Lines, Failure> {
         let mut lines = Lines::new();
         loop {
             let line = self.line()?;
-            if line == "end" {
+            if line == super::Signal::End.text() {
                 return Ok(lines);
             }
             let (key, value) = line.split_once('=').ok_or("the generator said no figure")?;
             if lines.len() >= 1024 {
-                return Err("too many load figures".to_owned());
+                return Err("too many load figures".to_owned().into());
             }
             lines.push((key.to_owned(), value.to_owned()));
         }
@@ -230,9 +245,10 @@ pub struct Plan<'a> {
 
 /// What a run came to.
 pub struct Ran {
+    pub finished: straumr_bench::window::Finished,
     pub window: Duration,
     /// Memory of the server as the window opened, in KiB.
-    pub resident: u64,
+    pub resident: usize,
     /// The generator's figures.
     lines: Lines,
 }
@@ -241,21 +257,26 @@ impl Ran {
     pub fn count(&self, key: &str) -> Result<u64, Failure> {
         let line = self.lines.iter().find(|(name, _)| name == key);
         let (_, value) = line.ok_or_else(|| format!("the generator gave no {key}"))?;
-        value.parse().map_err(|e| format!("{key} {value:?}: {e}"))
+        value
+            .parse()
+            .map_err(|e| format!("{key} {value:?}: {e}").into())
     }
 }
 
 /// One run: the server on its CPUs, the generator on its own, the window, and what
 /// is the same in every report.
-pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran, Failure> {
-    let mut phases = Phases::start(markers);
+pub fn run(
+    plan: Plan<'_>,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> Result<Ran, Failure> {
     let common = plan.common;
     let cpus = &common.cpus;
     let server = Serving::start(common, plan.app, plan.admission)?;
     let mut args = vec![
         ("cpus", pin::list(&cpus.generator)),
         ("port", server.address.port().to_string()),
-        ("protocol", if common.h2 { "h2" } else { "h1" }.to_owned()),
+        ("protocol", common.version.name().to_owned()),
         ("work", plan.work.to_owned()),
     ];
     args.push((
@@ -263,34 +284,36 @@ pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran
         serde_json::to_string(&plan.shape).map_err(|e| e.to_string())?,
     ));
     args.extend(plan.args);
-    let mut generator = Generator::start(&args, common.tls.then_some(&common.root))?;
-    generator.hear("ready")?;
+    let mut generator =
+        Generator::start(&args, common.transport.encrypted().then_some(&common.root))?;
+    generator.hear(super::Signal::Ready)?;
 
     let (mut opens, mut closes) = (plan.opens, plan.closes);
     opens();
     let resident = stats::resident_kib()?;
     stats::reset_peak()?;
     let cpu = stats::cpu_seconds()?;
-    phases.open_window();
-    generator.say("go")?;
+    let measuring = setup.open();
+    generator.say(super::Signal::Go)?;
     if let Some(mut held) = plan.held {
-        generator.hear("held")?;
+        generator.hear(super::Signal::Held)?;
         held()?;
-        generator.say("release")?;
+        generator.say(super::Signal::Release)?;
     }
-    generator.hear("done")?;
-    let window = phases.close_window();
+    generator.hear(super::Signal::Done)?;
+    let measured = measuring.close();
+    let window = measured.duration();
     let peak = stats::peak_kib()?;
     let cpu = stats::cpu_seconds()? - cpu;
     closes();
     if plan.probes {
-        generator.say("probe")?;
+        generator.say(super::Signal::Probe)?;
     }
     let lines = generator.lines()?;
     generator.finish()?;
     let workers = server.workers.unwrap_or(0);
     let events = server.finish(plan.may_tell)?;
-    phases.finish(report);
+    let finished = measured.finish(report);
     common.put(report);
     report.describe(field::SERVER_CPUS, pin::list(&cpus.server));
     report.describe(field::CLIENT_CPUS, pin::list(&cpus.generator));
@@ -313,6 +336,7 @@ pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran
     report.measure(field::SERVER_EVENTS, events);
     stats::put_all(report, lines.clone())?;
     Ok(Ran {
+        finished,
         window,
         resident,
         lines,
@@ -332,11 +356,12 @@ pub fn admission(places: u64, clients: u64) -> Result<Admission, Failure> {
 }
 
 /// How late the wakes of a helper were.
-pub fn put_late(report: &mut Report, helper: &app::Helper) {
+pub fn put_late(report: &mut Report, helper: &app::Helper) -> crate::common::Outcome {
     let late = helper.late();
     report.measure(field::WAITS, late.len());
     report.measure(field::WAKE_LATE_MEAN_US, late.mean_us());
-    report.measure(field::WAKE_LATE_P99_US, late.quantile_us(990));
+    report.measure(field::WAKE_LATE_P99_US, late.quantile_us(990)?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,7 +369,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// No gate runs a bench, and an event that is new to the server fails them all.
+    /// Any new listener event during a clean start and stop invalidates every load run.
     #[test]
     fn a_server_that_only_comes_and_goes_tells_of_nothing() {
         for driver in [Driver::Blocking, Driver::TokioCurrent, Driver::TokioMulti] {
@@ -357,14 +382,24 @@ mod tests {
                 },
                 driver,
                 cores: 1,
-                h2: false,
-                tls: false,
+                version: Version::H1,
+                transport: straumr_bench::wire::Transport::Clear,
                 root: none(),
                 leaf: none(),
                 key: none(),
             };
             let server = Serving::start(&common, App::default(), admission(4, 4).unwrap()).unwrap();
-            drop(std::net::TcpStream::connect(server.address).unwrap());
+            // connect can finish while the socket is still in the accept
+            // queue. Wait for the server to accept and close its end before
+            // requesting shutdown, or it can legitimately reject this socket.
+            use std::io::Read as _;
+            let stream = std::net::TcpStream::connect(server.address).unwrap();
+            let mut peer = straumr_host::socket::TimedSocket::new(stream).unwrap();
+            peer.set_read_timeout(straumr_base::time::Timeout::After(
+                crate::process::Step::Reply.limit(),
+            ));
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
             assert_eq!(server.finish(|_| false), Ok(0));
         }
     }

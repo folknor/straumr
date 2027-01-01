@@ -130,6 +130,9 @@ impl UploadTime {
 /// only once input is needed: content that came with the head answers the
 /// expectation by itself (RFC 9110 section 10.1.1).
 pub(crate) struct UploadPump {
+    /// Decoded bytes still owed, including any buffered input. Unknown for chunked bodies.
+    #[cfg(feature = "web")]
+    left: Option<u64>,
     pace: Pace,
     total: UploadTime,
     write: straumr_base::time::Timeout,
@@ -152,12 +155,45 @@ impl UploadPump {
         write: straumr_base::time::Timeout,
     ) -> Self {
         Self {
+            #[cfg(feature = "web")]
+            left: None,
             pace: Pace::new(window),
             total,
             write,
         }
     }
+    #[cfg(feature = "web")]
+    pub fn expecting(mut self, length: Option<u64>) -> Self {
+        self.left = length;
+        self
+    }
+
+    /// What a look for a disconnect must leave for the parser.
+    #[cfg(feature = "web")]
+    pub fn owes(&self, conn: &ServerConn) -> Option<u64> {
+        self.left
+            .map(|left| left.saturating_sub(conn.remaining_input().len() as u64))
+    }
+
     pub fn poll<'a>(
+        &mut self,
+        conn: &'a mut ServerConn,
+        now: straumr_base::time::Reading,
+    ) -> Result<UploadStep<'a>, BodyError> {
+        let step = self.decode(conn, now);
+        #[cfg(feature = "web")]
+        match &step {
+            Ok(UploadStep::Data(bytes)) => {
+                if let Some(left) = &mut self.left {
+                    *left = left.saturating_sub(bytes.len() as u64);
+                }
+            }
+            Ok(UploadStep::End) | Err(_) => self.left = Some(0),
+            Ok(UploadStep::Need(_)) => {}
+        }
+        step
+    }
+    fn decode<'a>(
         &mut self,
         conn: &'a mut ServerConn,
         now: straumr_base::time::Reading,
@@ -211,21 +247,37 @@ impl UploadPump {
         made.map_err(|error| Failed::internal(io::Error::other(error)))?;
         Ok(out)
     }
-    /// The client was waited for, from `start` until `now`.
+    /// A failed read ends decoding. Only a successful wait spends time
+    /// that a later read has to count.
     #[cfg(feature = "web")]
-    pub fn waited(&mut self, start: straumr_base::time::Reading, now: straumr_base::time::Reading) {
-        self.pace.watch(true, start);
-        self.pace.watch(false, now);
+    pub fn received(
+        &mut self,
+        origin: ReadOrigin,
+        result: Result<(), Failed>,
+    ) -> Result<(), ReadFailure> {
+        if let Err(failed) = result {
+            self.left = Some(0);
+            return Err(Self::failed(origin, failed));
+        }
+        if let ReadOrigin::Waited(start) = origin {
+            let now = straumr_base::time::now(self.total.clock.as_ref());
+            self.pace.watch(true, start);
+            self.pace.watch(false, now);
+        }
+        Ok(())
     }
 }
 
-/// Only a waited read can spend a phase budget. A callback can still
-/// answer some failures of its caller-supplied stream.
+/// A callback can still answer some failures of its caller-supplied stream.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadOrigin {
     Callback,
     #[cfg(feature = "web")]
-    Waited,
+    Waited(straumr_base::time::Reading),
+    /// The blocking driver checks the body deadline even before an immediate read.
+    #[cfg(feature = "web")]
+    Probed,
+    /// Joining more input to an existing packet checks no phase deadline.
     #[cfg(feature = "web")]
     Gather,
 }
@@ -271,7 +323,9 @@ impl UploadPump {
                 ReadOrigin::Gather => {}
                 ReadOrigin::Callback => return ReadFailure::Body(BodyError::Timeout(*limit)),
                 #[cfg(feature = "web")]
-                ReadOrigin::Waited => return ReadFailure::Body(BodyError::Timeout(*limit)),
+                ReadOrigin::Probed | ReadOrigin::Waited(_) => {
+                    return ReadFailure::Body(BodyError::Timeout(*limit));
+                }
             },
             Halt::Lost(error) if matches!(origin, ReadOrigin::Callback) => {
                 let kind = crate::time::said(error).kind();
@@ -297,10 +351,66 @@ fn gathering_cannot_charge_a_phase_timeout() {
         UploadPump::failed(ReadOrigin::Gather, expired()),
         ReadFailure::Wire(_)
     ));
-    for origin in [ReadOrigin::Callback, ReadOrigin::Waited] {
+    for origin in [
+        ReadOrigin::Callback,
+        ReadOrigin::Probed,
+        ReadOrigin::Waited(straumr_base::time::Reading::system()),
+    ] {
         assert!(matches!(
             UploadPump::failed(origin, expired()),
             ReadFailure::Body(BodyError::Timeout(UploadLimit::Total))
         ));
     }
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn probing_and_gathering_leave_the_wait_budget_to_the_peer() {
+    use crate::clock::hand;
+    use std::time::Duration;
+    use straumr_base::time::Timeout;
+    let tick = Duration::from_secs(1);
+    let mut pump = UploadPump::new(
+        UploadTime::new(Deadline::Never, &hand::clock()),
+        Timeout::After(3 * tick),
+        Timeout::Off,
+    )
+    .expecting(Some(6));
+    let mut conn = ServerConn::new();
+    let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nab";
+    assert_eq!(conn.feed(head), head.len());
+    assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+    assert_eq!(pump.owes(&conn), Some(4));
+    assert!(matches!(
+        pump.poll(&mut conn, hand::now()),
+        Ok(UploadStep::Data(b"ab"))
+    ));
+    assert_eq!(pump.owes(&conn), Some(4));
+    for origin in [ReadOrigin::Probed, ReadOrigin::Gather] {
+        hand::pass(tick);
+        assert!(pump.received(origin, Ok(())).is_ok());
+        assert_eq!(
+            pump.pace.from(hand::now()),
+            Deadline::At(hand::now() + 3 * tick)
+        );
+    }
+    let start = hand::now();
+    hand::pass(tick);
+    assert!(pump.received(ReadOrigin::Waited(start), Ok(())).is_ok());
+    assert_eq!(
+        pump.pace.from(hand::now()),
+        Deadline::At(hand::now() + 2 * tick)
+    );
+    let start = hand::now();
+    hand::pass(tick);
+    let failure = Failed::from(Halt::Budget(Budget::Body(UploadLimit::Progress)));
+    assert!(matches!(
+        pump.received(ReadOrigin::Waited(start), Err(failure)),
+        Err(ReadFailure::Body(BodyError::Timeout(UploadLimit::Progress)))
+    ));
+    assert_eq!(
+        pump.pace.from(hand::now()),
+        Deadline::At(hand::now() + 2 * tick)
+    );
+    assert_eq!(pump.owes(&conn), Some(0));
 }

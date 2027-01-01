@@ -1,3 +1,5 @@
+//! The connection modes use the same load generator and connection accounting. Keep the mode with the measured outcome in each record.
+//!
 //! `server-connect`: `--connections` connections with one request each, made by
 //! `--clients` at once.
 //!
@@ -16,7 +18,7 @@
 use super::app::{Helper, Tally};
 use super::serving::{self, Plan};
 use super::{Common, Shape};
-use crate::common::{Args, Markers, Outcome, Report, observe};
+use crate::common::{Args, Report, observe};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -63,7 +65,11 @@ fn hear(event: EventRef<'_>) {
 
 const CONTENT: &[u8] = &[super::wire::FILL; 64];
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let common = Common::enter(args)?;
     let mode = args.string("mode")?;
     let closer = args.string("closer")?;
@@ -80,17 +86,22 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut app = App::default();
     let waits = (mode == "queue").then(|| helper.clone());
     let seen = Arc::clone(&tally);
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        seen.handled.add();
-        let (seen, wait) = (Arc::clone(&seen), waits.as_ref().map(Helper::wait));
-        async move {
-            if let Some(wait) = wait {
-                let _inside = seen.placed.enter();
-                wait.await;
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            seen.handled.add();
+            let (seen, wait) = (Arc::clone(&seen), waits.as_ref().map(Helper::wait));
+            async move {
+                if let Some(wait) = wait {
+                    let _inside = seen.placed.enter();
+                    wait.await;
+                }
+                Response::new(FinalStatus::OK).body(CONTENT)
             }
-            Response::new(FinalStatus::OK).body(CONTENT)
-        }
-    });
+        }),
+    );
 
     let shape = Shape {
         close: closer == "server",
@@ -99,8 +110,16 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let ends = if evicts { "evicted" } else { &closer };
     let standing = if evicts { places } else { 0 };
     let warmup = (connections / 20).clamp(1, 1000);
-    let (before, after) = (Cell::new((0, 0)), Cell::new((0, 0)));
-    let counts = || (tally.handled.get(), EVICTED.load(Relaxed));
+    let (before, after) = (Cell::new(Reading::default()), Cell::new(Reading::default()));
+    #[derive(Clone, Copy, Default)]
+    struct Reading {
+        handled: u64,
+        evicted: u64,
+    }
+    let counts = || Reading {
+        handled: tally.handled.get(),
+        evicted: EVICTED.load(Relaxed),
+    };
     let ran = serving::run(
         Plan {
             common: &common,
@@ -127,28 +146,27 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             may_tell: |event| matches!(event, ListenerEvent::Evicted { .. }),
         },
         report,
-        markers,
+        setup,
     )
     .map_err(|error| match TROUBLE.get() {
         None => error,
         Some(first) => format!(
             "{error}; {} troubles, such as {first:?}",
             TROUBLES.load(Relaxed)
-        ),
+        )
+        .into(),
     })?;
     if let Some(first) = TROUBLE.get() {
         let troubles = TROUBLES.load(Relaxed);
-        return Err(format!(
-            "the server told of {troubles} troubles, such as {first:?}"
-        ));
+        return Err(format!("the server told of {troubles} troubles, such as {first:?}").into());
     }
-    let handled = after.get().0 - before.get().0;
-    let evicted = after.get().1 - before.get().1;
+    let handled = after.get().handled - before.get().handled;
+    let evicted = after.get().evicted - before.get().evicted;
     if handled != connections || ran.count("answered")? != handled {
-        return Err(format!("{handled} calls of the handler"));
+        return Err(format!("{handled} calls of the handler").into());
     }
     if mode == "queue" && helper.late().len() != handled {
-        return Err(format!("{} waits for {handled} calls", helper.late().len()));
+        return Err(format!("{} waits for {handled} calls", helper.late().len()).into());
     }
     let survivors = ran.count("survivors")?;
     if evicts {
@@ -158,12 +176,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         if made != closed || survivors > places || closed < warmup + connections {
             return Err(format!(
                 "{made} evictions, {closed} connections closed and {survivors} left"
-            ));
+            )
+            .into());
         }
         report.measure(field::SPARE_EVICTIONS, closed - warmup - connections);
     }
     if tally.placed.most() > places {
-        return Err(format!("{} in {places} places", tally.placed.most()));
+        return Err(format!("{} in {places} places", tally.placed.most()).into());
     }
     report.describe(field::MODE, &mode);
     report.describe(field::CLOSER, closer);
@@ -174,7 +193,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if mode == "queue" {
         report.measure(field::WAIT_US, wait_us);
         report.measure(field::MOST_PLACED, tally.placed.most());
-        serving::put_late(report, &helper);
+        serving::put_late(report, &helper)?;
     }
-    Ok(())
+    Ok(ran.finished)
 }

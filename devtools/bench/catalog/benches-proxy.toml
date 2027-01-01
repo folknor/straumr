@@ -21,9 +21,10 @@ features = ["pac"]
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Sequential requests through HttpConnector by route, by what chooses it and by paths on one origin"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -43,9 +44,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "A silent proxy before a live one under the caller's deadline: the first request and those after it"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -63,9 +65,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Reading a desktop's proxy settings through made-up gsettings and nmcli, with their starts counted"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -75,10 +78,10 @@ params.linger-ms = { integer = "u32", min = 0, max = 600, default = "0", help = 
 params.reads = { integer = "u64", max = 9007199254740991, min = 1, default = "1000", help = "readings in the window" }
 
 [data.fixtures.pac.small]
-file = "benches/proxy/small.pac"
+file = "devtools/bench/fixtures/pac/small.pac"
 
 [data.fixtures.pac.large]
-file = "benches/proxy/large.pac"
+file = "devtools/bench/fixtures/pac/large.pac"
 
 [bench.proxy-pac]
 instrument.isolation = "mount"
@@ -91,9 +94,10 @@ features = ["pac"]
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Loading a PAC script or asking a loaded one, with the memory that it takes"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -112,9 +116,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Bytes through one open tunnel, against the same stream without straumr-proxy around it"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -134,9 +139,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Opens that wait for a name server or a silent address, by a client with a setting against that"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]

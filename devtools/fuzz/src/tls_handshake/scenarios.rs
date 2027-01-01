@@ -1,5 +1,7 @@
 //! The conversations there are, by the engine that is the subject of them.
 
+use crate::tls_peers::Endpoint;
+
 use std::sync::OnceLock;
 
 use straumr_tls::tls::{ProtocolVersion, SupportedCipherSuite as Suites};
@@ -25,8 +27,8 @@ pub(super) struct Scenario {
 
 /// The scenarios of one engine, which is that of the client or that of the server.
 pub(super) struct Engine {
-    pub(super) client: bool,
-    pub(super) tls13: bool,
+    pub(super) role: Endpoint,
+    pub(super) version: ProtocolVersion,
     pub(super) scenarios: &'static [Scenario],
     pub(super) recordings: &'static [OnceLock<Recording>; 16],
 }
@@ -36,8 +38,8 @@ pub(super) static RECORDINGS: [[OnceLock<Recording>; 16]; 4] =
     [const { [const { OnceLock::new() }; 16] }; 4];
 
 pub(super) static CLIENT13: Engine = Engine {
-    client: true,
-    tls13: true,
+    role: Endpoint::Client,
+    version: ProtocolVersion::TLSv1_3,
     recordings: &RECORDINGS[0],
     scenarios: &[
         Scenario {
@@ -207,8 +209,8 @@ pub(super) static CLIENT13: Engine = Engine {
 };
 
 pub(super) static SERVER13: Engine = Engine {
-    client: false,
-    tls13: true,
+    role: Endpoint::Server,
+    version: ProtocolVersion::TLSv1_3,
     recordings: &RECORDINGS[1],
     scenarios: &[
         Scenario {
@@ -343,8 +345,8 @@ pub(super) static SERVER13: Engine = Engine {
 };
 
 pub(super) static CLIENT12: Engine = Engine {
-    client: true,
-    tls13: false,
+    role: Endpoint::Client,
+    version: ProtocolVersion::TLSv1_2,
     recordings: &RECORDINGS[2],
     scenarios: &[
         Scenario {
@@ -448,8 +450,8 @@ pub(super) static CLIENT12: Engine = Engine {
 };
 
 pub(super) static SERVER12: Engine = Engine {
-    client: false,
-    tls13: false,
+    role: Endpoint::Server,
+    version: ProtocolVersion::TLSv1_2,
     recordings: &RECORDINGS[3],
     scenarios: &[
         Scenario {

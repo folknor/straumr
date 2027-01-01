@@ -390,6 +390,37 @@ fn run_test_memory_per_connection_matches_formula() {
     assert_eq!(prepared, Err(straumr_ws::ValueError::AllocationFailed));
     assert_eq!(FAILURES.load(Relaxed), before + 1);
 
+    // Both the initial field spill and later growth can fail. No partial
+    // index survives a retry, even when the last line was already charged.
+    let fields = "x:\r\n".repeat(200);
+    let wire = format!("GET / HTTP/1.1\r\nHost: a\r\n{fields}\r\n");
+    let response = format!("HTTP/1.1 101 Switching Protocols\r\n{fields}\r\n");
+    let client = straumr_ws::ClientHandshake::with_nonce([0; 16]);
+    for cap in [0, 1024] {
+        let mut scan = straumr_http_core::h1::UpgradeHeadScan::default();
+        GLOBAL.fail_above(cap);
+        let failed = scan.request(wire.as_bytes(), wire.len()).err();
+        let refused = ServerHandshake::from_head(wire.as_bytes()).err();
+        let rejected = client.verify_head(response.as_bytes()).err();
+        GLOBAL.fail_above(usize::MAX);
+        assert_eq!(
+            failed,
+            Some(straumr_http_core::h1::UpgradeScanError::AllocationFailed)
+        );
+        assert_eq!(refused, Some(straumr_ws::RequestRefusal::AllocationFailed));
+        assert_eq!(refused.unwrap().status(), 503);
+        assert_eq!(
+            rejected,
+            Some(straumr_ws::ResponseRejected::AllocationFailed)
+        );
+        let straumr_http_core::h1::Parsed::Complete { head, .. } =
+            scan.request(wire.as_bytes(), wire.len()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(head.view().headers().count(), 201);
+    }
+
     // A doubled output allocation fails, but the additional frame still fits.
     let mut conn = Connection::server();
     conn.send_binary(&[0; 300]).unwrap();

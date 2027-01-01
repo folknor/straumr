@@ -62,6 +62,7 @@ fn every_error() -> alloc::vec::Vec<Error> {
         Error::CertificateRequired,
         Error::NoVerificationTime,
         Error::MissingServerName,
+        Error::EcdsaSigning(straumr_crypto::rng::NonceExhausted),
         Error::ScalarExhausted,
         Error::Entropy(RngError::Entropy(
             straumr_base::entropy::EntropyError::Unavailable,
@@ -146,8 +147,9 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::WriteRefused(_) => 34,
         Error::HandshakeCancelled => 35,
         Error::ScalarExhausted => 36,
+        Error::EcdsaSigning(_) => 37,
     };
-    let mut seen = [false; 37];
+    let mut seen = [false; 38];
     for error in every_error() {
         seen[place(&error)] = true;
         assert_eq!(error.diagnostic().class(), error.class());
@@ -380,7 +382,10 @@ fn local_failures_keep_their_alerts() {
         assert_eq!(diagnostic.class(), TlsFailureClass::Local);
         match &error {
             Error::Internal(_) => assert_eq!(diagnostic, TlsFailure::Internal),
-            Error::MlDsaSigning(_) | Error::RsaSigning(_) | Error::SignerFailed(_) => {
+            Error::EcdsaSigning(_)
+            | Error::MlDsaSigning(_)
+            | Error::RsaSigning(_)
+            | Error::SignerFailed(_) => {
                 assert_eq!(diagnostic, TlsFailure::Signer);
             }
             _ => assert_eq!(diagnostic, TlsFailure::Misuse),

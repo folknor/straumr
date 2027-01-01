@@ -1,0 +1,8 @@
+http-net | https://github.com/jamesgober/http-net
+Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
+License: Apache-2.0 OR MIT (LICENSES/http-net-APACHE, LICENSES/http-net-MIT)
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+src/http1.rs comes from its tests/common/, by way of the integration tests of straumr-http-core
+and src/reference.rs in straumr-test-http1. Adapted the reference parser to judge single heads,
+responses and line folds, and to report field errors, framing and offsets independently of the drivers.

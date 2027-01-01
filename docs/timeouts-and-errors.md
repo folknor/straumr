@@ -59,10 +59,10 @@ or `Client::try_tokio`). Set a timeout to `Timeout::Off` to turn it off.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `connect_timeout` | 10 s | Pool wait, DNS lookup, dial, TLS handshake, and proxy handshake (capped by `total_timeout` and any caller `Cutoff`). |
-| `head_timeout` | 120 s | Time from admission on a connection until the final response head arrives. Overridable per request with `Request::head_timeout`. |
+| `head_timeout` | 120 s | Time from admission on a connection until the final response head arrives. Overridable per request with `RequestBuilder::head_timeout`. |
 | `idle_timeout` | 30 s | Time without progress during a request upload or response body (bytes sent, received, or released by the body reader). Waiting only for the final head uses `head_timeout`. |
-| `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
-| `continue_timeout` | 1 s | With `Request::expect_continue`, the wait for `100 Continue` starts when the connection takes the request. If the wait expires while the head is still going out, the body can follow immediately. |
+| `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `RequestBuilder::timeout`. |
+| `continue_timeout` | 1 s | With `RequestBuilder::expect_continue`, the wait for `100 Continue` starts when the connection takes the request. If the wait expires while the head is still going out, the body can follow immediately. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Timeout::Off` sends none. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | How long an idle connection may stay in the pool. `Timeout::Off` removes this time limit. Pool limits still apply. A connection over `IdlePool::max_per_host` has at most 1 s to find room or be used again. Setting `idle_pool` to `None` disables reuse. |
 | `dial.keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Timeout::Off` keeps the OS default. Finite settings fail as unsupported on OpenBSD, Haiku and Vita. Elsewhere the idle time is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. Windows also sets a one-second probe interval. A failed idle setter can leave probes enabled. |
@@ -178,13 +178,19 @@ same payload on conversion to `io::Error`.
 | `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and `App::call` in the process can keep it. `web::blocking::Server` and `web::serve_connection` refuse to serve an app that has it, also one with `Timeout::Off`. An app that is called by a handler or layer of another one is not seen then: if the request came by one of those two, or by `App::call_blocking`, the layer answers with a 500 and runs nothing behind it. `Reply::error()` has `InvalidSetting::RequestTimeoutWithoutTokio`. |
 | `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. For both kinds of stream, `try_set_write_timeout` defaults to `TransportConfig::write_timeout`. It bounds the wait per 16 KiB across writes and flushes including close, and begins anew once the peer has taken everything. A takeover can retry on timeout. A parked session ends on timeout. Already queued output keeps its own allowance. The setter returns an I/O result because it also updates TCP. |
 | `tls::Stream` (`set_read_timeout`, `set_write_timeout`) | 1 day | Each read, and each write or the close, of a stream from `tls::Acceptor::accept`. |
-| `web::Concurrency::queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
+| `web::Concurrency::queue` (`timeout`) | set by the caller | Wait until this caller takes a place under the limit. A release wakes everyone waiting. A later caller can take the place first, and the time between wake and poll counts. If the wait expires, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Timeout::Off` disables heartbeats). |
 | `blocking::Config::worker_idle_timeout` | 10 s | How long an idle connection worker remains available for reuse. |
 | `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
+
+Without a configured monotonic clock the Tokio server needs a running runtime with timers.
+If that clock is unavailable, the listener returns an I/O error with `straumr_host::TokioUnavailable`
+and `web::runtime::serve_connection` reports an internal failure during setup. Tokio can panic
+when registering a timer without a driver. The panic hook still runs and a build with
+`panic = "abort"` needs the driver enabled.
 
 A Tokio takeover inherits the same per-block write budget. An outstanding
 write counts until completion or timeout, even if the application pauses
@@ -646,11 +652,17 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
     With `?` an `io::Error` becomes the client's own error again only if its
     payload is one that a `Response` gave as a reader. Any other is
     `ErrorKind::Io` with the original as its source.
+    Both `PoolFull` and `Limit` map to `io::ErrorKind::QuotaExceeded`, as do
+    worker capacity failures. A writer can report the same kind. After
+    `io::copy`, use `straumr_http::Error::from(error).kind()` to distinguish
+    a response limit from an ordinary disk quota error.
   - `straumr-dial` and `straumr-http` report a failure to get a TLS worker or its result as
-    `ErrorKind::Local(LocalKind::TlsWorker(why))`. The peer and TLS error remain available
-    through `tls()`. For a WebSocket dial this is `DialError::Connect`. In HTTP and proxy
-    I/O errors, `straumr_tls::TlsWorkerFault::Capacity` gives `QuotaExceeded` and
-    `Failure` gives `Other`.
+    `ErrorKind::Local(LocalKind::TlsWorker(why))`, including the worker that loads trust roots.
+    Other local TLS failures, such as missing randomness or verification time, give
+    `ErrorKind::Local(LocalKind::Tls)`. Both reach a WebSocket dial as `DialError::Connect`.
+    When TLS supplied an error, `tls()` gives it with the peer, even for a failure while
+    preparing the session. HTTP and proxy I/O errors use `QuotaExceeded` for
+    `straumr_tls::TlsWorkerFault::Capacity` and `Other` for the remaining local TLS failures.
   - `straumr-tls`: `tls::Error::of(&io_err)` checks only the direct payload of
     a `TlsStream` error; `straumr_tls::transport_error(&io_err)` unwraps a
     transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
@@ -750,7 +762,7 @@ the time: a `TimedSocket`, TLS over that, the stream of `dial`, or any other `st
 `bounded()` before waiting, including after an upgrade elsewhere. An `Untimed` stream or a
 parked session of `straumr-server` reports the write failure without another read.
 
-`Request::expect_continue` gives a server the chance to refuse a request before its body goes out.
+`RequestBuilder::expect_continue` gives a server the chance to refuse a request before its body goes out.
 
 ### How the client ends a connection
 
@@ -926,7 +938,7 @@ setting that asks.
   body.
 
   A server can close an idle connection just as a request starts on it. Set
-  `Config::replay` or `Request::replay` to `Replay::StaleConnection`, and the client makes
+  `Config::replay` or `RequestBuilder::replay` to `Replay::StaleConnection`, and the client makes
   such a request again, once, on a connection that came into the pool after that one was
   lost, and within the same total timeout. Each redirect that is followed can be made again
   too. It does so only if the connection came from the pool, nothing had come that is known

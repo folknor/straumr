@@ -27,7 +27,7 @@ struct Live {
     engine: Running,
     op: Option<Box<dyn SignOp>>,
     broker: Broker,
-    /// For the signer. The engine has its own.
+    /// The signer borrows this. It outlives even the server handshake settings.
     entropy: ConfigRng,
 }
 

@@ -29,7 +29,7 @@ let client = BlockingClient::try_new(Config {
     connector: Arc::new(HttpConnector::shared()),
     ..Config::default()
 })?;
-let _page = client.send(Request::get("https://example.com/")?)?.text()?;
+let _page = client.send(Request::get("https://example.com/").build()?)?.text()?;
 # Ok(())
 # }
 # fn main() {}

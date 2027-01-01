@@ -448,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_allocation_windows_release_on_unwind() {
+    fn allocation_windows_release_on_unwind() {
         static HEAP: Counting = Counting::new();
         let failed = std::panic::catch_unwind(|| {
             let _window = Window::begin(&HEAP).unwrap();

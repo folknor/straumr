@@ -112,6 +112,8 @@ mod secret_debug {
 }
 
 #[cfg(test)]
+mod pss_fixture;
+#[cfg(test)]
 mod test_util;
 #[cfg(test)]
 mod wycheproof;

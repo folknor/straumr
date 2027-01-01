@@ -1,11 +1,46 @@
-use super::*;
+use super::head;
+use straumr_server::web::{Peer, forwarded::*};
+fn loopback(peer: Peer) -> bool {
+    matches!(peer,Peer::Tcp(socket) if socket.ip().is_loopback())
+}
+fn local() -> Peer {
+    Peer::Tcp("[::ffff:127.0.0.1]:10".parse().unwrap())
+}
+#[test]
+fn unix_trust_does_not_extend_to_ip_hops() {
+    let policy = Policy::new(
+        Forwarding::XForwardedFor,
+        2,
+        |peer| matches!(peer, Peer::Unix),
+        |_| false,
+    );
+    let h = head("X-Forwarded-For: 192.0.2.1, 127.0.0.1\r\n");
+    assert!(
+        policy
+            .resolve(&h.view(), Peer::Unix)
+            .unwrap()
+            .ip()
+            .unwrap()
+            .is_loopback()
+    );
+    assert!(matches!(
+        policy.resolve(&h.view(), Peer::InProcess),
+        Ok(ClientAddress::Transport(Peer::InProcess))
+    ));
+    assert_eq!(
+        policy
+            .resolve(&head("").view(), Peer::Unix)
+            .unwrap_err()
+            .problem,
+        WalkProblem::Missing
+    );
+}
 
 #[test]
 fn forwarding_spoofs() {
     use Forwarding::*;
     let resolve = |s: &str, which, hops| {
-        Policy::new(which, hops, |ip| ip.is_loopback())
-            .resolve(&head(s).view(), "127.0.0.1".parse().unwrap())
+        Policy::new(which, hops, loopback, |ip| ip.is_loopback()).resolve(&head(s).view(), local())
     };
     assert_eq!(
         resolve(
@@ -14,7 +49,8 @@ fn forwarding_spoofs() {
             2
         )
         .unwrap()
-        .address
+        .ip()
+        .unwrap()
         .to_string(),
         "192.0.2.3"
     );
@@ -25,14 +61,16 @@ fn forwarding_spoofs() {
             1
         )
         .unwrap()
-        .address
+        .ip()
+        .unwrap()
         .to_string(),
         "2001:db8::2"
     );
     assert_eq!(
         resolve("X-Real-IP: 192.0.2.2\r\n", RealIp, 1)
             .unwrap()
-            .address
+            .ip()
+            .unwrap()
             .to_string(),
         "192.0.2.2"
     );
@@ -50,20 +88,18 @@ fn forwarding_spoofs() {
         ("X-Real-IP: 1.2.3.4\r\n", XForwardedFor),
     ] {
         assert!(resolve(s, h, 1).is_err());
-        let direct = Policy::new(h, 1, |_| false)
-            .resolve(&head(s).view(), "192.0.2.9".parse().unwrap())
+        let direct = Policy::new(h, 1, |_| false, |_| false)
+            .resolve(&head(s).view(), Peer::Tcp("192.0.2.9:10".parse().unwrap()))
             .unwrap();
-        assert_eq!(direct.address.to_string(), "192.0.2.9");
-        assert_eq!(direct.origin, Origin::Peer);
+        assert_eq!(direct.ip().unwrap().to_string(), "192.0.2.9");
+        assert!(matches!(direct, ClientAddress::Transport(Peer::Tcp(_))));
     }
 }
 #[test]
 fn web_contract_forwarded_element_grammar() {
     let resolve = |entry: &str| {
-        Policy::new(Forwarding::Forwarded, 2, |ip| ip.is_loopback()).resolve(
-            &head(&format!("Forwarded: {entry}\r\n")).view(),
-            "127.0.0.1".parse().unwrap(),
-        )
+        Policy::new(Forwarding::Forwarded, 2, loopback, |ip| ip.is_loopback())
+            .resolve(&head(&format!("Forwarded: {entry}\r\n")).view(), local())
     };
     for invalid in [
         "for= 1.2.3.4",
@@ -77,23 +113,16 @@ fn web_contract_forwarded_element_grammar() {
         "for=192.0.2.1;ext=a;EXT=b",
     ] {
         assert_eq!(
-            resolve(invalid),
-            Err(WalkError {
+            resolve(invalid).unwrap_err(),
+            WalkError {
                 field: Forwarding::Forwarded,
                 max_hops: 2,
                 problem: WalkProblem::Malformed
-            }),
+            },
             "{invalid}"
         );
     }
-    assert_eq!(
-        resolve("for=\"192.0.2.1:_a-1._\";proto=https, for=127.0.0.2;proto=http").unwrap(),
-        ClientAddress {
-            address: "192.0.2.1".parse::<std::net::IpAddr>().unwrap(),
-            origin: Origin::Header {
-                field: Forwarding::Forwarded,
-                hops: 2
-            }
-        }
+    assert!(
+        matches!(resolve(r#"for="192.0.2.1:_a-1._";proto=https, for=127.0.0.2;proto=http"#).unwrap(),ClientAddress::Header{address,field:Forwarding::Forwarded,hops:2} if address=="192.0.2.1".parse::<std::net::IpAddr>().unwrap())
     );
 }

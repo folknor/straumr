@@ -7,17 +7,22 @@ fn hold(app: &mut App) -> (Arc<AtomicUsize>, mpsc::Receiver<BodyError>) {
     let (tx, told) = mpsc::channel();
     let begun = Arc::<AtomicUsize>::default();
     let count = Arc::clone(&begun);
-    app.blocking_route(Method::POST, "/hold", BodyLimit(100), move |req| {
-        let mut body = req.body().blocking();
-        body.read_exact(&mut [0; 4])?;
-        count.fetch_add(1, Ordering::SeqCst);
-        let error = body.read(&mut [0; 4]).unwrap_err();
-        // It stays that way.
-        let again = body.read(&mut [0; 4]).unwrap_err();
-        assert_eq!(format!("{again:?}"), format!("{error:?}"));
-        tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
-        Err::<Response, _>(error)
-    });
+    app.routes.add(
+        Method::POST,
+        "/hold",
+        BodyLimit(100),
+        straumr_server::web::Handler::blocking(move |req| {
+            let mut body = req.body().blocking();
+            body.read_exact(&mut [0; 4])?;
+            count.fetch_add(1, Ordering::SeqCst);
+            let error = body.read(&mut [0; 4]).unwrap_err();
+            // It stays that way.
+            let again = body.read(&mut [0; 4]).unwrap_err();
+            assert_eq!(format!("{again:?}"), format!("{error:?}"));
+            tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
+            Err::<Response, _>(error)
+        }),
+    );
     (begun, told)
 }
 fn holding() -> (App, Arc<AtomicUsize>, mpsc::Receiver<BodyError>) {
@@ -301,19 +306,24 @@ fn a_whole_upload_outlives_its_stream() {
             let begins = Arc::clone(&begun);
             let gone = Arc::<AtomicUsize>::default();
             let ends = Arc::clone(&gone);
-            app.route(Method::POST, "/later", BodyLimit(1 << 20), move |req| {
-                let (tx, mut gate) = (tx.clone(), gate.clone());
-                begins.fetch_add(1, Ordering::SeqCst);
-                let guard = Guard(Arc::clone(&ends));
-                async move {
-                    let _guard = guard;
-                    gate.wait_for(|go| *go).await.unwrap();
-                    let body = req.body().collect(BodyLimit(1 << 20)).await;
-                    let same = body.as_ref().map(|body| *body == [7; SIZE]);
-                    tx.send(same.map_err(Clone::clone)).unwrap();
-                    body.map(|_| ok())
-                }
-            });
+            app.routes.add(
+                Method::POST,
+                "/later",
+                BodyLimit(1 << 20),
+                straumr_server::web::Handler::future(move |req| {
+                    let (tx, mut gate) = (tx.clone(), gate.clone());
+                    begins.fetch_add(1, Ordering::SeqCst);
+                    let guard = Guard(Arc::clone(&ends));
+                    async move {
+                        let _guard = guard;
+                        gate.wait_for(|go| *go).await.unwrap();
+                        let body = req.body().collect(BodyLimit(1 << 20)).await;
+                        let same = body.as_ref().map(|body| *body == [7; SIZE]);
+                        tx.send(same.map_err(Clone::clone)).unwrap();
+                        body.map(|_| ok())
+                    }
+                }),
+            );
             let server = start_with(at, app, |setup| setup.config.on_disconnect = policy);
             let mut client = server.client();
             let uploads = if breaks { KEPT } else { KEPT + 2 };
@@ -395,22 +405,27 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
             let begun = Arc::<AtomicUsize>::default();
             let count = Arc::clone(&begun);
             let mut app = App::default();
-            app.route(Method::POST, "/", BodyLimit(100), move |mut req| {
-                let (tx, mut gate) = (tx.clone(), gate.clone());
-                let count = Arc::clone(&count);
-                async move {
-                    let mut buf = [0; 4];
-                    let read = futures_lite::AsyncReadExt::read(req.reader(), &mut buf);
-                    let first = futures_lite::future::poll_once(read).await;
-                    assert!(first.is_none());
-                    count.fetch_add(1, Ordering::SeqCst);
-                    gate.wait_for(|go| *go).await.unwrap();
-                    let read = futures_lite::AsyncReadExt::read(req.reader(), &mut buf);
-                    let error = read.await.unwrap_err();
-                    tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
-                    ok()
-                }
-            });
+            app.routes.add(
+                Method::POST,
+                "/",
+                BodyLimit(100),
+                straumr_server::web::Handler::future(move |mut req| {
+                    let (tx, mut gate) = (tx.clone(), gate.clone());
+                    let count = Arc::clone(&count);
+                    async move {
+                        let mut buf = [0; 4];
+                        let read = futures_lite::AsyncReadExt::read(req.reader(), &mut buf);
+                        let first = futures_lite::future::poll_once(read).await;
+                        assert!(first.is_none());
+                        count.fetch_add(1, Ordering::SeqCst);
+                        gate.wait_for(|go| *go).await.unwrap();
+                        let read = futures_lite::AsyncReadExt::read(req.reader(), &mut buf);
+                        let error = read.await.unwrap_err();
+                        tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
+                        ok()
+                    }
+                }),
+            );
             let server = start_with(at, app, |setup| {
                 setup.config.upload_timeout = straumr_base::time::Timeout::After(MOMENT);
             });
@@ -560,7 +575,7 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
             let (tx, told) = mpsc::channel();
             let mut app = app();
             if way == Way::Layer {
-                app.layer(|req, next| async move {
+                app.routes.layer(|req, next| async move {
                     match next.run(req).await.into_forwarded_reader() {
                         Ok(reader) => Reply::stream(FinalStatus::OK, None, reader),
                         Err(error) => error.into(),
@@ -568,32 +583,37 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
                 });
             }
             let begins = Arc::clone(&begun);
-            app.route(Method::GET, "/write", BodyLimit(0), move |_| {
-                let (tx, begins) = (tx.clone(), Arc::clone(&begins));
-                let length = (way == Way::Empty).then_some(0);
-                let reply = Reply::writer(FinalStatus::OK, length, move |out| {
-                    begins.fetch_add(1, Ordering::SeqCst);
-                    let block = vec![7; if end == Ends::Slow { 1 << 16 } else { 1 }];
-                    let error = loop {
-                        let wrote = if way == Way::Empty {
-                            Ok(())
-                        } else {
-                            out.write_all(&block)
+            app.routes.add(
+                Method::GET,
+                "/write",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let (tx, begins) = (tx.clone(), Arc::clone(&begins));
+                    let length = (way == Way::Empty).then_some(0);
+                    let reply = Reply::writer(FinalStatus::OK, length, move |out| {
+                        begins.fetch_add(1, Ordering::SeqCst);
+                        let block = vec![7; if end == Ends::Slow { 1 << 16 } else { 1 }];
+                        let error = loop {
+                            let wrote = if way == Way::Empty {
+                                Ok(())
+                            } else {
+                                out.write_all(&block)
+                            };
+                            if let Err(error) = wrote.and_then(|()| out.flush()) {
+                                break error;
+                            }
+                            if end != Ends::Slow {
+                                // real-time: its pace, or the client would never see the end of it.
+                                thread::sleep(Duration::from_millis(5));
+                            }
                         };
-                        if let Err(error) = wrote.and_then(|()| out.flush()) {
-                            break error;
-                        }
-                        if end != Ends::Slow {
-                            // real-time: its pace, or the client would never see the end of it.
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                    };
-                    tx.send(error).unwrap();
-                    // Whatever it makes of that.
-                    Err(io::Error::other("the producer's own"))
-                });
-                async { reply }
-            });
+                        tx.send(error).unwrap();
+                        // Whatever it makes of that.
+                        Err(io::Error::other("the producer's own"))
+                    });
+                    async { reply }
+                }),
+            );
             let clock = HandClock::new();
             let server = start_with(at, app, ending(end, &clock));
             let mut stream = None;
@@ -685,21 +705,26 @@ fn a_producer_that_was_silent_for_too_long_hears_that() {
             let (cut_off, silent) = mpsc::channel::<()>();
             let silent = Arc::new(Mutex::new(silent));
             let mut app = app();
-            app.route(Method::GET, "/quiet", BodyLimit(0), move |_| {
-                let (tx, silent) = (tx.clone(), Arc::clone(&silent));
-                let flushed = flushed.clone();
-                let reply = Reply::writer(FinalStatus::OK, None, move |out| {
-                    out.write_all(b"x")?;
-                    out.flush()?;
-                    flushed.send(()).unwrap();
-                    // Until the client knows that nobody has waited for longer.
-                    silent.lock().unwrap().recv_timeout(patience()).unwrap();
-                    let error = out.write_all(b"y").and_then(|()| out.flush());
-                    tx.send(error.unwrap_err()).unwrap();
-                    Ok(())
-                });
-                async { reply }
-            });
+            app.routes.add(
+                Method::GET,
+                "/quiet",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let (tx, silent) = (tx.clone(), Arc::clone(&silent));
+                    let flushed = flushed.clone();
+                    let reply = Reply::writer(FinalStatus::OK, None, move |out| {
+                        out.write_all(b"x")?;
+                        out.flush()?;
+                        flushed.send(()).unwrap();
+                        // Until the client knows that nobody has waited for longer.
+                        silent.lock().unwrap().recv_timeout(patience()).unwrap();
+                        let error = out.write_all(b"y").and_then(|()| out.flush());
+                        tx.send(error.unwrap_err()).unwrap();
+                        Ok(())
+                    });
+                    async { reply }
+                }),
+            );
             let server = start_with(at, app, |setup| {
                 setup.config.silence = straumr_base::time::Timeout::After(MOMENT);
                 setup.config.transport.clocks.monotonic = Some(clock.handle());
@@ -771,18 +796,23 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
             let mut app = app();
             let entered = Arc::<AtomicUsize>::default();
             let enters = Arc::clone(&entered);
-            app.route(Method::POST, "/lose", BodyLimit(4), move |req| {
-                let count = Arc::clone(&count);
-                let guard = Guard(Arc::clone(&drops));
-                enters.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    let _guard = guard;
-                    assert!(req.body().collect(BodyLimit(4)).await.is_err());
-                    count.fetch_add(1, Ordering::SeqCst);
-                    assert!(fate != Fate::Panics, "on purpose");
-                    std::future::pending::<Response>().await
-                }
-            });
+            app.routes.add(
+                Method::POST,
+                "/lose",
+                BodyLimit(4),
+                straumr_server::web::Handler::future(move |req| {
+                    let count = Arc::clone(&count);
+                    let guard = Guard(Arc::clone(&drops));
+                    enters.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let _guard = guard;
+                        assert!(req.body().collect(BodyLimit(4)).await.is_err());
+                        count.fetch_add(1, Ordering::SeqCst);
+                        assert!(fate != Fate::Panics, "on purpose");
+                        std::future::pending::<Response>().await
+                    }
+                }),
+            );
             let server = start_with(at, app, |setup| {
                 if late {
                     setup.config.upload_timeout = straumr_base::time::Timeout::After(MOMENT);
@@ -892,15 +922,20 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
     everywhere(|at| {
         let mut app = app();
         let (tx, told) = mpsc::channel();
-        app.route(Method::POST, "/both", BodyLimit(100), move |req| {
-            let mut body = req.body().blocking();
-            let reader = thread::spawn(move || {
-                let error = body.read(&mut [0; 4]).unwrap_err();
-                BodyError::of(&error).unwrap().clone()
-            });
-            tx.send(reader).unwrap();
-            async { ok().body(vec![7; LARGE]) }
-        });
+        app.routes.add(
+            Method::POST,
+            "/both",
+            BodyLimit(100),
+            straumr_server::web::Handler::future(move |req| {
+                let mut body = req.body().blocking();
+                let reader = thread::spawn(move || {
+                    let error = body.read(&mut [0; 4]).unwrap_err();
+                    BodyError::of(&error).unwrap().clone()
+                });
+                tx.send(reader).unwrap();
+                async { ok().body(vec![7; LARGE]) }
+            }),
+        );
         let server = start_with(at, app, |setup| {
             setup.config.transport.write_timeout = straumr_base::time::Timeout::After(MOMENT);
         });
@@ -939,14 +974,19 @@ fn an_upload_that_is_cancelled_is_told_once() {
             let failed = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&failed);
             let mut app = app();
-            app.route(Method::POST, "/pass", BodyLimit(100), move |req| {
-                let count = Arc::clone(&count);
-                async move {
-                    let read = req.body().collect(BodyLimit(100)).await;
-                    count.fetch_add(1, Ordering::SeqCst);
-                    read.map(|_| ok())
-                }
-            });
+            app.routes.add(
+                Method::POST,
+                "/pass",
+                BodyLimit(100),
+                straumr_server::web::Handler::future(move |req| {
+                    let count = Arc::clone(&count);
+                    async move {
+                        let read = req.body().collect(BodyLimit(100)).await;
+                        count.fetch_add(1, Ordering::SeqCst);
+                        read.map(|_| ok())
+                    }
+                }),
+            );
             (failed, app)
         };
         let server = start_with(at, app, |setup| {

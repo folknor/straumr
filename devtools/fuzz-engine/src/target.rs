@@ -7,6 +7,10 @@ use std::{
 
 use crate::mutation::{MAX_INPUT, Rng};
 
+// One implementation can serve targets with different vocabularies
+// (the four handshake engines, for example). A union enum would still
+// need the exact per-target witnesses. Keep the independent milestone
+// list and reject an unstated mark even on a branch no seed reached.
 /// What one input arrived at. A target reports a mark after it has checked what the mark
 /// stands for, and only for something that a target reading nothing could not say.
 #[derive(Debug, Default)]
@@ -81,18 +85,17 @@ pub struct Target {
 }
 
 // The CLI and the regression directories both identify a target by name alone.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 pub(crate) fn check_names(targets: &[Target]) -> io::Result<()> {
     if targets.is_empty() {
         return Err(io::Error::other("no fuzz targets"));
     }
     let mut names = HashSet::new();
     for target in targets {
-        if matches!(target.name, "" | "minimise" | "replay")
-            || !target
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if !valid_name(target.name) {
             return Err(io::Error::other(format!(
                 "invalid target name {:?}",
                 target.name

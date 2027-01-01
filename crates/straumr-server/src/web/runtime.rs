@@ -23,10 +23,10 @@
 //! async fn serve(listener: TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<straumr_server::DrainReport> {
 //!     let mut app = App::default();
 //!     app.request_timeout(straumr_server::Timeout::After(Duration::from_secs(15)));
-//!     app.route(straumr_server::Method::POST, "/heartbeat", BodyLimit(1 << 20), |req| async move {
+//!     app.routes.add(straumr_server::Method::POST, "/heartbeat", BodyLimit(1 << 20), straumr_server::web::Handler::future(|req| async move {
 //!         let read = req.body().collect(BodyLimit(1 << 20)).await;
 //!         read.map(|_| Response::new(straumr_server::FinalStatus::NO_CONTENT))
-//!     });
+//!     }));
 //!     let mut server = Server::new(app);
 //!     server.admission.max_connections = 256;
 //!     server.admission.admission_timeout = straumr_server::Timeout::After(Duration::from_secs(1));

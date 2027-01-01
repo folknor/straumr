@@ -3,11 +3,11 @@ use super::admission::CertificateRef;
 use super::frame::CaConstraints;
 use super::inspection::{IndexedExtensions, List};
 use super::{CaStatus, Certificate, PEM_LABEL, Version, certifies};
-use crate::ident::PresentedDns;
 use crate::x509::extension::{
     ExtendedKeyUsage, Extension, Informative, KeyIdentifier, KeyUsage, Kind, NameConstraints,
     Policies, PolicyConstraints, PolicyMapping, PolicyOid, Processing,
 };
+use crate::x509::presented::PresentedDns;
 use crate::x509::{
     EncodedName, Error, KeptAlgorithm, Name, NameRef, ParseBudget, SctList, SerialNumber,
     SignatureAlgorithmIdentifier, SpkiRef, Validity,

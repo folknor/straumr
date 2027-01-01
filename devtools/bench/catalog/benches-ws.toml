@@ -3,8 +3,7 @@
 # ws-messages and ws-handshake do fixed work through straumr_ws's drivers, the
 # other end being raw frames in another process or in memory. ws-blocking-idle
 # is a fixed observation. What each measures, how to read it and which arms to
-# compare is in its script's header comment. ws-idle, the one for the Tokio
-# server at rest, is in benches-http.toml.
+# compare is in its script's header comment.
 
 [bench.ws-messages]
 instrument.isolation = "tcp"
@@ -17,9 +16,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "WebSocket messages over one connection, by driver, side, direction, size and way to receive and send"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
@@ -49,9 +49,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Opening handshakes of a WebSocket server or client, one after another over one stream"
-version = 4
-date = 2026-12-30
+version = 5
+date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 3, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 2, date = 2026-12-25, note = "No blocking server in memory: it accepts on a socket only" },
@@ -77,9 +78,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Memory, reads, wakes and answers of blocking WebSocket connections at rest over a fixed observation"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
@@ -93,3 +95,28 @@ params.size = { integer = "u32", min = 1, max = 65536, default = "200", help = "
 params.read-timeout = { integer = "u32", min = 0, max = 600000, default = "1000", help = "the read timeout of each stream in milliseconds; 0: none" }
 params.ping-interval = { integer = "u32", min = 0, max = 600000, default = "0", help = "the ping interval of the measured keepalive in milliseconds; 0: off" }
 params.seconds = { integer = "u32", min = 2, max = 600, default = "20", help = "the observation, in seconds" }
+
+[bench.ws-idle]
+instrument.isolation = "network"
+instrument.runtime = "multi"
+instrument.run = "ws::idle::run"
+instrument.required = "setup_ms window_ms teardown_ms connections idle_bytes_per_connection idle_ticks keepalive_ticks broadcast_bytes_per_connection broadcast_1_ms broadcast_2_ms broadcast_3_ms broadcast_4_ms broadcast_5_ms"
+script_file = "../benches/ws/ws-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Linux WebSocket server memory, idle and keepalive CPU ticks and five broadcasts"
+version = 5
+date = 2027-01-01
+changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
+  { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 3, date = 2026-12-29, note = "Reject mixed idle samples and timestamp each broadcast per connection" },
+  { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.connections = { integer = "u32", min = 1, max = 2550000, default = "10000", help = "loopback sockets per process, raise the descriptor limit first" }

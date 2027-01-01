@@ -1,5 +1,8 @@
 {
-  "format": "web-v1",
+  "format": "web-v2",
+  "kind": "rsa",
+  "issuer_key": "rsa3072",
+  "subject_key": "rsa2048",
   "verification_time": "2026-06-01T00:00:00Z",
   "hostname": "api.eu.shop.example",
   "names_few": 3,

@@ -218,7 +218,7 @@ fn digest_on_forwarded_requests() {
     let (addr, proxy) = DigestProxy::start("pw", false);
     let addr = addr.address();
     let c = client(through(&format!("http://u:pw@{addr}")));
-    let get = || c.send(Request::get("http://example.invalid/x?y").unwrap());
+    let get = || c.send(Request::get("http://example.invalid/x?y").build().unwrap());
     // The first request learns the nonce. Retries are the caller's.
     assert_eq!(
         get().err().map(|e| e.kind()),
@@ -239,7 +239,7 @@ fn digest_on_forwarded_requests() {
     let addr = addr.address();
     let c = client(through(&format!("http://u:bad@{addr}")));
     let get = || {
-        c.send(Request::get("http://example.invalid/").unwrap())
+        c.send(Request::get("http://example.invalid/").build().unwrap())
             .err()
     };
     assert_eq!(
@@ -280,7 +280,7 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
     .unwrap();
     for _ in 0..2 {
         let err = client
-            .send(Request::get("http://example.invalid/").unwrap())
+            .send(Request::get("http://example.invalid/").build().unwrap())
             .err()
             .unwrap();
         assert!(matches!(

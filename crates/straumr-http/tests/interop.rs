@@ -44,7 +44,7 @@ impl Peer {
         }
     }
     fn get(&self, path: &str) -> Request {
-        Request::get(&(self.base.clone() + path)).unwrap()
+        Request::get(&(self.base.clone() + path)).build().unwrap()
     }
     fn config(&self) -> Config {
         Config {
@@ -59,7 +59,9 @@ impl Peer {
         }
     }
     fn post(&self, path: &str) -> Request {
-        Request::new(Method::POST, &(self.base.clone() + path)).unwrap()
+        Request::builder(Method::POST, &(self.base.clone() + path))
+            .build()
+            .unwrap()
     }
 }
 fn both(f: impl Fn(&Peer)) {
@@ -78,7 +80,10 @@ fn interop_streams() {
             let data = vec![42; 400000];
             let request = p
                 .post("/echo")
-                .body(Body::reader(Cursor::new(data.clone()), length));
+                .into_builder()
+                .body(Body::reader(Cursor::new(data.clone()), length))
+                .build()
+                .unwrap();
             let r = c.send(request).unwrap();
             assert_eq!(r.protocol, p.protocol);
             assert_eq!(r.bytes().unwrap(), data);
@@ -86,7 +91,13 @@ fn interop_streams() {
         let r = c.send(p.get("/connections")).unwrap().text().unwrap();
         assert_eq!(r, "1");
         let r = c
-            .send(p.post("/redirect").json(&[1, 2]).unwrap())
+            .send(
+                p.post("/redirect")
+                    .into_builder()
+                    .json(&[1, 2])
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .json::<Value>()
             .unwrap();
@@ -96,7 +107,7 @@ fn interop_streams() {
         let r = c.send(p.get("/progress")).unwrap();
         assert_eq!(r.status, 308);
         assert_eq!(
-            resume::acknowledged(&r, resume::CompleteLength(100))
+            resume::drive::acknowledged(&r, resume::CompleteLength(100))
                 .unwrap()
                 .next_offset(),
             resume::ByteOffset(43)
@@ -108,6 +119,7 @@ fn interop_streams() {
                     resume::ByteOffset(3),
                     "\"v1\"",
                 )
+                .build()
                 .unwrap(),
             )
             .unwrap();
@@ -125,9 +137,10 @@ fn interop_payloads() {
                 .part("upload", Some("a.txt"), "text/plain", part);
         let req = p
             .post("/details")
+            .into_builder()
             .multipart(form)
-            .unwrap()
             .query(&[("q", "a b")])
+            .build()
             .unwrap();
         let result = c.send(req).unwrap().json::<Value>().unwrap();
         let body = result["body"].as_str().unwrap();
@@ -142,6 +155,7 @@ fn interop_payloads() {
                     resume::CompleteLength(7),
                     Body::bytes("defg"),
                 )
+                .build()
                 .unwrap(),
             )
             .unwrap()
@@ -166,8 +180,12 @@ fn interop_compression() {
                 r.bytes().is_err(),
                 "accepted trailing junk after {encoding}"
             );
-            let mut req = p.get(&format!("/{encoding}"));
-            req.decoded_limit = Some(DecodedBytes(1024));
+            let req = p
+                .get(&format!("/{encoding}"))
+                .into_builder()
+                .decoded_limit(DecodedBytes(1024))
+                .build()
+                .unwrap();
             assert_eq!(
                 c.send(req).unwrap().bytes().unwrap_err().kind(),
                 ErrorKind::Limit(LimitKind::DecodedBody)
@@ -177,8 +195,12 @@ fn interop_compression() {
             c.send(p.get("/gzip/multi")).unwrap().bytes().unwrap().len(),
             200000
         );
-        let mut req = p.get("/br");
-        req.decoded_limit = Some(DecodedBytes(1024));
+        let req = p
+            .get("/br")
+            .into_builder()
+            .decoded_limit(DecodedBytes(1024))
+            .build()
+            .unwrap();
         assert_eq!(
             c.send(req).unwrap().bytes().unwrap_err().kind(),
             ErrorKind::Limit(LimitKind::DecodedBody)
@@ -233,7 +255,10 @@ fn interop_tokio() {
                 let r = c
                     .send(
                         p.post("/echo")
-                            .body(Body::tokio(Cursor::new(vec![1; 200000]), Some(200000))),
+                            .into_builder()
+                            .body(Body::tokio(Cursor::new(vec![1; 200000]), Some(200000)))
+                            .build()
+                            .unwrap(),
                     )
                     .await
                     .unwrap();
@@ -262,7 +287,10 @@ fn interop_byte_streams() {
                     ]),
                     Some(6),
                 );
-                let response = client.send(p.post("/echo").body(body)).await.unwrap();
+                let response = client
+                    .send(p.post("/echo").into_builder().body(body).build().unwrap())
+                    .await
+                    .unwrap();
                 let mut stream = Box::pin(response.bytes_stream());
                 let mut out = Vec::new();
                 while let Some(data) = stream.next().await {
@@ -301,7 +329,7 @@ fn interop_public_https() {
         };
         let response = BlockingClient::try_new(cfg.clone())
             .unwrap()
-            .send(Request::get(host).unwrap())
+            .send(Request::get(host).build().unwrap())
             .unwrap();
         eprintln!(
             "blocking {host} {:?} {}",
@@ -317,7 +345,7 @@ fn interop_public_https() {
             .block_on(async {
                 let r = Client::try_tokio(cfg)
                     .unwrap()
-                    .send(Request::get(host).unwrap())
+                    .send(Request::get(host).build().unwrap())
                     .await
                     .unwrap();
                 eprintln!("tokio {host} {:?} {}", r.protocol, r.status);
@@ -371,7 +399,13 @@ fn interop_curl_and_node() {
         assert!(output.status.success(), "{:?}", output.stderr);
         let r = BlockingClient::try_new(peer.config())
             .unwrap()
-            .send(peer.post("/echo").body(Body::bytes("hello")))
+            .send(
+                peer.post("/echo")
+                    .into_builder()
+                    .body(Body::bytes("hello"))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(r.bytes().unwrap(), output.stdout);
     }
@@ -441,7 +475,7 @@ lines.on("close",()=>process.exit(0))
         assert_eq!(refused.err().map(alert), Some(AlertDescription::UnknownCa));
         cfg.connector = Arc::new(Direct(TlsPolicy::with_trust(own.trust())));
         let c = BlockingClient::try_new(cfg.clone()).unwrap();
-        let wrong = c.send(Request::get("https://wrong.invalid/").unwrap());
+        let wrong = c.send(Request::get("https://wrong.invalid/").build().unwrap());
         assert_eq!(
             wrong.err().map(alert),
             Some(AlertDescription::BadCertificate)

@@ -36,14 +36,14 @@ impl Request {
     /// use straumr_server::{BodyLimit, Method, web::{App, Request}};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route(Method::POST, "/greet/:name", BodyLimit(64), |req| {
+    /// app.routes.add(Method::POST, "/greet/:name", BodyLimit(64), straumr_server::web::Handler::blocking(|req| {
     ///     let name = req.param("name").and_then(|name| name.decode()).unwrap_or_default();
     ///     let greeting = req.body().blocking().collect(BodyLimit(64))?;
     ///     std::io::Result::Ok(straumr_server::Response::text(
     ///         straumr_server::FinalStatus::OK,
     ///         &format!("{} {name}", String::from_utf8_lossy(&greeting)),
     ///     ))
-    /// });
+    /// }));
     /// let request = Request::build(Method::POST, "/greet/you%20all")
     ///     .header("host", "localhost")
     ///     .body("hello")?;

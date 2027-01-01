@@ -172,7 +172,7 @@ fn resolver_endpoints_change_only_the_local_dial() {
         .unwrap();
         assert_eq!(
             client
-                .send(Request::get("http://origin.test:81/").unwrap())
+                .send(Request::get("http://origin.test:81/").build().unwrap())
                 .unwrap()
                 .status,
             204
@@ -220,7 +220,7 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                 let url = format!("http://origin.test:{}/", address.port());
                 let sent = BlockingClient::try_new(config)
                     .unwrap()
-                    .send(Request::get(&url).unwrap());
+                    .send(Request::get(&url).build().unwrap());
                 assert_eq!(sent.unwrap().status, 204, "{}", way.name);
                 &way.request
             };
@@ -347,7 +347,7 @@ fn every_connector_waits_for_the_clients_pool() {
         config.dial.dns = pool.clone();
         let sent = BlockingClient::try_new(config)
             .unwrap()
-            .send(Request::get("http://a.invalid/").unwrap());
+            .send(Request::get("http://a.invalid/").build().unwrap());
         let error = sent.err().unwrap();
         assert_eq!(error.kind(), ErrorKind::ConnectTimeout, "{}", way.name);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));

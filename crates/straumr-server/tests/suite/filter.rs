@@ -451,36 +451,41 @@ fn a_panic_below_the_filters_fails_the_body() {
     for filtered in [false, true] {
         let (tx, seen) = mpsc::channel();
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let tx = tx.clone();
-            let reply = Reply::writer(FinalStatus::OK, None, move |out| {
-                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let tx = tx.clone();
+                let reply = Reply::writer(FinalStatus::OK, None, move |out| {
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if filtered {
+                            out.write_all(b"x")?;
+                        } else {
+                            ARMED.set(true);
+                            out.write_all(&[b'x'; MORE])?;
+                        }
+                        out.flush()
+                    }));
+                    tx.send((caught.is_err(), out.flush().is_err())).unwrap();
+                    Ok(())
+                });
+                // More than the driver takes without a write, which asks for the
+                // time.
+                let push = |_: &[u8], out: &mut Vec<u8>| {
+                    ARMED.set(true);
+                    out.extend_from_slice(&[b'x'; MORE]);
+                    Ok(())
+                };
+                async move {
                     if filtered {
-                        out.write_all(b"x")?;
+                        reply.filter_body(filter(push, done, unknown).0)
                     } else {
-                        ARMED.set(true);
-                        out.write_all(&[b'x'; MORE])?;
+                        reply
                     }
-                    out.flush()
-                }));
-                tx.send((caught.is_err(), out.flush().is_err())).unwrap();
-                Ok(())
-            });
-            // More than the driver takes without a write, which asks for the
-            // time.
-            let push = |_: &[u8], out: &mut Vec<u8>| {
-                ARMED.set(true);
-                out.extend_from_slice(&[b'x'; MORE]);
-                Ok(())
-            };
-            async move {
-                if filtered {
-                    reply.filter_body(filter(push, done, unknown).0)
-                } else {
-                    reply
                 }
-            }
-        });
+            }),
+        );
         let mut config = Config::default();
         config.transport.clocks.monotonic = Some(AskedClock::new(|| {
             assert!(!ARMED.replace(false), "test clock panic");
@@ -526,21 +531,26 @@ fn a_writer_in_place_sends_nothing_once_it_says_too_much() {
     use straumr_server::BLOCK;
     let (tx, told) = mpsc::channel();
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let tx = tx.clone();
-        let reply = Reply::writer(FinalStatus::OK, Some(BLOCK as u64 + 1), move |out| {
-            out.write_all(&[b'x'; BLOCK])?;
-            // It stays with that, whatever the writer makes of it.
-            let failed = [
-                out.write(b"yz").err(),
-                out.write(b"y").err(),
-                out.flush().err(),
-            ];
-            tx.send(failed).unwrap();
-            Ok(())
-        });
-        async { reply }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let tx = tx.clone();
+            let reply = Reply::writer(FinalStatus::OK, Some(BLOCK as u64 + 1), move |out| {
+                out.write_all(&[b'x'; BLOCK])?;
+                // It stays with that, whatever the writer makes of it.
+                let failed = [
+                    out.write(b"yz").err(),
+                    out.write(b"y").err(),
+                    out.flush().err(),
+                ];
+                tx.send(failed).unwrap();
+                Ok(())
+            });
+            async { reply }
+        }),
+    );
     let (mut peer, finish) = serve(app, true, Config::default());
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -558,23 +568,28 @@ fn a_writer_in_place_sends_nothing_once_it_says_too_much() {
 fn a_writer_on_a_worker_hears_that_it_has_said_too_much() {
     let (tx, told) = mpsc::channel();
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let tx = tx.clone();
-        let reply = Reply::writer(FinalStatus::OK, Some(1), move |out| {
-            out.write_all(b"ab")?;
-            // The driver finds out, and not the worker.
-            out.flush()?;
-            let mut failed = None;
-            eventually("the driver to find out", || {
-                failed = out.flush().err();
-                failed.is_some()
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let tx = tx.clone();
+            let reply = Reply::writer(FinalStatus::OK, Some(1), move |out| {
+                out.write_all(b"ab")?;
+                // The driver finds out, and not the worker.
+                out.flush()?;
+                let mut failed = None;
+                eventually("the driver to find out", || {
+                    failed = out.flush().err();
+                    failed.is_some()
+                });
+                let error = failed.unwrap();
+                tx.send(mismatched(&error)).unwrap();
+                Err(error)
             });
-            let error = failed.unwrap();
-            tx.send(mismatched(&error)).unwrap();
-            Err(error)
-        });
-        async { reply }
-    });
+            async { reply }
+        }),
+    );
     let (mut peer, finish) = serve(app, false, Config::default());
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -616,26 +631,31 @@ fn a_silent_filter_does_not_keep_a_worker() {
         let first = Mutex::new(Some((tx, released)));
         let mut app = App::default();
         app.max_workers(1);
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let (silent, _) = filter(nothing, done, unknown);
-            let mut endless = Endless {
-                first: kind != 2,
-                gate: first.lock().unwrap().take(),
-            };
-            let reply = match kind {
-                0 => Reply::writer(FinalStatus::OK, None, move |out| {
-                    loop {
-                        let _one = endless.read(&mut [0])?;
-                        out.write_all(b"x")?;
-                        out.flush()?;
-                    }
-                })
-                .filter_body(silent),
-                1 => Reply::reader(FinalStatus::OK, None, endless).filter_body(silent),
-                _ => Reply::reader(FinalStatus::OK, Some(1), endless),
-            };
-            async { reply }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let (silent, _) = filter(nothing, done, unknown);
+                let mut endless = Endless {
+                    first: kind != 2,
+                    gate: first.lock().unwrap().take(),
+                };
+                let reply = match kind {
+                    0 => Reply::writer(FinalStatus::OK, None, move |out| {
+                        loop {
+                            let _one = endless.read(&mut [0])?;
+                            out.write_all(b"x")?;
+                            out.flush()?;
+                        }
+                    })
+                    .filter_body(silent),
+                    1 => Reply::reader(FinalStatus::OK, None, endless).filter_body(silent),
+                    _ => Reply::reader(FinalStatus::OK, Some(1), endless),
+                };
+                async { reply }
+            }),
+        );
         let call = || block_on(app.call(request())).into_reader();
         let mut reader = call().unwrap();
         started.recv_timeout(patience()).unwrap();
@@ -658,15 +678,20 @@ fn a_silent_filter_does_not_keep_a_worker() {
 fn a_silent_empty_body_does_not_keep_a_worker() {
     let (tx, ended) = mpsc::channel();
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let tx = tx.clone();
-        let reply = Reply::writer(FinalStatus::OK, Some(0), move |out| {
-            eventually("the end of the connection", || out.flush().is_err());
-            tx.send(()).unwrap();
-            Ok(())
-        });
-        async { reply.filter_body(filter(same, done, unknown).0) }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let tx = tx.clone();
+            let reply = Reply::writer(FinalStatus::OK, Some(0), move |out| {
+                eventually("the end of the connection", || out.flush().is_err());
+                tx.send(()).unwrap();
+                Ok(())
+            });
+            async { reply.filter_body(filter(same, done, unknown).0) }
+        }),
+    );
     let config = Config {
         silence: straumr_base::time::Timeout::After(Duration::from_millis(50)),
         ..Config::default()
@@ -693,20 +718,25 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
         let (seen, turn) = mpsc::channel::<()>();
         let turn = Mutex::new(Some(turn));
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let turn = turn.lock().unwrap().take().unwrap();
-            let reply = Reply::writer(FinalStatus::OK, None, move |out| {
-                out.write_all(b"abc")?;
-                out.flush()?;
-                turn.recv_timeout(patience())
-                    .map_err(|_| io::Error::other("nobody saw the head"))?;
-                if fails {
-                    return Err(io::Error::other("test failure"));
-                }
-                Ok(())
-            });
-            async { reply.filter_body(filter(nothing, done, |_| Some(0)).0) }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let turn = turn.lock().unwrap().take().unwrap();
+                let reply = Reply::writer(FinalStatus::OK, None, move |out| {
+                    out.write_all(b"abc")?;
+                    out.flush()?;
+                    turn.recv_timeout(patience())
+                        .map_err(|_| io::Error::other("nobody saw the head"))?;
+                    if fails {
+                        return Err(io::Error::other("test failure"));
+                    }
+                    Ok(())
+                });
+                async { reply.filter_body(filter(nothing, done, |_| Some(0)).0) }
+            }),
+        );
         let (mut peer, finish) = serve(app, server, Config::default());
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .unwrap();
@@ -770,14 +800,19 @@ fn what_a_reader_gives_goes_out_before_it_is_asked_again() {
             let (seen, turn) = mpsc::channel();
             let turn = Mutex::new(Some(turn));
             let mut app = App::default();
-            app.route(Method::GET, "/", BodyLimit(0), move |_| {
-                let turns = Turns(turn.lock().unwrap().take().unwrap(), 0);
-                let mut reply = Reply::reader(FinalStatus::OK, None, turns);
-                if filtered {
-                    reply = reply.filter_body(filter(same, done, unknown).0);
-                }
-                async { reply }
-            });
+            app.routes.add(
+                Method::GET,
+                "/",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let turns = Turns(turn.lock().unwrap().take().unwrap(), 0);
+                    let mut reply = Reply::reader(FinalStatus::OK, None, turns);
+                    if filtered {
+                        reply = reply.filter_body(filter(same, done, unknown).0);
+                    }
+                    async { reply }
+                }),
+            );
             let (mut peer, finish) = serve(app, server, Config::default());
             peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -841,16 +876,21 @@ fn a_source_that_waits_after_its_last_byte_is_not_waited_for() {
             let (seen, turn) = mpsc::channel();
             let turn = Mutex::new(Some(turn));
             let mut app = App::default();
-            app.route(Method::GET, "/", BodyLimit(0), move |_| {
-                let turn = turn.lock().unwrap().take().unwrap();
-                let reply = if filtered {
-                    Reply::reader(FinalStatus::OK, None, Turns(turn, 0, 3, fails))
-                        .filter_body(Two(2))
-                } else {
-                    Reply::reader(FinalStatus::OK, Some(2), Turns(turn, 0, 2, fails))
-                };
-                async { reply }
-            });
+            app.routes.add(
+                Method::GET,
+                "/",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let turn = turn.lock().unwrap().take().unwrap();
+                    let reply = if filtered {
+                        Reply::reader(FinalStatus::OK, None, Turns(turn, 0, 3, fails))
+                            .filter_body(Two(2))
+                    } else {
+                        Reply::reader(FinalStatus::OK, Some(2), Turns(turn, 0, 2, fails))
+                    };
+                    async { reply }
+                }),
+            );
             let (mut peer, finish) = serve(app, false, Config::default());
             peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -881,23 +921,33 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
     for fails in [false, true] {
         let mut app = App::default();
         let (tx, rx) = mpsc::channel();
-        app.route(Method::POST, "/", BodyLimit(9), move |req| async move {
-            assert!(req.body().collect(BodyLimit(9)).await.is_err());
-            let answer = Response::new(FinalStatus::new(422).unwrap()).body(&b"why"[..]);
-            let finish = move |out: &mut Vec<u8>| {
-                if fails {
-                    return Err(io::Error::other("test failure"));
-                }
-                out.extend_from_slice(b" not");
-                Ok(())
-            };
-            Reply::from(answer).filter_body(filter(same, finish, unknown).0)
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            straumr_server::web::Handler::future(move |req| async move {
+                assert!(req.body().collect(BodyLimit(9)).await.is_err());
+                let answer = Response::new(FinalStatus::new(422).unwrap()).body(&b"why"[..]);
+                let finish = move |out: &mut Vec<u8>| {
+                    if fails {
+                        return Err(io::Error::other("test failure"));
+                    }
+                    out.extend_from_slice(b" not");
+                    Ok(())
+                };
+                Reply::from(answer).filter_body(filter(same, finish, unknown).0)
+            }),
+        );
         let mut outer = App::default();
         let inner = Arc::new(app);
         // Without a route the upload would be refused at its head.
-        outer.route(Method::POST, "/", BodyLimit(9), |_| async { unanswered() });
-        outer.layer(move |req, _| {
+        outer.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            straumr_server::web::Handler::future(|_| async { unanswered() }),
+        );
+        outer.routes.layer(move |req, _| {
             let (inner, tx) = (Arc::clone(&inner), tx.clone());
             async move {
                 let reply = inner.call(req).await;
@@ -950,18 +1000,24 @@ fn a_filtered_answer_to_a_failed_upload_tells_head_no_length_of_its_own() {
             filter(same, finish, |n| n.map(|n| n + 1)).0
         };
         for route in [Method::HEAD, Method::POST] {
-            app.route(route, "/", BodyLimit(9), move |req| async move {
-                assert!(req.body().collect(BodyLimit(9)).await.is_err());
-                let answer = Response::new(FinalStatus::new(422).unwrap());
-                let answer = if declared {
-                    answer.body(&b""[..])
-                } else {
-                    answer
-                };
-                Reply::from(answer).filter_body(layer())
-            });
+            app.routes.add(
+                route,
+                "/",
+                BodyLimit(9),
+                straumr_server::web::Handler::future(move |req| async move {
+                    assert!(req.body().collect(BodyLimit(9)).await.is_err());
+                    let answer = Response::new(FinalStatus::new(422).unwrap());
+                    let answer = if declared {
+                        answer.body(&b""[..])
+                    } else {
+                        answer
+                    };
+                    Reply::from(answer).filter_body(layer())
+                }),
+            );
         }
-        app.layer(move |req, next| async move { next.run(req).await.filter_body(layer()) });
+        app.routes
+            .layer(move |req, next| async move { next.run(req).await.filter_body(layer()) });
         let wire = format!("{method} / {failed}");
         let out = block_on(app.exchange(wire.as_bytes(), Config::default())).unwrap();
         let out = String::from_utf8(out).unwrap();
@@ -976,9 +1032,14 @@ fn a_filtered_answer_to_a_failed_upload_tells_head_no_length_of_its_own() {
 #[test]
 fn a_filtered_buffered_reply_needs_no_patience() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::from(ok().body(&b"abc"[..])).filter_body(filter(same, done, known).0)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Reply::from(ok().body(&b"abc"[..])).filter_body(filter(same, done, known).0)
+        }),
+    );
     let config = Config {
         silence: straumr_base::time::Timeout::After(Duration::ZERO),
         ..Config::default()
@@ -1001,7 +1062,7 @@ fn a_filter_starts_nothing() {
     let counted = Arc::clone(&calls);
     let mut app = App::default();
     app.max_workers(1);
-    app.layer(|req, next| async move {
+    app.routes.layer(|req, next| async move {
         let discard = req.head().method_str() == "DELETE";
         let reply = next.run(req).await;
         if discard {
@@ -1009,7 +1070,7 @@ fn a_filter_starts_nothing() {
         }
         reply
     });
-    app.sync_layer(move |req, next| {
+    app.routes.sync_layer(move |req, next| {
         let reply = next.run(req).header("etag", "\"1\"").without_header("ETag");
         reply.filter_body(Filter {
             push: same,
@@ -1019,13 +1080,18 @@ fn a_filter_starts_nothing() {
         })
     });
     for method in [Method::DELETE, Method::GET] {
-        app.blocking_route(method, "/", BodyLimit(0), |req| {
-            let discard = req.head().method_str() == "DELETE";
-            Reply::writer(FinalStatus::OK, Some(3), move |out| {
-                assert!(!discard, "nobody gets this");
-                out.write_all(b"abc")
-            })
-        });
+        app.routes.add(
+            method,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(|req| {
+                let discard = req.head().method_str() == "DELETE";
+                Reply::writer(FinalStatus::OK, Some(3), move |out| {
+                    assert!(!discard, "nobody gets this");
+                    out.write_all(b"abc")
+                })
+            }),
+        );
     }
     let wire = b"DELETE / HTTP/1.1\r\nHost: a\r\n\r\nHEAD / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
     let out = block_on(app.exchange(wire, Config::default())).unwrap();
@@ -1087,15 +1153,21 @@ fn filtered_upload_error_is_bounded_before_commit() {
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n";
     for extra in [0, 1] {
         let mut app = App::default();
-        app.route(Method::POST, "/", BodyLimit(9), move |req| async move {
-            assert!(req.body().collect(BodyLimit(9)).await.is_err());
-            let answer = Response::new(FinalStatus::new(422).unwrap()).body(vec![1; 1024 * 1024]);
-            let tail = move |out: &mut Vec<u8>| {
-                out.resize(out.len() + extra, 2);
-                Ok(())
-            };
-            Reply::from(answer).filter_body(filter(same, tail, unknown).0)
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            straumr_server::web::Handler::future(move |req| async move {
+                assert!(req.body().collect(BodyLimit(9)).await.is_err());
+                let answer =
+                    Response::new(FinalStatus::new(422).unwrap()).body(vec![1; 1024 * 1024]);
+                let tail = move |out: &mut Vec<u8>| {
+                    out.resize(out.len() + extra, 2);
+                    Ok(())
+                };
+                Reply::from(answer).filter_body(filter(same, tail, unknown).0)
+            }),
+        );
         let output = block_on(app.exchange(input, Config::default())).unwrap();
         if extra == 0 {
             assert!(output.starts_with(b"HTTP/1.1 422 "));

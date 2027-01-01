@@ -3,8 +3,8 @@ use crate::tls::{Error, InternalFault};
 use alloc::sync::Arc;
 
 /// The server needs the identity only during the handshake. Do not run
-/// a caller's destructor while committing the Finished transition. The RNG
-/// is owned separately by the engine, and the signer by Connection.
+/// a caller's destructor while committing the Finished transition. The live
+/// session holds the entropy source and signer until after the engine goes.
 pub(super) enum ServerSetup<C> {
     Handshake(Arc<C>),
     Established {

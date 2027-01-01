@@ -136,7 +136,9 @@ pub(super) fn fetch(
     );
     let client = BlockingClient::for_purpose(config, straumr_http::ClientPurpose::PacScript)
         .map_err(judge)?;
-    let request = Request::get(location).map_err(|_| Failed(PacFetchFailure::Location))?;
+    let request = Request::get(location)
+        .build()
+        .map_err(|_| Failed(PacFetchFailure::Location))?;
     let response = client.send_within(request, budget).map_err(judge)?;
     // It says where to go on, and the client does not go there.
     let status = response.status;

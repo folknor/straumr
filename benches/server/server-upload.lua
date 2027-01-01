@@ -52,7 +52,6 @@ local BYTES_LIKE_AN_UPLOAD = 16384
 
 -- What the servers take of all uploads of an HTTP/2 connection before the
 -- application reads them.
-local CONNECTION_WINDOW = 1048576
 
 local function has_places(params)
     return params.route == "read-sync" or params.route == "collected"

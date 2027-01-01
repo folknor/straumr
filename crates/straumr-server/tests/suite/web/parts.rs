@@ -1,6 +1,9 @@
-use super::*;
+use super::head;
+use crate::support::Running;
+use futures_lite::future::block_on;
 #[cfg(feature = "multipart")]
 use straumr_server::MultipartLimit as Bound;
+use straumr_server::{BodyLimit, Response, web::*};
 
 #[cfg(feature = "multipart")]
 fn form(data: &str, limits: multipart::Limits) -> multipart::Multipart {
@@ -155,11 +158,11 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
     let (asked, asks) = mpsc::channel();
     let blocking = asked.clone();
     let mut app = App::default();
-    app.blocking_route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(1 << 10),
-        move |mut req| {
+        straumr_server::web::Handler::blocking(move |mut req| {
             let mut form = req.multipart(multipart::Limits::default())?;
             let mut names = String::new();
             for turn in 0.. {
@@ -181,7 +184,7 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
                 straumr_server::FinalStatus::OK,
                 &names,
             ))
-        },
+        }),
     );
     let part = |name: &str| format!("--abc\r\nContent-Disposition: form-data; name={name}\r\n\r\n");
     let pieces = [

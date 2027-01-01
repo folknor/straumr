@@ -272,13 +272,21 @@ fn quiet(length: Option<u64>) -> (App, oneshot::Sender<()>, mpsc::UnboundedRecei
     let (tx, dropped) = mpsc::unbounded_channel();
     let source = Mutex::new(Some(Quiet(Some(Guard(tx)), told)));
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let source = source.lock().unwrap().take().unwrap();
-        async move { Reply::stream(FinalStatus::OK, length, source) }
-    });
-    app.route(Method::GET, "/next", BodyLimit(0), |_| async {
-        Response::text(FinalStatus::OK, "next")
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let source = source.lock().unwrap().take().unwrap();
+            async move { Reply::stream(FinalStatus::OK, length, source) }
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/next",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { Response::text(FinalStatus::OK, "next") }),
+    );
     (app, finish, dropped)
 }
 
@@ -325,10 +333,15 @@ fn a_client_that_only_stops_sending_still_gets_its_reply() {
         let source = Counted(Quiet(Some(Guard(tx)), told), Arc::clone(&asked));
         let source = Mutex::new(Some(source));
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let source = source.lock().unwrap().take().unwrap();
-            async move { Reply::stream(FinalStatus::OK, None, source) }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let source = source.lock().unwrap().take().unwrap();
+                async move { Reply::stream(FinalStatus::OK, None, source) }
+            }),
+        );
         let (mut peer, serving) = in_memory(app, config(OnDisconnect::Ignore), 1024);
         peer.write_all(GET).await.unwrap();
         head(&mut peer).await;
@@ -349,9 +362,14 @@ fn a_client_that_only_stops_sending_still_gets_its_reply() {
 #[test]
 fn what_is_ready_goes_out_even_so() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::stream(FinalStatus::OK, None, &b"at once"[..])
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Reply::stream(FinalStatus::OK, None, &b"at once"[..])
+        }),
+    );
     let server = Served::start(app, config(OnDisconnect::EndRequest));
     let mut peer = server.connect();
     peer.write_all(GET).unwrap();
@@ -509,19 +527,24 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
             for method in [Method::GET, Method::POST] {
                 let (tx, enter) = (tx.clone(), enter.clone());
                 let readers = readers.clone();
-                app.route(method, "/", BodyLimit(10), move |req| {
-                    let readers = readers.clone();
-                    let guard = Guard(tx.clone());
-                    let enter = enter.clone();
-                    if does != Does::SpinsAfterRead {
-                        enter.send(()).unwrap();
-                    }
-                    async move {
-                        let _guard = guard;
-                        work(driver, does, req, enter, readers).await;
-                        Response::new(FinalStatus::OK)
-                    }
-                });
+                app.routes.add(
+                    method,
+                    "/",
+                    BodyLimit(10),
+                    straumr_server::web::Handler::future(move |req| {
+                        let readers = readers.clone();
+                        let guard = Guard(tx.clone());
+                        let enter = enter.clone();
+                        if does != Does::SpinsAfterRead {
+                            enter.send(()).unwrap();
+                        }
+                        async move {
+                            let _guard = guard;
+                            work(driver, does, req, enter, readers).await;
+                            Response::new(FinalStatus::OK)
+                        }
+                    }),
+                );
             }
             let server = driver.start(app, config(OnDisconnect::EndRequest));
             let mut peer = end.connect(server.addr);
@@ -561,14 +584,19 @@ fn a_handler_goes_on_unless_it_is_to_end_as_well() {
         let (release, gate) = oneshot::channel();
         let gate = Mutex::new(Some((gate, Guard(tx))));
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let (gate, guard) = gate.lock().unwrap().take().unwrap();
-            async move {
-                let _guard = guard;
-                gate.await.unwrap();
-                Response::text(FinalStatus::OK, "done")
-            }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let (gate, guard) = gate.lock().unwrap().take().unwrap();
+                async move {
+                    let _guard = guard;
+                    gate.await.unwrap();
+                    Response::text(FinalStatus::OK, "done")
+                }
+            }),
+        );
         let server = driver.start(app, config(OnDisconnect::EndReply));
         let mut peer = server.connect();
         peer.write_all(GET).unwrap();
@@ -595,19 +623,24 @@ fn a_handler_that_keeps_a_failed_body_goes_on_without_its_client() {
         let (tx, mut dropped) = mpsc::unbounded_channel();
         let once = Mutex::new(Some((Guard(tx), told)));
         let mut app = App::default();
-        app.route(Method::POST, "/", BodyLimit(10), move |mut req| {
-            let (guard, told) = once.lock().unwrap().take().unwrap();
-            let (failed, done) = (failed.clone(), done.clone());
-            async move {
-                assert_eq!(req.reader().read(&mut [0; 20]).await.unwrap(), 10);
-                let error = req.reader().read(&mut [0]).await.unwrap_err();
-                failed.send(error.to_string()).unwrap();
-                told.await.unwrap();
-                done.send(()).unwrap();
-                drop(guard);
-                Response::text(FinalStatus::OK, "done")
-            }
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(10),
+            straumr_server::web::Handler::future(move |mut req| {
+                let (guard, told) = once.lock().unwrap().take().unwrap();
+                let (failed, done) = (failed.clone(), done.clone());
+                async move {
+                    assert_eq!(req.reader().read(&mut [0; 20]).await.unwrap(), 10);
+                    let error = req.reader().read(&mut [0]).await.unwrap_err();
+                    failed.send(error.to_string()).unwrap();
+                    told.await.unwrap();
+                    done.send(()).unwrap();
+                    drop(guard);
+                    Response::text(FinalStatus::OK, "done")
+                }
+            }),
+        );
         let server = driver.start(app, config(OnDisconnect::Ignore));
         let mut peer = End::Reset.connect(server.addr);
         peer.write_all(LONGER).unwrap();
@@ -631,11 +664,11 @@ fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
         let (release, gate) = oneshot::channel();
         let gate = Mutex::new(Some(gate));
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             Method::POST,
             "/",
             BodyLimit(LEN as u64),
-            move |mut req: Request| {
+            straumr_server::web::Handler::future(move |mut req: Request| {
                 let gate = gate.lock().unwrap().take().unwrap();
                 async move {
                     if waits {
@@ -650,11 +683,16 @@ fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
                     req.reader().read_to_end(&mut body).await.unwrap();
                     Response::new(FinalStatus::OK).body(body)
                 }
-            },
+            }),
         );
-        app.route(Method::GET, "/next", BodyLimit(0), |_| async {
-            Response::text(FinalStatus::OK, "next")
-        });
+        app.routes.add(
+            Method::GET,
+            "/next",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Response::text(FinalStatus::OK, "next")
+            }),
+        );
         let server = driver.start(app, config(OnDisconnect::EndRequest));
         let mut peer = server.connect();
         let body: Vec<u8> = (b'a'..b'x').cycle().take(LEN).collect();
@@ -696,12 +734,17 @@ fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
 #[test]
 fn a_handler_that_gets_its_body_answers_before_the_client_has_left() {
     let mut app = App::default();
-    app.route(Method::POST, "/", BodyLimit(9), |req: Request| async move {
-        match req.body().collect(BodyLimit(9)).await {
-            Ok(body) => Response::new(FinalStatus::OK).body(body),
-            Err(_) => Response::new(FinalStatus::BAD_REQUEST),
-        }
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(|req: Request| async move {
+            match req.body().collect(BodyLimit(9)).await {
+                Ok(body) => Response::new(FinalStatus::OK).body(body),
+                Err(_) => Response::new(FinalStatus::BAD_REQUEST),
+            }
+        }),
+    );
     let server = Served::threads(app, config(OnDisconnect::EndRequest));
     for turn in 0..300 {
         // Cut short, it is an answer as well.
@@ -731,21 +774,26 @@ fn a_takeover_has_what_was_read_ahead() {
     let gate = Mutex::new(Some(gate));
     let (tx, seen) = std_mpsc::channel();
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let (gate, tx) = (gate.lock().unwrap().take().unwrap(), tx.clone());
-        async move {
-            gate.await.unwrap();
-            Reply::takeover(Response::switching_protocols("demo"), move |mut up| {
-                // The last of it may have come too late to be read ahead.
-                let mut all = up.leftover;
-                let have = all.len();
-                all.resize(4, 0);
-                up.stream.read_exact(&mut all[have..])?;
-                tx.send(all).unwrap();
-                Ok(())
-            })
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let (gate, tx) = (gate.lock().unwrap().take().unwrap(), tx.clone());
+            async move {
+                gate.await.unwrap();
+                Reply::takeover(Response::switching_protocols("demo"), move |mut up| {
+                    // The last of it may have come too late to be read ahead.
+                    let mut all = up.leftover;
+                    let have = all.len();
+                    all.resize(4, 0);
+                    up.stream.read_exact(&mut all[have..])?;
+                    tx.send(all).unwrap();
+                    Ok(())
+                })
+            }
+        }),
+    );
     let server = Served::threads(app, config(OnDisconnect::EndRequest));
     let mut peer = server.connect();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
@@ -776,14 +824,19 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
             let mut app = App::default();
             for method in [Method::GET, Method::POST] {
                 let (tx, entered) = (tx.clone(), entered.clone());
-                app.route(method, "/", BodyLimit(9), move |_| {
-                    let guard = Guard(tx.clone());
-                    entered.send(()).unwrap();
-                    async move {
-                        let _guard = guard;
-                        std::future::pending::<Response>().await
-                    }
-                });
+                app.routes.add(
+                    method,
+                    "/",
+                    BodyLimit(9),
+                    straumr_server::web::Handler::future(move |_| {
+                        let guard = Guard(tx.clone());
+                        entered.send(()).unwrap();
+                        async move {
+                            let _guard = guard;
+                            std::future::pending::<Response>().await
+                        }
+                    }),
+                );
             }
             let mut config = config(mode);
             let (clock, total) = (HandClock::new(), Duration::from_millis(100));
@@ -880,13 +933,18 @@ async fn upgraded_with_what_was_read_ahead() {
     let (go, gate) = oneshot::channel::<()>();
     let gate = Mutex::new(Some(gate));
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let gate = gate.lock().unwrap().take().unwrap();
-        async move {
-            gate.await.unwrap();
-            Reply::upgrade(Response::switching_protocols("demo"), ())
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let gate = gate.lock().unwrap().take().unwrap();
+            async move {
+                gate.await.unwrap();
+                Reply::upgrade(Response::switching_protocols("demo"), ())
+            }
+        }),
+    );
     let (stream, mut peer) = tokio::io::duplex(1024);
     let config = config(OnDisconnect::EndRequest);
     let info = ContextInfo::default();
@@ -959,10 +1017,15 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
 #[test]
 fn the_blocking_server_keeps_a_pipelined_upload() {
     let (mut app, finish, _dropped) = quiet(None);
-    app.blocking_route(Method::POST, "/", BodyLimit(9), |req: Request| {
-        let body = req.body().blocking().collect(BodyLimit(9))?;
-        Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::blocking(|req: Request| {
+            let body = req.body().blocking().collect(BodyLimit(9))?;
+            Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
+        }),
+    );
     let mut server = web::blocking::Server::new(app);
     server.config = config(OnDisconnect::EndReply);
     let server = Running::start(server);
@@ -1014,18 +1077,23 @@ fn an_end_that_was_read_is_not_read_again() {
     let body = Kept::default();
     let keep = Arc::clone(&body);
     let mut app = App::default();
-    app.route(Method::POST, "/", BodyLimit(9), move |mut req: Request| {
-        let kept = Arc::clone(&keep);
-        let source = source.lock().unwrap().take().unwrap();
-        async move {
-            let read = futures_lite::future::poll_once(req.reader().read(&mut [0])).await;
-            assert!(read.is_none());
-            let (tx, ended) = oneshot::channel();
-            *kept.lock().unwrap() = Some((req.body(), tx));
-            ended.await.unwrap();
-            Reply::stream(FinalStatus::OK, None, source)
-        }
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(9),
+        straumr_server::web::Handler::future(move |mut req: Request| {
+            let kept = Arc::clone(&keep);
+            let source = source.lock().unwrap().take().unwrap();
+            async move {
+                let read = futures_lite::future::poll_once(req.reader().read(&mut [0])).await;
+                assert!(read.is_none());
+                let (tx, ended) = oneshot::channel();
+                *kept.lock().unwrap() = Some((req.body(), tx));
+                ended.await.unwrap();
+                Reply::stream(FinalStatus::OK, None, source)
+            }
+        }),
+    );
     let request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n".to_vec();
     let stream = crate::script::Wire(Once(io::Cursor::new(request), false, body));
     let mut config = config(OnDisconnect::EndReply);
@@ -1148,26 +1216,31 @@ fn a_client_that_leaves_tls_ends_its_request() {
             for method in [Method::GET, Method::POST] {
                 let (tx, enter) = (tx.clone(), enter.clone());
                 let readers = readers.clone();
-                app.route(method, "/", BodyLimit(9), move |mut req: Request| {
-                    let guard = Guard(tx.clone());
-                    let enter = enter.clone();
-                    if body == Body::Read {
-                        let body = req.take_body();
-                        let reader = std::thread::spawn(move || {
-                            let mut body = body.blocking();
-                            assert!(matches!(body.read(&mut [0; 9]), Ok(1..)));
+                app.routes.add(
+                    method,
+                    "/",
+                    BodyLimit(9),
+                    straumr_server::web::Handler::future(move |mut req: Request| {
+                        let guard = Guard(tx.clone());
+                        let enter = enter.clone();
+                        if body == Body::Read {
+                            let body = req.take_body();
+                            let reader = std::thread::spawn(move || {
+                                let mut body = body.blocking();
+                                assert!(matches!(body.read(&mut [0; 9]), Ok(1..)));
+                                enter.send(()).unwrap();
+                                while matches!(body.read(&mut [0; 9]), Ok(1..)) {}
+                            });
+                            readers.send(reader).unwrap();
+                        } else {
                             enter.send(()).unwrap();
-                            while matches!(body.read(&mut [0; 9]), Ok(1..)) {}
-                        });
-                        readers.send(reader).unwrap();
-                    } else {
-                        enter.send(()).unwrap();
-                    }
-                    async move {
-                        let (_guard, _req) = (guard, req);
-                        std::future::pending::<Response>().await
-                    }
-                });
+                        }
+                        async move {
+                            let (_guard, _req) = (guard, req);
+                            std::future::pending::<Response>().await
+                        }
+                    }),
+                );
             }
             let (socket, addr) = support::loopback();
             let (tx, events) = std_mpsc::sync_channel(8);

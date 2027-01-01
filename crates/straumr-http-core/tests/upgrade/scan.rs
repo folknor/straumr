@@ -56,8 +56,8 @@ fn request_spans_and_length_at_every_cut() {
         Ok(Parsed::Partial)
     ));
     assert_eq!(
-        state.request(b"GET / HTTP/1.1\rx", 100).unwrap_err(),
-        HttpRule::BareCr
+        state.request(b"GET / HTTP/1.1\rx\r\n", 100).unwrap_err(),
+        HttpRule::BareCr.into()
     );
 }
 
@@ -81,7 +81,7 @@ fn bytewise_scanning_keeps_fields_across_spill() {
     invalid.extend_from_slice(b"Host: x\r\n\r\n");
     assert_eq!(
         duplicate.request(&invalid, 16384).unwrap_err(),
-        HttpRule::InvalidHost
+        HttpRule::InvalidHost.into()
     );
     wire.extend_from_slice(b"\r\n");
     let Parsed::Complete { head, len } = state.request(&wire, 16384).unwrap() else {

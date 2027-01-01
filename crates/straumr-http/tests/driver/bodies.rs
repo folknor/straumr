@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn driver_a_failed_body_never_reads_as_complete() {
     type Ask = fn(&str) -> resume::Outgoing;
-    let get: Ask = |url| Request::get(url).unwrap().into();
+    let get: Ask = |url| Request::get(url).build().unwrap().into();
     let whole = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
     for (wire, ask, reply, kind) in [
         (
@@ -18,8 +18,10 @@ fn driver_a_failed_body_never_reads_as_complete() {
         (
             u64::MAX,
             |url| {
-                let mut request = Request::get(url).unwrap();
-                request.decoded_limit = Some(DecodedBytes(2));
+                let request = Request::get(url)
+                    .decoded_limit(DecodedBytes(2))
+                    .build()
+                    .unwrap();
                 request.into()
             },
             whole,
@@ -36,6 +38,7 @@ fn driver_a_failed_body_never_reads_as_complete() {
             u64::MAX,
             |url| {
                 resume::download(url, resume::ByteOffset(3), "\"one\"")
+                    .build()
                     .unwrap()
                     .into()
             },
@@ -105,7 +108,7 @@ fn driver_a_complete_body_stays_complete() {
         ..setup()
     })
     .unwrap()
-    .send(Request::get(&url).unwrap())
+    .send(Request::get(&url).build().unwrap())
     .unwrap();
     straumr_test_support::joined("the peer", patience(), t);
     let mut body = Vec::new();
@@ -133,7 +136,10 @@ fn tokio_byte_stream_gives_a_failure_once() {
         });
         runtime.block_on(async {
             let client = Client::try_tokio(setup()).unwrap();
-            let mut response = client.send(Request::get(&url).unwrap()).await.unwrap();
+            let mut response = client
+                .send(Request::get(&url).build().unwrap())
+                .await
+                .unwrap();
             if failed_before {
                 while let Ok(chunk) = response.chunk().await {
                     assert!(chunk.is_some());
@@ -167,9 +173,10 @@ fn driver_bad_upload() {
         let (url, t) = server(|mut s| {
             drop(io::copy(&mut s, &mut io::sink()));
         });
-        let r = Request::new(Method::PUT, &url)
-            .unwrap()
-            .body(Body::reader(io::Cursor::new(*b"abcd"), Some(length)));
+        let r = Request::builder(Method::PUT, &url)
+            .body(Body::reader(io::Cursor::new(*b"abcd"), Some(length)))
+            .build()
+            .unwrap();
         let error = BlockingClient::try_new(setup())
             .unwrap()
             .send(r)
@@ -254,9 +261,10 @@ fn driver_continue_exact_length_and_late_excess() {
         assert!(!request.ends_with(b"abcd"));
     });
     let result = BlockingClient::try_new(setup()).unwrap().send(
-        Request::new(Method::PUT, &url)
-            .unwrap()
-            .body(Body::stream(reader, Some(4))),
+        Request::builder(Method::PUT, &url)
+            .body(Body::stream(reader, Some(4)))
+            .build()
+            .unwrap(),
     );
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::RequestBody));
     straumr_test_support::joined("the peer", patience(), t);
@@ -306,24 +314,19 @@ fn driver_wire_limit_and_no_content_framing() {
         });
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Protocol, "{fields}");
     }
+    assert!(Request::get("http://a/").basic("x:y", "z").build().is_err());
     assert!(
         Request::get("http://a/")
-            .unwrap()
-            .basic("x:y", "z")
-            .is_err()
-    );
-    assert!(
-        Request::get("http://a/")
-            .unwrap()
             .bearer("x\r\nInjected: true")
+            .build()
             .is_err()
     );
     assert!(
         Request::get("http://a/")
-            .unwrap()
             .bearer("secret")
+            .build()
             .unwrap()
-            .headers["authorization"]
+            .headers()["authorization"]
             .is_sensitive()
     );
 }
@@ -344,10 +347,11 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
             }),
             _ => unreachable!("{protocol:?}"),
         };
-        let mut request = Request::new(Method::PUT, &url)
-            .unwrap()
-            .body(Body::bytes("not sent"));
-        request.expect_continue = true;
+        let request = Request::builder(Method::PUT, &url)
+            .body(Body::bytes("not sent"))
+            .expect_continue()
+            .build()
+            .unwrap();
         let response = BlockingClient::try_new(Config {
             protocol: spoken(protocol),
             // However slow the peer is, the upload does not start without it.
@@ -392,7 +396,7 @@ fn buffered_helpers_have_a_separate_limit() {
     });
     let mut response = BlockingClient::try_new(cfg)
         .unwrap()
-        .send(Request::get(&url).unwrap())
+        .send(Request::get(&url).build().unwrap())
         .unwrap();
     let mut data = Vec::new();
     let mut total = 0;
@@ -424,7 +428,7 @@ fn driver_a_body_that_cannot_be_read_says_where() {
     };
     let get = |url: &str| {
         let client = BlockingClient::try_new(setup()).unwrap();
-        client.send(Request::get(url).unwrap()).unwrap()
+        client.send(Request::get(url).build().unwrap()).unwrap()
     };
     for (body, fault, line, column) in [
         (&b"[1,\n hunter2]"[..], JsonFault::Syntax, 2, 2),
@@ -452,4 +456,125 @@ fn driver_a_body_that_cannot_be_read_says_where() {
         Some(&TextError { valid_up_to: 2 })
     );
     straumr_test_support::joined("the peer", patience(), t);
+}
+
+#[test]
+fn driver_hostile_framing() {
+    for prefix in ["", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi"] {
+        let error =
+            exchange(setup(), move |s| s.write_all(prefix.as_bytes()).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Truncated);
+        #[cfg(feature = "h2")]
+        assert_eq!(error.stream(), None);
+    }
+    for response in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na".into(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            .into(),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n".into(),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nG\r\n".into(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+            .into(),
+        format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "A".repeat(66000)),
+        "HTTP/1.1 103 Early Hints\r\n\r\n".repeat(20),
+    ] {
+        assert!(
+            exchange(setup(), move |s| {
+                drop(s.write_all(response.as_bytes()));
+            })
+            .is_err()
+        );
+    }
+    assert_eq!(
+        exchange(setup(), |s| s
+            .write_all(b"HTTP/1.0 200 OK\r\n\r\nhello")
+            .unwrap())
+        .unwrap(),
+        b"hello"
+    );
+}
+#[test]
+fn driver_expect() {
+    for mode in 0..3 {
+        let clock = HandClock::new();
+        let timer = Arc::clone(&clock);
+        let (url, t) = server(move |mut s| {
+            let h = head(&mut s);
+            assert!(h.contains("expect: 100-continue"));
+            assert!(h.contains("content-length: 4"));
+            if mode == 0 {
+                s.write_all(b"HTTP/1.1 103 Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n")
+                    .unwrap();
+            }
+            if mode == 1 {
+                s.write_all(b"HTTP/1.1 417 No\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                assert_eq!(s.read(&mut [0]).unwrap(), 0);
+                return;
+            }
+            if mode == 2 {
+                let at = timer.time() + T;
+                until("the continue timer", || waiting_for(&timer, at) > 0, || {});
+                timer.advance(T);
+            }
+            let mut body = [0; 4];
+            s.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"test");
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let req = Request::builder(Method::POST, &url)
+            .body(Body::bytes("test"))
+            .expect_continue()
+            .build()
+            .unwrap();
+        let c = BlockingClient::try_new(Config {
+            clock: Some(clock),
+            continue_timeout: straumr_base::time::Timeout::After(T),
+            ..setup()
+        })
+        .unwrap();
+        let r = c.send(req).unwrap();
+        assert_eq!(r.status, if mode == 1 { 417 } else { 200 });
+        r.bytes().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
+    }
+}
+
+#[test]
+fn a_quota_error_identifies_the_reader_only_by_its_payload() {
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::QuotaExceeded.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for limited in [true, false] {
+        let (url, peer) = server(|mut s| {
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+                .unwrap();
+        });
+        let client = BlockingClient::try_new(Config {
+            wire_limit: WireBytes(u64::from(!limited)),
+            ..setup()
+        })
+        .unwrap();
+        let mut response = client.get(&url).send().unwrap();
+        let error = io::copy(&mut response, &mut Full).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
+        let kind = Error::from(error).kind();
+        assert_eq!(
+            kind,
+            if limited {
+                ErrorKind::Limit(LimitKind::WireBody)
+            } else {
+                ErrorKind::Io
+            }
+        );
+        straumr_test_support::joined("the peer", patience(), peer);
+    }
 }

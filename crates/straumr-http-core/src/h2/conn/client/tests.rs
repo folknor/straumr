@@ -7,12 +7,12 @@ use std::time::Instant;
 
 use super::*;
 use crate::grammar::TunnelAuthority;
+use crate::h2::conn::tests::{exchange, get, pair, with_method};
 use crate::h2::tests::{deliver, feed_all, initial_encoder, sid};
 
 mod adaptive_window;
 mod budgets;
 mod connect;
-mod flow;
 mod forwarding;
 mod retired;
 mod shutdown;
@@ -189,33 +189,17 @@ fn pump(c: &mut ClientConn, s: &mut ServerConn) -> (Vec<C>, Vec<S>) {
 
 fn pump_with_budget(c: &mut ClientConn, s: &mut ServerConn, passes: usize) -> (Vec<C>, Vec<S>) {
     let (mut ce, mut se) = (vec![], vec![]);
-    for _ in 0..passes {
-        let up = c.output().len();
-        deliver(s, c.output(), usize::MAX, |s| {
-            se.extend(drain_server(s));
-            Ok(())
-        })
-        .unwrap();
-        c.consume_output(up).unwrap();
-        let down = s.output().len();
-        deliver(c, s.output(), usize::MAX, |c| {
+    exchange(
+        c,
+        s,
+        passes,
+        |c| {
             ce.extend(drain_client(c));
             assert!(!matches!(ce.last(), Some(C::Error(_))), "{ce:?}");
-            Ok(())
-        })
-        .unwrap();
-        s.consume_output(down).unwrap();
-        // Consuming output can make a stream writable. Poll both sides
-        // once more after the last transfer before declaring them idle.
-        if up == 0 && down == 0 && c.output().is_empty() && s.output().is_empty() {
-            return (ce, se);
-        }
-    }
-    panic!(
-        "pump exhausted its pass budget ({passes}), {} client bytes pending, {} server bytes pending, {c:?} {s:?}",
-        c.output().len(),
-        s.output().len()
-    )
+        },
+        |s| se.extend(drain_server(s)),
+    );
+    (ce, se)
 }
 
 #[test]
@@ -251,32 +235,6 @@ fn pump_delivers_a_body_larger_than_the_input_buffer() {
     }
     assert_eq!(received, body);
     assert!(c.output().is_empty() && s.output().is_empty());
-}
-
-fn pair(server: Config) -> (ClientConn, ServerConn) {
-    let mut c = ClientConn::new(Config::new());
-    let mut s = ServerConn::new(server);
-    let (ce, se) = pump(&mut c, &mut s);
-    assert!(ce.is_empty() && se.is_empty(), "{ce:?} {se:?}");
-    assert!(c.settings_acked() && s.settings_acked());
-    (c, s)
-}
-
-fn get(path: &str) -> RequestParts<'_> {
-    with_method(crate::Method::GET, path)
-}
-fn with_method(method: crate::Method, path: &str) -> RequestParts<'_> {
-    RequestParts {
-        target: crate::h2::conn::RequestTarget::origin(
-            method,
-            Scheme::Https,
-            crate::Authority::parse("example.com").unwrap(),
-            crate::OriginForm::parse(path).unwrap(),
-        )
-        .unwrap(),
-        fields: &[],
-        marks: RequestMarks::default(),
-    }
 }
 
 fn client(config: ClientConfig) -> ClientConn {

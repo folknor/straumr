@@ -31,8 +31,7 @@ fn assemble_rsa_cert(
 
 /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
 fn pss_algid(params: straumr_crypto::rsa::PssParams) -> Vec<u8> {
-    let params = params.encode();
-    encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat())
+    crate::pss_fixture::identifier(&params.encode())
 }
 
 /// RFC 4055 §3.1: the digest of an `id-RSASSA-PSS` certificate signature
@@ -381,4 +380,19 @@ fn openssl_pss_sha384_fixtures_verify() {
     // The two keys differ; neither verifies the other's certificate.
     assert!(rsae.verify_signature_with(&pss_key).is_err());
     assert!(pss.verify_signature_with(&rsae_key).is_err());
+}
+
+#[test]
+fn certification_of_rsa_keys_is_not_transitive() {
+    use straumr_crypto::keys::PssRestriction;
+    let key = rsa_test_key_a().public_key().clone();
+    let plain = AnyPublicKey::Rsa(key.clone());
+    let restricted = |hash| AnyPublicKey::RsaPss(key.clone(), PssRestriction::for_hash(hash));
+    let a = restricted(straumr_crypto::hash::HashId::Sha256);
+    let b = restricted(straumr_crypto::hash::HashId::Sha384);
+    assert_ne!(a, b);
+    assert_ne!(a, plain);
+    assert!(crate::x509::cert::certifies(&a, &plain));
+    assert!(crate::x509::cert::certifies(&plain, &b));
+    assert!(!crate::x509::cert::certifies(&a, &b));
 }

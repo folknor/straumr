@@ -3,6 +3,15 @@ use std::{io, sync::Arc, time::Duration};
 use straumr_fuzz_engine::wire::{Break, Cue, End, Found, Full, Side, Way, Wire};
 pub use straumr_test_ws::line::*;
 
+pub const fn millis_exact(d: Duration) -> u64 {
+    assert!(d.subsec_nanos().is_multiple_of(1_000_000));
+    assert!(d.as_millis() <= u64::MAX as u128);
+    d.as_secs() * 1000 + d.subsec_millis() as u64
+}
+
+pub const ANSWER: u64 = millis_exact(straumr_host::stream::LAST_ANSWER_TIME);
+const TICK_MS: u64 = 10;
+
 /// How an input ends the connection. The last one is the word of the peer of a TLS stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Last {
@@ -53,7 +62,7 @@ impl Input<'_> {
     }
     /// A time, in steps of 10 ms.
     pub fn time(&mut self) -> u64 {
-        u64::from(self.byte()) * 10
+        u64::from(self.byte()) * TICK_MS
     }
     pub fn take(&mut self, n: usize) -> Vec<u8> {
         let n = n.min(self.0.len());
@@ -75,8 +84,65 @@ pub struct Faults {
     cost: u64,
 }
 
-/// How many bytes [`Faults::read`] takes before the number of answers.
-pub const FAULTS: usize = 10;
+// Preserve all alias bytes. Reading a partial header pads it with
+// zeros just as reading individual fields does.
+macro_rules! header {
+    ($($field:ident),+) => {
+        #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Header { $(pub $field: u8),+ }
+        impl Header {
+            fn read(input: &mut Input<'_>) -> Self { Self { $($field: input.byte()),+ } }
+            fn write(self, to: &mut Vec<u8>) { to.extend([$(self.$field),+]); }
+        }
+    };
+}
+
+header!(
+    broken, after, full_after, until, last, delay, hold, from, repeats, cost
+);
+
+impl Header {
+    pub fn cuts(
+        self,
+        mut prefix: Vec<u8>,
+        answers: &[u8],
+        cuts: &[(u8, u8)],
+        rest: bool,
+    ) -> Vec<u8> {
+        assert!(answers.len() < 32 && cuts.len() < 16);
+        self.write(&mut prefix);
+        prefix.push(u8::try_from(answers.len()).unwrap());
+        prefix.extend(answers);
+        prefix.push(u8::try_from(cuts.len()).unwrap() | if rest { 0 } else { NO_REST });
+        prefix.extend(cuts.iter().flat_map(|&(after, len)| [after, len]));
+        prefix
+    }
+
+    pub fn parts(self, prefix: Vec<u8>, answers: &[u8], parts: &[(u8, &[u8])]) -> Vec<u8> {
+        let cuts: Vec<_> = parts
+            .iter()
+            .map(|(after, bytes)| (*after, u8::try_from(bytes.len()).unwrap()))
+            .collect();
+        let mut seed = self.cuts(prefix, answers, &cuts, true);
+        seed.extend(parts.iter().flat_map(|(_, bytes)| *bytes));
+        seed
+    }
+}
+
+#[test]
+fn fault_headers_preserve_offsets_and_zero_fill() {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    for n in 0..=bytes.len() {
+        let mut input = Input(&bytes[..n]);
+        let h = Header::read(&mut input);
+        let mut out = Vec::new();
+        h.write(&mut out);
+        assert_eq!(out.len(), 10);
+        assert_eq!(out[..n.min(10)], bytes[..n.min(10)]);
+        assert!(out[n.min(10)..].iter().all(|&b| b == 0));
+        assert_eq!(input.0, &bytes[n.min(10)..n]);
+    }
+}
 
 impl Faults {
     pub fn read(input: &mut Input<'_>) -> Self {
@@ -91,22 +157,23 @@ impl Faults {
             Other,
             WouldBlock,
         ];
-        let broken = input.byte();
-        let after = usize::from(input.byte());
+        let h = Header::read(input);
+        let broken = h.broken;
+        let after = usize::from(h.after);
         let found = [Found::Writing, Found::Flushing, Found::Reading];
         let breaks = usize::from(broken % 4).checked_sub(1).map(|n| Break {
             after,
             found: found[n],
             kind: kinds[usize::from(broken / 4) % kinds.len()],
         });
-        let (after, until) = (usize::from(input.byte()), input.time());
+        let (after, until) = (usize::from(h.full_after), u64::from(h.until) * TICK_MS);
         let full = (until > 0).then_some(Full {
             after,
             until: ms(until).into(),
         });
-        let (last, last_after) = (Last::of(input.byte()), input.time());
-        let (how, from) = (input.byte(), u16::from(input.byte()));
-        let (times, cost) = (u16::from(input.byte()) * 8, u64::from(input.byte() % 32));
+        let (last, last_after) = (Last::of(h.last), u64::from(h.delay) * TICK_MS);
+        let (how, from) = (h.hold, u16::from(h.from));
+        let (times, cost) = (u16::from(h.repeats) * 8, u64::from(h.cost % 32));
         let cue = [Cue::Interrupted, Cue::PutOff, Cue::Yielded][usize::from(how % 3)];
         let count = usize::from(input.byte() % 32);
         Self {
@@ -149,17 +216,10 @@ impl Faults {
 
     /// `yields`: a stream may end a poll without a word.
     pub fn wire(&mut self, yields: bool) -> Wire {
-        if !yields {
-            for byte in &mut self.answers {
-                if *byte < 20 {
-                    *byte += 20;
-                }
-            }
-            if let Some((_, _, cue @ Cue::Yielded)) = &mut self.run {
-                *cue = Cue::PutOff;
-            }
-        }
         let mut wire = Wire::new(&self.answers);
+        if !yields {
+            wire = wire.without_yields();
+        }
         if let Some((from, times, cue)) = self.run {
             wire.script(Side::Input, [(from, Cue::Take(4096)), (times, cue)]);
         }
@@ -253,27 +313,39 @@ impl Parts {
     }
 }
 
+/// An inclusive index into a call trace or one of its prefixes.
+/// A call count (an exclusive boundary) must first lose one.
+#[derive(Clone, Copy, Debug)]
+pub struct CallNo(pub usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ByteCount(pub usize);
+
 /// How many bytes the first calls have read, up to the one with this number.
-pub fn read_by(calls: &[Call], last: usize) -> usize {
+pub fn read_by(calls: &[Call], CallNo(last): CallNo) -> ByteCount {
     let reads = calls[..=last].iter().filter(|call| call.way == Way::Read);
-    reads
-        .map(|call| match call.came {
-            Came::Bytes(n) => n,
-            _ => 0,
-        })
-        .sum()
+    ByteCount(
+        reads
+            .map(|call| match call.came {
+                Came::Bytes(n) => n,
+                _ => 0,
+            })
+            .sum(),
+    )
 }
 
 /// The number of the read with which the first `n` bytes were all there.
-pub fn read_of(calls: &[Call], n: usize) -> Option<usize> {
+pub fn read_of(calls: &[Call], ByteCount(n): ByteCount) -> Option<CallNo> {
     let mut got = 0;
-    calls.iter().position(|call| {
-        if let (Way::Read, Came::Bytes(more)) = (call.way, call.came) {
-            got += more;
-            return got >= n;
-        }
-        false
-    })
+    calls
+        .iter()
+        .position(|call| {
+            if let (Way::Read, Came::Bytes(more)) = (call.way, call.came) {
+                got += more;
+                return got >= n;
+            }
+            false
+        })
+        .map(CallNo)
 }
 
 /// The first call that told of the loss.

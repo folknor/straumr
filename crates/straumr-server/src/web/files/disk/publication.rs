@@ -36,6 +36,10 @@ impl Publication {
         use straumr_crypto::hash::{Digest, Sha256};
         match self {
             Self::Release(Revision(id)) => Ok(StrongTag::for_coding(coding, &id.to_be_bytes())),
+            // Even dev + inode can recur within one timestamp tick. A cache
+            // would have to pin open files across requests to prevent reuse,
+            // consuming descriptors and retaining unlinked files. Immutable
+            // publications have the revision path above for constant-time tags.
             Self::Local => {
                 let mut digest = Sha256::new();
                 let mut block = [0; crate::tuning::BLOCK];

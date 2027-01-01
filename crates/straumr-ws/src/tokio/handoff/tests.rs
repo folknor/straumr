@@ -273,7 +273,7 @@ async fn a_setter_panic_interrupts_a_checked_out_receiver() {
 
     let clock = Arc::new(Brittle(
         AtomicBool::new(false),
-        straumr_host::TokioClock::current(),
+        straumr_host::TokioClock::try_current().unwrap(),
     ));
     let (stream, _peer) = ::tokio::io::duplex(64);
     let (mut recv, mut send) = WebSocket::from_upgraded_with_clock(
@@ -304,7 +304,7 @@ async fn a_setter_panic_interrupts_a_checked_out_receiver() {
 async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clock() {
     let clock = Arc::new(Brittle(
         AtomicBool::new(false),
-        straumr_host::TokioClock::current(),
+        straumr_host::TokioClock::try_current().unwrap(),
     ));
     let (stream, _peer) = ::tokio::io::duplex(64);
     let (recv, mut send) = WebSocket::from_upgraded_with_clock(

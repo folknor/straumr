@@ -6,11 +6,10 @@
 //! asynchronous mutex wakes one waiter, and as long as that one does not come, all others sleep
 //! beside what is free.
 //!
-//! The places for blocking calls in `straumr-dial/src/offload.rs` look like the same thing and are
-//! not. There a place that is given back is handed to the first who waits, in the order of asking, and a
-//! future that is not polled keeps it. What a caller holds here it has taken itself, in no order,
-//! which the test `whoever_does_not_come_leaves_it_to_the_others` below is about. One home for both
-//! would have to have both rules.
+//! The places for blocking calls in straumr-dial also wake everyone. There the queue
+//! itself bounds registrations across wakes and defers wakes until the worker has
+//! settled. Here the board can watch any state, and callers count against limits
+//! of their own even when they have no watch on this board.
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct WatchId(u64);
 

@@ -26,10 +26,13 @@ pub fn crl_distribution_points(urls: &[&str]) -> Result<Extension, Error> {
             return Err(Error::Malformed(Fault::DistributionPointBlank));
         }
         // GeneralName::uniformResourceIdentifier [6] IA5String → tag 0x86.
-        let gn = encode_tlv(GeneralNameForm::Uri as u8, url.as_bytes());
+        let gn = encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Uri as u8 }>(),
+            url.as_bytes(),
+        );
         // DistributionPointName ::= CHOICE { fullName [0] GeneralNames, ... }
         // [0] IMPLICIT GeneralNames → constructed context tag 0xA0.
-        let dpn = encode_tlv(tag::context::<0>(), &gn);
+        let dpn = encode_tlv(tag::Tag::context::<0>(), &gn);
         // DistributionPoint ::= SEQUENCE {
         //   distributionPoint [0] DistributionPointName OPTIONAL,
         //   reasons [1] ReasonFlags OPTIONAL,

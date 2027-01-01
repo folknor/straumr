@@ -487,7 +487,7 @@ fn a_disconnect_decides_the_reply_before_waking_the_handler() {
             io::ErrorKind::ConnectionReset.into(),
         ));
         let retained = stream.abandon(&lost, OnDisconnect::EndReply, || {
-            unreachable!("there is no whole upload")
+            panic!("there is no whole upload")
         });
         assert_eq!(handler.woke.load(Ordering::Relaxed), 1);
         assert_eq!(retained.request.work.is_none(), started);
@@ -500,11 +500,16 @@ fn a_disconnect_decides_the_reply_before_waking_the_handler() {
 #[test]
 fn a_body_that_is_left_alone_leaves_its_room_to_the_others() {
     let mut app = App::default();
-    app.route(Method::POST, "/", BodyLimit(1 << 20), |unread| async move {
-        std::future::pending::<()>().await;
-        drop(unread);
-        Response::new(FinalStatus::OK)
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(1 << 20),
+        crate::web::Handler::future(|unread| async move {
+            std::future::pending::<()>().await;
+            drop(unread);
+            Response::new(FinalStatus::OK)
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     // So small that the client hears of every part that it has back.
@@ -573,13 +578,18 @@ fn a_body_that_is_left_alone_leaves_its_room_to_the_others() {
 fn work_that_goes_on_has_its_place_as_soon_as_its_stream_is_gone() {
     let (go, gate) = async_channel::bounded::<()>(1);
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let gate = gate.clone();
-        async move {
-            let _open = gate.recv().await;
-            Response::new(FinalStatus::OK)
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(move |_| {
+            let gate = gate.clone();
+            async move {
+                let _open = gate.recv().await;
+                Response::new(FinalStatus::OK)
+            }
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.on_disconnect = OnDisconnect::Ignore;
@@ -641,18 +651,23 @@ fn every_body_hears_of_the_end_before_any_work_goes() {
         let (told, seen) = std::sync::mpsc::channel();
         let mut app = App::default();
         let given = Arc::clone(&mails);
-        app.route(Method::POST, "/", BodyLimit(9), move |unread| {
-            let witness = Witness {
-                mails: Arc::clone(&given),
-                told: told.clone(),
-            };
-            async move {
-                let _witness = witness;
-                std::future::pending::<()>().await;
-                drop(unread);
-                Response::new(FinalStatus::OK)
-            }
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(9),
+            crate::web::Handler::future(move |unread| {
+                let witness = Witness {
+                    mails: Arc::clone(&given),
+                    told: told.clone(),
+                };
+                async move {
+                    let _witness = witness;
+                    std::future::pending::<()>().await;
+                    drop(unread);
+                    Response::new(FinalStatus::OK)
+                }
+            }),
+        );
         let (info, threads) = (ContextInfo::default(), Threads::shared());
         let mut cfg = clocked();
         cfg.on_disconnect = OnDisconnect::Ignore;

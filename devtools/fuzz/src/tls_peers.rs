@@ -31,6 +31,24 @@ use crate::fixtures::{CERTIFICATES, KEYS, now, staples, validity};
 use crate::pq::fixture_drbg::FixtureDrbg;
 use crate::tls_wire::Key;
 
+/// The speaker of a TLS message, independent of the key it uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Client,
+    Server,
+}
+impl Endpoint {
+    pub fn peer(self) -> Self {
+        match self {
+            Self::Client => Self::Server,
+            Self::Server => Self::Client,
+        }
+    }
+    pub fn from_server_bit(set: bool) -> Self {
+        if set { Self::Server } else { Self::Client }
+    }
+}
+
 /// The server's certificate is for it.
 pub const SERVER_NAME: &str = "fuzz.example";
 /// Of both ends.
@@ -71,8 +89,12 @@ pub struct Parties {
 }
 
 impl Parties {
-    pub fn of(&self, client: bool) -> &Party {
-        if client { &self.client } else { &self.server }
+    pub fn of(&self, role: Endpoint) -> &Party {
+        if role == Endpoint::Client {
+            &self.client
+        } else {
+            &self.server
+        }
     }
 }
 
@@ -89,7 +111,7 @@ impl Keys {
 static P256: LazyLock<Parties> = LazyLock::new(|| Parties {
     client: issued(
         &Issuer::from_certificate(&CERTIFICATES.ca, CertSigner::Ecdsa(&KEYS.ca)).unwrap(),
-        true,
+        Endpoint::Client,
         Key::Ecdsa(KEYS.responder.clone()),
     ),
     server: Party {
@@ -107,8 +129,12 @@ static RSA: LazyLock<Parties> = LazyLock::new(|| {
         .unwrap();
     let ca = Issuer::from_certificate(&CERTIFICATES.ca, CertSigner::Ecdsa(&KEYS.ca)).unwrap();
     Parties {
-        client: issued(&ca, true, Key::Rsa(Box::new(other))),
-        server: issued(&ca, false, Key::Rsa(Box::new(KEYS.rsa2048.clone()))),
+        client: issued(&ca, Endpoint::Client, Key::Rsa(Box::new(other))),
+        server: issued(
+            &ca,
+            Endpoint::Server,
+            Key::Rsa(Box::new(KEYS.rsa2048.clone())),
+        ),
         ca: CERTIFICATES.ca.to_der().to_vec(),
     }
 });
@@ -131,15 +157,15 @@ static ML_DSA: LazyLock<Parties> = LazyLock::new(|| {
     .unwrap();
     let ca = Issuer::from_certificate(&root, ca).unwrap();
     Parties {
-        client: issued(&ca, true, key(ParameterSet::MlDsa44, 3)),
-        server: issued(&ca, false, key(ParameterSet::MlDsa65, 5)),
+        client: issued(&ca, Endpoint::Client, key(ParameterSet::MlDsa44, 3)),
+        server: issued(&ca, Endpoint::Server, key(ParameterSet::MlDsa65, 5)),
         ca: root.to_der().to_vec(),
     }
 });
 
 /// The subject's certificate by `ca`, whose name is that of the CA of the fixtures.
-fn issued(ca: &Issuer<'_>, client: bool, key: Key) -> Party {
-    let usage = if client {
+fn issued(ca: &Issuer<'_>, role: Endpoint, key: Key) -> Party {
+    let usage = if role == Endpoint::Client {
         oid::ID_KP_CLIENT_AUTH
     } else {
         oid::ID_KP_SERVER_AUTH
@@ -149,7 +175,7 @@ fn issued(ca: &Issuer<'_>, client: bool, key: Key) -> Party {
         key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         extended_key_usage(&[usage]).unwrap(),
     ];
-    let (name, serial) = if client {
+    let (name, serial) = if role == Endpoint::Client {
         ("Fuzz client", 6)
     } else {
         extensions.push(subject_alt_name(&[GeneralName::dns(SERVER_NAME).unwrap()]).unwrap());

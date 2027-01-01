@@ -788,3 +788,6 @@ impl Verifier<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod issuers_tests;

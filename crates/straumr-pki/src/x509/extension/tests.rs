@@ -598,7 +598,10 @@ fn a_broken_policy_extension_says_what_is_wrong_with_it() {
     let twice = Error::Malformed(Fault::DuplicatePolicy);
     for (value, error) in [
         (nothing.clone(), Error::Malformed(Fault::EmptyPolicies)),
-        (list(&[encode_sequence(&one), encode_sequence(&one)]), twice),
+        (
+            list(&[encode_sequence(&one), encode_sequence(&one)]),
+            twice.clone(),
+        ),
         (
             list(&[list(&[one.clone(), nothing.clone()])]),
             Error::Malformed(Fault::EmptyQualifiers),

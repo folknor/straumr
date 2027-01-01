@@ -5,6 +5,26 @@ use crate::{
     grammar::{FieldSyntax, Protocol, check_trimmed_value, is_token, list_members, trim_ows},
 };
 
+/// Digests describe the bytes before a content transformation.
+/// A preference for a digest does not describe any bytes.
+pub const DIGESTS: [&str; 4] = ["digest", "content-digest", "repr-digest", "content-md5"];
+
+/// Metadata that prevents recoding, apart from the separate strength
+/// check for entity tags and the check of the existing content coding.
+pub fn fixed_representation_fields() -> impl Iterator<Item = &'static str> {
+    ["last-modified", "content-range"]
+        .into_iter()
+        .chain(DIGESTS)
+}
+
+/// Fields to remove when replacing a representation. Framing is managed
+/// by the writer. A layer changing the media type must update that too.
+pub fn representation_fields() -> impl Iterator<Item = &'static str> {
+    ["etag", "content-encoding"]
+        .into_iter()
+        .chain(fixed_representation_fields())
+}
+
 pub const PROXY_AUTHENTICATE: &str = "proxy-authenticate";
 pub const PROXY_AUTHORIZATION: &str = "proxy-authorization";
 /// Conventional HTTP/1 spelling when writing CONNECT by hand.

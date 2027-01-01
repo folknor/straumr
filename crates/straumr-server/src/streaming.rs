@@ -1,17 +1,13 @@
 //! Streaming connections and the message contract shared with applications.
 // What a peer sends and the order in which calls come must not end in a panic. A state that
-// has to be there is part of a type, or its absence is an error: docs/lints.md. Tests are
-// left out, and so is the library as they are built with it.
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
+// has to be there is part of a type, or its absence is an error: docs/lints.md.
+#![deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
 )]
 use crate::events::Whose;
 use std::sync::Arc;

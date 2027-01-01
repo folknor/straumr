@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Config::default()
     })?;
     for _ in 0..2 {
-        let response = client.send(Request::get(&url)?).await?;
+        let response = client.send(Request::get(&url).build()?).await?;
         println!("{}", response.text().await?);
     }
     Ok(())

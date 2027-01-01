@@ -131,6 +131,12 @@ impl<'a> ResponseHead<'a> {
         self.info.version
     }
 
+    /// Strict membership of upgrade in Connection across all field lines.
+    #[must_use]
+    pub fn connection_upgrade(&self) -> super::Membership {
+        self.info.connection_upgrade
+    }
+
     /// How the response body is delimited (accounts for `HEAD` requests and
     /// bodiless status codes).
     ///

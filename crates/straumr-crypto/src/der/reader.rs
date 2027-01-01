@@ -1,9 +1,13 @@
-use super::{Error, Oid, SmallCode, UnsignedInteger, tag, unsigned_integer};
+use super::{Error, Fault, Oid, SmallCode, UnsignedInteger, tag};
 
 /// A cursor that reads DER values from a borrowed byte slice.
 #[derive(Clone)]
 pub struct Reader<'a> {
     end: usize,
+    // Keep key framing failures relative to the outer document, including
+    // algorithm parameters and embedded SEC 1 and PKCS#1 values. Other
+    // document grammars supply their own field context.
+    pub(super) key: bool,
     data: &'a [u8],
 }
 
@@ -19,6 +23,7 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         Reader {
+            key: false,
             end: data.len(),
             data,
         }
@@ -32,7 +37,26 @@ impl<'a> Reader<'a> {
 
     /// Opens the sole SEQUENCE and rejects trailing data outside it.
     pub fn only_sequence(bytes: &'a [u8]) -> Result<Self, Error> {
-        let mut outer = Self::new(bytes);
+        Self::new(bytes).into_sequence()
+    }
+
+    pub(crate) fn key(data: &'a [u8]) -> Self {
+        Self {
+            key: true,
+            ..Self::new(data)
+        }
+    }
+
+    pub(crate) fn at(data: &'a [u8], position: usize, key: bool) -> Self {
+        Self {
+            end: position + data.len(),
+            data,
+            key,
+        }
+    }
+
+    pub(crate) fn into_sequence(self) -> Result<Self, Error> {
+        let mut outer = self;
         let sequence = outer.read_sequence()?;
         outer.finish()?;
         Ok(sequence)
@@ -115,8 +139,17 @@ impl<'a> Reader<'a> {
     fn read_tag(&mut self) -> Result<u8, Error> {
         let tag = self.read_u8()?;
         // DER has no end-of-contents marker. Universal tag 15 is reserved.
-        if tag & 0x1f == 0x1f || matches!(tag, 0 | 0x20 | 15 | 0x2f) {
-            return Err(Error::Malformed);
+        if tag::Tag::new(tag).is_none() {
+            let fault = if tag & 31 == 31 {
+                Fault::HighTag
+            } else {
+                Fault::ReservedTag
+            };
+            return Err(Error::At {
+                position: self.position() - 1,
+                expected: None,
+                fault,
+            });
         }
         Ok(tag)
     }
@@ -133,20 +166,18 @@ impl<'a> Reader<'a> {
     /// [`read_set_of`](Self::read_set_of) under another `tag`, for a set with an
     /// IMPLICIT one.
     pub fn read_tagged_set_of(&mut self, tag: u8) -> Result<Self, Error> {
-        let bytes = self.read_tlv(tag)?;
-        let mut elements = Self::new(bytes);
+        let contents = self.read_nested(tag)?;
+        let mut elements = contents.clone();
         let mut previous: &[u8] = &[];
         while !elements.is_empty() {
+            let position = elements.position();
             let current = elements.read_unknown()?.encoded();
             if current < previous {
-                return Err(Error::Malformed);
+                return Err(Error::invalid(position, tag, Fault::SetOrder));
             }
             previous = current;
         }
-        Ok(Self {
-            data: bytes,
-            end: self.position(),
-        })
+        Ok(contents)
     }
 
     /// Reads exactly the codes supported by encode_enumerated.
@@ -165,6 +196,29 @@ impl<'a> Reader<'a> {
     /// value bytes.
     #[inline]
     pub fn read_tlv(&mut self, expected_tag: u8) -> Result<&'a [u8], Error> {
+        let position = self.position();
+        self.tlv(expected_tag)
+            .map_err(|error| self.locate(error, position, Some(expected_tag)))
+    }
+
+    fn locate(&self, error: Error, position: usize, expected: Option<u8>) -> Error {
+        let fault = match error {
+            Error::At { fault, .. } => fault,
+            _ if !self.key => return error,
+            Error::UnexpectedTag { found, .. } => Fault::UnexpectedTag(found),
+            Error::Truncated => Fault::Truncated,
+            Error::InvalidLength => Fault::InvalidLength,
+            Error::Malformed => Fault::Contents,
+            _ => return error,
+        };
+        Error::At {
+            position,
+            expected,
+            fault,
+        }
+    }
+
+    fn tlv(&mut self, expected_tag: u8) -> Result<&'a [u8], Error> {
         let tag = self.read_tag()?;
         if tag != expected_tag {
             return Err(Error::UnexpectedTag {
@@ -179,10 +233,15 @@ impl<'a> Reader<'a> {
     /// Reads a `SEQUENCE`, returning a sub-reader over its contents.
     #[inline]
     pub fn read_sequence(&mut self) -> Result<Reader<'a>, Error> {
-        let data = self.read_tlv(tag::SEQUENCE)?;
+        self.read_nested(tag::SEQUENCE)
+    }
+
+    pub(crate) fn read_nested(&mut self, tag: u8) -> Result<Self, Error> {
+        let data = self.read_tlv(tag)?;
         Ok(Reader {
             data,
             end: self.position(),
+            key: self.key,
         })
     }
 
@@ -208,7 +267,8 @@ impl<'a> Reader<'a> {
     /// matters for signature non-malleability and cross-implementation
     /// equality.
     pub fn read_unsigned_integer(&mut self) -> Result<UnsignedInteger<'a>, Error> {
-        unsigned_integer(self.read_tlv(tag::INTEGER)?)
+        let position = self.position();
+        super::unsigned_at(self.read_tlv(tag::INTEGER)?, position)
     }
 
     /// Reads an `OCTET STRING`.
@@ -220,15 +280,18 @@ impl<'a> Reader<'a> {
     /// Reads an `OBJECT IDENTIFIER`, whatever the size of its arcs.
     #[inline]
     pub fn read_oid(&mut self) -> Result<Oid<'a>, Error> {
+        let position = self.position();
         Oid::from_body(self.read_tlv(tag::OID)?)
+            .map_err(|e| self.locate(e, position, Some(tag::OID)))
     }
 
     /// Reads a `NULL`.
     pub fn read_null(&mut self) -> Result<(), Error> {
+        let position = self.position();
         if self.read_tlv(tag::NULL)?.is_empty() {
             Ok(())
         } else {
-            Err(Error::Malformed)
+            Err(self.locate(Error::Malformed, position, Some(tag::NULL)))
         }
     }
 
@@ -240,18 +303,20 @@ impl<'a> Reader<'a> {
 
     /// Reads an octet-aligned BIT STRING under the supplied tag.
     pub(crate) fn read_implicit_bits(&mut self, tag: u8) -> Result<&'a [u8], Error> {
+        let position = self.position();
         match self.read_tlv(tag)?.split_first() {
             Some((0, rest)) => Ok(rest),
-            _ => Err(Error::Malformed),
+            _ => Err(self.locate(Error::Malformed, position, Some(tag))),
         }
     }
 
     /// Reads a `BOOLEAN`.
     pub fn read_boolean(&mut self) -> Result<bool, Error> {
+        let position = self.position();
         match self.read_tlv(tag::BOOLEAN)? {
             [0x00] => Ok(false),
             [0xff] => Ok(true),
-            _ => Err(Error::Malformed),
+            _ => Err(Error::invalid(position, tag::BOOLEAN, Fault::Boolean)),
         }
     }
 
@@ -269,9 +334,7 @@ impl<'a> Reader<'a> {
 
     /// Reads a single element with a short tag.
     pub fn read_element(&mut self) -> Result<DerElement<'a>, Error> {
-        let start = self.data;
-        self.read_tag()?;
-        self.finish_element(start)
+        self.element(false)
     }
 
     fn finish_element(&mut self, start: &'a [u8]) -> Result<DerElement<'a>, Error> {
@@ -294,13 +357,27 @@ impl<'a> Reader<'a> {
     /// value of an `otherName` or the parameters of an algorithm. So its tag number can be
     /// 31 or more, in as many octets as it takes and no more (X.690 §8.1.2.4).
     pub fn read_unknown(&mut self) -> Result<DerElement<'a>, Error> {
+        self.element(true)
+    }
+
+    fn element(&mut self, high: bool) -> Result<DerElement<'a>, Error> {
+        let position = self.position();
+        self.any_tlv(high)
+            .map_err(|e| self.locate(e, position, None))
+    }
+
+    fn any_tlv(&mut self, high: bool) -> Result<DerElement<'a>, Error> {
         let start = self.data;
-        if self.peek_tag().is_some_and(|tag| tag & 0x1f == 0x1f) {
+        if high && self.peek_tag().is_some_and(|tag| tag & 0x1f == 0x1f) {
             self.read_u8()?;
             let mut octet = self.read_u8()?;
             // A leading zero, or a number that fits the first octet.
             if octet == 0x80 || octet < 0x1f {
-                return Err(Error::Malformed);
+                return Err(Error::At {
+                    position: self.position() - 2,
+                    expected: None,
+                    fault: Fault::HighTag,
+                });
             }
             while octet & 0x80 != 0 {
                 octet = self.read_u8()?;
@@ -317,6 +394,9 @@ impl<'a> Reader<'a> {
         if self.data.is_empty() {
             Ok(())
         } else {
+            if self.key {
+                return Err(Error::trailing(self.position()));
+            }
             Err(Error::TrailingData)
         }
     }

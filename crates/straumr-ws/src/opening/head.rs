@@ -1,5 +1,6 @@
 //! The budget of a head, and what is kept of it. HTTP core owns scanning, field spans and framing.
 
+use straumr_http_core::h1::UpgradeScanError;
 use straumr_http_core::{HttpRule, LimitKind};
 
 use crate::budget::{Budget, InvalidLimit};
@@ -78,6 +79,19 @@ pub(crate) const fn exceeds_budget(error: HttpRule) -> bool {
     too_large(error) || matches!(error.limit(), Some(LimitKind::Headers))
 }
 
+pub(crate) fn request_scan(error: UpgradeScanError) -> RequestRefusal {
+    match error {
+        UpgradeScanError::Peer(rule) => request_error(rule),
+        UpgradeScanError::AllocationFailed => RequestRefusal::AllocationFailed,
+    }
+}
+pub(crate) fn response_scan(error: UpgradeScanError) -> ResponseRejected {
+    match error {
+        UpgradeScanError::Peer(rule) => response_error(rule),
+        UpgradeScanError::AllocationFailed => ResponseRejected::AllocationFailed,
+    }
+}
+
 pub(crate) fn request_error(error: HttpRule) -> RequestRefusal {
     match error {
         HttpRule::MissingHost => RequestRefusal::MissingHost,
@@ -105,7 +119,9 @@ pub(crate) fn is_visible(s: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) fn test_limit() -> straumr_http_core::OverLimit {
     let mut scanner = straumr_http_core::h1::UpgradeHeadScan::default();
-    let HttpRule::OverLimit(limit) = scanner.request(&[b'a'; 256], 256).unwrap_err() else {
+    let UpgradeScanError::Peer(HttpRule::OverLimit(limit)) =
+        scanner.request(&[b'a'; 256], 256).unwrap_err()
+    else {
         panic!("expected head byte limit")
     };
     limit

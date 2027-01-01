@@ -99,11 +99,11 @@ fn run_a_panic_is_reported_once_whenever_its_waiter_leaves() {
     let gate = Mutex::new(gate);
     let (entered, running) = mpsc::channel();
     let mut app = App::default();
-    app.blocking_route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        move |_| -> Response {
+        straumr_server::web::Handler::blocking(move |_| -> Response {
             entered.send(()).unwrap();
             gate.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -113,11 +113,11 @@ fn run_a_panic_is_reported_once_whenever_its_waiter_leaves() {
                 std::panic::panic_any(Bomb);
             }
             panic!("test handler panic")
-        },
+        }),
     );
     // A layer that makes a request of its own does not hide the connection.
     let bomb_id = ConnectionId::next();
-    app.layer(move |req, next| {
+    app.routes.layer(move |req, next| {
         let id = req.info().connection.id;
         BOMB.store(id == Some(bomb_id), std::sync::atomic::Ordering::SeqCst);
         next.run(request(None, 0))
@@ -178,18 +178,21 @@ async fn run_a_panic_whose_payload_panics_ends_only_its_connection() {
         }
     }
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        std::panic::panic_any(Bomb) as Response
-    });
-    app.route(
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { std::panic::panic_any(Bomb) as Response }),
+    );
+    app.routes.add(
         straumr_server::Method::GET,
         "/up",
         BodyLimit(0),
-        |_| async {
+        straumr_server::web::Handler::future(|_| async {
             Reply::takeover_tokio(Response::switching_protocols("demo"), |_| async {
                 Err(io::Error::other(Failed))
             })
-        },
+        }),
     );
     let before = panics(LISTENER).len();
     let listener = TcpListener::loopback();
@@ -244,23 +247,33 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
     let (entered, running) = async_channel::bounded(1);
     let mut inner = App::default();
-    inner.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        let (entered, gate) = (entered.clone(), std::sync::Arc::clone(&gate));
-        async move {
-            let head = straumr_server::Head::new(straumr_server::FinalStatus::OK);
-            Reply::writer(head, len, move |_| {
-                entered.send_blocking(()).unwrap();
-                gate.lock().unwrap().recv().unwrap();
-                panic!("test producer panic")
-            })
-        }
-    });
+    inner.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let (entered, gate) = (entered.clone(), std::sync::Arc::clone(&gate));
+            async move {
+                let head = straumr_server::Head::new(straumr_server::FinalStatus::OK);
+                Reply::writer(head, len, move |_| {
+                    entered.send_blocking(()).unwrap();
+                    gate.lock().unwrap().recv().unwrap();
+                    panic!("test producer panic")
+                })
+            }
+        }),
+    );
     let inner = std::sync::Arc::new(inner);
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        let inner = std::sync::Arc::clone(&inner);
-        async move { inner.call(request(None, 0)).await }
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let inner = std::sync::Arc::clone(&inner);
+            async move { inner.call(request(None, 0)).await }
+        }),
+    );
     let (stream, mut peer) = tokio::io::duplex(1024);
     peer.write_all(GET).await.unwrap();
     let mut info = ContextInfo::default();
@@ -303,9 +316,12 @@ async fn run_handler_panic_reports_connection_identity() {
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        fails()
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { fails() }),
+    );
     let mut server = Server::new(app);
     server.listener = straumr_server::ListenerId(LISTENER);
     let (stop, stopped) = oneshot::channel();

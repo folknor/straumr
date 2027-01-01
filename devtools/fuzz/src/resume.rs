@@ -7,9 +7,13 @@ use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http::{
     HeaderMap, StatusCode,
     http::HeaderValue,
-    resume::{ByteOffset, CompleteLength, Prefix, download, next_expected, parse_acknowledgement},
+    resume::{
+        ByteOffset, CompleteLength, download,
+        drive::{Prefix, parse_acknowledgement},
+        graph::next_expected,
+    },
 };
-use straumr_http_core::StrongTag;
+use straumr_http_core::{StrongTag, range::ContentRange};
 
 use crate::fields;
 
@@ -19,6 +23,26 @@ fn decimal(text: &str) -> Option<u64> {
     let good = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) && digits.len() <= 20;
     let number: u128 = format!("0{digits}").parse().ok().filter(|_| good)?;
     u64::try_from(number).ok()
+}
+
+/// Canonical Content-Range using inclusive endpoints throughout.
+fn content_range(text: &str) -> Option<String> {
+    let text = text.to_ascii_lowercase();
+    let (part, size) = text.strip_prefix("bytes ")?.split_once('/')?;
+    if part == "*" {
+        return Some(format!("bytes */{}", decimal(size)?));
+    }
+    let (a, b) = part.split_once('-')?;
+    let (first, last) = (decimal(a)?, decimal(b)?);
+    if first > last || last == u64::MAX {
+        return None;
+    }
+    let size = if size == "*" {
+        size.to_owned()
+    } else {
+        decimal(size).filter(|n| last < *n)?.to_string()
+    };
+    Some(format!("bytes {first}-{last}/{size}"))
 }
 
 /// How many bytes the server has, by `bytes=0-LAST`.
@@ -99,6 +123,13 @@ fn resume(data: &[u8], marks: &mut Marks) {
         .map(|line| std::str::from_utf8(line).ok())
         .collect();
     if let Some(texts) = texts {
+        for text in &texts {
+            let read = ContentRange::parse(text);
+            assert_eq!(read.map(|range| range.to_string()), content_range(text));
+            if read.is_some() {
+                marks.reached("content range");
+            }
+        }
         let json = serde_json::json!({ "nextExpectedRanges": texts });
         let read = next_expected(&json, CompleteLength(total));
         let expected = earliest(&texts, total);
@@ -113,7 +144,7 @@ fn resume(data: &[u8], marks: &mut Marks) {
     };
     let strong = is_strong(tag);
     assert_eq!(StrongTag::parse(tag).is_some(), strong);
-    let request = download("https://a.example/", ByteOffset(total), *tag);
+    let request = download("https://a.example/", ByteOffset(total), *tag).build();
     assert_eq!(request.is_ok(), strong);
     if let Ok(request) = request {
         let sent = request.headers().get("if-range");
@@ -126,6 +157,8 @@ pub const TARGETS: &[Target] = &[Target {
     name: "resume",
     run: resume,
     words: &[
+        b"bytes ",
+        b"/*",
         b"bytes=0-",
         b"BYTES=0-",
         b"bytes=1-",
@@ -143,6 +176,8 @@ pub const TARGETS: &[Target] = &[Target {
     ],
     seeds: || {
         vec![
+            Seed::new("selected", b"\0\x09Bytes 01-2/3", &["content range"]),
+            Seed::new("empty", b"\0\x09bytes */0", &["content range"]),
             Seed::new("a part is stored", b"\0\x09Bytes=0-07", &["acknowledged"]),
             Seed::new(
                 "all that can be",

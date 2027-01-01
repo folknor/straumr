@@ -19,12 +19,5 @@ mod rest;
 mod shape;
 mod wire;
 
-use crate::common::{Args, Markers, Outcome, Report};
-
 #[path = "generated/ws.rs"]
-mod commands;
-
-/// This family's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;

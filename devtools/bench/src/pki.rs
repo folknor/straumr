@@ -32,7 +32,7 @@
 //! the crate's default, which will refuse P-256 one day: `accept_p256` where the
 //! fixture has such issuers, `refuse_p256` where it has none.
 
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Outcome, Report};
 use crate::manifest::{Issuers, Manifest, instant, reference};
 use std::hint::black_box;
 use std::path::Path;
@@ -58,17 +58,7 @@ mod parse;
 mod web;
 
 #[path = "generated/pki.rs"]
-mod commands;
-
-/// This family's subcommands. The verifier of `web-verify` keeps the markers.
-pub fn run(
-    name: &str,
-    args: &mut Args,
-    report: &mut Report,
-    markers: &'static Markers,
-) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;
 
 fn refuse_p256(policy: CertificatePolicy) -> CertificatePolicy {
     policy
@@ -84,26 +74,29 @@ fn accept_p256(policy: CertificatePolicy) -> CertificatePolicy {
 
 fn load_key(path: &Path) -> Result<AnyPrivateKey, Failure> {
     PrivateKeyReadOptions::new()
-        .read_der(&read_fixture(path)?)
+        .read_der(&straumr_bench::fixture::Fixture::Object.read(path)?)
         .map(|loaded| loaded.key)
-        .map_err(|e| format!("{}: {e:?}", path.display()))
+        .map_err(|e| format!("{}: {e:?}", path.display()).into())
 }
 
 use crate::plan::key_name;
 
-fn crl_ingest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+fn crl_ingest(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let path = args.path("crl")?;
     let count = args.u64("count")?;
     args.finish()?;
-    let der = read_fixture(&path)?;
+    let der = straumr_bench::fixture::Fixture::Revocations.read(&path)?;
     let entries = crl_entries(&der, &path)?;
     // One load before the window, so a CRL the store refuses fails here.
     CrlStore::new()
         .add_der(der.clone())
         .map_err(|e| format!("{}: the store refuses it: {e:?}", path.display()))?;
 
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         let mut store = CrlStore::new();
         store
@@ -111,12 +104,12 @@ fn crl_ingest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
             .map_err(|e| format!("{}: the store refuses it: {e:?}", path.display()))?;
         drop(black_box(store));
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.measure(field::CRL_ENTRIES, entries);
     report.measure(field::CRL_BYTES, der.len());
-    Ok(())
+    Ok(finished)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,14 +138,17 @@ impl Case {
     }
 }
 
-fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
-    let root = read_fixture(&args.path("root")?)?;
-    let intermediate = read_fixture(&args.path("intermediate")?)?;
+fn crl_verify(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    let root = straumr_bench::fixture::Fixture::Object.read(&args.path("root")?)?;
+    let intermediate = straumr_bench::fixture::Fixture::Object.read(&args.path("intermediate")?)?;
     let leaf_path = args.path("leaf")?;
-    let leaf = read_fixture(&leaf_path)?;
+    let leaf = straumr_bench::fixture::Fixture::Object.read(&leaf_path)?;
     let crl_path = args.path("crl")?;
-    let crl = read_fixture(&crl_path)?;
+    let crl = straumr_bench::fixture::Fixture::Revocations.read(&crl_path)?;
     let Manifest::Crl {
         verification_time,
         hostname,
@@ -165,7 +161,8 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     };
     let case = match args.string("case")?.as_str() {
         "absent" => Case::Absent,
-        _ => Case::Revoked,
+        "revoked" => Case::Revoked,
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     let count = args.u64("count")?;
     args.finish()?;
@@ -185,12 +182,13 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
             leaf_path.display(),
             if listed { "lists" } else { "does not list" },
             case.name()
-        ));
+        )
+        .into());
     }
     if manifest_entries != entries {
-        return Err(format!(
-            "the CRL has {entries} entries, its manifest says {manifest_entries}"
-        ));
+        return Err(
+            format!("the CRL has {entries} entries, its manifest says {manifest_entries}").into(),
+        );
     }
 
     let mut roots = RootCertStore::new();
@@ -215,18 +213,15 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         case.name(),
     )?;
 
-    phases.open_window();
+    let measuring = setup.open();
     for i in 0..count {
         let result = policy.verify_server_chain(black_box(&chain), &name, &time);
         if !case.accepts(&result) {
-            return Err(format!(
-                "call {i}: expected {}, got {result:?}",
-                case.name()
-            ));
+            return Err(format!("call {i}: expected {}, got {result:?}", case.name()).into());
         }
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.describe(
         field::CASE,
@@ -240,14 +235,26 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     report.measure(field::CRL_BYTES, crl.len());
     report.describe(field::LEAF_LISTED, listed);
     report.describe(field::VERIFICATION_TIME, verification_time);
-    Ok(())
+    Ok(finished)
 }
 
-fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
-    let roots_der = split_der(&read_fixture(&args.path("roots")?)?, "roots")?;
-    let chain = split_der(&read_fixture(&args.path("chain")?)?, "chain")?;
-    let crls_der = split_der(&read_fixture(&args.path("crls")?)?, "crls")?;
+fn chain_verify(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    let roots_der = straumr_bench::fixture::split_der(
+        &straumr_bench::fixture::Fixture::Object.read(&args.path("roots")?)?,
+        "roots",
+    )?;
+    let chain = straumr_bench::fixture::split_der(
+        &straumr_bench::fixture::Fixture::Object.read(&args.path("chain")?)?,
+        "chain",
+    )?;
+    let crls_der = straumr_bench::fixture::split_der(
+        &straumr_bench::fixture::Fixture::Revocations.read(&args.path("crls")?)?,
+        "crls",
+    )?;
     let Manifest::Chain {
         verification_time,
         hostname,
@@ -272,9 +279,7 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
         ("crls", crls_der.len(), declared_crls),
     ] {
         if declared != found {
-            return Err(format!(
-                "{found} {key} in the files, {declared} in the manifest"
-            ));
+            return Err(format!("{found} {key} in the files, {declared} in the manifest").into());
         }
     }
     let mut roots = RootCertStore::new();
@@ -293,15 +298,15 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     let name = reference(&hostname)?;
     check_once(&policy, &chain, &name, &time, Result::is_ok, "verified")?;
 
-    phases.open_window();
+    let measuring = setup.open();
     for i in 0..count {
         let result = policy.verify_server_chain(black_box(&chain), &name, &time);
         if let Err(e) = result {
-            return Err(format!("call {i}: expected verified, got {e:?}"));
+            return Err(format!("call {i}: expected verified, got {e:?}").into());
         }
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.describe(field::FIXTURE, fixture);
     report.describe(field::OUTCOME, "verified");
@@ -317,35 +322,38 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
         crl_signatures_per_verify,
     );
     report.measure(field::EXPECTED_MEMO_HITS_PER_VERIFY, memo_hits_per_verify);
-    Ok(())
+    Ok(finished)
 }
 
-fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+fn rsa_public_key(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let path = args.path("key")?;
     let bits = args.u64("bits")?;
     let count = args.u64("count")?;
     args.finish()?;
-    let pem =
-        String::from_utf8(read_fixture(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+    let pem = String::from_utf8(straumr_bench::fixture::Fixture::Object.read(&path)?)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
         .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
         .read_pem_as::<RsaPrivateKey>(&pem)
         .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
     let found = key.modulus().bit_len();
     if u64::try_from(found).ok() != Some(bits) {
-        return Err(format!("{}: {found} bits, expected {bits}", path.display()));
+        return Err(format!("{}: {found} bits, expected {bits}", path.display()).into());
     }
 
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         drop(black_box(black_box(&key).public_key().clone()));
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.measure(field::MODULUS_BITS, found);
-    Ok(())
+    Ok(finished)
 }
 
 /// The entries `der` lists, refusing a CRL whose entries do not decode.
@@ -369,40 +377,6 @@ fn check_once(
     if accepts(&result) {
         Ok(())
     } else {
-        Err(format!("setup: expected {expected}, got {result:?}"))
-    }
-}
-
-/// Splits a concatenation of whole DER objects, each a SEQUENCE with a
-/// definite length.
-fn split_der(mut rest: &[u8], what: &str) -> Result<Vec<Vec<u8>>, Failure> {
-    let malformed = || format!("{what}: not a concatenation of DER SEQUENCEs");
-    let mut out = Vec::new();
-    while let [tag, first, tail @ ..] = rest {
-        if *tag != 0x30 {
-            return Err(malformed());
-        }
-        let (len, header) = if *first < 0x80 {
-            (usize::from(*first), 2)
-        } else {
-            let octets = usize::from(*first & 0x7f);
-            if octets == 0 || octets > 4 {
-                return Err(malformed());
-            }
-            let digits = tail.get(..octets).ok_or_else(malformed)?;
-            let len = digits
-                .iter()
-                .fold(0usize, |len, &b| (len << 8) | usize::from(b));
-            (len, 2 + octets)
-        };
-        let total = header.checked_add(len).ok_or_else(malformed)?;
-        let object = rest.get(..total).ok_or_else(malformed)?;
-        out.push(object.to_vec());
-        rest = rest.get(total..).ok_or_else(malformed)?;
-    }
-    if rest.is_empty() {
-        Ok(out)
-    } else {
-        Err(malformed())
+        Err(format!("setup: expected {expected}, got {result:?}").into())
     }
 }

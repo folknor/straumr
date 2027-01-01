@@ -2,8 +2,8 @@
 //! with the number of bytes that the application got.
 //!
 //! * `--route read`: an async handler reads the body as it comes.
-//! * `read-sync`: a `sync_route` does, in one of `--places`.
-//! * `collected`: a `collected_route` is given all of it, in one of `--places`.
+//! * `read-sync`: a `Handler::limited` does, in one of `--places`.
+//! * `collected`: a `Handler::collected_bytes` is given all of it, in one of `--places`.
 //! * `multipart`: an async handler reads it as a form with one file.
 //!
 //! The synchronous two can keep their place for another `--hold-us`. The queue has
@@ -12,7 +12,7 @@
 use super::app::{self, Tally};
 use super::serving::{self, Plan};
 use super::{Common, MAX_SIZE, Shape, Standing, size};
-use crate::common::{Args, Markers, Outcome, Report};
+use crate::common::{Args, Report};
 use futures_lite::AsyncReadExt as _;
 use std::io::{self, Read as _};
 use std::sync::Arc;
@@ -69,7 +69,11 @@ async fn form(mut req: Request) -> Result<Response, BodyError> {
     Ok(count(total))
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let common = Common::enter(args)?;
     let standing = Standing::parse(args)?;
     let route = args.string("route")?;
@@ -92,34 +96,55 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let seen = Arc::clone(&tally);
     match route.as_str() {
         "read" => {
-            app.route(at, "/", limit, move |req| {
-                seen.handled.add();
-                read(req)
-            });
+            app.routes.add(
+                at,
+                "/",
+                limit,
+                straumr_server::web::Handler::future(move |req| {
+                    seen.handled.add();
+                    read(req)
+                }),
+            );
         }
         "read-sync" => {
-            app.sync_route(at, "/", limit, &parallel, move |req| {
-                let _inside = seen.placed.enter();
-                seen.handled.add();
-                let reply = read_sync(req);
-                hold();
-                reply
-            });
+            app.routes.add(
+                at,
+                "/",
+                limit,
+                straumr_server::web::Handler::limited(&parallel, move |req| {
+                    let _inside = seen.placed.enter();
+                    seen.handled.add();
+                    let reply = read_sync(req);
+                    hold();
+                    reply
+                }),
+            );
         }
         "collected" => {
-            app.collected_route(at, "/", limit, &parallel, move |_, body| {
-                let _inside = seen.placed.enter();
-                seen.handled.add();
-                hold();
-                count(body.len())
-            });
+            app.routes.add(
+                at,
+                "/",
+                limit,
+                straumr_server::web::Handler::collected_bytes(&parallel, move |_, body| {
+                    let _inside = seen.placed.enter();
+                    seen.handled.add();
+                    hold();
+                    count(body.len())
+                }),
+            );
         }
-        _ => {
-            app.route(at, "/", limit, move |req| {
-                seen.handled.add();
-                form(req)
-            });
+        "multipart" => {
+            app.routes.add(
+                at,
+                "/",
+                limit,
+                straumr_server::web::Handler::future(move |req| {
+                    seen.handled.add();
+                    form(req)
+                }),
+            );
         }
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     }
 
     let shape = Shape::post(size(bytes)?, framing == "sized", route == "multipart");
@@ -140,14 +165,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             may_tell: |_| false,
         },
         report,
-        markers,
+        setup,
     )?;
     let handled = after.get() - before.get();
     if handled != standing.requests || ran.count("answered")? != handled {
-        return Err(format!("{handled} calls of the handler"));
+        return Err(format!("{handled} calls of the handler").into());
     }
     if tally.placed.most() > places {
-        return Err(format!("{} in {places} places", tally.placed.most()));
+        return Err(format!("{} in {places} places", tally.placed.most()).into());
     }
     standing.put(report);
     report.describe(field::ROUTE, route);
@@ -161,5 +186,5 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         report.measure(field::PLACES, places);
         report.measure(field::MOST_PLACED, tally.placed.most());
     }
-    Ok(())
+    Ok(ran.finished)
 }

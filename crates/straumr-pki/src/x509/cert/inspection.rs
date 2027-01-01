@@ -83,7 +83,7 @@ impl CertificateInspection {
     /// Whether its signature rests on SHA-1 or something older. It fails for one whose
     /// algorithm cannot be told, and asks for nothing else of the certificate.
     pub(crate) fn signed_with_broken_hash(&self) -> Result<bool, Error> {
-        self.consistent()?.broken_hash
+        self.consistent()?.broken_hash.clone()
     }
 
     /// The certificate issuer.
@@ -511,10 +511,10 @@ impl CertificateInspection {
     pub fn check_well_formed(&self) -> Result<(), Error> {
         // Structural checks have their own refusal order and also walk DNS
         // names. An inspection result never stands in for those checks.
-        *self
-            .document
+        self.document
             .well_formed
             .get_or_init(|| self.check_structure())
+            .clone()
     }
 
     fn check_structure(&self) -> Result<(), Error> {
@@ -553,11 +553,11 @@ impl CertificateInspection {
                 }))
             })
             .as_deref()
-            .map_err(|e| *e)
+            .map_err(Clone::clone)
     }
 
     fn tbs(&self) -> Result<&Fields, Error> {
-        self.inspection()?.tbs.as_ref().map_err(|e| *e)
+        self.inspection()?.tbs.as_ref().map_err(Clone::clone)
     }
 }
 
@@ -640,7 +640,7 @@ impl Fields {
                 Ok(List::keep(self.fields.clone(), prefix, &extensions))
             })
             .as_ref()
-            .map_err(|e| *e)?;
+            .map_err(Clone::clone)?;
         Ok((
             &der[list.prefix.clone()],
             IndexedExtensions {

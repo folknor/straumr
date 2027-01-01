@@ -590,3 +590,7 @@ pub const WRITES_PER_MIB: Metric = Metric("writes_per_mib", Origin::Derived, Uni
 pub const RUNTIME: Label = Label("runtime", Origin::Derived);
 pub const PLANNED_WORKERS: Metric = Metric("runtime_workers", Origin::Derived, Unit::Count);
 pub const CLOCK_WORKERS: Metric = Metric("clock_workers", Origin::Derived, Unit::Count);
+pub const KNOB_PAGE: Metric = Metric("knob_page", Origin::Observed, Unit::Count);
+pub const KNOB_TOLERANCE: Metric = Metric("knob_tolerance_ms", Origin::Observed, Unit::Millis);
+pub const KNOB_MIN_LENGTH: Metric = Metric("knob_min_length", Origin::Observed, Unit::Bytes);
+pub const LATENCY_RESOLUTION: Label = Label("latency_resolution", Origin::Observed);

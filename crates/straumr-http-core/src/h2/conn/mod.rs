@@ -1457,6 +1457,9 @@ impl<R: Role> Connection<R> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod tests;
+
 #[test]
 fn settings_partial_feed() {
     let cfg = Config::new();

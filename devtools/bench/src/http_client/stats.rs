@@ -50,7 +50,27 @@ macro_rules! counts {
             $(stringify!($name),)* "cpu_ticks", "epoch", "used", "peak_open", "late_pending", "stream_window"
         ];
 
+        pub struct Delta {
+            $(pub $name:u64,)*
+            pub update_sizes:Sizes,pub data_sizes:Sizes,
+        }
         impl Counts {
+            fn decode(values:&BTreeMap<String,u64>)->Result<Self,Failure>{
+                let value=|key:&str|values.get(key).copied().ok_or_else(||format!("missing {key}"));
+                let sizes=|key:&str|Sizes(std::array::from_fn(|n|values.get(&format!("{key}_bits_{n}")).copied().unwrap_or_default()));
+                Ok(Self{$($name:value(stringify!($name))?,)*
+                    used:value("used")?, peak_open:value("peak_open")?,
+                    late_pending:value("late_pending")?,stream_window:value("stream_window")?,
+                    update_sizes:sizes("update"),data_sizes:sizes("data")})
+            }
+            fn delta(&self,earlier:&Self)->Result<Delta,Failure>{
+                Ok(Delta{
+                    $($name:self.$name.checked_sub(earlier.$name).ok_or(concat!("decreasing ",stringify!($name)))?,)*
+                    update_sizes:self.update_sizes.delta(&earlier.update_sizes)?,
+                    data_sizes:self.data_sizes.delta(&earlier.data_sizes)?,
+                })
+            }
+
             pub fn add(&mut self, other: &Self) {
                 $(self.$name += other.$name;)*
                 self.used += other.used;
@@ -125,104 +145,83 @@ impl Counts {
     }
 }
 
-/// The peer's answer to `snapshot`.
-pub struct Snapshot {
-    pub at: Instant,
-    values: BTreeMap<String, u64>,
-}
-
-impl Snapshot {
-    pub fn parse(line: &str) -> Result<Self, Failure> {
-        let words = line
-            .strip_prefix("snapshot ")
-            .ok_or_else(|| format!("the peer said {line:?}"))?;
-        let values = crate::common::counters(words, REQUIRED, &["update", "data"])?;
-        Ok(Self {
-            at: Instant::now(),
-            values,
-        })
-    }
-
-    pub fn get(&self, name: &str) -> u64 {
-        self.values.get(name).copied().unwrap_or_else(|| {
-            assert!(name.starts_with("update_bits_") || name.starts_with("data_bits_"));
-            0
-        })
-    }
-}
-
-/// What the peer counted between two snapshots.
-pub struct Span {
-    from: Snapshot,
-    pub to: Snapshot,
-}
-
-impl Span {
-    const ENDPOINTS: &[&str] = &[
-        "epoch",
-        "used",
-        "peak_open",
-        "late_pending",
-        "stream_window",
-    ];
-
-    pub fn new(from: Snapshot, to: Snapshot) -> Result<Self, Failure> {
-        if from.get("epoch").checked_add(1) != Some(to.get("epoch")) {
-            return Err("nonconsecutive peer snapshots".to_owned());
+impl Sizes {
+    fn delta(&self, earlier: &Self) -> Result<Self, Failure> {
+        let mut diff = self.clone();
+        for (bin, old) in diff.0.iter_mut().zip(earlier.0) {
+            *bin = bin.checked_sub(old).ok_or("decreasing size bucket")?;
         }
-        for (name, before) in &from.values {
-            if !Self::ENDPOINTS.contains(&name.as_str()) && to.get(name) < *before {
-                return Err(format!("peer counter {name} decreased"));
-            }
-        }
-        Ok(Self { from, to })
+        Ok(diff)
     }
-
-    pub fn get(&self, name: &str) -> u64 {
-        assert!(!Self::ENDPOINTS.contains(&name));
-        self.to.get(name) - self.from.get(name)
-    }
-
-    /// Puts `peer_NAME` for each of `names`.
-    pub fn put(&self, report: &mut Report, names: &[&str]) {
-        for &name in names {
-            report.number(
-                &format!("peer_{name}"),
-                Origin::Observed,
-                if name.ends_with("bytes") || matches!(name, "received" | "sent") {
-                    Unit::Bytes
-                } else {
-                    Unit::Count
-                },
-                self.get(name),
-            );
-        }
-    }
-
-    /// The peer shares the measuring process's kernel tick rate.
-    pub fn put_cpu(&self, report: &mut Report) -> crate::common::Outcome {
-        let seconds = (self.to.at - self.from.at).as_secs_f64();
-        // The peer is a child on the same host, so both processes share AT_CLKTCK.
-        let busy = self.get("cpu_ticks") as f64 / straumr_bench::procfs::tick_rate()?;
-        report.measure(field::PEER_CORES, busy / seconds.max(1e-9));
-        Ok(())
-    }
-
-    /// The upper end of the power of two that the median size is in, or 0
-    /// without any.
-    pub fn median(&self, name: &str) -> u64 {
-        let count = |bits: u32| self.get(&format!("{name}_bits_{bits}"));
-        let all: u64 = (0..=32).map(count).sum();
+    pub fn median(&self) -> u64 {
+        let all: u128 = self.0.iter().map(|&n| u128::from(n)).sum();
         let mut seen = 0;
-        for bits in 0..=32 {
-            seen += count(bits);
-            if seen * 2 >= all && all > 0 {
+        for (bits, &count) in self.0.iter().enumerate() {
+            seen += u128::from(count);
+            if all != 0 && seen * 2 >= all {
                 return (1 << bits) - 1;
             }
         }
         0
     }
 }
+pub struct Snapshot {
+    pub at: Instant,
+    epoch: u64,
+    ticks: u64,
+    pub counts: Counts,
+}
+impl Snapshot {
+    pub fn parse(line: &str) -> Result<Self, Failure> {
+        let words = line.strip_prefix("snapshot ").ok_or("missing snapshot")?;
+        let values = crate::process::counters(words, REQUIRED, &["update", "data"])?;
+        Ok(Self {
+            at: Instant::now(),
+            epoch: *values.get("epoch").ok_or("missing epoch")?,
+            ticks: *values.get("cpu_ticks").ok_or("missing ticks")?,
+            counts: Counts::decode(&values)?,
+        })
+    }
+}
+pub struct Span {
+    pub to: Snapshot,
+    pub delta: Delta,
+    seconds: f64,
+    ticks: u64,
+}
+impl Span {
+    pub fn new(from: &Snapshot, to: Snapshot) -> Result<Self, Failure> {
+        if from.epoch.checked_add(1) != Some(to.epoch) {
+            return Err("nonconsecutive peer snapshots".into());
+        }
+        Ok(Self {
+            ticks: to
+                .ticks
+                .checked_sub(from.ticks)
+                .ok_or("decreasing cpu ticks")?,
+            seconds: (to.at - from.at).as_secs_f64(),
+            delta: to.counts.delta(&from.counts)?,
+            to,
+        })
+    }
+    /// The peer shares the measuring process's kernel tick rate.
+    pub fn put_cpu(&self, report: &mut Report) -> crate::common::Outcome {
+        let seconds = self.seconds;
+        // The peer is a child on the same host, so both processes share AT_CLKTCK.
+        let busy = self.ticks as f64 / straumr_bench::procfs::tick_rate()?;
+        report.measure(field::PEER_CORES, busy / seconds.max(1e-9));
+        Ok(())
+    }
+}
+
+macro_rules! put {
+    ($span:ident,$report:ident,$($field:ident),+ $(,)?)=>{$({
+        let name=stringify!($field);
+        let unit=if matches!(name,"received"|"sent"|"block_bytes"){straumr_bench::figure::Unit::Bytes}else{straumr_bench::figure::Unit::Count};
+        $report.number(concat!("peer_",stringify!($field)),straumr_bench::figure::Origin::Observed,unit,$span.delta.$field);
+    })+}
+}
+pub(super) use put;
 
 /// One slot per request, including when one caller wins all the work.
 /// The existing work counter assigns distinct indices. A worker writes
@@ -272,10 +271,13 @@ impl Latencies {
             .samples;
         values.sort_unstable_by_key(|ns| ns.load(Relaxed));
         if values.last().is_some_and(|ns| ns.load(Relaxed) == u64::MAX) {
-            return Err("missing or overflowing latency sample".to_owned());
+            return Err(crate::common::Class::Defect.error("missing or overflowing latency sample"));
         }
-        for (name, q) in [("p50", 500), ("p99", 990), ("max", 1000)] {
-            let ns = crate::common::quantile(&values, q).ok_or("no latency samples")?;
+        if prefix.is_empty() {
+            report.describe(straumr_bench::figure::field::LATENCY_RESOLUTION, "exact");
+        }
+        for (name, q) in straumr_bench::stats::EXTREMES {
+            let ns = straumr_bench::stats::quantile(&values, q).ok_or("no latency samples")?;
             let ns = ns.load(Relaxed);
             report.number(
                 &format!("{prefix}{name}_us"),
@@ -324,14 +326,16 @@ fn peer_snapshots_require_scalars_and_consecutive_epochs() {
     assert!(parse(&line.replace(" sent=0", "")).is_err());
     assert!(parse(&format!("{line} sent=1")).is_err());
     assert!(parse(&format!("{line} update_bits_33=1")).is_err());
-    let span = |a: &str, b: &str| Span::new(parse(a).unwrap(), parse(b).unwrap());
+    let span = |a: &str, b: &str| Span::new(&parse(a).unwrap(), parse(b).unwrap());
     assert!(span(&line, &line).is_err());
     assert!(span(&line.replace("sent=0", "sent=1"), &next).is_err());
     assert!(span(&format!("{line} data_bits_2=1"), &next).is_err());
     assert_eq!(
         span(&line.replace("used=0", "used=1"), &next)
             .unwrap()
-            .median("data"),
+            .delta
+            .data_sizes
+            .median(),
         0
     );
 }

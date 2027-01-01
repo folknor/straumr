@@ -125,11 +125,11 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         }
     }
     const URL: &str = "https://a.test/";
-    let get = || Request::get(URL).unwrap();
+    let get = || Request::get(URL);
     for error in [
-        get().json(&Unserialisable),
-        get().query(&Unserialisable),
-        get().form(&Unserialisable),
+        get().json(&Unserialisable).build(),
+        get().query(&Unserialisable).build(),
+        get().form(&Unserialisable).build(),
     ] {
         let error = error.unwrap_err();
         let detail = error.construction().unwrap();
@@ -142,7 +142,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         assert_eq!(raw, "private-marker");
     }
     assert!(matches!(
-        Request::get("a").unwrap_err().construction(),
+        Request::get("a").build().unwrap_err().construction(),
         Some(crate::ConstructionError::Url(
             url::ParseError::RelativeUrlWithoutBase
         ))
@@ -150,8 +150,8 @@ fn a_request_that_could_not_be_made_was_not_sent() {
     let full = || {
         let mut request = get();
         for n in 0.. {
-            match request.header(&format!("x-{n}"), "") {
-                Ok(more) => request = more,
+            match request.header(&format!("x-{n}"), "").build() {
+                Ok(more) => request = more.into_builder(),
                 Err(error) => return error,
             }
         }
@@ -161,18 +161,18 @@ fn a_request_that_could_not_be_made_was_not_sent() {
     fn invalid<T>(result: Result<T>, why: Why) -> (Error, Option<Why>) {
         (result.err().unwrap(), Some(why))
     }
-    let part = |form: Multipart, why| invalid(get().multipart(form), why);
+    let part = |form: Multipart, why| invalid(get().multipart(form).build(), why);
     for (error, why) in [
-        invalid(Request::new(http::Method::PUT, "a"), Why::Url),
-        invalid(Request::get("https://["), Why::Url),
-        invalid(get().header("a b", ""), Why::HeaderName),
-        invalid(get().header("a", "\n"), Why::HeaderValue),
-        invalid(get().bearer("\n"), Why::HeaderValue),
-        invalid(get().basic("a:b", ""), Why::BasicCredentials),
-        invalid(get().query(&Unserialisable), Why::Query),
-        invalid(get().json(&Unserialisable), Why::Json),
-        invalid(get().form(&Unserialisable), Why::Form),
-        invalid(get().range(2, Some(1)), Why::Range),
+        invalid(Request::builder(http::Method::PUT, "a").build(), Why::Url),
+        invalid(Request::get("https://[").build(), Why::Url),
+        invalid(get().header("a b", "").build(), Why::HeaderName),
+        invalid(get().header("a", "\n").build(), Why::HeaderValue),
+        invalid(get().bearer("\n").build(), Why::HeaderValue),
+        invalid(get().basic("a:b", "").build(), Why::BasicCredentials),
+        invalid(get().query(&Unserialisable).build(), Why::Query),
+        invalid(get().json(&Unserialisable).build(), Why::Json),
+        invalid(get().form(&Unserialisable).build(), Why::Form),
+        invalid(get().range(2, Some(1)).build(), Why::Range),
         part(form().text("\0", ""), Why::PartName),
         part(
             form().part("a", Some("\0"), "a/b", Body::empty()),
@@ -188,11 +188,11 @@ fn a_request_that_could_not_be_made_was_not_sent() {
             Why::PartType,
         ),
         invalid(
-            resume::download("a", resume::ByteOffset(0), "\"e\""),
+            resume::download("a", resume::ByteOffset(0), "\"e\"").build(),
             Why::Url,
         ),
         invalid(
-            resume::download(URL, resume::ByteOffset(0), "e"),
+            resume::download(URL, resume::ByteOffset(0), "e").build(),
             Why::EntityTag,
         ),
         invalid(
@@ -201,7 +201,8 @@ fn a_request_that_could_not_be_made_was_not_sent() {
                 resume::ByteOffset(1),
                 "\"e\"",
                 resume::CompleteLength(1),
-            ),
+            )
+            .build(),
             Why::ResumeOffset,
         ),
         invalid(
@@ -210,7 +211,8 @@ fn a_request_that_could_not_be_made_was_not_sent() {
                 resume::ByteOffset(0),
                 resume::CompleteLength(1),
                 Body::empty(),
-            ),
+            )
+            .build(),
             Why::UploadChunk,
         ),
         invalid(
@@ -219,12 +221,23 @@ fn a_request_that_could_not_be_made_was_not_sent() {
                 resume::ByteOffset(0),
                 resume::CompleteLength(1),
                 Body::bytes("b"),
-            ),
+            )
+            .build(),
             Why::Url,
         ),
-        invalid(resume::probe("a", resume::CompleteLength(1)), Why::Url),
+        invalid(
+            resume::drive::probe("a", resume::CompleteLength(1)).build(),
+            Why::Url,
+        ),
         (full(), None),
-        (get().header(&"a".repeat(1 << 16), "").err().unwrap(), None),
+        (
+            get()
+                .header(&"a".repeat(1 << 16), "")
+                .build()
+                .err()
+                .unwrap(),
+            None,
+        ),
         // The system does not fail to order.
         (
             Unbuilt::Random(straumr_base::entropy::EntropyError::Unavailable).into(),
@@ -241,8 +254,8 @@ fn a_request_that_could_not_be_made_was_not_sent() {
     assert_eq!(full().kind(), ErrorKind::Limit(LimitKind::HeaderMap));
     assert_eq!(full().kind().party(), crate::Party::Unknown);
 
-    let answer =
-        resume::next_expected(&serde_json::Value::Null, resume::CompleteLength(1)).unwrap_err();
+    let answer = resume::graph::next_expected(&serde_json::Value::Null, resume::CompleteLength(1))
+        .unwrap_err();
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::RANGE, http::HeaderValue::from_static("x"));
     let mut config = crate::Config {
@@ -255,7 +268,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         .unwrap();
     for error in [
         answer,
-        resume::parse_acknowledgement(
+        resume::drive::parse_acknowledgement(
             crate::StatusCode::PERMANENT_REDIRECT,
             &headers,
             resume::CompleteLength(1),
@@ -279,16 +292,6 @@ fn a_tls_failure_is_named_by_its_owner() {
         (TlsError::Certificate(Reason::Expired.into()), true),
         (TlsError::AlertReceived(Alert::UnknownCa), false),
         (TlsError::Truncated, false),
-        (
-            TlsError::VerifierUnavailable(VerifierUnavailable::new(io::Error::other(
-                straumr_tls::VerifierLimit::AtOnce,
-            ))),
-            false,
-        ),
-        (
-            TlsError::VerifierUnavailable(VerifierUnavailable::new("no clock")),
-            false,
-        ),
         (TlsError::Protocol(ProtocolFault::NoKeyExchange), false),
     ] {
         for (peer, kind) in [
@@ -316,6 +319,50 @@ fn a_tls_failure_is_named_by_its_owner() {
     // The connection under it, and what TLS under the TLS said.
     let error = Error::from_tls(Origin, io::Error::from(io::ErrorKind::BrokenPipe));
     assert_eq!((error.kind(), error.tls()), (ErrorKind::OriginTls, None));
+}
+
+#[test]
+fn a_root_worker_that_failed_is_no_policy_error() {
+    let cause = crate::TlsSetupError::Worker(io::Error::from(io::ErrorKind::QuotaExceeded));
+    let failure = ConnectError::setup(cause);
+    let expected = HttpFailure::Local(Some(io::ErrorKind::Other));
+    assert_eq!(HttpFailure::from(failure.diagnostic()), expected);
+    let error = Error::from(failure);
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Local(LocalKind::TlsWorker(straumr_tls::TlsWorkerFault::Failure))
+    );
+    assert_eq!(error.diagnostic(), expected);
+    assert!(error.source().unwrap().is::<crate::TlsSetupError>());
+    assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Other);
+}
+
+#[test]
+fn local_tls_failures_keep_the_peer_only_as_evidence() {
+    for cause in [
+        TlsError::NoVerificationTime,
+        TlsError::VerifierUnavailable(VerifierUnavailable::new("no clock")),
+        TlsError::VerifierUnavailable(VerifierUnavailable::new(io::Error::other(
+            straumr_tls::VerifierLimit::AtOnce,
+        ))),
+    ] {
+        for peer in [TlsPeer::Origin, TlsPeer::Proxy, TlsPeer::PacServer] {
+            let source = || io::Error::new(io::ErrorKind::InvalidData, cause.clone());
+            let wrapped = ConnectError::from_tls(peer, source())
+                .with_source(io::Error::from(io::ErrorKind::Other));
+            let diagnostic = tls_event(peer, TlsCause::Tls(cause.diagnostic()));
+            assert_eq!(HttpFailure::from(wrapped.diagnostic()), diagnostic);
+            for error in [Error::from(wrapped), Error::from_tls(peer, source())] {
+                assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Tls));
+                assert_eq!(error.kind().party(), Party::Host);
+                assert_eq!(error.kind().connection_loss(), None);
+                assert_eq!(error.tls(), Some((peer, &cause)));
+                assert_eq!(error.diagnostic(), diagnostic);
+                assert!(error.source().unwrap().is::<io::Error>());
+                assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Other);
+            }
+        }
+    }
 }
 
 #[test]
@@ -702,9 +749,10 @@ fn fixed_diagnostics_win_over_a_nested_dial() {
     for (kind, event) in [
         (crate::Reason::Truncated, HttpFailure::Truncated),
         (
-            crate::Reason::Connector(Contained::new(Arc::new(ConnectReason::Setup(Arc::new(
-                crate::TlsSetupError::TlsDisabled,
-            ))))),
+            crate::Reason::Connector(Contained::new(Arc::new(ConnectReason::Setup(
+                TlsPeer::Origin,
+                Arc::new(crate::TlsSetupError::TlsDisabled),
+            )))),
             HttpFailure::TlsSetup,
         ),
         (
@@ -723,4 +771,18 @@ fn fixed_diagnostics_win_over_a_nested_dial() {
         };
         assert_eq!(error.diagnostic(), event);
     }
+}
+
+#[test]
+fn pool_capacity_is_a_terminal_quota_with_its_own_payload() {
+    let limit = PoolLimit::ConnectionsPerHost;
+    let error = io::Error::from(Error::new(crate::Reason::PoolFull(limit)));
+    assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<Error>())
+            .map(Error::kind),
+        Some(ErrorKind::PoolFull(limit))
+    );
 }

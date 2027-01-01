@@ -18,16 +18,19 @@ use straumr_sftp::{RemotePath, SessionOptions, SessionTimeout, Sftp};
 
 use super::server::contents;
 use super::transfer::Memory;
-use crate::common::{Args, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Report};
 
 /// The most a READ can ask of the server in one reply.
 const MOST_READ: usize = straumr_sftp::proto::MAX_PACKET;
 
 /// Runs the session arm.
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let bytes = args.u64("bytes")?;
     args.finish()?;
-    let mut phases = Phases::start(markers);
 
     let (server_read, client_write) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
     let (client_read, server_write) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
@@ -48,29 +51,33 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let path = RemotePath::new("/bench/file").map_err(|e| e.to_string())?;
     let mut sink = Memory::new(0, bytes);
 
-    phases.open_window();
+    let measuring = setup.open();
     let size = sftp
         .download(&path, &mut sink)
         .map_err(|e| format!("download: {e}"))?
         .end;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     if size.get() != bytes || sink.position() != bytes {
         return Err(format!(
             "downloaded {size} bytes, the sink took {}, the file has {bytes}",
             sink.position()
-        ));
+        )
+        .into());
     }
     report.measure(field::ASKED_BYTES, bytes);
     report.measure(field::GIB_PER_S, super::decode::gib_per_s(bytes, window));
     sftp.close().map_err(|e| format!("close: {e}"))?;
     // A reply the client closed on is no failure: the download was whole.
     match server.join().map_err(|_| "the server thread panicked")? {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(format!("server: {e}")),
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+            return Err(format!("server: {e}").into());
+        }
         _ => {}
     }
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 #[test]

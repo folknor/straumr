@@ -12,28 +12,6 @@ pub(crate) const IDLE_RETENTION: std::time::Duration = std::time::Duration::from
 pub(crate) const IDLE_PER_HOST: usize = 8;
 pub(crate) const PER_HOST: usize = 64;
 
-// The upload allowance is per reader.
-pub(crate) const EMPTY_CHUNKS: usize = 32;
-pub(crate) const DECODE_TURNS: u8 = 16;
-pub(crate) const ZSTD_WINDOW_LOG: u8 = 24;
-
-/// Socket read buffer and maximum HTTP/1 refill threshold.
-pub(crate) const READ_BLOCK: usize = 16 * 1024;
-/// Scratch space per upload.
-pub(crate) const UPLOAD_BLOCK: usize = 16 * 1024;
-/// Pause admission and uploads at this output queue depth.
-pub(crate) const OUTPUT_HIGH_WATER: usize = 16 * 1024;
-/// The same depth on HTTP/2, where DATA has to fit with its frame header. Without room for
-/// that, each full block of an upload leaves a few bytes behind for a frame and a write of
-/// their own.
-#[cfg(feature = "h2")]
-pub(crate) const H2_OUTPUT_HIGH_WATER: usize = OUTPUT_HIGH_WATER + h2::frame::HEADER_LEN;
-/// Maximum decoded chunk and body budget probe.
-pub(crate) const CHUNK: usize = 16 * 1024;
-// Local work boundaries for blocking adaptation and cooperative polling.
-#[cfg(feature = "blocking")]
-pub(crate) const BLOCKING_READER_BUFFER: usize = 32 * 1024;
-pub(crate) const DECODE_BUFFER: usize = 8 * 1024;
 pub(crate) const DEFAULT_REPRESENTATION_LIMIT: u64 = 2 << 30;
 /// Bound the number of origin records retained by a client.
 pub(crate) const MAX_ORIGINS: usize = 256;
@@ -315,7 +293,9 @@ impl Default for ClientLimits {
                 .with_max_body(straumr_http_core::BodyLimit(u64::MAX)),
             #[cfg(feature = "h2")]
             h2: h2::conn::ClientConfig::new()
-                .try_max_output(u32::try_from(H2_OUTPUT_HIGH_WATER).unwrap())
+                .try_max_output(
+                    u32::try_from(crate::tuning::session::H2_OUTPUT_HIGH_WATER).unwrap(),
+                )
                 .unwrap(),
             origins: OriginCount::new(MAX_ORIGINS).unwrap(),
             request_fields: RequestFields(MAX_REQUEST_FIELDS),

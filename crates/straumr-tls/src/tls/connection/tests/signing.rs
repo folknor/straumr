@@ -1,5 +1,4 @@
 use super::*;
-use alloc::boxed::Box;
 
 #[test]
 fn tls12_group_policy_covers_exchange_and_signing_curve() {
@@ -278,7 +277,7 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
 #[test]
 fn drive_with_device_signer_round_trips() {
     use crate::tls::signer::{HandshakeSigner, Readiness, SignOp, SignProgress};
-    use alloc::sync::Arc;
+    use alloc::{boxed::Box, sync::Arc};
     use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::net::UnixStream;
 

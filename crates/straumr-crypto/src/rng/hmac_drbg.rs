@@ -190,6 +190,24 @@ impl<D: Digest> HmacDrbg<D> {
     }
 }
 
+/// Deterministic ECDSA rejected every nonce. Retrying with the same key
+/// and message would repeat the same sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonceExhausted;
+
+impl core::fmt::Display for NonceExhausted {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ECDSA nonce retry limit exceeded")
+    }
+}
+impl core::error::Error for NonceExhausted
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for NonceExhausted {}
+
 /// RFC 6979 §3.2 nonce sampling. Each generate request ends with the
 /// K/V update needed if the candidate is rejected. The caller supplies
 /// order-width scratch space and interprets and checks each candidate.
@@ -198,18 +216,23 @@ pub(crate) fn rfc6979<D: Digest, T>(
     hash: &[u8],
     scratch: &mut [u8],
     mut accept: impl FnMut(&[u8]) -> Option<T>,
-) -> Result<T, ReseedRequired> {
+) -> Result<T, NonceExhausted> {
     let mut drbg = HmacDrbg::<D>::instantiate(DrbgInput {
         seed: secret,
         nonce: hash,
         personalization: &[],
     });
-    loop {
-        drbg.generate(scratch, &[])?;
+    // One order-width request per attempt on a fresh instance.
+    const ATTEMPTS: u64 = 128;
+    const { assert!(ATTEMPTS <= HmacDrbg::<D>::RESEED_INTERVAL) };
+    assert!(scratch.len() <= MAX_BYTES_PER_REQUEST);
+    for _ in 0..ATTEMPTS {
+        drbg.generate_request(scratch, &[]);
         if let Some(candidate) = accept(scratch) {
             return Ok(candidate);
         }
     }
+    Err(NonceExhausted)
 }
 
 crate::secret_type!(HmacDrbg<D>, keyed, v);

@@ -100,7 +100,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
                 join(Nested(false), stream),
                 &[],
                 conn,
-                Arc::new(Inspect(TokioClock::current())),
+                Arc::new(Inspect(TokioClock::try_current().unwrap())),
             )
             .split();
             OTHER.with(|slot| *slot.borrow_mut() = Some(send));

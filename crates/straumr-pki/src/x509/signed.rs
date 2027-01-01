@@ -145,8 +145,11 @@ impl KeptSignature {
         self.algorithm.get()
     }
     pub(crate) fn evidence(&self) -> Evidence<'_> {
-        Evidence {
-            algorithm: Ok(self.algorithm()),
+        self.input().evidence()
+    }
+    pub(crate) fn input(&self) -> SignatureInput<'_> {
+        SignatureInput {
+            algorithm: self.algorithm(),
             tbs: &self.der[self.tbs.clone()],
             signature: Signature(&self.der[self.signature.clone()]),
         }
@@ -192,7 +195,7 @@ impl KeptEnvelope {
         self.algorithm
             .as_ref()
             .map(KeptAlgorithm::get)
-            .map_err(|(_, error)| *error)
+            .map_err(|(_, error)| error.clone())
     }
 
     pub(super) fn signed(&self) -> Result<Evidence<'_>, Error> {
@@ -217,7 +220,7 @@ impl KeptEnvelope {
 
 /// A signature with what it is over. Certificates, requests, CRLs and OCSP responses are all
 /// verified here.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Evidence<'a> {
     algorithm: Result<SignatureAlgorithmIdentifier<'a>, Error>,
     tbs: &'a [u8],
@@ -336,13 +339,13 @@ impl<'a> Evidence<'a> {
             .map_err(AdmissionFailure::Policy)
     }
     /// Verifies the signature by the given key without a strength requirement.
-    pub(crate) fn verify(&self, key: &AnyPublicKey) -> Result<(), Error> {
+    pub(crate) fn verify(self, key: &AnyPublicKey) -> Result<(), Error> {
         self.input()?.verify(key)
     }
 
     /// The same if `policy` permits such a signature by such a key.
     pub(crate) fn verify_with_policy(
-        &self,
+        self,
         key: &AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<(), Unverified> {
@@ -353,7 +356,7 @@ impl<'a> Evidence<'a> {
 }
 
 /// Why a signature does not count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unverified {
     /// The policy refuses this algorithm before verification.
     DisallowedAlgorithm,

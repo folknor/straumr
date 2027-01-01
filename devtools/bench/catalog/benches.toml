@@ -122,3 +122,17 @@ x86-64 = ["--cfg", "straumr_bench", "-Ctarget-cpu=x86-64"]
 
 [bench_params.build]
 build = { from = "data.build", default = "native", help = "compile for this CPU (native), Sandy Bridge (sandybridge) or the generic x86-64 baseline (x86-64), or count allocations instead of timing (allocations)" }
+
+# @identities
+
+[bench_params.tls_identity]
+identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; tls-handshake and TLS 1.2 bulk suites require ecdsa-p256, and mldsa65 is for tls-negotiation alone" }
+root = { from = "data.tls_identity.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
+leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
+key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
+
+[bench_params.wire_identity]
+identity = { from = "data.wire_identity.{tls}", default = "ecdsa-p256", help = "the server identity (only the default is bound with --tls no)" }
+root = { from = "data.wire_identity.{tls}.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
+leaf = { from = "data.wire_identity.{tls}.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
+key = { from = "data.wire_identity.{tls}.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }

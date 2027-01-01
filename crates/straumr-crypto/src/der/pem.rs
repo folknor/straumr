@@ -10,7 +10,7 @@ use straumr_base::wipe::Zeroizing;
 mod blocks;
 pub(crate) use blocks::private_candidate;
 use blocks::{BEGIN, DASHES, END, is_label, only_labelled};
-pub use blocks::{PemBlock, PemBlocks, pem_blocks};
+pub use blocks::{CrlBoundary, PemBlock, PemBlocks, pem_blocks};
 
 macro_rules! labels {
     ($($name:ident $text:literal,)*) => {

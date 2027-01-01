@@ -70,6 +70,8 @@ impl ConnectFailure {
             Self::OriginTls { source, .. } => {
                 Some((TlsPeer::Origin, straumr_tls::tls::Error::of(source)?))
             }
+            Self::ProxyTlsSetup(e) => Some((TlsPeer::Proxy, e.tls()?)),
+            Self::OriginTlsSetup(e) => Some((TlsPeer::Origin, e.tls()?)),
             Self::Lookup(e) => e.tls(),
             Self::Route(f) => f.error.tls(),
             _ => None,
@@ -83,9 +85,8 @@ impl ConnectFailure {
             | Self::BeforeNextRoute(_)
             | Self::OriginTimeout { .. }
             | Self::OriginSetupTimeout(_) => io::ErrorKind::TimedOut,
-            Self::Clock(_) | Self::ProxyTlsSetup(_) | Self::OriginTlsSetup(_) => {
-                io::ErrorKind::InvalidInput
-            }
+            Self::Clock(_) => io::ErrorKind::InvalidInput,
+            Self::ProxyTlsSetup(e) | Self::OriginTlsSetup(e) => e.fault().io_kind(),
             Self::OriginTls { source, .. } => super::tls_io_kind(source),
             Self::EmptyPlan => io::ErrorKind::Other,
         }
@@ -126,8 +127,8 @@ impl fmt::Display for ConnectFailure {
             Self::BeforeNextRoute(_) => "the time ran out before the next route could be tried",
             Self::Clock(_) => "cannot start the proxy connector",
             Self::EmptyPlan => "proxy connector bug: empty plan",
-            Self::ProxyTlsSetup(_) => "the TLS settings for the proxy cannot be used",
-            Self::OriginTlsSetup(_) => "the TLS settings for the origin cannot be used",
+            Self::ProxyTlsSetup(_) => "could not prepare TLS for the proxy",
+            Self::OriginTlsSetup(_) => "could not prepare TLS for the origin",
             Self::OriginSetupTimeout(_) => "the time ran out preparing TLS for the origin",
             Self::OriginTimeout { .. } => "the time ran out negotiating TLS with the origin",
             Self::OriginTls { .. } => "TLS to the origin failed",

@@ -641,18 +641,16 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
 ) -> Result<Option<&'r Certificate>, E> {
     let policy = opts.policy;
     let issuer_key = authority.key.as_ref();
-    // The response owns its signed envelope. Ask the same policy about
-    // its exact algorithm and key before debiting the verification.
     let verify_response =
         |key: &AnyPublicKey, charge: &mut dyn FnMut() -> Result<(), E>| -> Result<(), E> {
-            policy
-                .check_chain_signature(key, &response.signature_algorithm())
-                .map_err(crate::x509::AdmissionFailure::Policy)
+            let admitted = response
+                .admit_signature(key, policy)
                 .map_err(Unverified::from)
                 .map_err(OcspCheckError::from)?;
             charge()?;
-            response
-                .verify_signature_with_policy(key, policy)
+            admitted
+                .verify()
+                .map_err(Unverified::Failed)
                 .map_err(OcspCheckError::from)?;
             Ok(())
         };
@@ -703,7 +701,7 @@ impl CandidateSigner<'_> {
     fn fault(self) -> Option<crate::x509::Error> {
         match self {
             Self::Issuer => None,
-            Self::Delegate(embedded) => embedded.cert.as_ref().ok()?.fault,
+            Self::Delegate(embedded) => embedded.cert.as_ref().ok()?.fault.clone(),
         }
     }
 }
@@ -712,7 +710,7 @@ impl<'a> Embedded<'a> {
     pub(crate) fn checked(self, now: &Time) -> Result<&'a Certificate, OcspCheckError> {
         let responder = self.cert.as_ref().map_err(|e| match e {
             crate::x509::cert::AdmissionError::Forbidden(_) => OcspCheckError::ResponderKeyUsage,
-            _ => OcspCheckError::from(e.x509()),
+            _ => OcspCheckError::from(e.clone().x509()),
         })?;
         check_responder_fields(&responder.cert, now)?;
         Ok(&responder.cert)

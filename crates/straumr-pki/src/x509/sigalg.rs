@@ -150,10 +150,7 @@ mod tests {
     use straumr_crypto::hash::HashId;
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction, PssRule};
 
-    fn pss_algid(params: &[u8]) -> Vec<u8> {
-        encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params.to_vec()].concat())
-    }
-
+    use crate::pss_fixture::identifier as pss_algid;
     fn pss_params(hash: Oid<'_>, mgf1_hash: Oid<'_>, salt_len: u8) -> Vec<u8> {
         pss_params_with_trailer(hash, mgf1_hash, salt_len, 1)
     }
@@ -164,19 +161,7 @@ mod tests {
         salt_len: u8,
         trailer: u8,
     ) -> Vec<u8> {
-        let hash_algid = encode_sequence(&[encode_oid(hash), encode_null()].concat());
-        let mgf1_hash_algid = encode_sequence(&[encode_oid(mgf1_hash), encode_null()].concat());
-        let mgf_algid =
-            encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
-        encode_sequence(
-            &[
-                encode_context::<0>(&hash_algid),
-                encode_context::<1>(&mgf_algid),
-                encode_context::<2>(&encode_integer(&[salt_len])),
-                encode_context::<3>(&encode_integer(&[trailer])),
-            ]
-            .concat(),
-        )
+        crate::pss_fixture::params(hash, Some(mgf1_hash), Some(salt_len), Some(trailer))
     }
 
     #[test]
@@ -225,13 +210,13 @@ mod tests {
     /// that are absent mean something different in each.
     #[test]
     fn keys_and_signatures_read_pss_parameters_alike_unless_they_are_absent() {
-        use straumr_crypto::der::{Error as DerError, encode_bit_string};
+        use straumr_crypto::der::{Error as DerError, Fault as DerFault};
         let modulus = crate::test_util::rsa_test_key_a()
             .public_key()
             .to_pkcs1_der();
         let in_key = |params: &[u8]| {
-            let spki = [pss_algid(params), encode_bit_string(&modulus)].concat();
-            match AnyPublicKey::from_spki_der(&encode_sequence(&spki)).map_err(Error::from)? {
+            let spki = crate::pss_fixture::spki(&modulus, params);
+            match AnyPublicKey::from_spki_der(&spki).map_err(Error::from)? {
                 AnyPublicKey::RsaPss(_, restriction) => Ok(restriction),
                 other => panic!("{other:?}"),
             }
@@ -324,6 +309,24 @@ mod tests {
                     Error::Malformed(Fault::PssParameters(PssField::Signature, rule)) => {
                         PssField::PublicKey.breaks(rule)
                     }
+                    // The four-octet SPKI header precedes this AlgorithmIdentifier.
+                    Error::Der(DerError::UnexpectedTag { expected, found }) => {
+                        Error::Der(DerError::At {
+                            position: 17,
+                            expected: Some(expected),
+                            fault: DerFault::UnexpectedTag(found),
+                        })
+                    }
+                    Error::Der(DerError::TrailingData) => Error::Der(DerError::At {
+                        position: 17 + params.len() - 2,
+                        expected: None,
+                        fault: DerFault::TrailingData,
+                    }),
+                    Error::Der(DerError::Truncated) => Error::Der(DerError::At {
+                        position: 17,
+                        expected: None,
+                        fault: DerFault::Truncated,
+                    }),
                     error => error,
                 });
             assert_eq!(in_key(&params), restricted, "{params:02x?}");
@@ -338,7 +341,7 @@ mod tests {
         let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash.clone()].concat());
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
-                encode_context::<2>(&encode_tlv(tag::INTEGER, body))
+                encode_context::<2>(&encode_tlv(tag::Tag::INTEGER, body))
             });
             let params = [encode_context::<0>(&hash), encode_context::<1>(&mgf), salt].concat();
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&encode_sequence(&params)))

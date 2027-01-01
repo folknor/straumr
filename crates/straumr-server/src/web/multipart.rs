@@ -25,7 +25,7 @@
 //!     Ok(Response::text(FinalStatus::OK, &format!("{} {title} {size}", card.as_str())))
 //! }
 //! let mut app = App::default();
-//! app.route(Method::POST, "/cards/:card", Limits::default().total, attach);
+//! app.routes.add(Method::POST, "/cards/:card", Limits::default().total, straumr_server::web::Handler::future(attach));
 //!
 //! let form = "--b\r\nContent-Disposition: form-data; name=title\r\n\r\nInvoice\r\n\
 //!     --b\r\nContent-Disposition: form-data; name=file; filename=a.pdf\r\n\r\n%PDF\r\n--b--\r\n";
@@ -323,6 +323,8 @@ fn headers(data: &[u8], part: usize) -> Result<Head, BodyError> {
             }
         } else if k.eq_ignore_ascii_case("content-type") && raw_content_type.is_none() {
             let ty = v.trim_ascii();
+            // Keep the raw type for the application. Reject nested forms even
+            // when invalid parameters would defeat a full media type parse.
             if super::field::essence(ty.as_bytes())
                 .get(..10)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))

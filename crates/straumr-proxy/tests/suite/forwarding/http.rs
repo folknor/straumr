@@ -24,13 +24,13 @@ fn forward_absolute_form_and_redirect_isolation() {
     })
     .unwrap();
     let c = forward(ProxyConnector::new(resolver));
-    let mut req = Request::get("http://example.invalid:81/path?q=one#fragment")
-        .unwrap()
+    let req = Request::get("http://example.invalid:81/path?q=one#fragment")
         .bearer("secret")
+        .redirects(straumr_http::Redirect::Follow(
+            std::num::NonZeroUsize::new(1).unwrap(),
+        ))
+        .build()
         .unwrap();
-    req.redirects = Some(straumr_http::Redirect::Follow(
-        std::num::NonZeroUsize::new(1).unwrap(),
-    ));
     assert_eq!(c.send(req).unwrap().text().unwrap(), "origin");
     assert!(contains(
         &log,
@@ -81,7 +81,7 @@ fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
             ..Config::default()
         })
         .unwrap();
-        let response = c.send(Request::get("http://o.test/a").unwrap());
+        let response = c.send(Request::get("http://o.test/a").build().unwrap());
         if policy == ProtocolPolicy::Http2PriorKnowledgeOnHttp {
             assert!(response.is_err());
         } else {
@@ -122,7 +122,7 @@ fn forward_health_tracks_establishing_the_proxy_connection() {
     .map(|url| Route::Proxy(Proxy::parse(&url).unwrap()));
     let connector = ProxyConnector::new(Resolver::routes(routes.to_vec()));
     let client = forward(connector.with_proxy_tls(policy));
-    let request = || Request::get("http://origin.invalid/").unwrap();
+    let request = || Request::get("http://origin.invalid/").build().unwrap();
     assert_eq!(client.send(request()).unwrap().text().unwrap(), "ok");
     assert_eq!(door.knocks.load(SeqCst), 1);
     // Back up, and it has to wait behind the proxy that works.
@@ -150,8 +150,10 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
         });
         let proxy = proxy.address();
         let client = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
-        let mut request = Request::get("http://first.invalid/").unwrap();
-        request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()));
+        let request = Request::get("http://first.invalid/")
+            .redirects(Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()))
+            .build()
+            .unwrap();
         let error = client.send(request).err().unwrap();
         let origin = url::Url::parse(&format!("{scheme}://second.invalid"))
             .unwrap()
@@ -246,7 +248,7 @@ fn only_success_proves_digest_and_only_one_stale_retry_is_allowed() {
                 client(routes)
             };
             let send = || {
-                c.send(Request::get("http://example.invalid/").unwrap())
+                c.send(Request::get("http://example.invalid/").build().unwrap())
                     .map(|r| r.status)
                     .map_err(|e| e.kind())
             };
@@ -283,7 +285,7 @@ fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
     use straumr_http::ErrorKind;
     let (routes, log, _server) = scripted_login("a%3Ab", &[(407, false), (200, false)]);
     let c = forward(routes);
-    let send = || c.send(Request::get("http://example.invalid/").unwrap());
+    let send = || c.send(Request::get("http://example.invalid/").build().unwrap());
     assert_eq!(
         send().err().map(|e| e.kind()),
         Some(ErrorKind::ProxyAuthenticationRequired)
@@ -312,7 +314,7 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
         ProxyConnector::new(explicit(&format!("http://u:p@{addr}")))
             .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>),
     );
-    let send = || c.send(Request::get("http://example.invalid/").unwrap());
+    let send = || c.send(Request::get("http://example.invalid/").build().unwrap());
     // That the proxy wants Digest is learned first.
     let error = send().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
@@ -363,7 +365,7 @@ fn success_restores_the_digest_renewal_allowance() {
     );
     let c = forward(routes);
     let send = || {
-        c.send(Request::get("http://example.invalid/").unwrap())
+        c.send(Request::get("http://example.invalid/").build().unwrap())
             .map(|r| r.status)
             .map_err(|e| e.kind())
     };
@@ -395,8 +397,12 @@ fn forward_407_is_terminal_and_remembered() {
         let route = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")));
         let c = forward(route.clone());
         let send = || {
-            c.send(Request::new(straumr_http::Method::POST, "http://example.invalid/").unwrap())
-                .err()
+            c.send(
+                Request::builder(straumr_http::Method::POST, "http://example.invalid/")
+                    .build()
+                    .unwrap(),
+            )
+            .err()
         };
         let challenged = send().unwrap();
         assert_eq!(challenged.kind(), error);
@@ -447,7 +453,7 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
     let proxy = proxy.address();
     let c = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
     let error = c
-        .send(Request::get("https://example.invalid/").unwrap())
+        .send(Request::get("https://example.invalid/").build().unwrap())
         .err()
         .unwrap();
     assert_eq!(
@@ -498,12 +504,14 @@ fn a_forwarded_407_can_be_the_response() {
             ..Config::default()
         })
         .unwrap();
-        let response = c.send(Request::get("http://o.test/").unwrap()).unwrap();
+        let response = c
+            .send(Request::get("http://o.test/").build().unwrap())
+            .unwrap();
         assert_eq!(response.status, 407);
         assert_eq!(response.headers["x-why"], "this");
         assert_eq!(response.text().unwrap(), "page");
         assert_eq!((count(&heads), seen.lock().unwrap().len()), (1, 1));
-        let again = c.send(Request::get("http://o.test/").unwrap());
+        let again = c.send(Request::get("http://o.test/").build().unwrap());
         if login == "u:p@" {
             // Refused, so it does not go out again, and there is no response.
             let error = again.err().unwrap();
@@ -543,7 +551,7 @@ fn forwarded_requests_use_their_connection_again() {
     })
     .unwrap();
     let send = |url: &str| {
-        let response = c.send(Request::get(url).unwrap()).unwrap();
+        let response = c.send(Request::get(url).build().unwrap()).unwrap();
         let status = response.status.as_u16();
         response.bytes().unwrap();
         status

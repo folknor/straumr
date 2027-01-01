@@ -2,13 +2,13 @@ use crate::opening::fields;
 use std::fmt;
 use straumr_http_core::{
     Limits, Method, OwnedRequestHead, TargetForm,
-    h1::{BodyFraming, Parsed, RequestHead, UpgradeHeadScan},
+    h1::{BodyFraming, Membership, Parsed, RequestHead, UpgradeHeadScan},
 };
 
 use crate::engine::Connection;
 use crate::memory::{Allowance, WipedText, no_more};
 use crate::opening::SubprotocolFault;
-use crate::opening::grammar::{self, Listed, Listing, Place, Singleton, WebAuthority};
+use crate::opening::grammar::{self, Place, Singleton, WebAuthority};
 use crate::opening::head::{self, is_visible};
 use crate::opening::keys::EncodedNonce;
 use crate::opening::server::{AcceptPolicy, RequestRefusal, ServerOpening};
@@ -198,7 +198,7 @@ impl ServerHandshake {
     ///
     /// # Errors
     ///
-    /// As [`Self::from_request`]. The wire version must be exactly HTTP/1.1.
+    /// As [`Self::from_request`]. HTTP/1.x with x above one uses HTTP/1.1 semantics.
     pub fn from_http(request: &RequestHead<'_>) -> Result<Self, RequestRefusal> {
         Self::numbered(request, None)
     }
@@ -208,10 +208,10 @@ impl ServerHandshake {
         request: &RequestHead<'_>,
         number: Option<ConnectionId>,
     ) -> Result<Self, RequestRefusal> {
-        if request.raw().wire_minor() != 1 {
+        if request.version() != straumr_http_core::h1::Version::Http11 {
             return Err(RequestRefusal::UnsupportedHttpVersion);
         }
-        if request.method() != Method::GET {
+        if request.method_str() != "GET" {
             return Err(RequestRefusal::NotGet);
         }
         let target = request.target();
@@ -220,7 +220,7 @@ impl ServerHandshake {
         if request.target_form() != TargetForm::Origin || !Self::accepts_target(target) {
             return Err(RequestRefusal::UnsupportedTarget);
         }
-        if request.framing() != BodyFraming::None {
+        if request.framing() != BodyFraming::None || request.continue_requested() {
             return Err(RequestRefusal::UnexpectedBody);
         }
         let authority = request
@@ -228,8 +228,6 @@ impl ServerHandshake {
             .and_then(|authority| WebAuthority::try_from(authority).ok())
             .ok_or(RequestRefusal::InvalidHost)?;
         let host = authority.as_str();
-        let mut upgrade = Listed::default();
-        let mut connection = Listed::default();
         let mut origin = Singleton::default();
         let mut key = Singleton::default();
         let mut version = Singleton::default();
@@ -238,15 +236,7 @@ impl ServerHandshake {
         let mut extension_field = false;
         let mut extension_offered = false;
         for (name, value) in request.headers() {
-            if name.eq_ignore_ascii_case(fields::UPGRADE) {
-                upgrade.read(value, fields::WEBSOCKET.as_bytes(), grammar::is_protocol);
-            } else if connection.connection_field(name, value) {
-                continue;
-            } else if straumr_http_core::fields::expects_continue(name.as_bytes(), value) {
-                // RFC 9110 sections 7.8 and 10.1.1. A 100 would have
-                // to precede the 101, but this GET cannot have content.
-                return Err(RequestRefusal::UnexpectedBody);
-            } else if name.eq_ignore_ascii_case(fields::KEY_FIELD) {
+            if name.eq_ignore_ascii_case(fields::KEY_FIELD) {
                 key.add(value);
             } else if name.eq_ignore_ascii_case(fields::VERSION_FIELD) {
                 version.add(value);
@@ -276,15 +266,15 @@ impl ServerHandshake {
         if extension_field && !extension_offered {
             return Err(RequestRefusal::InvalidExtension);
         }
-        match upgrade.outcome() {
-            Listing::Found => {}
-            Listing::Missing => return Err(RequestRefusal::MissingUpgrade),
-            Listing::Malformed => return Err(RequestRefusal::InvalidUpgrade),
+        match request.upgrade_product(fields::WEBSOCKET) {
+            Membership::Found => {}
+            Membership::Missing => return Err(RequestRefusal::MissingUpgrade),
+            Membership::Malformed => return Err(RequestRefusal::InvalidUpgrade),
         }
-        match connection.outcome() {
-            Listing::Found => {}
-            Listing::Missing => return Err(RequestRefusal::MissingConnectionUpgrade),
-            Listing::Malformed => return Err(RequestRefusal::InvalidConnection),
+        match request.connection_upgrade() {
+            Membership::Found => {}
+            Membership::Missing => return Err(RequestRefusal::MissingConnectionUpgrade),
+            Membership::Malformed => return Err(RequestRefusal::InvalidConnection),
         }
         // HTTP core says that a request asks for an upgrade by three facts, and all of them were
         // found above, by rules that are as strict. A test holds the two against each other.
@@ -371,7 +361,7 @@ impl ServerHandshake {
     /// budget, and for a head that arrives in pieces, there is
     /// [`ServerOpening`](crate::ServerOpening). It must be
     /// strict HTTP/1.1: CRLF line endings (a bare LF is
-    /// refused as soon as it arrives, a bare CR with the byte after it), `METHOD SP target SP HTTP/1.1`,
+    /// refused as soon as it arrives, a bare CR when its line ends), `METHOD SP target SP HTTP/1.1`,
     /// token field names with no space before the colon, no line folding,
     /// no control bytes but tabs in values. Each call scans at most that many
     /// bytes, so calling it again after every read costs bounded work per
@@ -400,7 +390,7 @@ impl ServerHandshake {
         let mut scan = UpgradeHeadScan::default();
         let Parsed::Complete { head, len } = scan
             .request(bytes, ServerOpening::DEFAULT_MAX_REQUEST_HEAD)
-            .map_err(head::request_error)?
+            .map_err(head::request_scan)?
         else {
             return Ok(None);
         };

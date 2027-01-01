@@ -2,20 +2,28 @@
 //! authenticator alone. A TLS record shows only what all of it costs together with the
 //! record layer.
 
-use crate::common::{Args, Markers, Outcome, Report};
+use crate::common::{Args, Report};
 #[cfg(straumr_bench)]
 use straumr_bench::figure::field;
 
 /// The parts are reached through `straumr_crypto::bench`, which other builds do not have.
 #[cfg(not(straumr_bench))]
-pub fn run(_args: &mut Args, _report: &mut Report, _markers: &Markers) -> Outcome {
-    Err("this build is without straumr_bench".to_owned())
+pub fn run(
+    _args: &mut Args,
+    _report: &mut Report,
+    _setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    Err(crate::common::Class::Unavailable.error("this build is without straumr_bench"))
 }
 
 #[cfg(straumr_bench)]
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     use super::{filler, put_kernels, seed, to_usize};
-    use crate::common::Phases;
+
     use std::hint::black_box;
     use straumr_base::wipe::Zeroizing;
     use straumr_crypto::bench::ChaChaPoly1305Parts;
@@ -30,7 +38,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     args.finish()?;
     let messages = bytes / message_bytes;
     let len = to_usize(args, "message", message_bytes)?;
-    let mut phases = Phases::start(markers);
+
     let nonce = |i: u64| {
         let mut nonce = [0; 12];
         nonce[4..].copy_from_slice(&i.to_be_bytes());
@@ -50,7 +58,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut encrypted = buffer.clone();
     parts.chacha20(nonce(0), &mut encrypted);
     if sealed != encrypted {
-        return Err("the cipher alone gave another ciphertext than the AEAD".to_owned());
+        return Err("the cipher alone gave another ciphertext than the AEAD"
+            .to_owned()
+            .into());
     }
     let [chacha20, poly1305] = ChaChaPoly1305Parts::kernels(len);
     report.describe(field::PART, part.as_str());
@@ -60,7 +70,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     put_kernels(report);
 
     let mut fold = 0u8;
-    phases.open_window();
+    let measuring = setup.open();
     match part.as_str() {
         "chacha20" => {
             for i in 0..messages {
@@ -72,7 +82,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                 fold ^= parts.poly1305(&seed(9, i), black_box(&buffer))[0];
             }
         }
-        _ => {
+        "both" => {
             for i in 0..messages {
                 let tag = aead
                     .seal_with_nonce(
@@ -84,11 +94,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                 fold ^= tag.0[0];
             }
         }
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     }
-    phases.close_window();
+    let measured = measuring.close();
     report.measure(field::ASKED_BYTES, bytes);
     report.measure(field::DERIVED_MESSAGES, messages);
     report.measure(field::FOLD, black_box(fold ^ buffer[0]));
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }

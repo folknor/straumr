@@ -133,7 +133,10 @@ static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
             ]
             .concat(),
         );
-        let public = encode_tlv(0x81, &[&[0][..], key.public_key().as_bytes()].concat());
+        let public = encode_tlv(
+            straumr_crypto::der::tag::Tag::primitive::<1>(),
+            &[&[0][..], key.public_key().as_bytes()].concat(),
+        );
         let both = encode_sequence(
             &[
                 encode_integer(&[1]),
@@ -278,7 +281,7 @@ static PEERS: LazyLock<(straumr_tls::tls::ClientTarget, ServerConfig)> = LazyLoc
 
 // Keep framing intact for substitutions. A deletion or insertion updates
 // all enclosing lengths so malformed shares reach the group decoder.
-fn mutate_share(mut wire: Vec<u8>, edits: &[u8], client: bool) -> Vec<u8> {
+fn mutate_share(mut wire: Vec<u8>, edits: &[u8], speaker: crate::tls_peers::Endpoint) -> Vec<u8> {
     let at = wire
         .windows(4)
         .position(|w| w == [0x11, 0xed, 0x06, 0x81])
@@ -288,7 +291,7 @@ fn mutate_share(mut wire: Vec<u8>, edits: &[u8], client: bool) -> Vec<u8> {
     let share = edited(&wire[start..end], edits);
     let delta = isize::try_from(share.len()).unwrap() - 1665;
     let mut lengths = vec![3, 7, at + 2];
-    if client {
+    if speaker == crate::tls_peers::Endpoint::Client {
         let suites = 44 + usize::from(wire[43]);
         let compression =
             suites + 2 + usize::from(u16::from_be_bytes([wire[suites], wire[suites + 1]]));
@@ -312,7 +315,11 @@ fn mutate_share(mut wire: Vec<u8>, edits: &[u8], client: bool) -> Vec<u8> {
 fn client_share(data: &[u8], marks: &mut Marks) {
     let hello = Connection::client(&PEERS.0).unwrap().pop();
     let mut server = Connection::server(&PEERS.1);
-    let result = server.feed(&mutate_share(hello, data, true));
+    let result = server.feed(&mutate_share(
+        hello,
+        data,
+        crate::tls_peers::Endpoint::Client,
+    ));
     if result.is_ok() {
         marks.reached("accepted");
     }
@@ -322,7 +329,11 @@ fn server_share(data: &[u8], marks: &mut Marks) {
     let mut client = Connection::client(&PEERS.0).unwrap();
     let mut server = Connection::server(&PEERS.1);
     server.feed(&client.pop()).unwrap();
-    let result = client.feed(&mutate_share(server.pop(), data, false));
+    let result = client.feed(&mutate_share(
+        server.pop(),
+        data,
+        crate::tls_peers::Endpoint::Server,
+    ));
     if result.is_ok() {
         marks.reached("accepted");
     }

@@ -1,30 +1,85 @@
-//! What every instrument shares: its command line, its result block, its
-//! phases and markers, and the thread count the idle workloads check.
-//!
-//! The result block is a bounded, typed frame on stderr, one key once, which the
-//! bench script parses into `record`. Diagnostics never take that shape:
-//! they carry prose and a `note:` or `error:` prefix.
-//!
-//! Allocations. In the `allocations` build recipe (`brokkr bench NAME --build
-//! allocations`) a [`Phases`] also counts what the process allocates in its
-//! window and reports `window_allocations`, `window_reallocations`,
-//! `window_allocated_bytes`, `window_peak_bytes` and `window_retained_bytes`
-//! ([`Allocated`] says what each is), and in `window_sizes` how many blocks of each size
-//! those were (see [`alloc::Sizes`]). An instrument has nothing to do for it
-//! but open and close its window, and no other build counts anything. All
-//! threads count, so a peer that runs in the same process does too, and so does
-//! what the instrument itself allocates between the two calls.
-
-use crate::alloc::{self, Allocated};
-use crate::figure::field;
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-/// Why an instrument failed: its message, printed as `error: ...`.
-pub type Failure = String;
+//! Common workload result, options and observer policy.
+use std::time::Duration;
+/// What detected the failure. Workload failures need investigation before
+/// attributing them to the measured crate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Class {
+    Usage = 2,
+    Unavailable,
+    Fixture,
+    Peer,
+    Void,
+    Workload,
+    Defect,
+}
+impl Class {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::Unavailable => "unavailable",
+            Self::Fixture => "fixture",
+            Self::Peer => "peer",
+            Self::Void => "void",
+            Self::Workload => "workload",
+            Self::Defect => "defect",
+        }
+    }
+    pub fn error(self, message: impl std::fmt::Display) -> Failure {
+        Failure {
+            class: self,
+            detail: message.to_string(),
+        }
+    }
+}
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Failure {
+    pub class: Class,
+    detail: String,
+}
+impl Failure {
+    pub fn at(mut self, class: Class) -> Self {
+        if self.class == Class::Workload {
+            self.class = class;
+        }
+        self
+    }
+    pub fn exit(self, peer: bool) -> std::process::ExitCode {
+        self.print(peer).into()
+    }
+    /// A failed participant can strand every other worker at a barrier.
+    pub fn terminate(self, peer: bool) -> ! {
+        std::process::exit(i32::from(self.print(peer)))
+    }
+    fn print(self, peer: bool) -> u8 {
+        let prefix = if peer { "peer-error" } else { "error" };
+        eprintln!(
+            "{prefix}[{}]: {}",
+            self.class.name(),
+            self.detail.escape_debug()
+        );
+        self.class as u8
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.detail.fmt(f)
+    }
+}
+impl std::error::Error for Failure {}
+impl From<String> for Failure {
+    fn from(detail: String) -> Self {
+        Self {
+            class: Class::Workload,
+            detail,
+        }
+    }
+}
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
 
 /// An instrument's result.
 pub type Outcome = Result<(), Failure>;
@@ -35,249 +90,7 @@ pub const DISTANT: Duration = Duration::from_hours(24);
 
 pub use crate::command::Args;
 
-/// Budget for the planned payload of exact latency samples. Histograms
-/// have fixed storage and do not need this check.
-pub fn sample_budget<T>(args: &mut Args, rounds: u64, per_round: u64) -> Outcome {
-    const BYTES: u64 = 256 << 20;
-    if rounds
-        .checked_mul(per_round)
-        .is_none_or(|n| n > BYTES / size_of::<T>() as u64)
-    {
-        return Err(args.reject("exact latency samples exceed 256 MiB"));
-    }
-    Ok(())
-}
-
-#[test]
-fn peer_samples_reject_overflow_and_excess_storage() {
-    let mut args = Args::parse(&[]).unwrap();
-    assert!(sample_budget::<u64>(&mut args, 1 << 25, 1).is_ok());
-    assert!(sample_budget::<u64>(&mut args, (1 << 25) + 1, 1).is_err());
-    assert!(sample_budget::<Duration>(&mut args, 2, u64::MAX).is_err());
-}
-
-/// One-based nearest rank in thousandths. An empty sample has no rank.
-pub fn rank(n: u64, per_mille: u64) -> Option<u64> {
-    assert!((1..=1000).contains(&per_mille));
-    (n != 0).then(|| n / 1000 * per_mille + ((n % 1000) * per_mille).div_ceil(1000))
-}
-
-pub fn quantile<T>(sorted: &[T], per_mille: u64) -> Option<&T> {
-    let position = rank(sorted.len() as u64, per_mille)?;
-    sorted.get(usize::try_from(position - 1).ok()?)
-}
-
-#[test]
-fn peer_ranks_agree_at_boundaries() {
-    assert_eq!(rank(0, 500), None);
-    assert_eq!(rank(u64::MAX, 1000), Some(u64::MAX));
-    for n in [1, 2, 3, 99, 100, 101, 200, 1001] {
-        let values: Vec<u64> = (1..=n).collect();
-        for q in [500, 900, 990, 999, 1000] {
-            assert_eq!(quantile(&values, q).copied(), Some((n * q).div_ceil(1000)));
-        }
-    }
-}
-
-#[test]
-fn peer_abandoned_phases_leave_no_sample() {
-    let sink = Markers::at(None);
-    for phase in 0..3 {
-        let mut phases = Phases::start(&sink);
-        if phase > 0 {
-            phases.open_window();
-        }
-        if phase > 1 {
-            phases.close_window();
-        }
-        drop(phases);
-    }
-    let mut phases = Phases::start(&sink);
-    phases.open_window();
-    phases.close_window();
-    let mut report = Report::default();
-    phases.finish(&mut report);
-    assert!(report.frame().unwrap().contains("markers_complete=0"));
-}
-
-/// A complete scalar record with optional sparse histogram bins.
-pub fn counters(
-    line: &str,
-    required: &[&str],
-    histograms: &[&str],
-) -> Result<BTreeMap<String, u64>, Failure> {
-    let mut values = BTreeMap::new();
-    for word in line.split_whitespace() {
-        let (name, value) = word.split_once('=').ok_or("missing counter value")?;
-        let bucket = name.split_once("_bits_").is_some_and(|(prefix, bits)| {
-            histograms.contains(&prefix)
-                && bits
-                    .parse::<u32>()
-                    .is_ok_and(|n| n <= 32 && n.to_string() == bits)
-        });
-        if !bucket && !required.contains(&name) {
-            return Err(format!("unknown counter {name}"));
-        }
-        let n = value.parse().map_err(|e| format!("counter {name}: {e}"))?;
-        if values.insert(name.to_owned(), n).is_some() {
-            return Err(format!("duplicate counter {name}"));
-        }
-    }
-    for &name in required {
-        if !values.contains_key(name) {
-            return Err(format!("missing counter {name}"));
-        }
-    }
-    Ok(values)
-}
-
 pub use crate::figure::{Origin, Report, Unit};
-
-/// The brokkr marker FIFO named in `BROKKR_MARKER_FIFO`, when there is one.
-/// Each marker is one whole line written with one `write`, or dropped:
-/// `<microseconds since this process started> <NAME>`.
-pub struct Markers {
-    fifo: std::sync::OnceLock<Option<File>>,
-    path: Option<PathBuf>,
-    lost: std::sync::atomic::AtomicBool,
-    start: Instant,
-}
-
-impl Markers {
-    /// Delay opening until the first marker, after any namespace re-exec.
-    pub fn open() -> Self {
-        Self::at(std::env::var_os("BROKKR_MARKER_FIFO").map(PathBuf::from))
-    }
-
-    fn at(path: Option<PathBuf>) -> Self {
-        Self {
-            fifo: std::sync::OnceLock::new(),
-            path,
-            lost: std::sync::atomic::AtomicBool::new(false),
-            start: Instant::now(),
-        }
-    }
-
-    #[cfg(unix)]
-    fn connect(path: &std::path::Path) -> std::io::Result<File> {
-        use rustix::fs::{Mode, OFlags};
-        use std::os::unix::fs::FileTypeExt;
-        if !path.symlink_metadata()?.file_type().is_fifo() {
-            return Err(std::io::Error::other("expected a marker FIFO"));
-        }
-        let file = File::from(rustix::fs::open(
-            path,
-            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?);
-        if !file.metadata()?.file_type().is_fifo() {
-            return Err(std::io::Error::other("marker FIFO changed"));
-        }
-        Ok(file)
-    }
-
-    #[cfg(not(unix))]
-    fn connect(_: &std::path::Path) -> std::io::Result<File> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-
-    fn complete(&self) -> bool {
-        matches!(self.fifo.get(), Some(Some(_)))
-            && !self.lost.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn mark(&self, name: &str) {
-        let Some(path) = &self.path else { return };
-        let Some(fifo) = self.fifo.get_or_init(|| {
-            Self::connect(path)
-                .map_err(|e| {
-                    eprintln!("note: cannot open marker FIFO {}: {e}", path.display());
-                })
-                .ok()
-        }) else {
-            return;
-        };
-        let micros = self.start.elapsed().as_micros();
-        let line = format!("{micros} {name}\n");
-        if !matches!((&*fifo).write(line.as_bytes()), Ok(n) if n == line.len()) {
-            self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
-
-/// The three phases every instrument reports: setup until the workload is
-/// ready, the operation window the result is about, and teardown. Each
-/// boundary writes a marker, so the sidecar shows the phases on the child's
-/// timeline, and the durations go into the result block.
-pub struct Phases<'a> {
-    markers: &'a Markers,
-    started: Instant,
-    phase: Phase,
-}
-
-// A workload may cross the boundary in a callback. Moving the phase out
-// of its slot lets the callback consume it exactly once.
-enum Phase {
-    Setup,
-    Measuring(Instant, Option<alloc::Window>),
-    Teardown(Instant, Duration, Option<(Allocated, alloc::Sizes)>),
-    Finished,
-}
-
-impl<'a> Phases<'a> {
-    pub fn start(markers: &'a Markers) -> Self {
-        markers.mark("SETUP_START");
-        Self {
-            markers,
-            started: Instant::now(),
-            phase: Phase::Setup,
-        }
-    }
-
-    pub fn open_window(&mut self) {
-        assert!(matches!(self.phase, Phase::Setup), "window already opened");
-        self.markers.mark("SETUP_END");
-        self.markers.mark("WINDOW_START");
-        let counters = alloc::COUNTING.then(alloc::Window::open);
-        self.phase = Phase::Measuring(Instant::now(), counters);
-    }
-
-    /// The sidecar includes switching accounting on and freezing its
-    /// counters. Rendering the size list waits until after teardown.
-    pub fn close_window(&mut self) -> Duration {
-        let Phase::Measuring(opened, counters) =
-            std::mem::replace(&mut self.phase, Phase::Finished)
-        else {
-            panic!("window is not open")
-        };
-        let len = opened.elapsed();
-        let sample = counters.map(alloc::Window::close);
-        self.markers.mark("WINDOW_END");
-        self.markers.mark("TEARDOWN_START");
-        self.phase = Phase::Teardown(opened, len, sample);
-        len
-    }
-
-    pub fn finish(self, report: &mut Report) {
-        let Phase::Teardown(opened, window, sample) = self.phase else {
-            panic!("window was not completed")
-        };
-        let teardown = (opened + window).elapsed();
-        self.markers.mark("TEARDOWN_END");
-        report.measure(field::MARKERS_COMPLETE, u8::from(self.markers.complete()));
-        report.measure(field::SETUP_MS, millis(opened - self.started));
-        report.measure(field::WINDOW_MS, millis(window));
-        report.measure(field::TEARDOWN_MS, millis(teardown));
-        if let Some((allocated, sizes)) = sample {
-            report.measure(field::WINDOW_ALLOCATIONS, allocated.allocations);
-            report.measure(field::WINDOW_REALLOCATIONS, allocated.reallocations);
-            report.measure(field::WINDOW_ALLOCATED_BYTES, allocated.bytes);
-            report.measure(field::WINDOW_PEAK_BYTES, allocated.peak_bytes);
-            report.measure(field::WINDOW_RETAINED_BYTES, allocated.retained_bytes);
-            report.describe(field::WINDOW_SIZES, sizes.made());
-        }
-    }
-}
 
 /// Fails if some dependency has turned the observer on by itself. Every other bench would
 /// then time what the crates gather for it, which an application does not have.
@@ -285,7 +98,11 @@ pub fn check_observer() -> Outcome {
     if straumr_diagnostics::REPORTING == cfg!(feature = "observer") {
         return Ok(());
     }
-    Err("straumr-diagnostics has an observer, and this build did not ask for one".to_owned())
+    Err(
+        "straumr-diagnostics has an observer, and this build did not ask for one"
+            .to_owned()
+            .into(),
+    )
 }
 
 /// Fails in a build that cannot count events, so that no figure is without them.
@@ -293,14 +110,18 @@ pub fn needs_observer() -> Outcome {
     if cfg!(feature = "observer") {
         return Ok(());
     }
-    Err("this bench counts events, which needs the feature `observer`".to_owned())
+    Err(
+        "this bench counts events, which needs the feature `observer`"
+            .to_owned()
+            .into(),
+    )
 }
 
 /// Has `observer` hear every event of this process from now on.
 #[cfg(feature = "observer")]
 pub fn observe(observer: fn(straumr_diagnostics::EventRef<'_>)) -> Outcome {
     straumr_diagnostics::set_observer(observer)
-        .map_err(|_| "there is an observer already".to_owned())
+        .map_err(|_| "there is an observer already".to_owned().into())
 }
 
 /// Fails, see [`needs_observer`].
@@ -312,130 +133,4 @@ pub fn observe(_observer: fn(straumr_diagnostics::EventRef<'_>)) -> Outcome {
 /// Milliseconds with three decimals.
 pub fn millis(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
-}
-
-/// Reads a fixture file the bench bound as an input.
-pub fn read_fixture(path: &std::path::Path) -> Result<Vec<u8>, Failure> {
-    use std::io::Read as _;
-    let limit = match path.file_name().and_then(|name| name.to_str()) {
-        Some("manifest.json") => 16 * 1024,
-        Some("crl.der" | "crls.der") => 4 * 1024 * 1024,
-        Some("roads.json") => 2 * 1024 * 1024,
-        _ => 1024 * 1024,
-    };
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{} exceeds {limit} bytes", path.display()));
-    }
-    Ok(bytes)
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn peer_markers_require_a_fifo_and_a_reader() {
-    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
-    use std::io::Read as _;
-    let scratch = straumr_test_support::Scratch::new("marker");
-    let path = scratch.path().join("markers");
-    std::fs::write(&path, b"keep").unwrap();
-    for target in [None, Some(PathBuf::new()), Some(path.clone())] {
-        let sink = Markers::at(target);
-        sink.mark("TEST");
-        assert!(!sink.complete());
-    }
-    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
-    std::fs::remove_file(&path).unwrap();
-    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
-    let absent = Markers::at(Some(path.clone()));
-    absent.mark("TEST");
-    assert!(!absent.complete());
-    let mut reader =
-        File::from(open(&path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap());
-    let sink = Markers::at(Some(path));
-    let mut phases = Phases::start(&sink);
-    phases.open_window();
-    phases.close_window();
-    phases.finish(&mut Report::default());
-    assert!(sink.complete());
-    let mut buf = [0; 512];
-    let n = reader.read(&mut buf).unwrap();
-    let lines = std::str::from_utf8(&buf[..n]).unwrap();
-    assert_eq!(
-        lines
-            .lines()
-            .map(|line| line.split_once(' ').unwrap().1)
-            .collect::<Vec<_>>(),
-        [
-            "SETUP_START",
-            "SETUP_END",
-            "WINDOW_START",
-            "WINDOW_END",
-            "TEARDOWN_START",
-            "TEARDOWN_END"
-        ]
-    );
-    drop(reader);
-    sink.mark("TEST");
-    assert!(!sink.complete());
-}
-
-/// A directory created exclusively below the runner's iteration directory.
-/// The runner owns the parent, even if setup fails halfway through.
-pub struct Iteration(pub PathBuf);
-
-impl Iteration {
-    pub fn create(root: impl AsRef<std::path::Path>) -> Result<Self, Failure> {
-        let root = root.as_ref();
-        debug_assert!(root.is_absolute());
-        let root = root
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", root.display()))?;
-        let child = root.join("instrument");
-        let builder = &mut std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&child)
-            .map_err(|e| format!("{}: {e}", child.display()))?;
-        Ok(Self(child))
-    }
-}
-
-impl Drop for Iteration {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            if std::thread::panicking() {
-                eprintln!("error: removing {}: {error}", self.0.display());
-            } else {
-                panic!("removing {}: {error}", self.0.display());
-            }
-        }
-    }
-}
-
-pub fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    File::create_new(path)?.write_all(bytes)
-}
-
-#[test]
-fn peer_iteration_owns_only_its_child() {
-    let root = straumr_test_support::Scratch::new("iteration");
-    let keep = root.path().join("remote");
-    write_new(&keep, b"original").unwrap();
-    let partial = || -> Outcome {
-        let dir = Iteration::create(root.path())?;
-        assert!(Iteration::create(root.path()).is_err());
-        write_new(&dir.0.join("local"), b"x").unwrap();
-        Err("failed session".into())
-    };
-    assert!(partial().is_err());
-    assert!(!root.path().join("instrument").exists());
-    assert!(write_new(&keep, b"other").is_err());
-    assert_eq!(std::fs::read(keep).unwrap(), b"original");
 }

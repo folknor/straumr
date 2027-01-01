@@ -37,7 +37,25 @@ methods! {
     Options OPTIONS false,
     Trace TRACE false,
     Patch PATCH true,
-    Query QUERY false,
+    Query QUERY true,
+}
+
+/// Conditional retrieval of a representation. QUERY selects the result of
+/// the supplied content (RFC 10008 sections 2.6 and 2.8). Like POST it
+/// expects content even when empty (Table 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retrieval {
+    WithRanges,
+    Metadata,
+}
+impl Retrieval {
+    pub fn for_method(method: &Method) -> Option<Self> {
+        match Kind::from(method) {
+            Kind::Get | Kind::Query => Some(Self::WithRanges),
+            Kind::Head => Some(Self::Metadata),
+            _ => None,
+        }
+    }
 }
 
 impl Kind {
@@ -71,7 +89,7 @@ mod tests {
             assert_eq!(Kind::from(m) as usize, at);
             assert_eq!(
                 Kind::from(m).announce_empty(),
-                matches!(m.as_str(), "POST" | "PUT" | "PATCH")
+                matches!(m.as_str(), "POST" | "PUT" | "PATCH" | "QUERY")
             );
         }
         for other in [&b"COPY"[..], b"get"] {

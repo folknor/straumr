@@ -187,6 +187,39 @@ fn offset(start: &[u64], delta: u64, bits: usize) -> Option<BoxedUint> {
 
 #[cfg(test)]
 mod tests {
+    /// OpenSSL tests the primes and every component of the keys we generate, the CRT
+    /// values included, which our own reader computes anew.
+    #[test]
+    fn openssl_accepts_generated_rsa_keys() {
+        let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
+        use std::{fs, string::String};
+        let scratch = straumr_test_support::Scratch::new("rsa-keygen");
+        for bits in [2048, 2049, 3072] {
+            let key = RsaPrivateKey::try_generate(
+                bits,
+                &mut crate::test_util::drbg(&bits.to_le_bytes(), b"pki"),
+            )
+            .unwrap();
+            assert_eq!(key.public_key().modulus_bits(), bits);
+            let Some(openssl) = &openssl else {
+                continue;
+            };
+            fs::write(scratch.path().join("key.pem"), key.to_pkcs8_pem()).unwrap();
+            let output = openssl
+                .command()
+                .current_dir(scratch.path())
+                .args(["rsa", "-in", "key.pem", "-check", "-noout"])
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("RSA key ok"),
+                "{bits}: {said}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     use super::*;
     use crate::bignum::prime::is_prime;
     use crate::hash::Sha256;

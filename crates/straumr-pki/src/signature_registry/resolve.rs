@@ -223,6 +223,13 @@ mod tests {
             );
             if let Some(id) = id {
                 assert!(id.candidate(Use::Chain, key).is_some());
+                assert!(
+                    modern
+                        .clone()
+                        .permit(id)
+                        .check_chain_signature(key, algorithm)
+                        .is_ok()
+                );
                 assert_eq!(
                     Some(resolve(key, algorithm).unwrap().algorithm()),
                     algorithm.algorithm()
@@ -237,8 +244,6 @@ mod tests {
                     modern.check_chain_signature(key, algorithm).err(),
                     Some(reason)
                 );
-                #[cfg(feature = "system-trust")]
-                assert_eq!(modern.check_verified_link(key, algorithm), Err(reason));
             }
             // No signature is empty. Only compatible pairs reach the primitive.
             let refusal = verify(

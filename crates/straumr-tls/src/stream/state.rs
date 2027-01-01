@@ -38,7 +38,9 @@ impl Input {
     }
     fn set(&mut self, failure: Failure) -> io::Error {
         if let Self::Failed(first) = self {
-            return first.error();
+            let error = first.error();
+            straumr_base::panics::let_go(failure);
+            return error;
         }
         let error = failure.error();
         *self = Self::Failed(failure);
@@ -82,7 +84,9 @@ impl Output {
     }
     fn set(&mut self, failure: Failure) -> io::Error {
         if let Self::Lost(first) | Self::GoodbyeLost(first) = self {
-            return first.error();
+            let error = first.error();
+            straumr_base::panics::let_go(failure);
+            return error;
         }
         let error = failure.error();
         *self = if matches!(self, Self::Open | Self::Finishing) {

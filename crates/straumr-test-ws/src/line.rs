@@ -501,8 +501,7 @@ impl Inner {
             Answer::Failed(error) => Came::Failed(error.kind()),
         };
         let failed = matches!(came, Came::Failed(_));
-        let said = self.wire.breaks.is_some_and(|b| b.found == Found::Reading)
-            && self.wire.lost().is_some();
+        let said = self.wire.reads_report_loss();
         let output = self.wire.output().len();
         if way == Way::Flush && came == Came::Done {
             self.flushed = output;
@@ -551,27 +550,9 @@ impl Inner {
         }
     }
 
-    /// The time at which a call of this kind can come to something.
-    fn next(&mut self, way: Way, now: Duration) -> Option<Duration> {
-        if way != Way::Read {
-            return self
-                .wire
-                .full
-                .and_then(|full| match full.until {
-                    straumr_base::time::Timeout::After(t) => Some(t),
-                    straumr_base::time::Timeout::Off => None,
-                })
-                .filter(|&at| at > now);
-        }
-        let full = self.wire.full.take();
-        let next = self.wire.next(now);
-        self.wire.full = full;
-        next
-    }
-
     /// The two directions can have a task each.
     fn wait(&mut self, way: Way, now: Duration, cx: &mut Context<'_>) {
-        let next = self.next(way, now);
+        let next = self.wire.next(way, now);
         let (clock, start) = (&self.clock, self.start);
         let slot = &mut self.waits[usize::from(way != Way::Read)];
         if slot.as_ref().map(|(at, _)| *at) != next {
@@ -655,7 +636,7 @@ impl Blocking {
             match inner.call(way, &mut run, None) {
                 Answer::Nothing => {
                     let now = inner.elapsed();
-                    let next = inner.next(way, now).ok_or(io::ErrorKind::TimedOut)?;
+                    let next = inner.wire.next(way, now).ok_or(io::ErrorKind::TimedOut)?;
                     inner.clock.slip(next - now);
                 }
                 Answer::PutOff | Answer::Yielded => {}

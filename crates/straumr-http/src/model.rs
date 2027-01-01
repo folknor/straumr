@@ -118,7 +118,7 @@ pub enum HttpLimit {
     /// The zstd window exceeds the decoder limit.
     DecoderWindow,
     /// `Config::decoded_limit` or
-    /// `Request::decoded_limit`.
+    /// `RequestBuilder::decoded_limit`.
     DecodedBody,
     /// `ClientLimits::buffered_body`.
     BufferedBody,

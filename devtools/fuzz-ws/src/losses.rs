@@ -12,6 +12,7 @@ use std::{
     pin::Pin,
     sync::Arc,
 };
+use straumr_fuzz_engine::wire::{Cue, code};
 
 use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
 use straumr_test_ws::client;
@@ -24,15 +25,13 @@ use straumr_ws::{
 use crate::{
     frames,
     line::{
-        Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual, drive, ms,
-        read_of, told,
+        ANSWER, ByteCount, Call, Came, Faults, Header, Input, Last, Line, Parts, Said, Story,
+        Virtual, drive, ms, read_of, told,
     },
 };
 
 const IDLE: u64 = 30_000;
 const CLOSE: u64 = 5_000;
-/// `straumr_host::stream::LAST_ANSWER_TIME`.
-const ANSWER: u64 = 1_000;
 /// The dialled stream's own.
 const READ_TIMEOUT: u64 = 700;
 /// Longer than any stretch without room.
@@ -530,7 +529,7 @@ impl Case {
         let close = found.messages.back();
         let close = close.filter(|(_, message)| matches!(message, Message::Close(_)));
         let last = found.fault.map(|(n, _)| n).or(close.map(|(n, _)| *n));
-        last.and_then(|n| read_of(&self.calls[..to], n))
+        last.and_then(|n| read_of(&self.calls[..to], ByteCount(n)).map(|at| at.0))
     }
 
     /// Whether the loss may have come when the driver had given up its output. It does that once the
@@ -704,7 +703,7 @@ impl Case {
         let calls = &self.calls[..end.to];
         let fault = found
             .fault
-            .and_then(|(n, e)| Some((read_of(calls, n)?, Why::Protocol(e), false)));
+            .and_then(|(n, e)| Some((read_of(calls, ByteCount(n))?.0, Why::Protocol(e), false)));
         let last = self.input_end(calls);
         let close = self.ending().map(|at| at + CLOSE);
         if let Some((at, own, explains)) = fault.or(last) {
@@ -905,9 +904,9 @@ impl Case {
                 // What the peer had done wrong before is the first failure, and so is the end of the
                 // input without a Close.
                 let before = &self.calls[..self.loss.unwrap()];
-                let fault = found
-                    .fault
-                    .and_then(|(n, fault)| read_of(before, n).map(|_| Why::Protocol(fault)));
+                let fault = found.fault.and_then(|(n, fault)| {
+                    read_of(before, ByteCount(n)).map(|_| Why::Protocol(fault))
+                });
                 let end = self.input_end(before).map(|(_, why, _)| why);
                 let said = matches!(found.messages.back(), Some((_, Message::Close(_))));
                 let told = fault.or(end.filter(|_| !said)).unwrap_or(self.lost);
@@ -1254,24 +1253,21 @@ fn blocking_driver(data: &[u8], marks: &mut Marks) {
 }
 
 /// `plan`, the faults in the order of [`Faults::read`], and the parts with the times before them.
-fn seed(plan: u8, faults: [u8; FAULTS], answers: &[u8], parts: &[(u8, &[u8])]) -> Vec<u8> {
-    let mut seed = vec![plan];
-    seed.extend(faults);
-    seed.push(u8::try_from(answers.len()).unwrap());
-    seed.extend(answers);
-    seed.push(u8::try_from(parts.len()).unwrap());
-    for (after, bytes) in parts {
-        seed.extend([*after, u8::try_from(bytes.len()).unwrap()]);
-    }
-    seed.extend(parts.iter().flat_map(|(_, bytes)| *bytes));
-    seed
+fn seed(plan: u8, faults: Header, answers: &[u8], parts: &[(u8, &[u8])]) -> Vec<u8> {
+    faults.parts(vec![plan], answers, parts)
 }
 
 const TEXT: &[u8] = b"\x81\x01a";
 const PING: &[u8] = b"\x89\x01b";
 const BYE: &[u8] = b"\x88\x02\x03\xe8";
 const HALVES: u8 = 0x44;
-const ALL_KINDS: &[u8] = &[0x10, 0x20, 0x30, 0x40, 0xFF];
+const ALL_KINDS: &[u8] = &[
+    code(0x10, Cue::Yielded),
+    code(0x20, Cue::PutOff),
+    code(0x30, Cue::Interrupted),
+    code(0x40, Cue::Take(1)),
+    code(0xFF, Cue::Take(usize::MAX)),
+];
 
 type Marked = &'static [&'static str];
 
@@ -1286,7 +1282,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "whole",
             0x04,
-            [0, 0, 0, 0, 1, 5, 0, 0, 0, 0],
+            Header {
+                last: 1,
+                delay: 5,
+                ..Header::default()
+            },
             &[(0, TEXT), (9, PING), (9, BYE)],
             &["close", "pong", "waited"],
             &["close", "pong", "waited"],
@@ -1294,7 +1294,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a write fails",
             0x04,
-            [1, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                after: 8,
+                ..Header::default()
+            },
             &[(20, TEXT), (90, TEXT)],
             &["answer time", "send failed", "waited"],
             &["answer time", "send failed", "waited"],
@@ -1302,7 +1306,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a flush fails",
             0x04,
-            [2, 8, 0, 0, 1, 50, 0, 0, 0, 0],
+            Header {
+                broken: 2,
+                after: 8,
+                last: 1,
+                delay: 50,
+                ..Header::default()
+            },
             &[(20, BYE)],
             &["close", "send failed", "waited"],
             &["close", "send failed", "waited"],
@@ -1310,7 +1320,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a read says it",
             0x02,
-            [3, 7, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 3,
+                after: 7,
+                ..Header::default()
+            },
             &[(20, TEXT), (50, TEXT)],
             &["answer time", "waited"],
             &["answer time", "waited"],
@@ -1318,7 +1332,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "an alert explains it",
             0x02,
-            [3, 7, 0, 0, 5, 20, 0, 0, 0, 0],
+            Header {
+                broken: 3,
+                after: 7,
+                last: 5,
+                delay: 20,
+                ..Header::default()
+            },
             &[(20, TEXT)],
             &["alert", "waited"],
             &["alert", "waited"],
@@ -1326,7 +1346,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "the end behind a loss",
             0x02,
-            [3, 7, 0, 0, 1, 20, 0, 0, 0, 0],
+            Header {
+                broken: 3,
+                after: 7,
+                last: 1,
+                delay: 20,
+                ..Header::default()
+            },
             &[(20, TEXT)],
             &["loss first", "waited"],
             &["loss first", "waited"],
@@ -1334,7 +1360,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "only a finish",
             0x24,
-            [1, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                after: 8,
+                ..Header::default()
+            },
             &[],
             &["finished", "send failed"],
             &["finished", "send failed"],
@@ -1342,7 +1372,10 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a goodbye that fails",
             0x20,
-            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                ..Header::default()
+            },
             &[],
             &["lost on the way"],
             &["lost on the way"],
@@ -1351,7 +1384,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a shutdown that fails",
             0,
-            [19, 8, 0, 0, 1, 5, 0, 0, 0, 0],
+            Header {
+                broken: 19,
+                after: 8,
+                last: 1,
+                delay: 5,
+                ..Header::default()
+            },
             &[(0, BYE)],
             &["close", "shutdown failed"],
             &["close", "shutdown failed"],
@@ -1359,7 +1398,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a peer that goes",
             0x10,
-            [0, 0, 0, 0, 2, 20, 0, 0, 0, 0],
+            Header {
+                last: 2,
+                delay: 20,
+                ..Header::default()
+            },
             &[(0, TEXT), (9, BYE)],
             &["close", "departed", "waited"],
             &["close", "departed", "waited"],
@@ -1367,7 +1410,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a peer that breaks off",
             0x10,
-            [0, 0, 0, 0, 3, 20, 0, 0, 0, 0],
+            Header {
+                last: 3,
+                delay: 20,
+                ..Header::default()
+            },
             &[(0, TEXT), (9, BYE)],
             &["close", "departed", "waited"],
             &["close", "departed", "waited"],
@@ -1375,7 +1422,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "no room",
             0x04,
-            [3, 8, 8, 200, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 3,
+                after: 8,
+                full_after: 8,
+                until: 200,
+                ..Header::default()
+            },
             &[(20, TEXT)],
             &["answer time"],
             &["answer time"],
@@ -1383,7 +1436,15 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "held off",
             0x02,
-            [3, 7, 0, 0, 0, 0, 1, 1, 9, 9],
+            Header {
+                broken: 3,
+                after: 7,
+                hold: 1,
+                from: 1,
+                repeats: 9,
+                cost: 9,
+                ..Header::default()
+            },
             &[(20, TEXT), (50, TEXT)],
             &["answer time", "waited"],
             &["answer time", "waited"],
@@ -1391,7 +1452,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "a read timeout",
             0x82,
-            [3, 7, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 3,
+                after: 7,
+                ..Header::default()
+            },
             &[(100, TEXT), (150, TEXT)],
             &["answer time", "waited"],
             &["answer time", "timeout kept", "waited"],
@@ -1399,7 +1464,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "echoes",
             0x08,
-            [1, 9, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                after: 9,
+                ..Header::default()
+            },
             &[(20, TEXT), (50, TEXT)],
             &["answer time", "send failed", "waited"],
             &["answer time", "send failed", "waited"],
@@ -1407,7 +1476,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "halves",
             HALVES,
-            [1, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 1,
+                after: 8,
+                ..Header::default()
+            },
             &[(20, TEXT), (90, TEXT)],
             &["answer time", "send failed", "waited", "woken"],
             &["answer time", "send failed", "waited"],
@@ -1416,7 +1489,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "halves and a late Close",
             0x42,
-            [0, 0, 0, 0, 1, 10, 0, 0, 0, 0],
+            Header {
+                last: 1,
+                delay: 10,
+                ..Header::default()
+            },
             &[(20, BYE)],
             &["close", "waited"],
             &["close", "waited"],
@@ -1424,7 +1501,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "halves without room",
             HALVES,
-            [3, 8, 8, 200, 0, 0, 0, 0, 0, 0],
+            Header {
+                broken: 3,
+                after: 8,
+                full_after: 8,
+                until: 200,
+                ..Header::default()
+            },
             &[(20, TEXT), (90, TEXT)],
             &["answer time", "send failed", "waited"],
             &["answer time"],
@@ -1432,7 +1515,7 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
         of(
             "silence",
             0x00,
-            [0; FAULTS],
+            Header::default(),
             &[(20, TEXT)],
             &["waited"],
             &["waited"],

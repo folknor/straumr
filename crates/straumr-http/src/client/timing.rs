@@ -44,27 +44,30 @@ pub(super) fn within_total<T>(total: &Cutoff, result: Result<T>) -> Result<T> {
     Scope::Call.judge(total, result)
 }
 
-/// The wait for the pool is not the connector's.
-#[test]
-fn a_late_step_is_told_of_the_stage_the_call_was_in() {
-    let clock = straumr_test_support::HandClock::new();
-    let total = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
-    let connect = Cutoff::after(clock.handle(), Duration::ZERO);
-    for stage in [ConnectStage::Pool, ConnectStage::Connector] {
-        let error = in_time(&total, &connect, Ok(())).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
-        assert_eq!(error.connect_stage(), None);
-        let error = error.timed_out_in(Some(stage));
-        assert_eq!(error.connect_stage(), Some(stage));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The wait for the pool is not the connector's.
+    #[test]
+    fn a_late_step_is_told_of_the_stage_the_call_was_in() {
+        let clock = straumr_test_support::HandClock::new();
+        let total = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
+        let connect = Cutoff::after(clock.handle(), Duration::ZERO);
+        for stage in [ConnectStage::Pool, ConnectStage::Connector] {
+            let error = in_time(&total, &connect, Ok(())).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+            assert_eq!(error.connect_stage(), None);
+            let error = error.timed_out_in(Some(stage));
+            assert_eq!(error.connect_stage(), Some(stage));
+        }
     }
-}
-
-#[test]
-fn the_same_total_is_reported_only_once_at_a_tie() {
-    let clock = straumr_test_support::HandClock::new();
-    let end = Cutoff::after(clock.handle(), Duration::ZERO);
-    let nested = Error::new(crate::Reason::TotalTimeout { waiting: None });
-    let error = within_total(&end, in_time::<()>(&end, &end, Err(nested))).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
-    assert!(std::error::Error::source(&error).is_none());
+    #[test]
+    fn the_same_total_is_reported_only_once_at_a_tie() {
+        let clock = straumr_test_support::HandClock::new();
+        let end = Cutoff::after(clock.handle(), Duration::ZERO);
+        let nested = Error::new(crate::Reason::TotalTimeout { waiting: None });
+        let error = within_total(&end, in_time::<()>(&end, &end, Err(nested))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        assert!(std::error::Error::source(&error).is_none());
+    }
 }

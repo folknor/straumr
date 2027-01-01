@@ -1,5 +1,5 @@
 //! One wire format for generated and committed PKI descriptions.
-use crate::common::{Failure, read_fixture};
+use crate::common::Failure;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use straumr_pki::{ReferenceName, x509::Time};
@@ -41,8 +41,11 @@ pub enum Manifest {
         crl_signatures_per_verify: u32,
         memo_hits_per_verify: u32,
     },
-    #[serde(rename = "web-v1")]
+    #[serde(rename = "web-v2")]
     Web {
+        kind: String,
+        issuer_key: String,
+        subject_key: String,
         verification_time: String,
         hostname: String,
         names_few: usize,
@@ -56,13 +59,16 @@ pub enum Manifest {
 
 impl Manifest {
     pub fn read(path: &Path) -> Result<Self, Failure> {
-        let bytes = read_fixture(path)?;
-        let manifest: Self =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        manifest
-            .validate()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(manifest)
+        (|| {
+            let bytes = crate::fixture::Fixture::Manifest.read(path)?;
+            let manifest: Self =
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            manifest
+                .validate()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(manifest)
+        })()
+        .map_err(|e: Failure| e.at(crate::common::Class::Fixture))
     }
 
     pub fn encode(&self) -> Result<String, Failure> {
@@ -104,7 +110,17 @@ impl Manifest {
                 verification_time,
                 names_few,
                 names_many,
-            } if *names_few > 0 && names_few < names_many => (hostname, verification_time),
+                kind,
+                issuer_key,
+                subject_key,
+            } if [kind, issuer_key, subject_key]
+                .iter()
+                .all(|s| !s.is_empty())
+                && *names_few > 0
+                && names_few < names_many =>
+            {
+                (hostname, verification_time)
+            }
             Self::Roots { roots } if *roots > 0 => return Ok(()),
             Self::Bundled { roots, sha256 }
                 if *roots > 0
@@ -122,10 +138,10 @@ impl Manifest {
 }
 
 pub fn reference(host: &str) -> Result<ReferenceName, Failure> {
-    ReferenceName::parse(host).map_err(|reason| reason.to_string())
+    ReferenceName::parse(host).map_err(|reason| reason.to_string().into())
 }
 pub fn instant(text: &str) -> Result<Time, Failure> {
-    let bad = || format!("invalid verification time {text:?}");
+    let bad = || crate::common::Class::Fixture.error(format!("invalid verification time {text:?}"));
     let bytes = text.as_bytes();
     let shape = bytes.len() == 20
         && bytes.get(4) == Some(&b'-')
@@ -161,7 +177,7 @@ pub fn instant(text: &str) -> Result<Time, Failure> {
 }
 
 #[test]
-fn peer_manifests_round_trip() {
+fn manifests_round_trip() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/pki");
     let mut count = 0;
     for entry in root.read_dir().unwrap() {
@@ -170,7 +186,7 @@ fn peer_manifests_round_trip() {
             let manifest = Manifest::read(&path).unwrap();
             assert_eq!(
                 manifest.encode().unwrap().as_bytes(),
-                read_fixture(&path).unwrap(),
+                crate::fixture::Fixture::Manifest.read(&path).unwrap(),
                 "{}",
                 path.display()
             );
@@ -199,7 +215,7 @@ fn peer_manifests_round_trip() {
         Ok(Manifest::Roots { roots: 1 })
     ));
     std::fs::write(&path, vec![b' '; 16385]).unwrap();
-    assert!(read_fixture(&path).is_err());
+    assert!(crate::fixture::Fixture::Manifest.read(&path).is_err());
 }
 
 /// What the encrypted keys are encrypted with.

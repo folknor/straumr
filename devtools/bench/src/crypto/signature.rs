@@ -13,9 +13,7 @@
 #[path = "../generated/signature.rs"]
 mod keys;
 use super::{put_kernels, seed};
-use crate::common::{
-    Args, Failure, Markers, Outcome, Phases, Report, needs_observer, observe, read_fixture,
-};
+use crate::common::{Args, Failure, Outcome, Report, needs_observer, observe};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -61,7 +59,7 @@ fn ecdsa_key(curve: CurveId, i: u64) -> Result<EcdsaPrivateKey, Failure> {
     if let Some(low) = scalar.last_chunk_mut() {
         *low = i.to_be_bytes();
     }
-    EcdsaPrivateKey::from_bytes(curve, &scalar).map_err(|e| format!("ECDSA key: {e:?}"))
+    EcdsaPrivateKey::from_bytes(curve, &scalar).map_err(|e| format!("ECDSA key: {e:?}").into())
 }
 
 fn load(kind: Kind, args: &mut Args) -> Result<SigningKey, Failure> {
@@ -73,7 +71,8 @@ fn load(kind: Kind, args: &mut Args) -> Result<SigningKey, Failure> {
         Kind::Rsa => {
             let pem = pem.ok_or_else(|| args.reject("--pem is required for an RSA key"))?;
             let pem = std::path::Path::new(&pem);
-            let text = String::from_utf8(read_fixture(pem)?).map_err(|e| e.to_string())?;
+            let text = String::from_utf8(straumr_bench::fixture::Fixture::Object.read(pem)?)
+                .map_err(|e| e.to_string())?;
             let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
                 .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
                 .read_pem_as::<RsaPrivateKey>(&text)
@@ -146,7 +145,7 @@ impl Signing {
             .map_err(|e| format!("sign: {e:?}"))?;
         match op.resume().map_err(|e| format!("sign: {e:?}"))? {
             SignProgress::Done(signature) => Ok(signature),
-            _ => Err("a key in the process kept us waiting".to_owned()),
+            _ => Err("a key in the process kept us waiting".to_owned().into()),
         }
     }
 }
@@ -204,19 +203,19 @@ impl Gate {
 /// A panic as a failure, so that a worker always says that it is through.
 fn guarded<T>(work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err("a worker panicked".to_owned()))
+        .unwrap_or_else(|_| Err("a worker panicked".to_owned().into()))
 }
 
 /// Runs `work` for the numbers up to `count`, an equal run of them on each of
 /// `threads`. The window opens when all threads have done `warm`, and closes when
 /// the last has done its share: neither starting nor ending them is in it.
 fn spread(
-    phases: &mut Phases<'_>,
+    setup: straumr_bench::window::Setup,
     threads: u64,
     count: u64,
     warm: &(dyn Fn(u64) -> Outcome + Sync),
     work: &(dyn Fn(u64) -> Result<u8, Failure> + Sync),
-) -> Result<u8, Failure> {
+) -> Result<(u8, straumr_bench::window::Closed), Failure> {
     let each = count / threads;
     let run = |thread: u64| -> Result<u8, Failure> {
         let mut fold = 0;
@@ -228,10 +227,10 @@ fn spread(
     if threads == 1 {
         warm(0)?;
         BUSY.store(0, Ordering::Relaxed);
-        phases.open_window();
+        let measuring = setup.open();
         let fold = run(0)?;
-        phases.close_window();
-        return Ok(fold);
+        let measured = measuring.close();
+        return Ok((fold, measured));
     }
     let gate = Gate::default();
     let worker = |thread: u64| -> Result<u8, Failure> {
@@ -253,25 +252,32 @@ fn spread(
                 Ok(handle) => workers.push(handle),
                 Err(e) => {
                     gate.change(|p| p.go = Some(false));
-                    return Err(format!("thread {thread}: {e}"));
+                    return Err(format!("thread {thread}: {e}").into());
                 }
             }
         }
         gate.wait(|p| (p.warm == threads).then_some(()));
         BUSY.store(0, Ordering::Relaxed);
-        phases.open_window();
+        let measuring = setup.open();
         gate.change(|p| p.go = Some(true));
         gate.wait(|p| (p.done == threads).then_some(()));
-        phases.close_window();
+        let measured = measuring.close();
         gate.change(|p| p.closed = true);
-        workers.into_iter().try_fold(0, |fold, worker| {
-            let result = worker.join().map_err(|_| "a worker panicked".to_owned())?;
-            Ok(fold ^ result?)
-        })
+        workers
+            .into_iter()
+            .try_fold(0, |fold, worker| {
+                let result = worker.join().map_err(|_| "a worker panicked".to_owned())?;
+                Ok(fold ^ result?)
+            })
+            .map(|fold| (fold, measured))
     })
 }
 
-pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub(super) fn signature(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     // For every key, so that all kinds are timed in one build.
     needs_observer()?;
     let op = args.string("op")?;
@@ -279,11 +285,11 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     let (kind, expected) = keys::resolve(args, &name)?;
     let threads = args.u64("threads")?;
     let count = args.u64("count")?;
-    let mut phases = Phases::start(markers);
+
     let key = load(kind, args)?;
     let public = key.public_key().ok_or("the key has no public half")?;
     if key_name(&public) != name {
-        return Err(format!("the key is {}, not {name}", key_name(&public)));
+        return Err(format!("the key is {}, not {name}", key_name(&public)).into());
     }
     let rsa = matches!(kind, Kind::Rsa);
     if rsa {
@@ -291,10 +297,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     }
     let signing = Signing::new(key)?;
     if signing.scheme.codepoint() != expected {
-        return Err(format!(
-            "{name} signs with {:#06x}",
-            signing.scheme.codepoint()
-        ));
+        return Err(format!("{name} signs with {:#06x}", signing.scheme.codepoint()).into());
     }
     let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Proof, signing.scheme)
         .ok_or("the scheme is not in the registry")?;
@@ -303,12 +306,12 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
             .with_key(&public)
             .expect("benchmark key fits scheme")
             .verify(&message(i), straumr_crypto::signature::Signature(signature))
-            .map_err(|e| format!("verify: {e:?}"))
+            .map_err(|e| format!("verify: {e:?}").into())
     };
     let first = signing.sign(0)?;
     verify(0, &first)?;
     if verify(1, &first).is_ok() {
-        return Err("a signature verifies for another message".to_owned());
+        return Err("a signature verifies for another message".to_owned().into());
     }
     report.describe(field::OP, op.as_str());
     report.describe(field::ASKED_KEY, name.as_str());
@@ -321,11 +324,11 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     put_kernels(report);
 
     let head = |bytes: &[u8]| bytes.last().copied().unwrap_or(0);
-    let fold = match op.as_str() {
+    let (fold, measured) = match op.as_str() {
         "sign" => {
             let warm = |thread| signing.sign(thread).map(drop);
             let work = |i| signing.sign(i).map(|s| head(&s));
-            spread(&mut phases, threads, count, &warm, &work)?
+            spread(setup, threads, count, &warm, &work)?
         }
         "verify" => {
             let bank = (0..SIGNATURES as u64)
@@ -335,11 +338,9 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
                 let at = slot(i, SIGNATURES);
                 verify(at as u64, &bank[at])
             };
-            spread(&mut phases, threads, count, &check, &|i| {
-                check(i).map(|()| 0)
-            })?
+            spread(setup, threads, count, &check, &|i| check(i).map(|()| 0))?
         }
-        _ => {
+        "keygen" => {
             let work = |i: u64| {
                 Ok(match kind {
                     Kind::Ecdsa(curve) => head(&ecdsa_key(curve, i)?.public_key().to_sec1()),
@@ -351,20 +352,21 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
                 })
             };
             let warm = |i| work(i).map(drop);
-            spread(&mut phases, threads, count, &warm, &work)?
+            spread(setup, threads, count, &warm, &work)?
         }
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     let busy = BUSY.load(Ordering::Relaxed);
     if threads == 1 && busy > 0 {
-        return Err(format!("{busy} times the cache was in use, by one thread"));
+        return Err(format!("{busy} times the cache was in use, by one thread").into());
     }
     report.measure(field::COUNT, count);
     if rsa {
         report.measure(field::CACHE_BUSY, busy);
     }
     report.measure(field::FOLD, fold);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 /// A share and the secret with the peer's share as it comes off the wire, both for a key.
@@ -423,36 +425,41 @@ impl Exchange {
     }
 }
 
-pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub(super) fn agreement(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let group = args.string("group")?;
     let count = args.u64("count")?;
     args.finish()?;
-    let mut phases = Phases::start(markers);
+
     // A peer whose secret is known, so that both ends can be compared.
     let Exchange { peer, theirs, ours } = match group.as_str() {
         "p256" => Exchange::on::<P256>()?,
         "p384" => Exchange::on::<P384>()?,
-        _ => Exchange::x25519(),
+        "x25519" => Exchange::x25519(),
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     let (share, secret) = ours(&peer)?;
     if theirs(&share)?.1 != secret {
-        return Err("the two ends have different secrets".to_owned());
+        return Err("the two ends have different secrets".to_owned().into());
     }
     report.describe(field::GROUP, group.as_str());
     report.measure(field::SHARE_BYTES, share.len());
     put_kernels(report);
 
     let mut fold = 0u8;
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         let (share, secret) = ours(black_box(&peer))?;
         fold ^= black_box(&share)[1] ^ black_box(&secret)[0];
     }
-    phases.close_window();
+    let measured = measuring.close();
     report.measure(field::COUNT, count);
     report.measure(field::FOLD, fold);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 #[test]

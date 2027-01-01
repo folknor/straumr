@@ -3,7 +3,7 @@
 use crate::opening::{ConfigError, HeaderFault, SubprotocolFault};
 
 pub(crate) use straumr_http_core::grammar::{
-    Host, Origin, WebAuthority, is_protocol, is_scheme, is_token, list_elements, trim_ows,
+    Host, Origin, WebAuthority, is_scheme, is_token, list_elements, trim_ows,
 };
 
 /// What a policy compares of a [`WebAuthority`]. The name is a part of a text that
@@ -31,48 +31,6 @@ impl<'a> From<WebAuthority<&'a str>> for Place<&'a [u8]> {
             port: authority.port(),
         }
     }
-}
-
-/// One member looked for in the `#rule` lists of every field of a name. A
-/// member that is not well formed spoils them all (fail closed).
-#[derive(Default)]
-pub(crate) struct Listed {
-    found: bool,
-    spoiled: bool,
-}
-
-impl Listed {
-    pub(crate) fn connection_field(&mut self, name: &str, value: &[u8]) -> bool {
-        if !name.eq_ignore_ascii_case(crate::opening::fields::CONNECTION) {
-            return false;
-        }
-        self.read(value, crate::opening::fields::UPGRADE.as_bytes(), is_token);
-        true
-    }
-
-    /// Reads one field: `token` is compared ASCII case-insensitively, and
-    /// `valid` is the grammar of a member.
-    pub(crate) fn read(&mut self, value: &[u8], token: &[u8], valid: fn(&[u8]) -> bool) {
-        for member in list_elements(value) {
-            self.found |= member.eq_ignore_ascii_case(token);
-            self.spoiled |= !valid(member);
-        }
-    }
-
-    pub(crate) fn outcome(&self) -> Listing {
-        match self {
-            Self { spoiled: true, .. } => Listing::Malformed,
-            Self { found: true, .. } => Listing::Found,
-            Self { .. } => Listing::Missing,
-        }
-    }
-}
-
-/// What [`Listed`] has come to.
-pub(crate) enum Listing {
-    Found,
-    Missing,
-    Malformed,
 }
 
 /// RFC 6455 section 9.1 requires a well-formed offer even when we
@@ -282,7 +240,7 @@ mod tests {
             (b"a b", false),
             (b"", false),
         ] {
-            assert_eq!(is_protocol(s), ok, "{s:?}");
+            assert_eq!(straumr_http_core::grammar::is_protocol(s), ok, "{s:?}");
         }
     }
 

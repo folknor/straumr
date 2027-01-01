@@ -96,22 +96,22 @@ const APPS: [Kind; 2] = [Kind::Tokio, Kind::Threads];
 
 fn app() -> App {
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             Response::text(
                 straumr_server::FinalStatus::OK,
                 &describe(req.info().tls.as_deref()),
             )
-        },
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/broken",
         BodyLimit(0),
-        |_| async {
+        straumr_server::web::Handler::future(|_| async {
             struct Broken;
             impl Read for Broken {
                 fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -123,13 +123,13 @@ fn app() -> App {
                 Some(9),
                 Read::chain(&b"part"[..], Broken),
             )
-        },
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/ws",
         BodyLimit(0),
-        |req| async move { Reply::upgrade(switch(&req), ()) },
+        straumr_server::web::Handler::future(|req| async move { Reply::upgrade(switch(&req), ()) }),
     );
     app
 }
@@ -235,9 +235,14 @@ fn timed(
         Kind::Threads => {
             let (listener, addr) = support::loopback();
             let mut app = app();
-            app.blocking_route(straumr_server::Method::GET, "/wss", BodyLimit(0), |req| {
-                Reply::takeover(switch(&req), echo_blocking)
-            });
+            app.routes.add(
+                straumr_server::Method::GET,
+                "/wss",
+                BodyLimit(0),
+                straumr_server::web::Handler::blocking(|req| {
+                    Reply::takeover(switch(&req), echo_blocking)
+                }),
+            );
             let mut server = web::blocking::Server::new(app)
                 .tls(listener, acceptor)
                 .with_events(tx);
@@ -251,11 +256,13 @@ fn timed(
         Kind::Tokio => {
             let (listener, addr) = support::loopback();
             let mut app = app();
-            app.route(
+            app.routes.add(
                 straumr_server::Method::GET,
                 "/wss",
                 BodyLimit(0),
-                |req| async move { Reply::takeover_tokio(switch(&req), echo) },
+                straumr_server::web::Handler::future(|req| async move {
+                    Reply::takeover_tokio(switch(&req), echo)
+                }),
             );
             let mut server = runtime::Server::new(app).with_events(tx);
             server.admission.handshake_timeout = straumr_base::time::Timeout::After(handshake);
@@ -1125,18 +1132,18 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
     let http = clear.local_addr().unwrap();
     let https = secure.local_addr().unwrap();
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             let body = match (req.info().connection.listener.0, req.info().tls.clone()) {
                 (0, None) => "plain".to_owned(),
                 (1, Some(info)) => describe(Some(&info)),
                 _ => panic!("wrong listener security"),
             };
             Response::text(straumr_server::FinalStatus::OK, &body)
-        },
+        }),
     );
     let (stop, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(runtime::Server::new(app).serve(

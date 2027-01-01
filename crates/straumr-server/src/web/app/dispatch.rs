@@ -3,7 +3,7 @@ use super::{Miss, Params, Reply, Request, Route, Task, sync};
 use crate::{
     BodyError, BodyLimit,
     streaming::reply::Rejected,
-    web::routes::{CodingPolicy, Handler, Layer, Layers},
+    web::routes::{Call, CodingPolicy, Layer, Layers},
 };
 use std::sync::Arc;
 
@@ -37,10 +37,7 @@ enum Endpoint {
     Miss(Miss),
 }
 enum Action {
-    Call {
-        handler: Handler,
-        coding: CodingPolicy,
-    },
+    Call { handler: Call, coding: CodingPolicy },
     TooLarge(Rejected),
 }
 impl Endpoint {
@@ -146,7 +143,7 @@ impl Next {
     /// [`Reply::upload_failure`].
     ///
     /// The request may be another one than the layer was given. Its body is held
-    /// to the limit of the route all the same, see [`super::App::route`].
+    /// to the limit of the route all the same, see [`crate::web::Routes::add`].
     pub fn run(mut self, mut req: Request) -> impl Future<Output = Reply> + Send {
         // The request moves into the boxed task now, so the returned future
         // holds a pointer rather than a second copy of the request.

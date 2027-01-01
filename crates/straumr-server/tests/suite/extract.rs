@@ -61,15 +61,21 @@ fn path<T: DeserializeOwned + fmt::Debug + Send + 'static>(
     };
     let mut app = App::default();
     let sync = Method::POST;
-    app.route(
+    app.routes.add(
         Method::GET,
         pattern,
         LIMIT,
-        typed(&(), move |made: Result<Path<T>, PathError>| async move {
-            show(made)
-        }),
+        straumr_server::web::Handler::future(typed(
+            &(),
+            move |made: Result<Path<T>, PathError>| async move { show(made) },
+        )),
     );
-    app.blocking_route(sync.clone(), pattern, LIMIT, typed_blocking(&(), show));
+    app.routes.add(
+        sync.clone(),
+        pattern,
+        LIMIT,
+        straumr_server::web::Handler::blocking(typed_blocking(&(), show)),
+    );
     let replies = [Method::GET, sync].map(|method| {
         let reply = app.call_blocking(request(method, path, "a/b", ""));
         let made = reply.value::<Result<String, PathError>>().unwrap().clone();
@@ -336,17 +342,17 @@ fn a_path_that_does_not_fit_says_whose_fault_that_is() {
 #[test]
 fn captures_keep_the_order_of_the_path() {
     let mut inner = Routes::default();
-    inner.route(
+    inner.add(
         Method::GET,
         "/:a/:m",
         LIMIT,
-        typed(
+        straumr_server::web::Handler::future(typed(
             &(),
             |Path(all): Path<(String, u8, u8)>| async move { Json(all) },
-        ),
+        )),
     );
     let mut app = App::default();
-    app.mount("/:z", inner);
+    app.routes.mount("/:z", inner);
     let reply = app.call_blocking(get("/acme/23/4"));
     assert_eq!(text(&reply), r#"["acme",23,4]"#);
 }
@@ -382,11 +388,11 @@ fn arguments_are_made_in_order_until_one_fails() {
     {
         // The state need not outlive this.
         let state = Shared(Arc::clone(&ran));
-        app.route(
+        app.routes.add(
             Method::POST,
             "/:n",
             LIMIT,
-            typed(
+            straumr_server::web::Handler::future(typed(
                 &state,
                 |Path(n): Path<u8>,
                  slow: Slow,
@@ -399,16 +405,16 @@ fn arguments_are_made_in_order_until_one_fails() {
                         n + slow.0 + more + u8::try_from(shared.0.load(Ordering::Relaxed)).unwrap(),
                     )
                 },
-            ),
+            )),
         );
-        app.blocking_route(
+        app.routes.add(
             Method::PUT,
             "/:n",
             LIMIT,
-            typed_blocking(
+            straumr_server::web::Handler::blocking(typed_blocking(
                 &state,
                 |Path(n): Path<u8>, slow: Slow, Json(more): Json<u8>| Json(n + slow.0 + more + 1),
-            ),
+            )),
         );
     }
     for method in [Method::POST, Method::PUT] {
@@ -450,81 +456,98 @@ fn parts_and_whole_requests_are_arguments() {
             head.view().path().to_owned(),
         )))
     };
-    app.route(Method::GET, "/info", LIMIT, typed(&(), info));
-    app.route(
+    app.routes.add(
+        Method::GET,
+        "/info",
+        LIMIT,
+        straumr_server::web::Handler::future(typed(&(), info)),
+    );
+    app.routes.add(
         Method::GET,
         "/none",
         LIMIT,
-        typed(&(), || async { FinalStatus::NO_CONTENT }),
+        straumr_server::web::Handler::future(typed(&(), || async { FinalStatus::NO_CONTENT })),
     );
-    app.blocking_route(
+    app.routes.add(
         Method::GET,
         "/sync-none",
         LIMIT,
-        typed_blocking(&(), || FinalStatus::NO_CONTENT),
+        straumr_server::web::Handler::blocking(typed_blocking(&(), || FinalStatus::NO_CONTENT)),
     );
-    app.route(
+    app.routes.add(
         Method::GET,
         "/query",
         LIMIT,
-        typed(&(), |Query(q): Query<HashMap<String, u8>>| async move {
-            Json(q["a"])
-        }),
+        straumr_server::web::Handler::future(typed(
+            &(),
+            |Query(q): Query<HashMap<String, u8>>| async move { Json(q["a"]) },
+        )),
     );
-    app.route(
+    app.routes.add(
         Method::POST,
         "/body",
         LIMIT,
-        typed(&(), |body: Body| async move {
+        straumr_server::web::Handler::future(typed(&(), |body: Body| async move {
             let data = body.collect(LIMIT).await?;
             Ok::<_, BodyError>(Json(data.len()))
-        }),
+        })),
     );
-    app.blocking_route(
+    app.routes.add(
         Method::POST,
         "/all/:n",
         LIMIT,
-        typed_blocking(&(), |Path(n): Path<u8>, mut req: Request| {
-            // What is made of it before takes nothing away.
-            assert_eq!(req.param("n").unwrap().as_str(), n.to_string());
-            req.form_blocking::<HashMap<String, u8>>(LIMIT).map(Json)
-        }),
+        straumr_server::web::Handler::blocking(typed_blocking(
+            &(),
+            |Path(n): Path<u8>, mut req: Request| {
+                // What is made of it before takes nothing away.
+                assert_eq!(req.param("n").unwrap().as_str(), n.to_string());
+                req.form_blocking::<HashMap<String, u8>>(LIMIT).map(Json)
+            },
+        )),
     );
-    app.route(
+    app.routes.add(
         Method::POST,
         "/form",
         LIMIT,
-        typed(&(), |Form(form): Form<HashMap<String, u8>>| async move {
-            Json(form)
-        }),
+        straumr_server::web::Handler::future(typed(
+            &(),
+            |Form(form): Form<HashMap<String, u8>>| async move { Json(form) },
+        )),
     );
-    app.route(
+    app.routes.add(
         Method::POST,
         "/multipart",
         BodyLimit(200),
-        typed(&(), |mut form: Multipart| async move {
+        straumr_server::web::Handler::future(typed(&(), |mut form: Multipart| async move {
             let part = form.next().await?.unwrap();
             Ok::<_, BodyError>(Json(part.text(LIMIT).await?))
-        }),
+        })),
     );
-    app.route(
+    app.routes.add(
         Method::GET,
         "/value",
         LIMIT,
-        typed(&(), |Extension(n): Extension<u8>| async move { Json(n) }),
+        straumr_server::web::Handler::future(typed(
+            &(),
+            |Extension(n): Extension<u8>| async move { Json(n) },
+        )),
     );
     // A layer can make one as well.
-    app.route(
-        Method::GET,
-        "/layer/:n",
-        LIMIT,
-        typed(&(), |Extension(n): Extension<u8>| async move { Json(n) }),
-    )
-    .layer(|mut req, next| async move {
-        let Path(n) = Path::<u8>::from_request_parts(&mut req.parts(), &()).await?;
-        req.values.insert(n);
-        Ok::<_, PathError>(next.run(req).await)
-    });
+    app.routes
+        .add(
+            Method::GET,
+            "/layer/:n",
+            LIMIT,
+            straumr_server::web::Handler::future(typed(
+                &(),
+                |Extension(n): Extension<u8>| async move { Json(n) },
+            )),
+        )
+        .layer(|mut req, next| async move {
+            let Path(n) = Path::<u8>::from_request_parts(&mut req.parts(), &()).await?;
+            req.values.insert(n);
+            Ok::<_, PathError>(next.run(req).await)
+        });
 
     let from_tcp = Request::build(Method::GET, "/info")
         .header("host", "a")
@@ -605,25 +628,30 @@ fn a_handler_can_take_the_failure_itself() {
         Reply::json(FinalStatus::CONFLICT, &name).unwrap()
     }
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         Method::POST,
         "/",
         LIMIT,
-        typed(&(), |read: Read| async move { name(read) }),
+        straumr_server::web::Handler::future(typed(&(), |read: Read| async move { name(read) })),
     );
-    app.blocking_route(Method::PUT, "/", LIMIT, typed_blocking(&(), name));
+    app.routes.add(
+        Method::PUT,
+        "/",
+        LIMIT,
+        straumr_server::web::Handler::blocking(typed_blocking(&(), name)),
+    );
     // The first failure goes to the handler and does not keep the body from being read.
-    app.route(
+    app.routes.add(
         Method::PATCH,
         "/",
         LIMIT,
-        typed(
+        straumr_server::web::Handler::future(typed(
             &(),
             |claims: Result<Extension<u8>, NoValue>, read: Read| async move {
                 assert!(claims.is_err());
                 name(read)
             },
-        ),
+        )),
     );
     let long = format!("[{}1]", "1,".repeat(40));
     for method in ["POST", "PUT", "PATCH"] {
@@ -769,29 +797,24 @@ fn synchronous_arguments_are_made_where_the_handler_runs() {
         straumr_base::time::Timeout::After(Duration::from_secs(5)),
     );
     let mut app = App::default();
-    app.blocking_route(
+    app.routes.add(
         Method::POST,
         "/blocking",
         LIMIT,
-        typed_blocking(&(), handler),
+        straumr_server::web::Handler::blocking(typed_blocking(&(), handler)),
     );
-    app.sync_route(
+    app.routes.add(
         Method::POST,
         "/sync",
         LIMIT,
-        &few,
-        typed_blocking(&(), handler),
+        straumr_server::web::Handler::limited(&few, typed_blocking(&(), handler)),
     );
     let collected = typed_blocking(&(), handler);
-    app.collected_route(
+    app.routes.add(
         Method::POST,
         "/collected",
         LIMIT,
-        &few,
-        move |mut req, body| {
-            req.replace_content(body, None).unwrap();
-            collected(req)
-        },
+        straumr_server::web::Handler::collected(&few, collected),
     );
     for path in ["/blocking", "/sync", "/collected"] {
         let post = || request(Method::POST, path, "application/json", "7");
@@ -820,25 +843,37 @@ fn typed_handlers_on_both_servers() {
     let app = || {
         let mut app = App::default();
         let post = Method::POST;
-        app.route(
+        app.routes.add(
             post.clone(),
             "/async",
             LIMIT,
-            typed(&(), |Json(n): Json<u8>| async move { Json(n) }),
+            straumr_server::web::Handler::future(typed(
+                &(),
+                |Json(n): Json<u8>| async move { Json(n) },
+            )),
         );
-        app.blocking_route(
+        app.routes.add(
             post.clone(),
             "/sync",
             LIMIT,
-            typed_blocking(&(), |Json(n): Json<u8>| Json(n)),
+            straumr_server::web::Handler::blocking(typed_blocking(&(), |Json(n): Json<u8>| {
+                Json(n)
+            })),
         );
-        app.blocking_route(
+        app.routes.add(
             post.clone(),
             "/awaits",
             LIMIT,
-            typed_blocking(&(), |Awaits(n): Awaits| Json(n)),
+            straumr_server::web::Handler::blocking(typed_blocking(&(), |Awaits(n): Awaits| {
+                Json(n)
+            })),
         );
-        app.route(post, "/unread", LIMIT, typed(&(), || async { Json(7u8) }));
+        app.routes.add(
+            post,
+            "/unread",
+            LIMIT,
+            straumr_server::web::Handler::future(typed(&(), || async { Json(7u8) })),
+        );
         app
     };
     let ask = |address: SocketAddr, path: &str| {
@@ -909,10 +944,15 @@ fn a_reply_that_cannot_be_written_is_a_500() {
 #[test]
 fn a_query_that_does_not_fit_is_a_reply() {
     let mut app = App::default();
-    app.route(Method::GET, "/", LIMIT, |req| async move {
-        let query: HashMap<String, u8> = req.query()?;
-        Ok::<_, Reply>(Json(query.len()))
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        LIMIT,
+        straumr_server::web::Handler::future(|req| async move {
+            let query: HashMap<String, u8> = req.query()?;
+            Ok::<_, Reply>(Json(query.len()))
+        }),
+    );
     let reply = app.call_blocking(get("/?a=x"));
     assert_eq!(reply.response().status(), 400);
     let error = BodyError::of(reply.error().unwrap()).unwrap();
@@ -927,46 +967,59 @@ fn automatic_collection_obeys_the_tighter_route_even_across_apps() {
         ..Default::default()
     };
     let mut inner = App::default();
-    inner.route(
+    inner.routes.add(
         Method::POST,
         "/json",
         LIMIT,
-        typed(&(), |Json(_): Json<u64>| async { FinalStatus::OK }),
+        straumr_server::web::Handler::future(typed(&(), |Json(_): Json<u64>| async {
+            FinalStatus::OK
+        })),
     );
     let mut app = App::default();
-    app.blocking_route(Method::POST, "/json", LIMIT, move |req| {
-        inner.call_blocking(req)
-    })
-    .collection_limits(limits);
-    app.blocking_route(
-        Method::POST,
-        "/form",
-        LIMIT,
-        typed_blocking(&(), |Form(_): Form<HashMap<String, String>>| {
-            FinalStatus::OK
-        }),
-    )
-    .collection_limits(limits);
+    app.routes
+        .add(
+            Method::POST,
+            "/json",
+            LIMIT,
+            straumr_server::web::Handler::blocking(move |req| inner.call_blocking(req)),
+        )
+        .collection_limits(limits);
+    app.routes
+        .add(
+            Method::POST,
+            "/form",
+            LIMIT,
+            straumr_server::web::Handler::blocking(typed_blocking(
+                &(),
+                |Form(_): Form<HashMap<String, String>>| FinalStatus::OK,
+            )),
+        )
+        .collection_limits(limits);
     let few = Concurrency::new(1).queue(
         1,
         straumr_base::time::Timeout::After(Duration::from_secs(5)),
     );
-    app.collected_route(Method::POST, "/collect", LIMIT, &few, |_, _| {
-        FinalStatus::OK
-    })
-    .collection_limits(limits);
+    app.routes
+        .add(
+            Method::POST,
+            "/collect",
+            LIMIT,
+            straumr_server::web::Handler::collected_bytes(&few, |_, _| FinalStatus::OK),
+        )
+        .collection_limits(limits);
     let mut multipart = limits;
     multipart.multipart.part = BodyLimit(1);
-    app.route(
-        Method::POST,
-        "/multipart",
-        LIMIT,
-        typed(&(), |mut form: Multipart| async move {
-            let part = form.next().await?.unwrap();
-            Ok::<_, BodyError>(Json(part.text(LIMIT).await?))
-        }),
-    )
-    .collection_limits(multipart);
+    app.routes
+        .add(
+            Method::POST,
+            "/multipart",
+            LIMIT,
+            straumr_server::web::Handler::future(typed(&(), |mut form: Multipart| async move {
+                let part = form.next().await?.unwrap();
+                Ok::<_, BodyError>(Json(part.text(LIMIT).await?))
+            })),
+        )
+        .collection_limits(multipart);
     for (path, kind, body, status) in [
         ("/json", "application/json", "12", 200),
         ("/json", "application/json", "123", 413),

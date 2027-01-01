@@ -53,9 +53,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP reply decoding: the Decoder on a built stream, or a whole in-process download"
-version = 4
-date = 2026-12-30
+version = 5
+date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-21, note = "First version" },
     { version = 2, date = 2026-12-21, note = "The decoder takes the feed itself and joins only cut bodies: planned_bodies_* and planned_bytes_* replace the compaction plan" },
@@ -75,9 +76,10 @@ uses = ["build", "sftp_server"]
 rustflags = [{ from_param = "build" }]
 iterations = 1
 description = "Idle SFTP sessions: wake-ups and CPU, or how long what reads their stderr takes to stop"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-21, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Start stderr holds together after session setup" },
@@ -96,9 +98,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io", "sftp_transfer"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP uploads and downloads of large files, by driver, server, chunk size and window"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
@@ -115,9 +118,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_process", "sftp_transfer"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP uploads and downloads of many small files, one after another"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
@@ -134,9 +138,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP requests of one round trip each: stat, chmod or rename"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
@@ -152,9 +157,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP listings of a directory with many entries"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
@@ -170,9 +176,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io"]
 rustflags = [{ from_param = "build" }]
 description = "Letting go of remote files that were open for writing: closed one by one, or dropped"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
@@ -189,9 +196,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_process"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP sessions that open and close, one after another or many at once, beside others"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" }]
 params.sessions = { integer = "u32", min = 1, help = "sessions in all, a multiple of concurrency (default 20480)" }
@@ -207,9 +215,10 @@ uses = ["build", "sftp_driver", "sftp_server"]
 rustflags = [{ from_param = "build" }]
 iterations = 1
 description = "Closing SFTP sessions whose server ignores the end of its input, with the default options"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" }]
 params.sessions = { integer = "u32", min = 1, max = 256, default = "16", help = "sessions closed at once" }

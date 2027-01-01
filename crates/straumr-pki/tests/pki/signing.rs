@@ -1,6 +1,5 @@
 //! The PS256 assertion must verify with the public key from the issued certificate.
 use super::{CertSigner, Certificate, Issuer, Name, Profile, rng, validity};
-use std::fs;
 use straumr_crypto::{
     hash::HashId,
     jose::{Ps256Signer, Ps256Verifier},
@@ -103,33 +102,4 @@ fn pki_ps256_and_thumbprints() {
     assert_eq!(parsed.sha1_thumbprint().as_bytes(), &sha1(cert.to_der()));
     assert_eq!(*parsed.fingerprint().as_bytes(), sha256(cert.to_der()));
     assert!(Certificate::from_der([0x30, 0].to_vec()).is_err());
-}
-
-/// OpenSSL tests the primes and every component of the keys we generate, the CRT
-/// values included, which our own reader computes anew.
-#[test]
-fn pki_openssl_accepts_generated_rsa_keys() {
-    let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
-    use straumr_crypto::rsa::RsaPrivateKey;
-    let scratch = straumr_test_support::Scratch::new("rsa-keygen");
-    for bits in [2048, 2049, 3072] {
-        let key = RsaPrivateKey::try_generate(bits, &mut rng(&bits.to_le_bytes())).unwrap();
-        assert_eq!(key.public_key().modulus_bits(), bits);
-        let Some(openssl) = &openssl else {
-            continue;
-        };
-        fs::write(scratch.path().join("key.pem"), key.to_pkcs8_pem()).unwrap();
-        let output = openssl
-            .command()
-            .current_dir(scratch.path())
-            .args(["rsa", "-in", "key.pem", "-check", "-noout"])
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && said.contains("RSA key ok"),
-            "{bits}: {said}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }

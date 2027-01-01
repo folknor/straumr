@@ -71,6 +71,14 @@ pub struct RsaPublicKey {
     pub(super) k: usize,
 }
 
+// Montgomery precomputation and widths are derived from the modulus.
+impl PartialEq for RsaPublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.n == other.n && self.e == other.e
+    }
+}
+impl Eq for RsaPublicKey {}
+
 /// A runtime-sized RSA private key. It always has its factors, which the private
 /// operation computes with: no constructor takes a modulus and
 /// exponents alone, and all of them hold the private components to the same

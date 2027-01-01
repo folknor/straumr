@@ -5,8 +5,8 @@
 use super::*;
 use crate::algorithm_oid;
 use crate::der::{
-    Error, Oid, encode_bit_string, encode_context, encode_null, encode_octet_string, encode_oid,
-    encode_sequence, encode_tlv, tag,
+    Error, Fault, Oid, encode_bit_string, encode_context, encode_null, encode_octet_string,
+    encode_oid, encode_sequence, encode_tlv, tag,
 };
 use crate::ec::{CurveId, EcdsaPrivateKey, X25519PrivateKey};
 use crate::hash::Sha256;
@@ -106,7 +106,7 @@ impl Sample {
     fn under(&self, algorithm: &[u8], version: &[u8], tail: &[&[u8]]) -> Vec<u8> {
         encode_sequence(
             &[
-                &encode_tlv(tag::INTEGER, version),
+                &encode_tlv(tag::Tag::INTEGER, version),
                 algorithm,
                 &encode_octet_string(&self.private),
                 &tail.concat(),
@@ -228,15 +228,18 @@ fn pem_selection_precedes_signer_suitability() {
 
 /// `[1] IMPLICIT BIT STRING` with a count of unused bits in front.
 fn public_field(unused: u8, key: &[u8]) -> Vec<u8> {
-    encode_tlv(0x81, &[&[unused][..], key].concat())
+    encode_tlv(
+        crate::der::tag::Tag::fixed::<0x81>(),
+        &[&[unused][..], key].concat(),
+    )
 }
 
 /// Attributes with one in them, a key usage.
 fn key_usage() -> Vec<u8> {
-    let bits = encode_tlv(tag::BIT_STRING, &[0, 0x10]);
+    let bits = encode_tlv(tag::Tag::BIT_STRING, &[0, 0x10]);
     let usage = [
         encode_oid(crate::oid!(2, 5, 29, 15)),
-        encode_tlv(tag::SET, &bits),
+        encode_tlv(tag::Tag::SET, &bits),
     ];
     encode_context::<0>(&encode_sequence(&usage.concat()))
 }
@@ -247,12 +250,6 @@ const V2: &[u8] = &[1];
 #[test]
 fn one_envelope_for_every_type_of_key() {
     use Expected::{Envelope, Key, Refused};
-    let missing = |found| {
-        Envelope(Error::UnexpectedTag {
-            expected: 0x81,
-            found,
-        })
-    };
     let usage = key_usage();
     for sample in samples() {
         let public = public_field(0, &sample.public);
@@ -264,60 +261,87 @@ fn one_envelope_for_every_type_of_key() {
         // They are no part of what is said of the key, so they change nothing.
         for attributes in [&[][..], &[0xa0, 0], &usage] {
             for (version, tail, expected) in [
-                (V1, &[][..], Key),
-                // Against RFC 5958 §2, and the same key as in version 1.
-                (V2, &[], Key),
-                // The field is there, if not all of it.
-                (V2, &[0x81], Envelope(Error::Truncated)),
-                (V2, &[0x81, 1], Envelope(Error::Truncated)),
-                (V2, &[5, 0], missing(5)),
-                (V1, &public, Envelope(Error::TrailingData)),
-                (V2, &public, Key),
-                (V1, &explicit, Envelope(Error::TrailingData)),
-                (V2, &explicit, missing(0xa1)),
-                (V2, &foreign, Refused(PrivateKeyError::PublicKeyMismatch)),
+                (V1, &[][..], Ok(Key)),
+                (V2, &[], Ok(Key)),
+                (V2, &[0x81], Err(Fault::Truncated)),
+                (V2, &[0x81, 1], Err(Fault::Truncated)),
+                (V2, &[5, 0], Err(Fault::UnexpectedTag(5))),
+                (V1, &public, Err(Fault::TrailingData)),
+                (V2, &public, Ok(Key)),
+                (V1, &explicit, Err(Fault::TrailingData)),
+                (V2, &explicit, Err(Fault::UnexpectedTag(0xa1))),
+                (
+                    V2,
+                    &foreign,
+                    Ok(Refused(PrivateKeyError::PublicKeyMismatch)),
+                ),
                 (
                     V2,
                     &[0x81, 1, 0],
-                    Refused(PrivateKeyError::PublicKeyMismatch),
+                    Ok(Refused(PrivateKeyError::PublicKeyMismatch)),
                 ),
-                (V2, &[0x81, 0], Envelope(Error::Malformed)),
-                (V2, &uneven, Envelope(Error::Malformed)),
-                (V2, &miscounted, Envelope(Error::Malformed)),
+                (V2, &[0x81, 0], Err(Fault::Contents)),
+                (V2, &uneven, Err(Fault::Contents)),
+                (V2, &miscounted, Err(Fault::Contents)),
             ] {
-                sample.check(&sample.wrapped(version, &[attributes, tail]), expected);
+                let der = sample.wrapped(version, &[attributes, tail]);
+                let position = der.len() - tail.len();
+                sample.check(
+                    &der,
+                    expected.unwrap_or_else(|fault| {
+                        Envelope(Error::At {
+                            position,
+                            expected: (version == V2).then_some(0x81),
+                            fault,
+                        })
+                    }),
+                );
             }
         }
-        let twice = [&usage[..], &usage].concat();
+        for (version, tail, fault) in [
+            (&[2][..], &public[..], Fault::Pkcs8Version),
+            (&[2], &[], Fault::Pkcs8Version),
+            (&[0x7f], &[], Fault::Pkcs8Version),
+            (&[0xff], &[], Fault::NegativeInteger),
+            (&[0, 0], &[], Fault::NonMinimalInteger),
+            (&[0, 1], &public, Fault::NonMinimalInteger),
+            (&[], &[], Fault::EmptyInteger),
+        ] {
+            let der = sample.wrapped(version, &[tail]);
+            let position = crate::der::Reader::only_sequence(&der).unwrap().position();
+            sample.check(
+                &der,
+                Envelope(Error::invalid(position, tag::INTEGER, fault)),
+            );
+        }
         let valueless = encode_context::<0>(&encode_sequence(
             &[&encode_oid(crate::oid!(2, 5, 29, 15))[..], &[0x31, 0]].concat(),
         ));
-        for (version, tail, expected) in [
-            (&[2][..], &public[..], Error::Malformed),
-            (&[2], &[], Error::Malformed),
-            (&[0x7f], &[], Error::Malformed),
-            (&[0xff], &[], Error::Malformed),
-            (&[0, 0], &[], Error::Malformed),
-            (&[0, 1], &public, Error::Malformed),
-            (&[], &[], Error::Malformed),
-            (V1, &[5, 0], Error::TrailingData),
-            (V2, &[&public[..], &public].concat(), Error::TrailingData),
-            (V2, &[&public[..], &usage].concat(), Error::TrailingData),
-            (V1, &twice, Error::TrailingData),
-            (
-                V2,
-                &twice,
-                Error::UnexpectedTag {
-                    expected: 0x81,
-                    found: 0xa0,
-                },
-            ),
-            (V1, &valueless, Error::Malformed),
+        let der = sample.wrapped(V1, &[&valueless]);
+        sample.check(
+            &der,
+            Envelope(Error::invalid(der.len() - 2, tag::SET, Fault::Contents)),
+        );
+        for (version, first, second) in [
+            (V1, &[][..], &[5, 0][..]),
+            (V2, &public, &public),
+            (V2, &public, &usage),
+            (V1, &usage, &usage),
         ] {
-            sample.check(&sample.wrapped(version, &[tail]), Envelope(expected));
+            let der = sample.wrapped(version, &[first, second]);
+            sample.check(&der, Envelope(Error::trailing(der.len() - second.len())));
         }
+        let der = sample.wrapped(V2, &[&usage, &usage]);
+        sample.check(
+            &der,
+            Envelope(Error::invalid(
+                der.len() - usage.len(),
+                0x81,
+                Fault::UnexpectedTag(0xa0),
+            )),
+        );
         let more = [&sample.written[..], &[0]].concat();
-        sample.check(&more, Envelope(Error::TrailingData));
+        sample.check(&more, Envelope(Error::trailing(sample.written.len())));
     }
 }
 
@@ -358,8 +382,14 @@ fn an_x25519_key_has_32_octets() {
         (encode_octet_string(&[7; 31]), PrivateKeyError::X25519Length),
         (encode_octet_string(&[7; 33]), PrivateKeyError::X25519Length),
         (encode_octet_string(&[]), PrivateKeyError::X25519Length),
-        (whole[..33].to_vec(), encoding(Error::Truncated)),
-        ([&whole[..], &[0]].concat(), encoding(Error::TrailingData)),
+        (
+            whole[..33].to_vec(),
+            encoding(Error::invalid(14, tag::OCTET_STRING, Fault::Truncated)),
+        ),
+        (
+            [&whole[..], &[0]].concat(),
+            encoding(Error::trailing(14 + whole.len())),
+        ),
     ] {
         x25519.private = private;
         x25519.check(&x25519.wrapped(V1, &[]), Expected::Refused(error));
@@ -370,17 +400,19 @@ fn an_x25519_key_has_32_octets() {
 #[test]
 fn a_key_of_another_type_is_called_that() {
     let samples = samples();
-    let everywhere = |file: &dyn Fn(&Sample, &[u8]) -> Vec<u8>, expected: &dyn Fn(Kind) -> _| {
+    let everywhere = |file: &dyn Fn(&Sample, &[u8]) -> Vec<u8>, expected: &dyn Fn(usize) -> _| {
         let other = raw_identifier(crate::oid!(1, 2, 3), &encode_octet_string(&[1]));
         let pss = raw_identifier(algorithm_oid::ID_RSASSA_PSS, &[]);
         for reader in samples.iter().map(|sample| sample.kind) {
             for sample in samples.iter().filter(|sample| sample.kind != reader) {
-                let read = reader.read(&file(sample, &sample.algorithm()));
-                assert_eq!(read.err(), Some(expected(reader)), "{:?}", sample.kind);
+                let der = file(sample, &sample.algorithm());
+                let read = reader.read(&der);
+                assert_eq!(read.err(), Some(expected(der.len())), "{:?}", sample.kind);
             }
             for algorithm in [&other, &pss] {
-                let read = reader.read(&file(&samples[0], algorithm));
-                assert_eq!(read.err(), Some(expected(reader)), "{algorithm:02x?}");
+                let der = file(&samples[0], algorithm);
+                let read = reader.read(&der);
+                assert_eq!(read.err(), Some(expected(der.len())), "{algorithm:02x?}");
             }
         }
     };
@@ -400,11 +432,11 @@ fn a_key_of_another_type_is_called_that() {
     );
     everywhere(
         &|sample, algorithm| sample.under(algorithm, V2, &[&[0x81]]),
-        &|_| PrivateKeyError::Der(Error::Truncated),
+        &|end| PrivateKeyError::Der(Error::invalid(end - 1, 0x81, Fault::Truncated)),
     );
     everywhere(
         &|sample, algorithm| sample.under(algorithm, V1, &[&encode_null()]),
-        &|_| PrivateKeyError::Der(Error::TrailingData),
+        &|end| PrivateKeyError::Der(Error::trailing(end - 2)),
     );
 
     // Nobody but the reader for RSA knows what its parameters have to be.
@@ -414,7 +446,7 @@ fn a_key_of_another_type_is_called_that() {
     for reader in others.iter().map(|sample| sample.kind) {
         let read = |algorithm| reader.read(&rsa.under(algorithm, V1, &[])).err();
         assert_eq!(read(&odd), Some(PrivateKeyError::WrongKind));
-        assert_eq!(read(&two), Some(PrivateKeyError::Der(Error::TrailingData)));
+        assert_eq!(read(&two), Some(PrivateKeyError::Der(Error::trailing(22))));
     }
 
     // Whoever asks for any type hears that this one is not here, and not of a fault in it.
@@ -429,26 +461,36 @@ fn each_type_has_its_parameters() {
     let [rsa, ec, x25519, mldsa] = &samples();
     let null = encode_null();
     let octets = encode_octet_string(&[]);
-    let not = |expected| Error::UnexpectedTag {
-        expected,
-        found: tag::OCTET_STRING,
-    };
-    for (sample, parameters, cause) in [
-        (rsa, &[][..], Error::Truncated),
-        (rsa, &octets, not(tag::NULL)),
-        (rsa, &[5, 1, 0], Error::Malformed),
-        (ec, &[], Error::Truncated),
-        (ec, &octets, not(tag::SEQUENCE)),
-        (x25519, &null, Error::TrailingData),
-        (x25519, &octets, Error::TrailingData),
-        (mldsa, &null, Error::TrailingData),
-        (mldsa, &octets, Error::TrailingData),
+    let not = Fault::UnexpectedTag(tag::OCTET_STRING);
+    for (sample, parameters, tag, fault) in [
+        (rsa, &[][..], Some(tag::NULL), Fault::Truncated),
+        (rsa, &octets, Some(tag::NULL), not),
+        (rsa, &[5, 1, 0], Some(tag::NULL), Fault::Contents),
+        (ec, &[], Some(tag::SEQUENCE), Fault::Truncated),
+        (ec, &octets, Some(tag::SEQUENCE), not),
+        (x25519, &null, None, Fault::TrailingData),
+        (x25519, &octets, None, Fault::TrailingData),
+        (mldsa, &null, None, Fault::TrailingData),
+        (mldsa, &octets, None, Fault::TrailingData),
     ] {
         let algorithm = raw_identifier(sample.oid, parameters);
-        let refused = Expected::Refused(PrivateKeyError::Der(cause));
-        sample.check(&sample.under(&algorithm, V1, &[]), refused);
         let public = public_field(0, &sample.public);
-        sample.check(&sample.under(&algorithm, V2, &[&public]), refused);
+        for der in [
+            sample.under(&algorithm, V1, &[]),
+            sample.under(&algorithm, V2, &[&public]),
+        ] {
+            let position =
+                crate::der::Reader::only_sequence(&der).unwrap().position() + 3 + algorithm.len()
+                    - parameters.len();
+            sample.check(
+                &der,
+                Expected::Refused(PrivateKeyError::Der(Error::At {
+                    position,
+                    expected: tag,
+                    fault,
+                })),
+            );
+        }
     }
 }
 

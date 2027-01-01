@@ -2,7 +2,7 @@
 //! certificates and keys before it has a connection.
 
 use super::{Manifest, key_name, load_key};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Report};
 use crate::manifest::{PASSWORD, bundled_roots};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -50,14 +50,17 @@ impl Source {
         };
         let loaded = loaded.map_err(|e| format!("the roots were not read: {e}"))?;
         if let Some(skipped) = loaded.report().skipped().first() {
-            return Err(format!("a root was left out: {skipped}"));
+            return Err(format!("a root was left out: {skipped}").into());
         }
         Ok((store, 0))
     }
 }
 
-pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+pub fn roots(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let name = args.string("source")?;
     let manifest = args.path("manifest")?;
     let count = args.u64("count")?;
@@ -86,7 +89,8 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
                 return Err(format!(
                     "this build has another bundle of {found} roots, {actual}: its runs do not \
                      compare with those of the bundle in the manifest"
-                ));
+                )
+                .into());
             }
             Source::Bundled
         }
@@ -96,43 +100,46 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             let (held, _) = Source::Pem(file.clone()).load()?;
             Source::Again { file, held }
         }
-        _ => {
-            iteration = crate::common::Iteration::create(scratch.unwrap())?;
+        "directory" => {
+            iteration = straumr_bench::scratch::Iteration::create(scratch.unwrap())?;
             split_bundle(&bundle.unwrap(), iteration.0.clone())?
         }
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     let (store, skipped) = source.load()?;
     if store.len() + skipped != expected {
         return Err(format!(
             "{} roots and {skipped} left out, of {expected}",
             store.len()
-        ));
+        )
+        .into());
     }
 
-    phases.open_window();
+    let measuring = setup.open();
     for i in 0..count {
         let (loaded, _) = black_box(&source).load()?;
         if black_box(&loaded).len() != store.len() {
-            return Err(format!("load {i}: {} roots", loaded.len()));
+            return Err(format!("load {i}: {} roots", loaded.len()).into());
         }
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.describe(field::SOURCE, name);
     report.measure(field::ROOTS, store.len());
     report.measure(field::SKIPPED, skipped);
-    Ok(())
+    Ok(finished)
 }
 
 /// Writes every certificate of the bundle to a file of its own, named as
 /// `c_rehash` does. The hash in the name is not looked at, so a number is enough.
 fn split_bundle(bundle: &Path, directory: PathBuf) -> Result<Source, Failure> {
     const END: &str = "-----END CERTIFICATE-----\n";
-    let text = String::from_utf8(read_fixture(bundle)?).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(straumr_bench::fixture::Fixture::Object.read(bundle)?)
+        .map_err(|e| e.to_string())?;
     let write = |i: usize, pem: &str| {
         let path = directory.join(format!("{i:08x}.0"));
-        crate::common::write_new(&path, pem.as_bytes())
+        straumr_bench::scratch::write_new(&path, pem.as_bytes())
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok::<_, Failure>(path)
     };
@@ -147,19 +154,29 @@ fn split_bundle(bundle: &Path, directory: PathBuf) -> Result<Source, Failure> {
     })
 }
 
-pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+pub fn key(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let plain = args.path("plain")?;
     let encrypted = args.path("encrypted")?;
-    let form = args.string("form")?;
+    let form = args.choice("form", &["plain", "encrypted"])?;
     let count = args.u64("count")?;
     args.finish()?;
-    let options = || match form.as_str() {
-        "plain" => PrivateKeyReadOptions::new(),
-        _ => PrivateKeyReadOptions::new()
-            .password(straumr_crypto::kdf::Password(PASSWORD.as_bytes())),
+    let options = || {
+        if form == "plain" {
+            PrivateKeyReadOptions::new()
+        } else {
+            PrivateKeyReadOptions::new()
+                .password(straumr_crypto::kdf::Password(PASSWORD.as_bytes()))
+        }
     };
-    let input = read_fixture(if form == "plain" { &plain } else { &encrypted })?;
+    let input = straumr_bench::fixture::Fixture::Object.read(if form == "plain" {
+        &plain
+    } else {
+        &encrypted
+    })?;
     let load = |der: &[u8]| {
         options()
             .read_der(der)
@@ -169,20 +186,20 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     // Both files have the same key.
     let public = public_key(&load(&input)?)?;
     if public.to_spki_der() != public_key(&load_key(&plain)?)?.to_spki_der() {
-        return Err("the two files have different keys".to_owned());
+        return Err("the two files have different keys".to_owned().into());
     }
 
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         drop(black_box(load(black_box(&input))?));
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.describe(field::FORM, form);
     report.describe(field::OBSERVED_KEY, key_name(&public));
     report.measure(field::INPUT_BYTES, input.len());
-    Ok(())
+    Ok(finished)
 }
 
 fn public_key(key: &AnyPrivateKey) -> Result<straumr_crypto::keys::AnyPublicKey, Failure> {
@@ -190,9 +207,12 @@ fn public_key(key: &AnyPrivateKey) -> Result<straumr_crypto::keys::AnyPublicKey,
     Ok(signer.public_key())
 }
 
-pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
-    let template = read_fixture(&args.path("template")?)?;
+pub fn issue(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    let template = straumr_bench::fixture::Fixture::Object.read(&args.path("template")?)?;
     let key = load_key(&args.path("key")?)?;
     let work = args.string("work")?;
     let count = args.u64("count")?;
@@ -255,10 +275,12 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
         .take(8)
         .any(|start| start == prepared.tbs())
     {
-        return Err("prepare and issue disagree about the certificate".to_owned());
+        return Err("prepare and issue disagree about the certificate"
+            .to_owned()
+            .into());
     }
 
-    phases.open_window();
+    let measuring = setup.open();
     for i in 0..count {
         if work == "issue" {
             drop(black_box(issue(FIRST + i)?));
@@ -266,12 +288,12 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             drop(black_box(prepare(FIRST + i)?));
         }
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.describe(field::WORK, work);
     report.describe(field::ISSUER_KEY, key_name(&signer.public_key()));
     report.measure(field::EXTENSIONS, extensions.len());
     report.measure(field::TBS_BYTES, prepared.tbs().len());
-    Ok(())
+    Ok(finished)
 }

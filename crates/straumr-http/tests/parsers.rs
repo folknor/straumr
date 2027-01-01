@@ -65,13 +65,13 @@ proptest! {
     #[test]
     fn application_headers(text in "[ -~]{0,128}", n in any::<u64>()) {
         use straumr_http::{Request,HeaderMap,retry_after,resume};
-        drop(Request::get(&text));
+        drop(Request::get(&text).build());
         let mut headers = HeaderMap::new();
         headers.insert("range",text.parse().unwrap());
         headers.insert("retry-after",text.parse().unwrap());
         let _result = retry_after(&headers,std::time::UNIX_EPOCH);
-        if let Ok(offset) = resume::parse_acknowledgement(straumr_http::StatusCode::PERMANENT_REDIRECT,&headers,resume::CompleteLength(n)) { prop_assert!(offset.next_offset().0<=n); }
+        if let Ok(offset) = resume::drive::parse_acknowledgement(straumr_http::StatusCode::PERMANENT_REDIRECT,&headers,resume::CompleteLength(n)) { prop_assert!(offset.next_offset().0<=n); }
         let value = serde_json::json!({"nextExpectedRanges":[text]});
-        if let Ok(offset) = resume::next_expected(&value,resume::CompleteLength(n)) { prop_assert!(offset.start.0<n); }
+        if let Ok(offset) = resume::graph::next_expected(&value,resume::CompleteLength(n)) { prop_assert!(offset.start.0<n); }
     }
 }

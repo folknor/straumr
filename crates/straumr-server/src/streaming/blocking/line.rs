@@ -18,6 +18,7 @@ pub(super) struct Line<'d> {
     wire: Direct<'d>,
     input: bool,
     room: bool,
+    retry: bool,
     /// It has heard of the stop, or that it has to make room.
     told: bool,
     /// Something went either way since it last parked.
@@ -31,6 +32,7 @@ impl h2::Stay for Line<'_> {
         self.wire.cell.wait(Ask::Duplex {
             input: self.input,
             room: self.room,
+            retry: self.retry,
 
             wake: end,
             told: self.told,
@@ -51,14 +53,24 @@ impl<'d> Line<'d> {
             wire,
             input: false,
             room: false,
+            retry: false,
             told: false,
             moved: false,
         }
     }
+    /// Even a ready descriptor can keep being interrupted. Ask for a
+    /// timed look, leaving the other direction free to make progress.
+    fn tried<T>(&mut self, result: Transfer<T>) -> Poll<Transfer<T>> {
+        match result {
+            Err(crate::time::Halt::Lost(error)) if crate::time::interrupted(&error) => {
+                self.retry = true;
+                Poll::Pending
+            }
+            result => Poll::Ready(result),
+        }
+    }
     fn output<T>(&mut self, result: Transfer<Option<T>>) -> h2::Operation<T> {
-        let Step::Done(done) = crate::time::step(result)? else {
-            return Poll::Ready(Ok(Step::Interrupted));
-        };
+        let done = std::task::ready!(self.tried(result))?;
         self.room |= done.is_none();
         self.moved |= done.is_some();
         done.map_or(Poll::Pending, |t| Poll::Ready(Ok(Step::Done(t))))
@@ -71,12 +83,12 @@ impl<'d> h2::Link for Line<'d> {
         &mut self.wire
     }
     fn begin(&mut self) {
-        (self.input, self.room) = (false, false);
+        (self.input, self.room, self.retry) = (false, false, false);
     }
     fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> h2::Operation<usize> {
-        match self.wire.link.read_at_once(buf)? {
-            Step::Interrupted => Poll::Ready(Ok(Step::Interrupted)),
-            Step::Done(ReadNow::Done { count, owes }) => {
+        let result = self.wire.link.read_at_once(buf);
+        match std::task::ready!(self.tried(result))? {
+            ReadNow::Done { count, owes } => {
                 if count == 0 {
                     self.wire.link.remaining()?;
                 }
@@ -84,7 +96,7 @@ impl<'d> h2::Link for Line<'d> {
                 self.moved = true;
                 Poll::Ready(Ok(Step::Done(count)))
             }
-            Step::Done(ReadNow::Later(flags)) => {
+            ReadNow::Later(flags) => {
                 self.room |= flags.contains(PollFlags::OUT);
                 self.input |= flags.intersects(crate::blocking::endpoint::READABLE);
                 Poll::Pending
@@ -133,6 +145,7 @@ impl h2::Stay for Ashore<'_> {
         self.cell.wait(Ask::Duplex {
             input: false,
             room: false,
+            retry: false,
 
             wake: end,
             told: self.told,
@@ -146,4 +159,61 @@ impl h2::Stay for Ashore<'_> {
         }
         Poll::Pending
     }
+}
+
+#[test]
+fn interrupted_operations_ask_for_time_without_socket_readiness() {
+    use super::h2::{Link as _, Stay as _};
+    let pair = straumr_test_support::Connection::tcp();
+    let cell = ParkCell::default();
+    let link = super::tests::link(pair.near, &super::Config::default());
+    let mut line = Line::new(Direct { link, cell: &cell });
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    for _ in 0..crate::tuning::PROBE_READS {
+        line.begin();
+        let cut = || crate::time::Halt::Lost(straumr_host::stream::deferred());
+        assert!(line.tried::<ReadNow>(Err(cut())).is_pending());
+        assert!(line.output::<usize>(Err(cut())).is_pending());
+        assert!(line.output::<()>(Err(cut())).is_pending());
+        assert!(line.poll_wait(&mut cx, Deadline::Never).is_pending());
+        assert!(matches!(
+            cell.take(),
+            Some(Ask::Duplex {
+                retry: true,
+                input: false,
+                room: false,
+                moved: false,
+                ..
+            })
+        ));
+    }
+    line.begin();
+    assert!(
+        line.tried::<ReadNow>(Err(std::io::ErrorKind::Interrupted.into()))
+            .is_pending()
+    );
+    assert!(matches!(
+        line.output(Ok(Some(3))),
+        Poll::Ready(Ok(Step::Done(3)))
+    ));
+    assert!(line.poll_wait(&mut cx, Deadline::Never).is_pending());
+    assert!(matches!(
+        cell.take(),
+        Some(Ask::Duplex {
+            retry: true,
+            moved: true,
+            ..
+        })
+    ));
+    line.begin();
+    assert!(line.output::<usize>(Ok(None)).is_pending());
+    assert!(line.poll_wait(&mut cx, Deadline::Never).is_pending());
+    assert!(matches!(
+        cell.take(),
+        Some(Ask::Duplex {
+            retry: false,
+            room: true,
+            ..
+        })
+    ));
 }

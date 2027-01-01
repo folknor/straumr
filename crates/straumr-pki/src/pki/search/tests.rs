@@ -224,7 +224,7 @@ fn signature_cache_preserves_refusal_and_budget() {
     ] {
         let mut work = Work::new(Judgement::begin());
         for _ in 0..2 {
-            assert_eq!(work.signature(&cert, key, &policy), Ok(Err(fault)));
+            assert_eq!(work.signature(&cert, key, &policy), Ok(Err(fault.clone())));
             assert_eq!(
                 work.signatures.spent(),
                 usize::from(matches!(fault, SignatureFault::Invalid(_)))

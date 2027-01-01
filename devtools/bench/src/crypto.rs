@@ -32,7 +32,7 @@ mod signature;
 
 #[cfg(straumr_bench)]
 use crate::common::Origin;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::hint::black_box;
 use std::path::Path;
 use straumr_bench::figure::field;
@@ -53,12 +53,7 @@ use straumr_tls::{
 };
 
 #[path = "generated/crypto.rs"]
-mod commands;
-
-/// This family's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;
 
 /// Puts `kernel_NAME=KERNEL` for every accelerated primitive: what the
 /// dispatch selects in this process, mask included. Read once, outside the
@@ -74,44 +69,52 @@ fn put_kernels(report: &mut Report) {
 }
 
 #[cfg(not(straumr_bench))]
-fn arithmetic(_: &mut Args, _: &mut Report, _: &Markers) -> Outcome {
-    Err("this build is without straumr_bench".to_owned())
+fn arithmetic(
+    _: &mut Args,
+    _: &mut Report,
+    _: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    Err(crate::common::Class::Unavailable.error("this build is without straumr_bench"))
 }
 
 #[cfg(straumr_bench)]
-fn arithmetic(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn arithmetic(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     use straumr_crypto::bench::P256Work;
     let part = args.string("part")?;
     let count = args.u64("count")?;
     args.finish()?;
-    let mut phases = Phases::start(markers);
+
     let work = P256Work::checked().ok_or("P-256 arithmetic check failed")?;
     put_kernels(report);
     macro_rules! measure {
         ($operation:ident) => {{
-            phases.open_window();
+            let measuring = setup.open();
             for _ in 0..count {
                 work.$operation();
             }
-            phases.close_window();
+            measuring.close()
         }};
     }
-    match part.as_str() {
+    let measured = match part.as_str() {
         "multiply" => measure!(multiply),
         "square" => measure!(square),
         "add" => measure!(add),
         "double" => measure!(double),
-        _ => return Err("unknown P-256 operation".to_owned()),
-    }
-    phases.finish(report);
+        _ => return Err("unknown P-256 operation".to_owned().into()),
+    };
+    let finished = measured.finish(report);
     report.describe(field::PART, part);
     report.measure(field::COUNT, count);
-    Ok(())
+    Ok(finished)
 }
 
 #[cfg(all(test, straumr_bench))]
 #[test]
-fn peer_public_arithmetic_agrees() {
+fn public_arithmetic_agrees() {
     assert!(straumr_crypto::bench::P256Work::checked().is_some());
 }
 
@@ -145,9 +148,9 @@ struct Identity {
 
 impl Identity {
     fn load(root: &Path, leaf: &Path, key: &Path) -> Result<Self, Failure> {
-        let root = read_fixture(root)?;
-        let leaf = read_fixture(leaf)?;
-        let key_der = read_fixture(key)?;
+        let root = straumr_bench::fixture::Fixture::Object.read(root)?;
+        let leaf = straumr_bench::fixture::Fixture::Object.read(leaf)?;
+        let key_der = straumr_bench::fixture::Fixture::Object.read(key)?;
         let parsed = PrivateKeyReadOptions::new()
             .read_der(&key_der)
             .map(|loaded| loaded.key)
@@ -158,7 +161,7 @@ impl Identity {
             AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
             AnyPrivateKey::MlDsa(k) => SigningKey::MlDsa(k),
             other @ AnyPrivateKey::X25519(_) => {
-                return Err(format!("{}: {other:?} cannot sign", key.display()));
+                return Err(format!("{}: {other:?} cannot sign", key.display()).into());
             }
         };
         let mut roots = RootCertStore::new();
@@ -217,13 +220,13 @@ fn client_config(
     )
     .server_name("localhost")
     .build()
-    .map_err(|e| format!("client config: {e:?}"))
+    .map_err(|e| format!("client config: {e:?}").into())
 }
 
 fn server_config(identity: &Identity, policy: ServerPolicy) -> Result<ServerConfig, Failure> {
     ServerConfig::builder(policy, identity.own.clone())
         .build()
-        .map_err(|e| format!("server config: {e:?}"))
+        .map_err(|e| format!("server config: {e:?}").into())
 }
 
 /// Moves whatever `from` has to send into `to`. Returns the bytes moved.
@@ -237,7 +240,7 @@ fn flight(
     if n > 0 {
         let taken = to.feed(wire).map_err(|e| format!("feed: {e:?}"))?;
         if taken != n {
-            return Err(format!("the peer took {taken} of {n} bytes"));
+            return Err(format!("the peer took {taken} of {n} bytes").into());
         }
     }
     Ok(n)
@@ -249,33 +252,24 @@ fn handshake(c: &mut Connection, s: &mut Connection, wire: &mut Vec<u8>) -> Outc
         let a = flight(c, s, wire)?;
         let b = flight(s, c, wire)?;
         if a == 0 && b == 0 {
-            return Err("the handshake stalled".to_owned());
+            return Err("the handshake stalled".to_owned().into());
         }
     }
     Ok(())
 }
 
-/// The TLS records in `wire`, by walking their five-byte headers.
-fn count_records(wire: &[u8]) -> u64 {
-    let mut records = 0;
-    let mut rest = wire;
-    while let [_, _, _, hi, lo, body @ ..] = rest {
-        records += 1;
-        rest = body
-            .get(usize::from(u16::from_be_bytes([*hi, *lo]))..)
-            .unwrap_or(&[]);
-    }
-    records
-}
-
-fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn tls_bulk(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let names: Vec<&str> = BULK_SUITES.iter().map(|(name, _)| *name).collect();
     let suite_name = args.choice("suite", &names)?;
     let record_bytes = args.u64("record-bytes")?;
     let bytes = args.u64("bytes")?;
     let sends = bytes / record_bytes;
     let record_len = to_usize(args, "record-bytes", record_bytes)?;
-    let mut phases = Phases::start(markers);
+
     let identity = Identity::from_args(args)?;
     args.finish()?;
     let suite = BULK_SUITES
@@ -302,10 +296,11 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
                 "{side} negotiated {:?}, not {}",
                 conn.negotiated_cipher_suite_name(),
                 suite.name()
-            ));
+            )
+            .into());
         }
         if conn.negotiated_version() != Some(version) {
-            return Err(format!("{side} negotiated {:?}", conn.negotiated_version()));
+            return Err(format!("{side} negotiated {:?}", conn.negotiated_version()).into());
         }
     }
     let data: Vec<u8> = (0..record_len).map(filler).collect();
@@ -316,7 +311,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     flight(&mut c, &mut s, &mut wire)?;
     s.recv_into(&mut plain);
     if plain != data {
-        return Err("the first record arrived changed".to_owned());
+        return Err("the first record arrived changed".to_owned().into());
     }
     report.describe(field::SUITE, suite.name());
     report.describe(field::OBSERVED_PROTOCOL, format!("{version:?}"));
@@ -327,21 +322,21 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     let mut wire_bytes = 0u64;
     let mut records = 0u64;
     let mut reverse_bytes = 0u64;
-    phases.open_window();
+    let measuring = setup.open();
     for i in 0..sends {
         c.send(&data).map_err(|e| format!("send: {e:?}"))?;
         wire.clear();
         let n = c.pop_into(&mut wire);
-        records += count_records(&wire);
+        records += straumr_bench::records::count(&wire)?;
         wire_bytes += n as u64;
         let taken = s.feed(&wire).map_err(|e| format!("feed: {e:?}"))?;
         if taken != n {
-            return Err(format!("the server took {taken} of {n} bytes"));
+            return Err(format!("the server took {taken} of {n} bytes").into());
         }
         plain.clear();
         let got = s.recv_into(&mut plain);
         if got != record_len {
-            return Err(format!("received {got} of {record_len} bytes"));
+            return Err(format!("received {got} of {record_len} bytes").into());
         }
         // Anything the receiver owes the sender (a key update answer), now
         // and then, so a long run never stalls on it.
@@ -349,29 +344,34 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
             reverse_bytes += flight(&mut s, &mut c, &mut wire)? as u64;
         }
     }
-    phases.close_window();
+    let measured = measuring.close();
     report.measure(field::ASKED_BYTES, bytes);
     report.measure(field::SENDS, sends);
     report.measure(field::RECORDS, records);
     report.measure(field::WIRE_BYTES, wire_bytes);
     report.measure(field::REVERSE_BYTES, reverse_bytes);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
-fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn tls_handshake(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     const AES: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaAes128GcmSha256;
     const CHACHA: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaChaCha20Poly1305Sha256;
     let order = args.string("order")?;
     let count = args.u64("count")?;
-    let mut phases = Phases::start(markers);
+
     let identity = Identity::from_args(args)?;
     args.finish()?;
     if identity.kind != "ecdsa-p256" {
         return Err(format!(
             "the ECDHE-ECDSA suites need an ECDSA identity, not {}",
             identity.kind
-        ));
+        )
+        .into());
     }
     let offer: [SupportedCipherSuite; 2] = if order == "aes-first" {
         [AES, CHACHA]
@@ -402,26 +402,26 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
 
     let mut wire = Vec::new();
     let (mut aes, mut chacha) = (0u64, 0u64);
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
         let mut s = Connection::server(&server);
         handshake(&mut c, &mut s, &mut wire)?;
         if c.negotiated_version() != Some(version) {
-            return Err(format!("negotiated {:?}", c.negotiated_version()));
+            return Err(format!("negotiated {:?}", c.negotiated_version()).into());
         }
         match c.negotiated_cipher_suite() {
             Some(AES) => aes += 1,
             Some(CHACHA) => chacha += 1,
-            other => return Err(format!("negotiated {other:?}")),
+            other => return Err(format!("negotiated {other:?}").into()),
         }
     }
-    phases.close_window();
+    let measured = measuring.close();
     report.measure(field::ASKED_HANDSHAKES, count);
     report.measure(field::SELECTED_AES128GCM, aes);
     report.measure(field::SELECTED_CHACHA20, chacha);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 /// The key shares `tls-key-exchange` takes, by its `--shares` name: all that a client of the
@@ -442,7 +442,11 @@ const ACCEPTED: &[(&str, NamedGroup)] = &[
     ("secp384r1mlkem1024", NamedGroup::Secp384r1MlKem1024),
 ];
 
-fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn tls_key_exchange(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     const SUITE: SupportedCipherSuite = SupportedCipherSuite::Aes128GcmSha256;
     let work = args.string("work")?;
     let share_names: Vec<&str> = SHARES.iter().map(|(name, _)| *name).collect();
@@ -450,7 +454,7 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
     let server_names: Vec<&str> = ACCEPTED.iter().map(|(name, _)| *name).collect();
     let server_name = args.choice("server", &server_names)?;
     let count = args.u64("count")?;
-    let mut phases = Phases::start(markers);
+
     let identity = Identity::from_args(args)?;
     args.finish()?;
     let shares = SHARES
@@ -478,7 +482,7 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
 
     let mut wire = Vec::new();
     let (mut hello_bytes, mut retried) = (0u64, 0u64);
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
         if work == "client-hello" {
@@ -490,24 +494,24 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
         let mut s = Connection::server(&server);
         handshake(&mut c, &mut s, &mut wire)?;
         if c.negotiated_group() != Some(accepted) {
-            return Err(format!("negotiated {:?}", c.negotiated_group()));
+            return Err(format!("negotiated {:?}", c.negotiated_group()).into());
         }
         retried += u64::from(c.hello_retry_request_used());
     }
-    phases.close_window();
+    let measured = measuring.close();
     let expected = if work == "handshake" && !shares.contains(&accepted) {
         count
     } else {
         0
     };
     if retried != expected {
-        return Err(format!("{retried} retries, want {expected}"));
+        return Err(format!("{retried} retries, want {expected}").into());
     }
     report.measure(field::COUNT, count);
     report.measure(field::RETRIED, retried);
     report.measure(field::HELLO_BYTES, hello_bytes);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 // ---- digests ----
@@ -521,13 +525,17 @@ fn hash_with<D: Digest>(chunk: &[u8], updates: u64) -> Vec<u8> {
     h.finalize().as_ref().to_vec()
 }
 
-fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn digest(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let algo = args.string("algo")?;
     let chunk_bytes = args.u64("chunk")?;
     let bytes = args.u64("bytes")?;
     args.finish()?;
     let updates = bytes / chunk_bytes;
-    let mut phases = Phases::start(markers);
+
     let chunk: Vec<u8> = (0..to_usize(args, "chunk", chunk_bytes)?)
         .map(filler)
         .collect();
@@ -535,14 +543,14 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::CHUNK, chunk_bytes);
     put_kernels(report);
 
-    phases.open_window();
+    let measuring = setup.open();
     let out = match algo.as_str() {
         "sha1" => hash_with::<Sha1>(&chunk, updates),
         "sha256" => hash_with::<Sha256>(&chunk, updates),
         "sha384" => hash_with::<Sha384>(&chunk, updates),
         "sha512" => hash_with::<Sha512>(&chunk, updates),
         "sha3-256" => hash_with::<Sha3_256>(&chunk, updates),
-        _ => {
+        "shake128" => {
             let mut x = Shake128::new();
             for _ in 0..updates {
                 x.update(black_box(&chunk[..]));
@@ -551,9 +559,10 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             x.finalize_xof().read(&mut out);
             out
         }
+        _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
     };
     let out = black_box(out);
-    phases.close_window();
+    let measured = measuring.close();
     report.measure(field::ASKED_BYTES, bytes);
     report.measure(field::UPDATES, updates);
     // Prefixed, so the record keeps it as text even when every digit is
@@ -562,8 +571,8 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         field::DIGEST_PREFIX,
         format!("x{}", hex(out.get(..8).unwrap_or(&out))),
     );
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 // ---- ML-KEM ----
@@ -579,8 +588,12 @@ fn seed(base: u8, i: u64) -> [u8; 32] {
 /// The instrument for one parameter set. The two have separate types.
 macro_rules! mlkem_set {
     ($name:ident, $key:ident) => {
-        fn $name(op: &str, count: u64, report: &mut Report, markers: &Markers) -> Outcome {
-            let mut phases = Phases::start(markers);
+        fn $name(
+            op: &str,
+            count: u64,
+            report: &mut Report,
+            setup: straumr_bench::window::Setup,
+        ) -> straumr_bench::window::Completed {
             let (dk, ek) = $key::from_seeds(&straumr_crypto::mlkem::KeySeeds::import(
                 straumr_crypto::mlkem::SeedMaterial {
                     d: &[1; 32],
@@ -592,14 +605,16 @@ macro_rules! mlkem_set {
             );
             // Decapsulation recovers the encapsulated secret, outside the window.
             if dk.decapsulate(&ct)[..] != shared[..] {
-                return Err("decapsulation did not recover the shared secret".to_owned());
+                return Err("decapsulation did not recover the shared secret"
+                    .to_owned()
+                    .into());
             }
             report.describe(field::OP, op);
             report.measure(field::PUBLIC_KEY_BYTES, ek.to_bytes().len());
             put_kernels(report);
 
             let mut fold = 0u8;
-            phases.open_window();
+            let measuring = setup.open();
             match op {
                 "keygen" => {
                     for i in 0..count {
@@ -620,18 +635,19 @@ macro_rules! mlkem_set {
                         fold ^= black_box(ct).to_bytes()[0] ^ ss[0];
                     }
                 }
-                _ => {
+                "decapsulate" => {
                     for _ in 0..count {
                         let ss = black_box(&dk).decapsulate(black_box(&ct));
                         fold ^= ss[0];
                     }
                 }
+                _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
             }
-            phases.close_window();
+            let measured = measuring.close();
             report.measure(field::COUNT, count);
             report.measure(field::FOLD, black_box(fold));
-            phases.finish(report);
-            Ok(())
+            let finished = measured.finish(report);
+            Ok(finished)
         }
     };
 }
@@ -639,15 +655,19 @@ macro_rules! mlkem_set {
 mlkem_set!(mlkem_768, MlKem768DecapsKey);
 mlkem_set!(mlkem_1024, MlKem1024DecapsKey);
 
-fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn mlkem(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let op = args.string("op")?;
     let count = args.u64("count")?;
     // Without --set it is the one that this instrument had before it had two.
     let set = args.optional("set")?;
     args.finish()?;
     match set.as_deref() {
-        None => mlkem_768(&op, count, report, markers),
-        Some("1024") => mlkem_1024(&op, count, report, markers),
+        None => mlkem_768(&op, count, report, setup),
+        Some("1024") => mlkem_1024(&op, count, report, setup),
         Some(other) => Err(args.reject(format!("--set {other:?}: expected 1024 or nothing"))),
     }
 }
@@ -657,13 +677,17 @@ fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 /// Buffer pairs in the batch `ct-eq` cycles through.
 const CT_PAIRS: usize = 64;
 
-fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn ct_eq(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let len_arg = args.u64("len")?;
     let equal = args.string("equal")? == "yes";
     let count = args.u64("count")?;
     args.finish()?;
     let len = to_usize(args, "len", len_arg)?;
-    let mut phases = Phases::start(markers);
+
     let mut a = Vec::with_capacity(CT_PAIRS);
     let mut b = Vec::with_capacity(CT_PAIRS);
     for p in 0..CT_PAIRS {
@@ -684,25 +708,23 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
     let mut matched = 0u64;
     let mut p = 0;
-    phases.open_window();
+    let measuring = setup.open();
     for _ in 0..count {
         let x: &[u8] = black_box(&a[p]);
         let y: &[u8] = black_box(&b[p]);
         matched += u64::from(black_box(x.ct_eq(y).declassify()));
         p = (p + 1) % CT_PAIRS;
     }
-    phases.close_window();
+    let measured = measuring.close();
     let want = if equal { count } else { 0 };
     if matched != want {
-        return Err(format!(
-            "{matched} of {count} comparisons matched, want {want}"
-        ));
+        return Err(format!("{matched} of {count} comparisons matched, want {want}").into());
     }
     report.measure(field::COUNT, count);
     report.measure(field::DERIVED_BYTES, count.saturating_mul(len_arg));
     report.measure(field::MATCHED, matched);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 #[test]

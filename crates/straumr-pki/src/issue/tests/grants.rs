@@ -292,12 +292,18 @@ fn an_unread_directory_name_is_not_granted_under_a_constraint_on_those() {
         encode_oid(straumr_crypto::oid!(1, 2, 3, 4)),
         encode_integer(&[1]),
     ];
-    let unread = encode_sequence(&encode_tlv(tag::SET, &encode_sequence(&unread.concat())));
+    let unread = encode_sequence(&encode_tlv(
+        tag::Tag::SET,
+        &encode_sequence(&unread.concat()),
+    ));
     assert_eq!(Name::from_der(&unread).err(), Some(Error::UnsupportedName));
     let names = Extension {
         oid: oid::SUBJECT_ALT_NAME.into(),
         critical: false,
-        value: encode_sequence(&encode_tlv(GeneralNameForm::Directory as u8, &unread)),
+        value: encode_sequence(&encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Directory as u8 }>(),
+            &unread,
+        )),
     };
     let elsewhere = DistinguishedName::common_name("elsewhere").to_name();
     let elsewhere = [Subtree::Directory(elsewhere.unwrap())];
@@ -369,7 +375,10 @@ fn encoded_names_cannot_bypass_the_issuance_profile() {
         let ext = Extension {
             oid: oid::SUBJECT_ALT_NAME.into(),
             critical: false,
-            value: encode_sequence(&encode_tlv(form as u8, bad.as_bytes())),
+            value: encode_sequence(&encode_tlv(
+                straumr_crypto::der::tag::Tag::new(form as u8).unwrap(),
+                bad.as_bytes(),
+            )),
         };
         assert!(
             CertificationRequest::prepare(
@@ -444,8 +453,7 @@ fn approved_request_uses_the_same_grant_and_name_checks() {
         .review(DeclaredRole::EndEntity)
         .unwrap()
         .authorize(|review| {
-            review.alt_names() == names
-                && review.public_key().to_spki_der() == signer.public_key().to_spki_der()
+            review.alt_names() == names && review.public_key() == &signer.public_key()
         })
         .unwrap();
     let dates = validity();

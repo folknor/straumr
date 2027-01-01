@@ -227,7 +227,6 @@ impl<'a> SessionCookie<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ServerConn, ServerEvent};
 
     #[test]
     fn http_prefixed_session_cookies_require_secure() {
@@ -251,12 +250,12 @@ mod tests {
     #[test]
     fn basic_credentials_are_read_in_their_one_form() {
         let basic_of = |value: &str| {
-            let request = format!("GET / HTTP/1.1\r\nHost: a\r\nAuthorization: {value}\r\n\r\n");
-            let mut conn = ServerConn::new();
-            assert_eq!(conn.feed(request.as_bytes()), request.len());
-            let ServerEvent::Request(head) = conn.poll().unwrap() else {
-                panic!("expected request");
-            };
+            let req = crate::web::Request::build(crate::Method::GET, "/")
+                .header("host", "a")
+                .header("authorization", value)
+                .body("")
+                .unwrap();
+            let head = req.head();
             basic(&head)
         };
         for (value, user, password) in [
@@ -287,15 +286,17 @@ mod tests {
 
     #[test]
     fn cookies_share_pair_validation_and_lookup_requires_uniqueness() {
-        let request = b"GET / HTTP/1.1\r\nHost: example\r\n\
-            Cookie: good=a=b; empty=; bad name=x; spaced =x; quoted=\"x\"; opaque=\xff\r\n\
-            Cookie: spaced=ok; duplicate=first\r\n\
-            Cookie: duplicate=second\r\n\r\n";
-        let mut conn = ServerConn::new();
-        assert_eq!(conn.feed(request), request.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("expected request");
-        };
+        let req = crate::web::Request::build(crate::Method::GET, "/")
+            .header("host", "example")
+            .header(
+                "cookie",
+                b"good=a=b; empty=; bad name=x; spaced =x; quoted=\"x\"; opaque=\xff",
+            )
+            .header("cookie", "spaced=ok; duplicate=first")
+            .header("cookie", "duplicate=second")
+            .body("")
+            .unwrap();
+        let head = req.head();
         assert_eq!(
             cookies(&head).collect::<Vec<_>>(),
             [

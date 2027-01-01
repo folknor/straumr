@@ -48,7 +48,7 @@ pub fn subject_key_identifier(ski: &KeyIdentifier) -> Extension {
 pub fn authority_key_identifier(issuer_ski: &KeyIdentifier) -> Extension {
     // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, ... }
     // [0] IMPLICIT OCTET STRING is a primitive context-specific tag 0x80.
-    let ki = encode_tlv(tag::context_primitive::<0>(), issuer_ski.as_bytes());
+    let ki = encode_tlv(tag::Tag::primitive::<0>(), issuer_ski.as_bytes());
     Extension {
         oid: OidBuf::from_static(Kind::AuthorityKey.oid()),
         critical: Kind::AuthorityKey.write_critical(),

@@ -12,7 +12,7 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             linux: false,
             isolation: Isolation::None,
             runtime: Policy::None,
-            built: true,
+            built: cfg!(straumr_bench),
         },
         "chain-verify" => Needs {
             linux: false,
@@ -42,7 +42,7 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             linux: false,
             isolation: Isolation::None,
             runtime: Policy::None,
-            built: true,
+            built: cfg!(straumr_bench),
         },
         "hpack-decode" => Needs {
             linux: false,
@@ -132,7 +132,7 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             linux: false,
             isolation: Isolation::None,
             runtime: Policy::None,
-            built: true,
+            built: cfg!(straumr_bench),
         },
         "key-load" => Needs {
             linux: false,
@@ -144,13 +144,13 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             linux: false,
             isolation: Isolation::None,
             runtime: Policy::None,
-            built: true,
+            built: cfg!(straumr_bench),
         },
         "p256-arithmetic" => Needs {
             linux: false,
             isolation: Isolation::None,
             runtime: Policy::None,
-            built: true,
+            built: cfg!(straumr_bench),
         },
         "proxy-down" => Needs {
             linux: true,
@@ -207,7 +207,7 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             built: true,
         },
         "server-cancel" => Needs {
-            linux: true,
+            linux: false,
             isolation: Isolation::None,
             runtime: Policy::Current,
             built: true,
@@ -300,7 +300,7 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             linux: false,
             isolation: Isolation::None,
             runtime: Policy::None,
-            built: true,
+            built: cfg!(straumr_bench),
         },
         "tls-connect" => Needs {
             linux: true,
@@ -312,7 +312,7 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             linux: false,
             isolation: Isolation::None,
             runtime: Policy::None,
-            built: true,
+            built: cfg!(straumr_bench),
         },
         "tls-idle" => Needs {
             linux: true,

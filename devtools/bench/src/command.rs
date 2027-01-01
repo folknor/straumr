@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 /// any left over, so a misspelt flag never runs a default workload.
 pub struct Args {
     values: BTreeMap<String, OsString>,
+    pub(crate) mounted: Option<PathBuf>,
     usage: Option<Usage>,
 }
 
@@ -23,7 +24,7 @@ pub enum Usage {
 impl Args {
     fn invalid(&mut self, class: Usage, message: String) -> Failure {
         self.usage = Some(class);
-        message
+        crate::common::Class::Usage.error(message)
     }
 
     pub fn reject(&mut self, message: impl Into<String>) -> Failure {
@@ -52,11 +53,12 @@ impl Args {
                 .next()
                 .ok_or_else(|| format!("--{name} needs a value"))?;
             if values.insert(name.to_owned(), value.clone()).is_some() {
-                return Err(format!("--{name} given twice"));
+                return Err(format!("--{name} given twice").into());
             }
         }
         Ok(Self {
             values,
+            mounted: None,
             usage: None,
         })
     }
@@ -68,7 +70,7 @@ impl Args {
             .keys()
             .find(|key| !names.contains(&key.as_str()))
         {
-            return Err(format!("unknown option --{key}"));
+            return Err(format!("unknown option --{key}").into());
         }
         Ok(())
     }
@@ -107,6 +109,11 @@ impl Args {
 
     /// The runner supplies an absolute iteration directory. Filesystem
     /// failures on that directory remain execution failures.
+    pub fn mounted(&mut self) -> Result<PathBuf, Failure> {
+        self.mounted
+            .take()
+            .ok_or_else(|| "missing mounted scratch".into())
+    }
     pub fn scratch(&mut self) -> Result<PathBuf, Failure> {
         let path = self.path("scratch")?;
         if path.is_absolute() {
@@ -167,14 +174,14 @@ impl Args {
 }
 
 #[test]
-fn peer_scratch_rejects_relative_paths_before_io() {
+fn scratch_rejects_relative_paths_before_io() {
     let mut args = Args::parse(&["--scratch".into(), "relative".into()]).unwrap();
     assert!(args.scratch().is_err());
     assert_eq!(args.usage, Some(Usage::Range));
 }
 
 #[test]
-fn peer_optional_number_only_defaults_when_absent() {
+fn optional_number_only_defaults_when_absent() {
     let mut args = Args::parse(&["--count".into(), "bad".into()]).unwrap();
     assert_eq!(args.optional_u64("missing").unwrap(), None);
     assert!(args.optional_u64("count").is_err());
@@ -182,7 +189,7 @@ fn peer_optional_number_only_defaults_when_absent() {
 }
 
 #[test]
-fn peer_usage_is_distinct_from_runtime_failure() {
+fn usage_is_distinct_from_runtime_failure() {
     let words = [OsString::from("--x"), OsString::from("bad")];
     let mut args = Args::parse(&words).unwrap();
     assert_eq!(args.failure_code(), std::process::ExitCode::FAILURE);
@@ -204,7 +211,7 @@ fn peer_usage_is_distinct_from_runtime_failure() {
 
 #[cfg(unix)]
 #[test]
-fn peer_non_unicode_values_are_paths_only() {
+fn non_unicode_values_are_paths_only() {
     use std::os::unix::ffi::OsStringExt as _;
     let raw = OsString::from_vec(vec![0xff]);
     let words = [OsString::from("--path"), raw.clone()];

@@ -5,7 +5,7 @@
 //! `subjectAltName` has to be is here. What a subtree has to be is with the constraints.
 use super::fault::{NameField, NameRule, PartyNameField, TextName};
 use super::{DnsPattern, EncodedName, Error, Fault, Mailbox, Name, Uri, check_directory_string};
-use crate::ident::PresentedDns;
+use crate::x509::presented::PresentedDns;
 use GeneralNameForm as Form;
 use alloc::vec::Vec;
 use core::net::IpAddr;
@@ -48,21 +48,35 @@ impl GeneralName {
     pub(crate) fn to_der(&self) -> Vec<u8> {
         match self {
             // [1] IMPLICIT IA5String → primitive context tag 0x81.
-            GeneralName::Email(s) => {
-                encode_tlv(GeneralNameForm::Email as u8, s.as_str().as_bytes())
-            }
+            GeneralName::Email(s) => encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Email as u8 }>(),
+                s.as_str().as_bytes(),
+            ),
             // [2] IMPLICIT IA5String → primitive context tag 0x82.
-            GeneralName::Dns(s) => encode_tlv(GeneralNameForm::Dns as u8, s.as_str().as_bytes()),
+            GeneralName::Dns(s) => encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Dns as u8 }>(),
+                s.as_str().as_bytes(),
+            ),
             // [4] EXPLICIT Name → constructed context tag 0xA4 wrapping the
             // Name SEQUENCE (EXPLICIT because Name is a CHOICE).
-            GeneralName::DirectoryName(name) => {
-                encode_tlv(GeneralNameForm::Directory as u8, name.to_der())
-            }
+            GeneralName::DirectoryName(name) => encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Directory as u8 }>(),
+                name.to_der(),
+            ),
             // [6] IMPLICIT IA5String → primitive context tag 0x86.
-            GeneralName::Uri(s) => encode_tlv(GeneralNameForm::Uri as u8, s.as_str().as_bytes()),
+            GeneralName::Uri(s) => encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Uri as u8 }>(),
+                s.as_str().as_bytes(),
+            ),
             // [7] IMPLICIT OCTET STRING → primitive context tag 0x87.
-            GeneralName::Ip(IpAddr::V4(ip)) => encode_tlv(GeneralNameForm::Ip as u8, &ip.octets()),
-            GeneralName::Ip(IpAddr::V6(ip)) => encode_tlv(GeneralNameForm::Ip as u8, &ip.octets()),
+            GeneralName::Ip(IpAddr::V4(ip)) => encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Ip as u8 }>(),
+                &ip.octets(),
+            ),
+            GeneralName::Ip(IpAddr::V6(ip)) => encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<{ GeneralNameForm::Ip as u8 }>(),
+                &ip.octets(),
+            ),
         }
     }
 }

@@ -1,0 +1,124 @@
+//! The process observer runs in a child test.
+
+use std::{
+    io::{self, Write},
+    net::{Shutdown, TcpListener},
+    thread,
+};
+use straumr_base::ids::ClientConnection;
+use straumr_http::{BlockingClient, BlockingResponse, Config, ErrorKind, LimitKind, Request};
+use straumr_http::{ContentCoding as Coding, DecodeError as Cause, telemetry::Event};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::patience;
+use straumr_test_support::process_events;
+
+/// Serve one response with this content, and read it.
+fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let length = content.len();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {length}\r\n\r\n"
+    );
+    let reply = [head.as_bytes(), content].concat();
+    let server = thread::spawn(move || {
+        let mut peer = Peer::accept(&listener, patience());
+        read_head(&mut peer);
+        peer.write_all(&reply).unwrap();
+        // Until the client hangs up, so that no reset discards the reply.
+        drop(peer.shutdown(Shutdown::Write));
+        drop(io::copy(&mut peer, &mut io::sink()));
+    });
+    let client = BlockingClient::try_new(Config {
+        total_timeout: straumr_base::time::Timeout::After(patience()),
+        ..Config::default()
+    })
+    .unwrap();
+    let read = client
+        .send(Request::get(&url).build().unwrap())
+        .and_then(BlockingResponse::bytes);
+    drop(client);
+    straumr_test_support::joined("the server", patience(), server);
+    read.err()
+        .map(|error| (error.kind(), error.connection().unwrap()))
+}
+
+// Each refused body is told once, with its coding and the reason that the error has.
+straumr_test_support::isolated_test!(
+    a_refused_coding_is_reported_once_with_its_reason,
+    run_a_refused_coding_is_reported_once_with_its_reason
+);
+
+fn run_a_refused_coding_is_reported_once_with_its_reason() {
+    let _capture = process_events::filtered(|event| {
+        matches!(
+            event.get::<Event>(),
+            Some(Event::HttpDecodeRejected { .. } | Event::HttpInvariant { .. })
+        )
+    });
+
+    let window = ErrorKind::Limit(LimitKind::DecoderWindow);
+    for (name, content, cause, kind) in [
+        (
+            "gzip",
+            &b"no gzip in here at all"[..],
+            Cause::Corrupt(Coding::Gzip),
+            ErrorKind::Decode,
+        ),
+        (
+            "gzip",
+            b"\x1f",
+            Cause::EndsEarly(Coding::Gzip),
+            ErrorKind::Decode,
+        ),
+        (
+            "br",
+            b"\x06x",
+            Cause::TrailingData(Coding::Br),
+            ErrorKind::Decode,
+        ),
+        // Zstd content is a series of frames, so a byte after one is the start of
+        // a frame that was cut short.
+        (
+            "zstd",
+            b"\x28\xb5\x2f\xfd\x20\0\x01\0\0x",
+            Cause::EndsEarly(Coding::Zstd),
+            ErrorKind::Decode,
+        ),
+        // A frame that names a dictionary, and one with a window of 32 MiB.
+        (
+            "zstd",
+            b"\x28\xb5\x2f\xfd\x21\x05\0\x01\0\0",
+            Cause::DictionaryRequired,
+            ErrorKind::Decode,
+        ),
+        (
+            "zstd",
+            b"\x28\xb5\x2f\xfd\0\x78\x01\0\0",
+            Cause::Window {
+                window_size: 32 << 20,
+                limit: 16 << 20,
+            },
+            window,
+        ),
+    ] {
+        let (refused, connection) = fetch(name, content).unwrap();
+        assert_eq!(refused, kind, "{cause:?}");
+        let events = process_events::drain();
+        let expected = [Event::HttpDecodeRejected {
+            exchange: straumr_http::model::HttpExchange {
+                connection,
+                ordinal: straumr_http::model::RequestOrdinal::new(std::num::NonZeroU64::MIN),
+                stream: None,
+            },
+            cause,
+        }];
+        assert!(events == expected, "{events:?}, expected {expected:?}");
+    }
+    // Content that is what it says, and content nobody decodes.
+    let frame = b"\x28\xb5\x2f\xfd\x20\0\x01\0\0";
+    assert_eq!(fetch("zstd", &frame.repeat(2)), None);
+    assert_eq!(fetch("br", b"\x06"), None);
+    assert_eq!(fetch("deflate", b"whatever"), None);
+    assert!(process_events::snapshot().is_empty());
+}

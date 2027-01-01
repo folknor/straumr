@@ -65,15 +65,6 @@ fn runtime_base(runtime: &tokio::runtime::Handle) -> TimeBase {
 }
 
 impl TokioClock {
-    /// # Panics
-    ///
-    /// Outside a live runtime with time enabled.
-    #[must_use]
-    #[track_caller]
-    pub fn current() -> Self {
-        Self::try_current().expect("Tokio clock requires a live timer driver")
-    }
-
     /// Refuse absent runtimes and missing timers before starting work.
     pub fn try_current() -> Result<Self, TokioUnavailable> {
         let runtime = tokio::runtime::Handle::try_current();
@@ -155,12 +146,6 @@ impl From<TokioUnavailable> for io::Error {
     }
 }
 
-impl From<tokio::runtime::Handle> for TokioClock {
-    fn from(runtime: tokio::runtime::Handle) -> Self {
-        Self::try_new(runtime).expect("Tokio clock requires a live timer driver")
-    }
-}
-
 #[cfg(all(test, panic = "unwind"))]
 #[test]
 fn tokio_clock_refuses_missing_disabled_and_stopped_timers() {
@@ -226,15 +211,16 @@ mod tests {
                 .build()
                 .unwrap();
             let readings = std::thread::scope(|scope| {
-                let readers = [(); 4]
-                    .map(|()| scope.spawn(|| now(&TokioClock::from(runtime.handle().clone()))));
+                let readers = [(); 4].map(|()| {
+                    scope.spawn(|| now(&TokioClock::try_new(runtime.handle().clone()).unwrap()))
+                });
                 readers.map(|reader| reader.join().unwrap())
             });
             let first = readings[0];
             assert_eq!(readings, [first; 4]);
             runtime.block_on(async {
                 tokio::time::advance(HOUR).await;
-                let clock = TokioClock::current();
+                let clock = TokioClock::try_current().unwrap();
                 assert_eq!(now(&clock) - first, Some(HOUR));
                 let end = Deadline::At(first + HOUR);
                 assert!(Cutoff::from_engine(Arc::new(clock), end).expired());
@@ -252,7 +238,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let clock = Arc::new(TokioClock::current());
+            let clock = Arc::new(TokioClock::try_current().unwrap());
             let begun = clock.now();
             let end = Cutoff::after(Arc::<TokioClock>::clone(&clock), HOUR);
             tokio::time::advance(HOUR / 2).await;
@@ -278,7 +264,7 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        let many = TokioClock::from(many.handle().clone());
+        let many = TokioClock::try_new(many.handle().clone()).unwrap();
         assert!(keeps_system_time(&many));
         let one = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -286,8 +272,10 @@ mod tests {
             .build()
             .unwrap();
         one.block_on(async {
-            assert!(!keeps_system_time(&TokioClock::current()));
-            assert!(crate::BlockingClock::new(Arc::new(TokioClock::current())).is_none());
+            assert!(!keeps_system_time(&TokioClock::try_current().unwrap()));
+            assert!(
+                crate::BlockingClock::new(Arc::new(TokioClock::try_current().unwrap())).is_none()
+            );
             tokio::time::advance(HOUR).await;
             let before = Instant::now();
             let now = many.now();
@@ -304,7 +292,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let huge = Duration::MAX - Duration::from_nanos(1);
-            let end = Cutoff::after(Arc::new(TokioClock::current()), huge);
+            let end = Cutoff::after(Arc::new(TokioClock::try_current().unwrap()), huge);
             assert!(poll_once(end.wait()).await.is_none());
         });
     }

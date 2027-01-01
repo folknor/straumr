@@ -482,7 +482,14 @@ fn a_budget_that_is_off_stays_off() {
         straumr_base::time::Timeout::After(ms(10)),
     );
     #[cfg(feature = "web")]
-    pump.waited(clock(), clock() + ms(5));
+    {
+        let start = clock();
+        hand::pass(ms(5));
+        assert!(
+            pump.received(crate::exchange::ReadOrigin::Waited(start), Ok(()))
+                .is_ok()
+        );
+    }
     assert!(matches!(
         pump.poll(&mut conn, clock()),
         Ok(UploadStep::Need(UploadNeed::Read(
@@ -1166,7 +1173,8 @@ async fn invalid_clock_precedes_address_resolution() {
         }
     }
     let mut config = Config::default();
-    config.transport.clocks.monotonic = Some(Arc::new(straumr_host::TokioClock::current()));
+    config.transport.clocks.monotonic =
+        Some(Arc::new(straumr_host::TokioClock::try_current().unwrap()));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     for error in [
         config.validate().unwrap_err().into(),
@@ -1232,13 +1240,21 @@ fn one_reply_can_pause_without_changing_the_next_reply() {
     use crate::{BodyLimit, FinalStatus, Method};
     use straumr_base::time::Timeout;
     let mut app = App::default();
-    app.route(Method::GET, "/pause", BodyLimit(0), |_| async {
-        Reply::from(Response::new(FinalStatus::OK).body(b"media".to_vec()))
-            .write_timeout(Timeout::Off)
-    });
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::OK)
-    });
+    app.routes.add(
+        Method::GET,
+        "/pause",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            Reply::from(Response::new(FinalStatus::OK).body(b"media".to_vec()))
+                .write_timeout(Timeout::Off)
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async { Response::new(FinalStatus::OK) }),
+    );
     let first = b"GET /pause HTTP/1.1\r\nHost: a\r\n\r\n";
     for next in [false, true] {
         hand::reset();

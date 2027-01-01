@@ -135,40 +135,7 @@ impl Counts {
     }
 }
 
-/// Finds the records in a stream of ciphertext that comes in any pieces.
-#[derive(Default)]
-struct Walker {
-    header: [u8; 5],
-    have: usize,
-    /// Of the body of the record the header is of.
-    body: usize,
-}
-
-impl Walker {
-    /// How many records begin in `wire`.
-    fn walk(&mut self, mut wire: &[u8]) -> u64 {
-        let mut begun = 0;
-        while !wire.is_empty() {
-            if self.body > 0 {
-                let n = self.body.min(wire.len());
-                self.body -= n;
-                wire = &wire[n..];
-                continue;
-            }
-            begun += u64::from(self.have == 0);
-            let n = (5 - self.have).min(wire.len());
-            self.header[self.have..self.have + n].copy_from_slice(&wire[..n]);
-            self.have += n;
-            wire = &wire[n..];
-            if self.have == 5 {
-                self.have = 0;
-                self.body = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
-            }
-        }
-        begun
-    }
-}
-
+use straumr_bench::records::Walker;
 /// A transport that counts.
 pub struct Counted<R> {
     pub raw: R,

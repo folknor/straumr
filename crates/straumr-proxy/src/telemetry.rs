@@ -11,9 +11,11 @@ impl ProxyRouteFailure {
         match self {
             Self::ProxyTls(cause) => cause.diagnostic(),
             Self::Internal => (Level::Error, None),
-            Self::LocalSocket(_) | Self::Socket(_) | Self::LoginCapacity | Self::Entropy => {
-                (Level::Warn, None)
-            }
+            Self::LocalTls(_)
+            | Self::LocalSocket(_)
+            | Self::Socket(_)
+            | Self::LoginCapacity
+            | Self::Entropy => (Level::Warn, None),
             Self::OriginUnreachable(_)
             | Self::ProxyUnreachable(_)
             | Self::NoRoute(_)

@@ -1,4 +1,7 @@
-use super::*;
+use super::{head, wire};
+use futures_lite::future::block_on;
+use std::sync::Arc;
+use straumr_server::{BodyLimit, Response, web::*};
 
 #[test]
 fn head_policy_precedes_cors_and_silent_failures_stay_silent() {
@@ -30,12 +33,17 @@ fn head_policy_precedes_cors_and_silent_failures_stay_silent() {
 #[test]
 fn invalid_stream_never_runs_and_fallback_respects_head() {
     let mut app = App::default();
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::writer(straumr_server::FinalStatus::OK, None, |_| {
-            panic!("rejected producer")
-        })
-        .header("invalid field", "value")
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Reply::writer(straumr_server::FinalStatus::OK, None, |_| {
+                panic!("rejected producer")
+            })
+            .header("invalid field", "value")
+        }),
+    );
     let app = Arc::new(app);
     for method in ["HEAD", "GET"] {
         let response = wire(&app, &format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n"));
@@ -57,21 +65,46 @@ fn invalid_stream_never_runs_and_fallback_respects_head() {
 fn what_goes_out_in_place_of_a_reply_has_the_cors_headers() {
     use straumr_server::{FinalStatus, Method};
     let replies = |app: &mut App| {
-        app.route(Method::GET, "/header", BodyLimit(0), |_| async {
-            Response::new(FinalStatus::OK).header("invalid field", "x")
-        });
-        app.route(Method::GET, "/content", BodyLimit(0), |_| async {
-            Response::new(FinalStatus::NO_CONTENT).body(&b"x"[..])
-        });
-        app.route(Method::GET, "/switch", BodyLimit(0), |_| async {
-            Reply::upgrade(Response::switching_protocols("demo"), ())
-        });
-        app.route(Method::GET, "/empty", BodyLimit(0), |_| async {
-            Reply::writer(FinalStatus::OK, Some(0), |out| out.write_all(b"x"))
-        });
-        app.route(Method::GET, "/writer", BodyLimit(0), |_| async {
-            Reply::writer(FinalStatus::OK, None, |_| Ok(()))
-        });
+        app.routes.add(
+            Method::GET,
+            "/header",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Response::new(FinalStatus::OK).header("invalid field", "x")
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/content",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Response::new(FinalStatus::NO_CONTENT).body(&b"x"[..])
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/switch",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::upgrade(Response::switching_protocols("demo"), ())
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/empty",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::writer(FinalStatus::OK, Some(0), |out| out.write_all(b"x"))
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/writer",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::writer(FinalStatus::OK, None, |_| Ok(()))
+            }),
+        );
     };
     let open = |out: &str| {
         let fields = [
@@ -125,7 +158,7 @@ fn what_goes_out_in_place_of_a_reply_has_the_cors_headers() {
     replies(&mut inner);
     let inner = Arc::new(inner);
     let mut app = App::default();
-    app.layer(move |req, _| {
+    app.routes.layer(move |req, _| {
         let inner = Arc::clone(&inner);
         async move { inner.call(req).await }
     });
@@ -141,7 +174,7 @@ fn expectation_policy_applies_before_preflight_and_can_route() {
     let mut app = App::default();
     app.permissive_cors();
     // A refusal skips the route, but logging middleware must still see it.
-    app.layer(|req, next| async move {
+    app.routes.layer(|req, next| async move {
         let reply = next.run(req).await;
         if reply.response().status() == 417 {
             reply.header("saw-refusal", "yes")
@@ -149,14 +182,14 @@ fn expectation_policy_applies_before_preflight_and_can_route() {
             reply
         }
     });
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             assert!(req.head().has_unknown_expectation());
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
-        },
+        }),
     );
     let app = Arc::new(app);
     let post = "POST / HTTP/1.1\r\nHost: a\r\nExpect: custom\r\n\r\n";
@@ -176,19 +209,24 @@ fn expectation_policy_applies_before_preflight_and_can_route() {
 fn web_contract_nested_miss_has_no_route_parameters() {
     use straumr_server::Method;
     let mut inner = App::default();
-    inner.layer(|req, next| async move {
+    inner.routes.layer(|req, next| async move {
         assert_eq!(req.param("outer"), None);
         next.run(req).await
     });
     let inner = Arc::new(inner);
     let mut outer = App::default();
-    outer.route(Method::GET, "/:outer", BodyLimit(0), move |req| {
-        let inner = Arc::clone(&inner);
-        async move {
-            assert_eq!(req.param("outer").unwrap().as_str(), "path");
-            inner.call(req).await
-        }
-    });
+    outer.routes.add(
+        Method::GET,
+        "/:outer",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |req| {
+            let inner = Arc::clone(&inner);
+            async move {
+                assert_eq!(req.param("outer").unwrap().as_str(), "path");
+                inner.call(req).await
+            }
+        }),
+    );
     let reply = block_on(outer.call(Request::new(head(""), Vec::new()).unwrap()));
     assert_eq!(reply.response().status(), 404);
 }
@@ -200,13 +238,12 @@ fn web_contract_conditional_fields_are_one_list() {
     let tag = EntityTag::parse(b"\"v,1\"").unwrap();
     let evaluate = |fields: &str| {
         plan(
-            &head(fields).view(),
+            conditional::Conditions::new(head(fields).view(), &Default::default()),
             conditional::Selected {
                 tag: Some(&tag),
                 modified: None,
                 extent: None,
             },
-            Some(straumr_base::time::UnixSecond::EPOCH.into()),
         )
     };
     for invalid in [

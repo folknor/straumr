@@ -95,6 +95,7 @@ struct Pipe {
     above: Option<Connection>,
     /// The error of a read that finds nothing panics as it is dropped.
     brittle: bool,
+    intruder: Option<Arc<apart::Seen>>,
     /// How often a read and a write found nothing to do and could have waited.
     waited: [usize; 2],
 }
@@ -197,6 +198,7 @@ impl Pipe {
             interrupted: [0; 3],
             above: None,
             brittle: false,
+            intruder: None,
             waited: [0; 2],
         }
     }
@@ -254,6 +256,9 @@ impl Pipe {
     /// waited knows no bound.
     fn refusal(&mut self, kind: ErrorKind) -> io::Error {
         self.refusals += 1;
+        if let Some(seen) = &self.intruder {
+            return io::Error::new(kind, apart::Nosy(Arc::clone(seen), "write error"));
+        }
         if kind != ErrorKind::WouldBlock {
             return kind.into();
         }
@@ -290,6 +295,12 @@ impl Read for Pipe {
                 return Ok(0);
             }
             self.wait(0);
+            if let Some(seen) = &self.intruder {
+                return Err(io::Error::new(
+                    self.silence,
+                    apart::Nosy(Arc::clone(seen), "read error"),
+                ));
+            }
             if self.brittle {
                 return Err(io::Error::new(self.silence, BrittleError));
             }
@@ -777,7 +788,7 @@ fn parked<S: Read + Write>(pipe: S, conn: Connection) -> TlsStream<S> {
 fn take_in(stream: &mut TlsStream<Pipe>) -> io::Result<()> {
     let result = match stream.receive(&mut Blocking::default()) {
         Ok(()) => Ok(()),
-        Err(super::drive::Stop::Failed(error)) => Err(error),
+        Err(super::drive::Stop::Failed(error)) => Err(error.take()),
         Err(super::drive::Stop::Later(_)) => panic!("there was input"),
     };
     assert!(stream.get_ref().inbox.is_empty(), "one step is not enough");

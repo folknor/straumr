@@ -53,7 +53,9 @@ impl H1 {
 
     fn complete(&mut self, shared: &Shared, counts: &mut Counts) -> Outcome {
         if self.answer.is_some() {
-            return Err("a request before the last one was answered".to_owned());
+            return Err("a request before the last one was answered"
+                .to_owned()
+                .into());
         }
         self.whole(shared)?;
         self.expect = Expect::Head;
@@ -90,7 +92,7 @@ impl H1 {
         if self.received == shared.script.upload.len() {
             Ok(())
         } else {
-            Err(format!("an upload ended after {} bytes", self.received))
+            Err(format!("an upload ended after {} bytes", self.received).into())
         }
     }
 
@@ -117,18 +119,19 @@ impl H1 {
                 };
                 if shared.script.send_continue {
                     if field("expect") != Some("100-continue") {
-                        return Err("missing Expect: 100-continue".to_owned());
+                        return Err("missing Expect: 100-continue".to_owned().into());
                     }
                     self.interim = true;
                 }
-                if field("transfer-encoding") == Some("chunked") {
-                    self.expect = Expect::ChunkSize;
-                } else {
-                    match field("content-length").map(str::parse) {
-                        None | Some(Ok(0)) => self.complete(shared, counts)?,
-                        Some(Ok(n)) => self.expect = Expect::Length(n),
-                        Some(Err(e)) => return Err(format!("content-length: {e}")),
-                    }
+                use straumr_bench::wire::{Fields, Framing};
+                let mut fields = Fields::default();
+                for line in head.split("\r\n").skip(1) {
+                    fields.add(line.as_bytes())?;
+                }
+                match fields.get() {
+                    Some(Framing::Chunked) => self.expect = Expect::ChunkSize,
+                    None | Some(Framing::Length(0)) => self.complete(shared, counts)?,
+                    Some(Framing::Length(n)) => self.expect = Expect::Length(n as u64),
                 }
                 Ok(end + 4)
             }

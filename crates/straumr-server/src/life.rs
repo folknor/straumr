@@ -111,9 +111,6 @@ impl Limits {
     pub fn reason(&self) -> Cancelled {
         // Whoever drops a task may be outside its runtime. A timer or
         // the server records its decision before dropping the task.
-        if matches!(self.0.drain, Drain::Listener(_)) {
-            return self.budget().err().unwrap_or(Cancelled::Forced);
-        }
         self.drain().err().unwrap_or(Cancelled::Forced)
     }
 }
@@ -592,4 +589,16 @@ fn a_later_abort_cannot_change_what_ended_the_connection() {
         limits.sample(|| panic!("the end is known")).unwrap_err(),
         ended
     );
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn an_abandoned_listener_task_never_asks_the_clock() {
+    let clock = straumr_test_host::AskedClock::new(|| panic!("clock in teardown"));
+    let limits = Limits::listener(Hall::detached(), Deadline::Never, clock.handle());
+    assert_eq!(limits.reason(), Cancelled::Forced);
+    assert!(matches!(
+        limits.lost(),
+        Some(crate::time::Halt::Over(Cancelled::Forced))
+    ));
 }

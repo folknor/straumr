@@ -38,9 +38,28 @@ fn add(counter: &AtomicU64) {
     counter.store(counter.load(Relaxed) + 1, Relaxed);
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Calls {
+    pub reads: u64,
+    pub empty: u64,
+    pub writes: u64,
+}
+impl Calls {
+    pub fn since(self, start: Self) -> Self {
+        Self {
+            reads: self.reads - start.reads,
+            empty: self.empty - start.empty,
+            writes: self.writes - start.writes,
+        }
+    }
+}
 impl Counts {
-    pub fn now(&self) -> [u64; 3] {
-        [&self.reads, &self.empty, &self.writes].map(|counter| counter.load(Relaxed))
+    pub fn now(&self) -> Calls {
+        Calls {
+            reads: self.reads.load(Relaxed),
+            empty: self.empty.load(Relaxed),
+            writes: self.writes.load(Relaxed),
+        }
     }
 
     fn read(&self, room: usize, got: Option<usize>) {

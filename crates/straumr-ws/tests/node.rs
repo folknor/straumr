@@ -2,27 +2,25 @@
 
 use std::{
     net::{TcpListener, TcpStream},
-    process::Child,
     time::Instant,
 };
 
 use straumr_test_host::{Peer, accept_until};
 #[cfg(feature = "tokio")]
 use straumr_test_support::woken_within;
-use straumr_test_support::{patience, test_peer};
+use straumr_test_support::{child::Running, patience, test_peer};
 
-fn client() -> Option<(Child, TcpStream)> {
+fn client() -> Option<(Running, TcpStream)> {
     let node = test_peer(straumr_test_support::HostTool::Node)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let mut child = node
-        .command()
-        .args(["--input-type=module", "-e", include_str!("node.mjs")])
-        .arg(listener.local_addr().unwrap().port().to_string())
-        .spawn()
-        .unwrap();
+    let child = Running::spawn(
+        node.command()
+            .args(["--input-type=module", "-e", include_str!("node.mjs")])
+            .arg(listener.local_addr().unwrap().port().to_string()),
+    )
+    .unwrap();
     let stream = accept_until(&listener, Instant::now() + patience()).unwrap_or_else(|error| {
-        let ended = (child.kill(), child.wait());
-        panic!("Node WebSocket client failed to connect: {error}, {ended:?}");
+        panic!("Node WebSocket client failed to connect: {error}");
     });
     Some((child, stream))
 }
@@ -43,7 +41,7 @@ fn blocking_echo() {
     }
     // The client's close event waits for the end of the TCP connection.
     drop(ws);
-    assert!(child.wait().unwrap().success());
+    assert!(child.wait(patience()).unwrap().success());
 }
 
 #[cfg(feature = "tokio")]
@@ -66,5 +64,5 @@ async fn tokio_echo() {
     })
     .await
     .unwrap();
-    assert!(child.wait().unwrap().success());
+    assert!(child.wait(patience()).unwrap().success());
 }

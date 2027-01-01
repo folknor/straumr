@@ -11,10 +11,12 @@
 //! answer is read, and pause. The peer answers only once all requests are
 //! there, so that a burst needs all of its connections.
 
+use straumr_bench::wire::Version;
+
 use super::content::Content;
 use super::stats::{Latencies, per};
 use super::{Agent, Bench, Driver, Files, Gate, LONG, WARMUP, Wire, count, get};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
@@ -91,7 +93,11 @@ fn configure(config: &mut Config, callers: usize, streams: usize, idle: usize) -
     Ok(())
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
@@ -102,7 +108,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let size = args.u64("size")?;
     let requests = args.u64("requests")?;
     args.finish()?;
-    crate::common::sample_budget::<u64>(args, requests, 1)?;
+    straumr_bench::stats::sample_budget::<u64>(args, requests, 1)?;
     // One round in which every caller has a request open at once, so that the
     // client has all the connections that it needs for that.
     let mut script = vec![("body", size.to_string())];
@@ -111,7 +117,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         script.push(("rounds", "1".to_owned()));
     }
 
-    let mut phases = Phases::start(markers);
     let mut bench = Bench::start(driver, wire, &files, &script, stalled)?;
     let mut config = bench.config(&files)?;
     configure(&mut config, callers, streams, idle)?;
@@ -161,7 +166,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         let begun = Instant::now();
         while bench.parked() == 0 {
             if begun.elapsed() > crate::process::Step::Reply.limit() {
-                return Err("nobody dialled a second connection".to_owned());
+                return Err("nobody dialled a second connection".to_owned().into());
             }
             bench.engine.run(driver.sleep(Duration::from_millis(1)));
         }
@@ -178,11 +183,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     })?;
     let before = bench.edge(0)?;
 
-    phases.open_window();
+    let measuring = setup.open();
     drop(held);
     bench.engine.run(gate.pass());
     let found = bench.engine.join(crew)?;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let parked = bench.parked();
     let after = bench.edge(0)?;
@@ -219,25 +225,28 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     report.measure(field::DIALS_HELD, parked);
     latencies.put(report, "")?;
-    let span = bench.span(before, after, report)?;
-    span.put(
+    let span = bench.span(&before, after, report)?;
+    super::stats::put!(
+        span,
         report,
-        &[
-            "accepted",
-            "closed",
-            "requests",
-            "updates_stream",
-            "settings",
-        ],
+        accepted,
+        closed,
+        requests,
+        updates_stream,
+        settings,
     );
-    report.measure(field::PEER_PEAK_OPEN, span.to.get("peak_open"));
-    report.measure(field::PEER_CONNECTIONS_USED, span.to.get("used"));
+    report.measure(field::PEER_PEAK_OPEN, span.to.counts.peak_open);
+    report.measure(field::PEER_CONNECTIONS_USED, span.to.counts.used);
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
-pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn burst(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
@@ -247,13 +256,12 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let bursts = args.u64("bursts")?;
     let pause = args.u64("pause-ms")?;
     args.finish()?;
-    crate::common::sample_budget::<u64>(args, bursts, callers as u64 + 1)?;
+    straumr_bench::stats::sample_budget::<u64>(args, bursts, callers as u64 + 1)?;
     let script = [
         ("gather", callers.to_string()),
         ("rounds", u64::MAX.to_string()),
     ];
 
-    let mut phases = Phases::start(markers);
     let mut bench = Bench::start(driver, wire, &files, &script, false)?;
     let mut config = bench.config(&files)?;
     configure(&mut config, callers, streams, idle)?;
@@ -293,7 +301,7 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let before = bench.edge(0)?;
 
     let rounds = Latencies::new(bursts);
-    phases.open_window();
+    let measuring = setup.open();
     bench.engine.run(async {
         for round in 0..bursts {
             if round > 0 {
@@ -305,7 +313,8 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             rounds.record(round, begun.elapsed());
         }
     });
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let found = bench.engine.join(crew)?;
     let after = bench.edge(0)?;
@@ -320,11 +329,16 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     report.measure(field::BURSTS, bursts);
     report.measure(field::PAUSE_MS, pause);
     report.measure(field::OBSERVED_REQUESTS, latencies.len());
-    let per_connection = if wire.h2 { streams } else { 1 };
+    let per_connection = if wire.version == Version::H2 {
+        streams
+    } else {
+        1
+    };
     let needed = callers.div_ceil(per_connection);
     report.measure(field::FIRST_DIALS, first);
     report.measure(field::EXPECTED_FIRST_DIALS, needed);
-    // Within the second everything is still there. After it, what the pool keeps for longer.
+    // This is the workload's expected retention policy. Changing the
+    // private policy must invalidate this check and trigger recalibration.
     // Setup's burst has no pause behind it.
     let again = if pause < 1000 {
         0
@@ -343,9 +357,9 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     );
     rounds.put(report, "burst_")?;
     latencies.put(report, "")?;
-    let span = bench.span(before, after, report)?;
-    span.put(report, &["accepted", "closed", "requests"]);
+    let span = bench.span(&before, after, report)?;
+    super::stats::put!(span, report, accepted, closed, requests);
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }

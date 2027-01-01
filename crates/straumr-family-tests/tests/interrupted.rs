@@ -467,7 +467,7 @@ async fn http_goes_on() {
         });
         let client = client(protocol, &clock, open);
         let within = Cutoff::after(clock.handle(), SECOND);
-        let request = Request::get("http://o.test/").unwrap();
+        let request = Request::get("http://o.test/").build().unwrap();
         let others = async {
             let mut turns = 0;
             for around in 0.. {
@@ -496,7 +496,7 @@ async fn http_goes_on() {
         });
         let client = client(HttpProtocol::Http1, &HandClock::new(), open);
         for _ in 0..2 {
-            let request = Request::get("http://o.test/").unwrap();
+            let request = Request::get("http://o.test/").build().unwrap();
             let response = client.send(request).await.unwrap();
             assert_eq!(response.text().await.unwrap(), "ok");
         }
@@ -659,7 +659,7 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
                     ..Config::default()
                 })
                 .unwrap();
-                let request = || Request::get("http://o.test/").unwrap();
+                let request = || Request::get("http://o.test/").build().unwrap();
                 let first = client.send(request()).await.unwrap();
                 assert_eq!(first.text().await.unwrap(), "ok");
                 hold.store(true, SeqCst);

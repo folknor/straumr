@@ -14,9 +14,6 @@ impl From<crate::ContentError> for Reply {
     }
 }
 impl Reply {
-    pub(super) fn cors(self) -> Self {
-        self.map_head(super::cors::permissive_origin)
-    }
     #[cfg(feature = "compression")]
     pub(super) fn vary(self) -> Self {
         self.map_head(super::coding::vary)
@@ -27,7 +24,7 @@ impl Reply {
         value: &impl serde::Serialize,
     ) -> serde_json::Result<Self> {
         Ok(crate::Response::new(status)
-            .header("content-type", "application/json")
+            .header("content-type", super::MediaType::JSON.as_str())
             .body(serde_json::to_vec(value)?)
             .into())
     }

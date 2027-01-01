@@ -18,7 +18,7 @@ use straumr_server::{
     web::{
         RawPath, Request,
         conditional::{Extent, Plan, Selected, plan},
-        forwarded::{Forwarding, Origin, Policy, WalkProblem},
+        forwarded::{ClientAddress, Forwarding, Policy, WalkProblem},
         headers,
         multipart::{HeaderBytes, Limits, PartCount},
     },
@@ -603,18 +603,29 @@ fn forwarded(data: &[u8], marks: &mut Marks) {
         last.ok_or(WalkProblem::Malformed)
     };
     let expected = walk();
-    let policy = Policy::new(field, most, trusted);
+    let policy = Policy::new(
+        field,
+        most,
+        |peer| matches!(peer,straumr_server::web::Peer::Tcp(s) if trusted(s.ip())),
+        trusted,
+    );
     fields::request(name, &lines, |head| {
-        let read = policy.resolve(head, IpAddr::from([10, 0, 0, 1]));
-        let read = read.map(|client| match client.origin {
-            Origin::Header { field: own, hops } if own == field => (client.address, hops),
+        let peer = |ip| straumr_server::web::Peer::Tcp(std::net::SocketAddr::new(ip, 80));
+        let read = policy.resolve(head, peer(IpAddr::from([10, 0, 0, 1])));
+        let read = read.map(|client| match client {
+            ClientAddress::Header {
+                address,
+                field: own,
+                hops,
+            } if own == field => (address, hops),
             other => panic!("{other:?}"),
         });
         assert_eq!(read.map_err(|error| error.problem), expected);
         // Whoever is not trusted is the client, whatever it says.
         let stranger = IpAddr::from([192, 0, 2, 1]);
-        let read = policy.resolve(head, stranger).expect("no walk");
-        assert_eq!((read.address, read.origin), (stranger, Origin::Peer));
+        let read = policy.resolve(head, peer(stranger)).expect("no walk");
+        assert!(matches!(read, ClientAddress::Transport(_)));
+        assert_eq!(read.ip(), Some(stranger));
     });
     match expected {
         Ok((_, 1)) => marks.reached("header"),
@@ -707,18 +718,28 @@ fn spanned(field: &str, len: u64) -> Option<Plan> {
     Some(partial(first, last))
 }
 
+fn conditions<'a>(
+    head: &straumr_server::RequestMessage<'a>,
+) -> straumr_server::web::conditional::Conditions<'a> {
+    straumr_server::web::conditional::Conditions::new(
+        *head,
+        &straumr_server::Clocks {
+            wall: straumr_test_support::HandClock::dated(UnixSecond::new(NOW.cast_signed())),
+            ..Default::default()
+        },
+    )
+}
 /// There is no other way to make one.
 fn partial(first: u64, last: u64) -> Plan {
     let field = format!("bytes={first}-{last}");
     let plan = fields::request("Range", &[field.as_bytes()], |head| {
         plan(
-            head,
+            conditions(head),
             Selected {
                 tag: None,
                 modified: None,
                 extent: Some(Extent(u64::MAX)),
             },
-            None,
         )
     });
     let Plan::Partial(range) = plan else {
@@ -747,7 +768,7 @@ fn conditional(data: &[u8], marks: &mut Marks) {
     let Some(lines) = fields::lines(data) else {
         return;
     };
-    let method = ["GET", "HEAD", "PUT", "GET"][usize::from(choice & 3)];
+    let method = ["GET", "HEAD", "PUT", "QUERY"][usize::from(choice & 3)];
     let tags: [Option<&[u8]>; 4] = [None, Some(b"\"a\""), Some(b"W/\"a\""), Some(b"\"a,\\\"")];
     let own = tags[usize::from(choice >> 2 & 3)];
     let modified = (choice >> 4 & 1 != 0).then_some(CHANGED);
@@ -795,7 +816,7 @@ fn conditional(data: &[u8], marks: &mut Marks) {
                 _ => {}
             }
         }
-        let Some(len) = len.filter(|_| method == "GET") else {
+        let Some(len) = len.filter(|_| matches!(method, "GET" | "QUERY")) else {
             return Plan::Full;
         };
         // Only a strong tag says that the rest belongs to the part that is there.
@@ -818,7 +839,7 @@ fn conditional(data: &[u8], marks: &mut Marks) {
             modified: modified.map(at),
             extent: len.map(Extent),
         };
-        plan(head, selected, Some(at(NOW).into()))
+        plan(conditions(head), selected)
     });
     assert_eq!(read, expected);
     for (_, value) in &sent {

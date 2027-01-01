@@ -45,7 +45,7 @@ use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::rng::CryptoRng;
+use straumr_crypto::rng::{CryptoRng, RngCore};
 
 /// Configuration for a TLS 1.2 server connection.
 ///
@@ -101,13 +101,11 @@ impl ServerConfig12 {
 }
 
 /// A TLS 1.2 server connection.
-pub(crate) type ServerConnection12<R> = Engine<Server12<R>>;
+pub(crate) type ServerConnection12 = Engine<Server12>;
 
-/// What a TLS 1.2 server keeps. `rng` supplies the server
-/// random, the ephemeral key share, and (for RSA-PSS) the salt.
-pub(crate) struct Server12<R> {
+/// What a TLS 1.2 server keeps.
+pub(crate) struct Server12 {
     config: ServerSetup<ServerConfig12>,
-    rng: R,
 }
 
 /// The server handshake progress, by what is due.
@@ -142,23 +140,21 @@ pub(crate) struct Keyed12 {
     write: Box<RecordCrypter12>,
 }
 
-impl<R: CryptoRng> ServerConnection12<R> {
+impl ServerConnection12 {
     pub(crate) fn opened(
         config: Arc<ServerConfig12>,
         alpn: AlpnList,
-        rng: R,
         opened: super::Opened,
     ) -> Self {
         let side = Server12 {
             config: ServerSetup::Handshake(config),
-            rng,
         };
         let state = ServerState12::ClientHello(alpn, Box::new(opened.offer));
         Engine::at(side, Records12::new(Role::Server, opened.io), state)
     }
 }
 
-impl<R: CryptoRng> Side for Server12<R> {
+impl Side for Server12 {
     type Records = Records12;
     type State = ServerState12;
 
@@ -234,12 +230,12 @@ struct Wanted12 {
     ocsp: bool,
 }
 
-fn on_client_hello<R: CryptoRng>(
-    cx: &mut Cx<'_, Server12<R>>,
+fn on_client_hello(
+    cx: &mut Cx<'_, Server12>,
     protocols: &AlpnList,
     offer: &DecodedHello,
     message: Received<'_>,
-) -> Step<Server12<R>> {
+) -> Step<Server12> {
     let ch = &offer.hello;
     let fields = OfferedHello::parse(ch);
     let config = Arc::clone(cx.side.config.active()?);
@@ -328,9 +324,8 @@ fn on_client_hello<R: CryptoRng>(
     // version-spanning server that negotiated down to 1.2). A pinned 1.2
     // server must NOT set it, or 1.3-capable clients abort the handshake.
     let mut server_random = ServerRandom([0; 32]);
-    cx.side
-        .rng
-        .try_fill_bytes(&mut server_random.0)
+    let mut rng = &config.common.rng;
+    rng.try_fill_bytes(&mut server_random.0)
         .map_err(Error::Entropy)?;
     if config.supports_tls13 {
         apply_downgrade_sentinel(&mut server_random);
@@ -370,7 +365,7 @@ fn on_client_hello<R: CryptoRng>(
         let status = crate::tls::codec::handshake12::encode_certificate_status(ocsp);
         send(cx.records, &mut transcript, &status)?;
     }
-    let (own, exchange) = config.key_exchange(&hello, group, scheme, &mut cx.side.rng)?;
+    let (own, exchange) = config.key_exchange(&hello, group, scheme, &mut rng)?;
     send(cx.records, &mut transcript, &exchange)?;
     let demand = Demand::of(common);
     if matches!(demand, Demand::Certificate(_)) {
@@ -480,12 +475,12 @@ impl ServerConfig12 {
     }
 }
 
-fn on_client_key_exchange<R: CryptoRng>(
-    cx: &mut Cx<'_, Server12<R>>,
+fn on_client_key_exchange(
+    cx: &mut Cx<'_, Server12>,
     exchanging: Exchanging12,
     client: ClientAnswer,
     message: Received<'_>,
-) -> Step<Server12<R>> {
+) -> Step<Server12> {
     let cke = ClientKeyExchange::decode(message.body())?;
 
     // Complete ECDHE and derive the premaster. Our key is of no use after that.

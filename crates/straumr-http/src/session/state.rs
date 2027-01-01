@@ -335,12 +335,16 @@ impl<E: Engine> Session<E> {
                 ExchangeEvent::Head {
                     status,
                     headers,
+                    drain,
                     end,
                 } => {
                     let waits =
                         self.wire.serial().is_some() && x.span.head(false) != Dispatch::Sent;
                     let mut head = x.head(E::PROTOCOL, status, headers, waits)?;
                     x.heard(now, self.cfg.idle_timeout, self.recovery.loss().is_some());
+                    if !x.stopped() && !x.cut() && self.recovery.loss().is_none() {
+                        head.drain = drain;
+                    }
                     head.handshake = self.security.origin_handshake();
                     if x.stopped()
                         && let Some((_, wire)) = self.wire.serial()

@@ -2,14 +2,16 @@
 //!
 //! Whatever Windows and macOS have in common before a system call is here, so that neither
 //! can leave out a check or do it in another order.
-use super::{Extra, PlatformError};
+#[cfg(any(test, feature = "test-support", windows, target_os = "macos"))]
+use super::Extras;
+use super::PlatformError;
 use straumr_base::time::UnixSecond;
 
 use crate::pki::{Judgement, Presentation, TrustAnchor};
 use crate::system::VerifierError;
 use crate::x509::Time;
 use crate::{CertChain, CertificateError, ExpectedName};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 
 /// A server that the machine can be asked about, with everything that takes. Whoever has one
 /// need not check that the time can be asked about, nor how much the server sent.
@@ -135,12 +137,12 @@ pub(crate) enum PlatformPath<'a> {
     /// The machine trusts the anchor, by its own rules and with whatever these make of the
     /// limits in it. More chains follow the first if the anchor is trusted because of
     /// another one, see `CERT_CHAIN_CONTEXT` of Windows.
-    Machine(Vec<Vec<Vec<u8>>>),
+    Machine(crate::pki::bounded::Paths),
     /// The platform took the caller's word for the anchor. So that is not the machine's
     /// trust, and the path has to hold by the rules of this crate too.
     Supplied {
         /// With the certificate of `anchor` as the last one.
-        path: Vec<Vec<u8>>,
+        path: crate::pki::bounded::Chain,
         anchor: &'a TrustAnchor,
     },
 }
@@ -152,19 +154,14 @@ pub(crate) trait PathVerifier: Send + Sync {
     fn accepted_path<'a>(
         &self,
         server: &Server<'_>,
-        extras: &'a [Extra],
+        extras: &'a super::Extras,
     ) -> Result<PlatformPath<'a>, VerifierError>;
 }
-
-/// Slot in the deduplicated collection of extra roots.
-#[derive(Clone, Copy)]
-struct RetainedRoot(usize);
 
 /// The verifier of this machine with the roots that the caller added.
 pub struct Machine {
     verifier: Box<dyn PathVerifier>,
-    extras: Vec<Extra>,
-    by_digest: alloc::collections::BTreeMap<crate::CertSha256, RetainedRoot>,
+    extras: super::Extras,
 }
 
 impl Machine {
@@ -177,13 +174,8 @@ impl Machine {
     }
 
     #[cfg(any(test, feature = "test-support", windows, target_os = "macos"))]
-    pub(crate) fn new(verifier: impl PathVerifier + 'static, extras: Vec<Extra>) -> Self {
+    pub(crate) fn new(verifier: impl PathVerifier + 'static, extras: Extras) -> Self {
         Self {
-            by_digest: extras
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.anchor.cert_sha256, RetainedRoot(i)))
-                .collect(),
             verifier: Box::new(verifier),
             extras,
         }
@@ -216,15 +208,7 @@ impl Machine {
     /// Whether the caller supplied this very certificate as a root. Only then may a
     /// server show one that says CA: it is trusted as itself.
     pub(crate) fn leaf_source(&self, cert: &[u8]) -> crate::pki::LeafSource {
-        if self.extras.is_empty() {
-            return crate::pki::LeafSource::Peer;
-        }
-        self.by_digest
-            .get(&crate::CertSha256::of_der(cert))
-            .map(|&i| &self.extras[i.0])
-            .filter(|extra| extra.der == cert)
-            .map(|extra| &extra.anchor)
-            .into()
+        self.extras.exact(cert).map(|extra| &extra.anchor).into()
     }
 
     /// One for a test in which nobody is to ask it.
@@ -236,12 +220,12 @@ impl Machine {
             fn accepted_path<'a>(
                 &self,
                 _: &Server<'_>,
-                _: &'a [Extra],
+                _: &'a super::Extras,
             ) -> Result<PlatformPath<'a>, VerifierError> {
                 panic!("nobody asks here")
             }
         }
-        Self::new(Unasked, Vec::new())
+        Self::new(Unasked, Extras::default())
     }
 }
 

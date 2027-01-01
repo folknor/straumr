@@ -416,7 +416,7 @@ fn enforce_pbkdf2_salt_limits() {
             ]
             .concat(),
         );
-        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]).into_bytes();
         envelope(&kdf_params, cipher_algid, &[0; 16])
     };
     assert_eq!(
@@ -545,10 +545,11 @@ fn reject_unsupported_prf() {
         algorithm_oid::HMAC_WITH_SHA256,
         crate::der::Parameters::element(&number).expect("one encoded parameter"),
     );
-    let wrong_tag = crate::der::Error::UnexpectedTag {
-        expected: crate::der::tag::NULL,
-        found: crate::der::tag::INTEGER,
-    };
+    let wrong_tag = crate::der::Error::invalid(
+        67,
+        crate::der::tag::NULL,
+        crate::der::Fault::UnexpectedTag(crate::der::tag::INTEGER),
+    );
     for (prf, refused) in [
         (
             algorithm_identifier(hmac_sha1, crate::der::Parameters::Null),
@@ -565,7 +566,7 @@ fn reject_unsupported_prf() {
             ]
             .concat(),
         );
-        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]).into_bytes();
         let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
         assert_eq!(decrypt(&blob, Password(b"x")).map(|_| ()), Err(refused));
     }
@@ -635,7 +636,11 @@ fn only_outer_decoding_errors_have_a_der_source() {
     let error = decrypt(&[0x30], Password(b"x")).err().unwrap();
     assert_eq!(
         error.source().unwrap().downcast_ref(),
-        Some(&crate::der::Error::Truncated)
+        Some(&crate::der::Error::invalid(
+            0,
+            crate::der::tag::SEQUENCE,
+            crate::der::Fault::Truncated
+        ))
     );
     assert!(Error::BadEncoding.source().is_none());
     assert!(Error::Decryption.source().is_none());
@@ -666,6 +671,10 @@ fn rejects_bad_pem() {
 /// non-minimal padding, and values beyond `u32::MAX`.
 #[test]
 fn integer_to_u32_band_boundaries() {
+    let integer = |body: &[u8]| crate::der::encode_tlv(crate::der::tag::Tag::INTEGER, body);
+    let integer_to_u32 = |body: &[u8]| wire::integer_to_u32(&mut Reader::key(&integer(body)));
+    let iteration_count_to_u32 =
+        |body: &[u8]| wire::iteration_count_to_u32(&mut Reader::key(&integer(body)));
     // 1-byte band.
     assert_eq!(integer_to_u32(&[0x00]), Ok(0));
     assert_eq!(integer_to_u32(&[0x7F]), Ok(127));
@@ -702,29 +711,53 @@ fn integer_to_u32_band_boundaries() {
     // Negatives are rejected (high bit of the FIRST byte set).
     assert_eq!(
         integer_to_u32(&[0x80]),
-        Err(Error::Der(crate::der::Error::Malformed))
+        Err(Error::Der(crate::der::Error::invalid(
+            0,
+            crate::der::tag::INTEGER,
+            crate::der::Fault::NegativeInteger
+        )))
     );
     assert_eq!(
         integer_to_u32(&[0xFF, 0x7F]),
-        Err(Error::Der(crate::der::Error::Malformed))
+        Err(Error::Der(crate::der::Error::invalid(
+            0,
+            crate::der::tag::INTEGER,
+            crate::der::Fault::NegativeInteger
+        )))
     );
     // Non-minimal zero padding is rejected.
     assert_eq!(
         integer_to_u32(&[0x00, 0x00]),
-        Err(Error::Der(crate::der::Error::Malformed))
+        Err(Error::Der(crate::der::Error::invalid(
+            0,
+            crate::der::tag::INTEGER,
+            crate::der::Fault::NonMinimalInteger
+        )))
     );
     assert_eq!(
         integer_to_u32(&[0x00, 0x7F]),
-        Err(Error::Der(crate::der::Error::Malformed))
+        Err(Error::Der(crate::der::Error::invalid(
+            0,
+            crate::der::tag::INTEGER,
+            crate::der::Fault::NonMinimalInteger
+        )))
     );
     assert_eq!(
         integer_to_u32(&[0x00, 0x01, 0x00]),
-        Err(Error::Der(crate::der::Error::Malformed))
+        Err(Error::Der(crate::der::Error::invalid(
+            0,
+            crate::der::tag::INTEGER,
+            crate::der::Fault::NonMinimalInteger
+        )))
     );
     // Empty body is rejected.
     assert_eq!(
         integer_to_u32(&[]),
-        Err(Error::Der(crate::der::Error::Malformed))
+        Err(Error::Der(crate::der::Error::invalid(
+            0,
+            crate::der::tag::INTEGER,
+            crate::der::Fault::EmptyInteger
+        )))
     );
     // Beyond u32::MAX: a malformed field for keyLength/ICV, but an
     // iteration count is then too high, and not too low.
@@ -739,7 +772,11 @@ fn integer_to_u32_band_boundaries() {
     assert_eq!(iteration_count_to_u32(&[0x00, 0x9C, 0x40]), Ok(40_000));
     assert_eq!(
         iteration_count_to_u32(&[0x80]),
-        Err(Error::Der(crate::der::Error::Malformed))
+        Err(Error::Der(crate::der::Error::invalid(
+            0,
+            crate::der::tag::INTEGER,
+            crate::der::Fault::NegativeInteger
+        )))
     );
 }
 
@@ -763,7 +800,7 @@ fn overlong_key_length_is_bad_encoding() {
         ]
         .concat(),
     );
-    let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+    let cipher_algid = encode_aes256_cbc_algid(&[0; 16]).into_bytes();
     let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
     assert_eq!(
         decrypt(&blob, Password(b"x")).map(|_| ()),

@@ -79,8 +79,13 @@ fn subject_alt_name_accessors_by_form() {
         critical: false,
         value: encode_sequence(&entries.concat()),
     };
-    let cert =
-        forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0xA4, &encode_sequence(&[]))])]);
+    let cert = forge_cert_with_version_and_exts(
+        2,
+        &[raw_san(&[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+            &encode_sequence(&[]),
+        )])],
+    );
     let directory = cert.subject_alt_directory_names();
     assert_eq!(
         directory,
@@ -89,7 +94,13 @@ fn subject_alt_name_accessors_by_form() {
             NameRule::Empty
         )))
     );
-    let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
+    let cert = forge_cert_with_version_and_exts(
+        2,
+        &[raw_san(&[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x81>(),
+            b"",
+        )])],
+    );
     assert!(matches!(
         cert.subject_alt_emails(),
         Err(Error::Malformed(Fault::AltNameBlank(TextName::Email)))
@@ -98,19 +109,34 @@ fn subject_alt_name_accessors_by_form() {
         Certificate::decode_checked(cert.to_der()),
         Err(Error::Malformed(Fault::AltNameBlank(TextName::Email)))
     ));
-    let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x86, b"a\x00")])]);
+    let cert = forge_cert_with_version_and_exts(
+        2,
+        &[raw_san(&[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x86>(),
+            b"a\x00",
+        )])],
+    );
     assert!(matches!(
         cert.subject_alt_uris(),
         Err(Error::Malformed(Fault::AltNameText(TextName::Uri)))
     ));
     let cert = forge_cert_with_version_and_exts(
         2,
-        &[raw_san(&[encode_tlv(0xA4, &encode_tlv(tag::SET, &[]))])],
+        &[raw_san(&[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xA4>(),
+            &encode_tlv(tag::Tag::SET, &[]),
+        )])],
     );
     assert!(cert.subject_alt_directory_names().is_err());
     // ...while the other accessors on the same certificate are unaffected
     // by an entry of a different form.
-    let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
+    let cert = forge_cert_with_version_and_exts(
+        2,
+        &[raw_san(&[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x81>(),
+            b"",
+        )])],
+    );
     assert!(cert.subject_alt_names().unwrap().is_empty());
     assert_eq!(
         cert.subject_alt_name_forms().unwrap(),

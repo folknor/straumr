@@ -119,6 +119,9 @@ impl Request {
         let cap = self.collection().bytes;
         self.body.receive(mode, cap).await
     }
+    pub(super) fn restore_collected(&mut self, data: Vec<u8>) {
+        self.body = Body::from(data).described(&self.head.view());
+    }
     /// Install decoded bytes and any remaining Content-Encoding list atomically.
     /// The media type stays the same. A rejected header leaves the old content intact.
     pub fn replace_content(
@@ -253,12 +256,12 @@ impl Request {
     /// use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, web::{App, Request}};
     ///
     /// let mut app = App::default();
-    /// app.route(Method::PUT, "/sums/:name", BodyLimit(1 << 16), |mut req| async move {
+    /// app.routes.add(Method::PUT, "/sums/:name", BodyLimit(1 << 16), straumr_server::web::Handler::future(|mut req| async move {
     ///     let numbers: Vec<u32> = req.json(BodyLimit(1 << 16)).await?;
     ///     let _name = req.param("name");
     ///     let small = numbers.len() < 100;
     ///     Ok::<_, BodyError>(if small { FinalStatus::NO_CONTENT } else { FinalStatus::CONFLICT })
-    /// });
+    /// }));
     /// let put = |kind| {
     ///     let request = Request::build(Method::PUT, "/sums/a").header("host", "localhost");
     ///     app.call_blocking(request.header("content-type", kind).body("[1, 2]").unwrap())

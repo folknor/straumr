@@ -19,13 +19,13 @@ use crate::{
     blocking::{
         Stream as _, endpoint,
         listener::{Events, Listen, Slot, Startup, Unopened},
-        outbox::{Outbox, Owner, Rest},
+        outbox::{Deferred, Outbox, Owner, Rest},
         park::{Interest, Poller, SystemWake, Times, WakeReason},
         source::Source,
         taken::{Attempt, ReadNow, Taken},
         transport::Transport,
     },
-    exchange::{UploadNeed, UploadPump, UploadStep},
+    exchange::{ReadOrigin, UploadNeed, UploadPump, UploadStep},
     failure::{Failed, departed},
     goodbye::Goodbye,
     streaming::upload::{UploadState, Waiting},
@@ -341,7 +341,8 @@ async fn parked(
         // A read that was refused for the sake of output goes on before
         // anything else, since the peer may have nothing more to send. Once:
         // the peer may also see to it that there is always another.
-        let owed = outbox.deferred();
+        let deferred = outbox.deferred();
+        let owed = deferred == Some(Deferred::Output);
         let event = if std::mem::take(&mut first) {
             Event::Readable
         } else if owed && !resumed {
@@ -357,6 +358,9 @@ async fn parked(
             let ask = Ask::Session {
                 times: Times {
                     end,
+                    // real-time: interrupted reads can need a retry even on a ready socket.
+                    look: (deferred == Some(Deferred::Interrupted))
+                        .then(|| SystemWake::after(endpoint::PACE)),
                     ..Times::default()
                 },
                 rung: Arc::clone(&rung),
@@ -601,12 +605,24 @@ impl Exec {
                     return;
                 }
                 // The server has cut it off, and that was the time to say so.
-                _ if reason == Some(WakeReason::Finished) => return,
+                _ if reason == Some(WakeReason::Finished) => {
+                    debug_assert!(
+                        self.limits.drain().is_err(),
+                        "a parked seat outlived the cut"
+                    );
+                    return;
+                }
                 Some(Ask::Idle { times, room }) => {
-                    let interest = if room {
-                        Interest::Duplex { input: true, room }
-                    } else {
-                        Interest::Input
+                    let interest = match room {
+                        None => Interest::Duplex {
+                            input: false,
+                            room: false,
+                        },
+                        Some(true) => Interest::Duplex {
+                            input: true,
+                            room: true,
+                        },
+                        Some(false) => Interest::Input,
                     };
                     let (id, hall) = (self.slot.seat.key.id, Arc::clone(self.slot.hall()));
                     return self.park(interest, times, reason, || hall.woken(id));
@@ -618,7 +634,15 @@ impl Exec {
                     told,
                 }) => {
                     let (id, hall) = (self.slot.seat.key.id, Arc::clone(self.slot.hall()));
-                    return self.park(Interest::Input, times, reason, || {
+                    let interest = if times.look.is_some() {
+                        Interest::Duplex {
+                            input: false,
+                            room: false,
+                        }
+                    } else {
+                        Interest::Input
+                    };
+                    return self.park(interest, times, reason, || {
                         rung.load(Ordering::Acquire)
                             || outbox.check().is_err()
                             || (!told && hall.woken(id))
@@ -631,10 +655,15 @@ impl Exec {
                     input,
                     room,
                     wake,
+                    retry,
                     told,
                     ..
                 }) => {
                     times.wake = wake;
+                    if retry {
+                        // real-time: an interrupted call gets no readiness wake.
+                        times.look_at(SystemWake::after(endpoint::PACE));
+                    }
                     (Interest::Duplex { input, room }, told)
                 }
                 None => {
@@ -692,13 +721,23 @@ fn arrived(
 fn look(link: &mut Link<Transport>, owes: Option<u64>) -> Result<Option<Interest>, Failed> {
     let found = link.look(owes, |io| io.rest().map_err(Failed::from), arrived)?;
     // Also if there is no room for input. The peer may wait for it.
-    let room = link.offer().map_err(departed)?;
+    let Some(room) = offer(link).map_err(departed)? else {
+        return Ok((found != Found::More).then_some(Interest::Retry));
+    };
     Ok(match found {
         Found::More => None,
+        Found::Interrupted => Some(Interest::Retry),
         Found::Quiet => Some(Interest::Duplex { input: true, room }),
         Found::Full if room => Some(Interest::Duplex { input: false, room }),
         Found::Full => Some(Interest::Called),
     })
+}
+/// None after an interruption. Neither room nor input readiness is promised then.
+fn offer(link: &Link<Transport>) -> Transfer<Option<bool>> {
+    match link.offer() {
+        Err(Halt::Lost(error)) if crate::time::interrupted(&error) => Ok(None),
+        result => result.map(Some),
+    }
 }
 /// Who has the link of a connection whose client is watched.
 enum Watched<'a> {
@@ -792,14 +831,14 @@ impl<'a> Wire for Direct<'a> {
             // An error comes before the time: a connection that is over is
             // not to be answered.
             let read = read.and_then(|n| crate::time::left(d.0, now, d.1).map(|_| n));
-            match link.io.settle(read)? {
+            let room = match link.io.settle(read)? {
                 Probe::Done(n) => return Ok(n),
-                Probe::Interrupted => continue,
-                Probe::Blocked => {}
-            }
-            // There is nothing left to let go of the next time.
-            shrink();
-            let link = &self.link;
+                Probe::Interrupted => None,
+                Probe::Blocked => {
+                    shrink();
+                    link.io.settle(offer(link))?
+                }
+            };
             // The server may have called it back since the look above, and that is no failure.
             let end = link.io.life().limits().deadline().map_err(Halt::Over);
             let ask = Ask::Idle {
@@ -809,9 +848,10 @@ impl<'a> Wire for Direct<'a> {
                         .0
                         .earlier(link.io.settle(end)?)
                         .unwrap_or(Deadline::At(now)),
-                    look: None,
+                    // real-time: a signal can interrupt a ready socket.
+                    look: room.is_none().then(|| SystemWake::after(endpoint::PACE)),
                 },
-                room: link.io.settle(link.offer())?,
+                room,
             };
             self.cell.park(ask).await;
         }
@@ -856,7 +896,6 @@ impl<'a> Wire for Direct<'a> {
             link,
             conn: std::mem::take(c),
             pump: cfg.pump(&state)?,
-            left: state.left(),
             state: Arc::clone(&state),
             rest: Vec::new(),
             at: 0,
@@ -963,8 +1002,6 @@ struct Upload {
     rest: Vec<u8>,
     at: usize,
     ended: bool,
-    /// What the parser has not delivered yet of a body with a length.
-    left: Option<u64>,
     /// The transport failed, or this server lost track, so there is no answer.
     broken: Option<Failed>,
 }
@@ -1002,9 +1039,6 @@ impl Upload {
                 Err(e) => return Some(Err(self.fail(e))),
                 Ok(UploadStep::Data([])) => {}
                 Ok(UploadStep::Data(bytes)) => {
-                    if let Some(left) = &mut self.left {
-                        *left = left.saturating_sub(bytes.len() as u64);
-                    }
                     let n = out.len().min(bytes.len());
                     out[..n].copy_from_slice(&bytes[..n]);
                     self.rest.clear();
@@ -1030,8 +1064,7 @@ impl Upload {
         let owes = if self.ended || self.state.is_unwanted() {
             Some(0)
         } else {
-            let buffered = self.conn.remaining_input().len() as u64;
-            self.left.map(|left| left.saturating_sub(buffered))
+            self.pump.owes(&self.conn)
         };
         let found = look(&mut self.link, owes);
         found.map_err(|failed| self.state.lose_wire(Phase::Handler, failed))
@@ -1060,8 +1093,8 @@ impl Upload {
                 Ok(Probe::Interrupted | Probe::Blocked) => {
                     return Arrived::Nothing(Some(ReadWait { start, end, limit }));
                 }
-                Ok(Probe::Done(n)) => self.received(offered, Ok(n)),
-                Err(e) => self.received(offered, Err(e)),
+                Ok(Probe::Done(n)) => self.received(ReadOrigin::Probed, offered, Ok(n)),
+                Err(e) => self.received(ReadOrigin::Probed, offered, Err(e)),
             }
         } else {
             self.full();
@@ -1118,16 +1151,16 @@ impl Upload {
             return;
         }
         let offered = buf.len();
-        self.pump.waited(start, self.link.now());
-        self.received(offered, result);
+        self.received(ReadOrigin::Waited(start), offered, result);
     }
-    fn received(&mut self, offered: usize, result: Transfer<usize>) {
-        use crate::exchange::{ReadFailure, ReadOrigin};
+    fn received(&mut self, origin: ReadOrigin, offered: usize, result: Transfer<usize>) {
+        use crate::exchange::ReadFailure;
         let input = crate::exchange::Input::checked(offered, result);
-        let Err(failed) = UploadPump::feed(&mut self.conn, input) else {
+        let read = UploadPump::feed(&mut self.conn, input);
+        let Err(failure) = self.pump.received(origin, read) else {
             return;
         };
-        match UploadPump::failed(ReadOrigin::Waited, failed) {
+        match failure {
             ReadFailure::Fault(failed) => self.astray(failed.at(Phase::Body)),
             ReadFailure::Body(error) => drop(self.fail(error)),
             ReadFailure::Wire(failed) => self.lost(Phase::Body, failed),
@@ -1368,7 +1401,9 @@ impl Feed for Borrowed {
 /// may be input. Look at [`ContextInfo::stop`] after a
 /// timeout and say goodbye: later reads and writes work until the drain time
 /// ends. A parked session gets [`Event::Stopping`] for that, and its reads
-/// return [`ErrorKind::WouldBlock`] at once when nothing has arrived.
+/// return [`ErrorKind::WouldBlock`] at once when nothing has arrived or the
+/// attempt was interrupted. After an interruption the server arranges a
+/// retry even if the socket never signals readiness again.
 ///
 /// Writes, flushes and the close of a parked session do not wait either, up to
 /// a limit. What there is no room for is sent by the server: see [`Session`].
@@ -1567,7 +1602,10 @@ impl Read for Stream {
             return match result.map_err(|error| over(outbox, error))? {
                 Probe::Done(0) => outbox.check().map_err(|e| over(outbox, e)).map(|()| 0),
                 Probe::Done(n) => Ok(n),
-                Probe::Interrupted => Err(ErrorKind::Interrupted.into()),
+                Probe::Interrupted => {
+                    outbox.interrupted();
+                    Err(ErrorKind::WouldBlock.into())
+                }
                 Probe::Blocked => Err(ErrorKind::WouldBlock.into()),
             };
         }

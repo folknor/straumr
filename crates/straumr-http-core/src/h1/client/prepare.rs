@@ -34,11 +34,12 @@ impl UpgradeOffer {
         &self,
         response: ResponseHead<'_>,
     ) -> Result<(), crate::UpgradeRefusal> {
-        if !response
-            .header_list("connection")
-            .any(|option| option.eq_ignore_ascii_case(b"upgrade"))
-        {
-            return Err(crate::UpgradeRefusal::MissingConnection);
+        match response.connection_upgrade() {
+            crate::h1::Membership::Found => {}
+            crate::h1::Membership::Missing => return Err(crate::UpgradeRefusal::MissingConnection),
+            crate::h1::Membership::Malformed => {
+                return Err(crate::UpgradeRefusal::InvalidConnection);
+            }
         }
         let mut named = false;
         for chosen in response.header_list("upgrade") {

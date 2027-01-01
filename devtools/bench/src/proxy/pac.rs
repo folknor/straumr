@@ -23,8 +23,7 @@
 //! `window_peak_kib` are of the window. The script stays loaded through that of
 //! `evaluate`.
 
-use super::isolate;
-use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -73,7 +72,7 @@ impl Loaded {
         drop(self.script);
         self.over
             .recv_timeout(crate::process::Step::Reply.limit())
-            .map_err(|_| "the thread of a script did not end".to_owned())
+            .map_err(|_| "the thread of a script did not end".to_owned().into())
     }
 
     fn ask(&self, question: &Question) -> Outcome {
@@ -85,7 +84,8 @@ impl Loaded {
             return Err(format!(
                 "for {:?} the script said {answer:?}, not {:?}",
                 question.target, question.answer
-            ));
+            )
+            .into());
         }
         Ok(())
     }
@@ -111,20 +111,26 @@ fn questions(text: &str) -> Result<Vec<Question>, Failure> {
         })
         .collect::<Result<_, Failure>>()?;
     if found.is_empty() {
-        return Err("the script has no `// expect` line".to_owned());
+        return Err("the script has no `// expect` line".to_owned().into());
     }
     Ok(found)
 }
 
 use straumr_bench::procfs::{peak_kib, reset_peak};
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let work = args.string("work")?;
     let file = args.path("script")?;
     let count = args.u64("count")?;
 
-    let (_, mut phases) = isolate::start(args, None, markers)?;
-    let text = String::from_utf8(read_fixture(&file)?).map_err(|e| e.to_string())?;
+    args.finish()?;
+
+    let text = String::from_utf8(straumr_bench::fixture::Fixture::Object.read(&file)?)
+        .map_err(|e| e.to_string())?;
     let questions = questions(&text)?;
     // First of all, before any other script has left memory behind.
     let start_rss = resident_kib()?;
@@ -141,26 +147,26 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let micros = |time: Duration, n: u64| time.as_secs_f64() * 1e6 / n as f64;
 
     let mut loading = Duration::ZERO;
-    let window;
+    let measured;
     let window_start;
     let window_peak;
     if work == "load" {
         window_start = resident_kib()?;
         reset_peak()?;
-        phases.open_window();
+        let measuring = setup.open();
         for _ in 0..count {
             let started = Instant::now();
             let loaded = Loaded::new(&text)?;
             loading += started.elapsed();
             loaded.finish()?;
         }
-        window = phases.close_window();
+        measured = measuring.close();
         window_peak = peak_kib()?;
     } else {
         let loaded = Loaded::new(&text)?;
         window_start = resident_kib()?;
         reset_peak()?;
-        phases.open_window();
+        let measuring = setup.open();
         let mut left = count;
         for question in questions.iter().cycle() {
             loaded.ask(question)?;
@@ -169,12 +175,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                 break;
             }
         }
-        window = phases.close_window();
+        measured = measuring.close();
         window_peak = peak_kib()?;
         loaded.finish()?;
     }
 
-    phases.finish(report);
+    let window = measured.duration();
+    let finished = measured.finish(report);
     report.describe(field::WORK, &work);
     report.measure(field::COUNT, count);
     report.measure(field::SCRIPT_BYTES, text.len());
@@ -189,5 +196,5 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::LOADED_RSS_KIB, loaded_rss);
     report.measure(field::WINDOW_START_KIB, window_start);
     report.measure(field::WINDOW_PEAK_KIB, window_peak);
-    Ok(())
+    Ok(finished)
 }

@@ -17,7 +17,7 @@ use std::{
     future::poll_fn,
     io,
     pin::{Pin, pin},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 
@@ -38,9 +38,28 @@ use straumr_test_support::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::server::Woken;
+use crate::wake::Flag;
 
-const SETUP: usize = 14;
+#[derive(Clone, Copy)]
+enum Slot {
+    Flags,
+    FirstWishes,
+    MoreWishes,
+    Parts,
+    Header,
+    Part,
+    Total,
+    Cap,
+    Count,
+    Cuts,
+    SecondCut,
+    ThirdCut,
+    FourthCut,
+    Short,
+    Size,
+}
+const SETUP: usize = Slot::Size as usize;
+const _: () = assert!(SETUP == 14);
 /// Up to here a body can come byte by byte.
 const SINGLY: usize = 600;
 
@@ -49,7 +68,7 @@ const SINGLY: usize = 600;
 struct Setup([u8; SETUP]);
 impl Setup {
     fn flag(self, bit: u8) -> bool {
-        self.0[0] & (1 << bit) != 0
+        self.0[Slot::Flags as usize] & (1 << bit) != 0
     }
     /// The first reading is by the calls that block.
     fn blocks(self) -> bool {
@@ -67,7 +86,8 @@ impl Setup {
         self.flag(3)
     }
     fn wish(self, part: usize) -> Wish {
-        let byte = self.0[1 + part / 2 % 2];
+        let wishes = [Slot::FirstWishes, Slot::MoreWishes];
+        let byte = self.0[wishes[part / 2 % 2] as usize];
         match (byte >> (part % 2 * 4)) & 15 {
             1 => Wish::Collect,
             2 => Wish::Text,
@@ -78,34 +98,36 @@ impl Setup {
         }
     }
     /// Nothing stands for a limit that no input here gets to.
-    fn small(self, at: usize, scale: usize) -> usize {
-        match usize::from(self.0[at]) {
+    fn small(self, at: Slot, scale: usize) -> usize {
+        match usize::from(self.0[at as usize]) {
             0 => MAX_INPUT + 1,
             n => (n - 1) * scale,
         }
     }
     fn limits(self) -> Limits {
         Limits {
-            parts: PartCount(self.small(3, 1)),
-            header: HeaderBytes(self.small(4, 1)),
-            part: BodyLimit(self.small(5, 1) as u64),
-            total: BodyLimit((self.small(6, 2) + usize::from(self.flag(4))) as u64),
+            parts: PartCount(self.small(Slot::Parts, 1)),
+            header: HeaderBytes(self.small(Slot::Header, 1)),
+            part: BodyLimit(self.small(Slot::Part, 1) as u64),
+            total: BodyLimit((self.small(Slot::Total, 2) + usize::from(self.flag(4))) as u64),
         }
     }
     fn cap(self) -> usize {
-        self.small(7, 1)
+        self.small(Slot::Cap, 1)
     }
     fn cuts(self, len: usize) -> BTreeSet<usize> {
         if self.singly() && len <= SINGLY {
             return (1..len).collect();
         }
-        let places = self.0[9..13].iter().take(usize::from(self.0[8] % 5));
+        let places = self.0[Slot::Cuts as usize..Slot::Short as usize]
+            .iter()
+            .take(usize::from(self.0[Slot::Count as usize] % 5));
         let places = places.map(|&at| len * usize::from(at) / 256);
         places.filter(|&at| at > 0).collect()
     }
     /// How much there is of an upload that is cut short.
     fn short(self, len: usize) -> usize {
-        len - len * usize::from(self.0[13]) / 256
+        len - len * usize::from(self.0[Slot::Short as usize]) / 256
     }
 }
 
@@ -367,17 +389,22 @@ fn arrive(kind: &str, body: &[u8], cuts: &BTreeSet<usize>, length: usize, setup:
     let (reads, seen) = (Reads::default(), Arc::new(Mutex::new(None)));
     let mut app = App::default();
     let (watch, out) = (reads.clone(), Arc::clone(&seen));
-    let _route = app.route(Method::POST, "/", BodyLimit(u64::MAX), move |mut req| {
-        let (watch, out) = (watch.clone(), Arc::clone(&out));
-        async move {
-            req.watch(watch);
-            let form = req.multipart(setup.limits())?;
-            let seen = read(form, setup, false).await;
-            let before = out.lock().expect("nobody panicked").replace(seen);
-            assert!(before.is_none(), "one request, and two");
-            Ok::<_, BodyError>(FinalStatus::NO_CONTENT)
-        }
-    });
+    let _route = app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(u64::MAX),
+        straumr_server::web::Handler::future(move |mut req| {
+            let (watch, out) = (watch.clone(), Arc::clone(&out));
+            async move {
+                req.watch(watch);
+                let form = req.multipart(setup.limits())?;
+                let seen = read(form, setup, false).await;
+                let before = out.lock().expect("nobody panicked").replace(seen);
+                assert!(before.is_none(), "one request, and two");
+                Ok::<_, BodyError>(FinalStatus::NO_CONTENT)
+            }
+        }),
+    );
     let clock = HandClock::new();
     let mut config = Config::default();
     config.transport.clocks.monotonic = Some(clock.handle());
@@ -394,7 +421,7 @@ fn arrive(kind: &str, body: &[u8], cuts: &BTreeSet<usize>, length: usize, setup:
         info,
         EventSink::new(tx).into()
     ));
-    let woken = Arc::new(Woken::default());
+    let woken = Arc::new(Flag::default());
     let waker = Waker::from(Arc::clone(&woken));
     // How the connection ends is for its own target.
     while serve
@@ -403,7 +430,7 @@ fn arrive(kind: &str, body: &[u8], cuts: &BTreeSet<usize>, length: usize, setup:
         .is_pending()
     {
         straumr_fuzz_engine::turn();
-        assert!(woken.0.swap(false, Ordering::Relaxed), "nobody wakes it");
+        assert!(woken.take(), "nobody wakes it");
     }
     let ends = reads.all();
     let had = ends.last().copied().unwrap_or(0);
@@ -558,10 +585,10 @@ const WORDS: &[&[u8]] = &[
 fn seeds() -> Vec<Seed> {
     /// The headers of a part that has nothing but a name.
     const X: &str = "Content-Disposition: form-data; name=x\r\n\r\n";
-    let seed = |name, changes: &[(usize, u8)], body: &str, reaches| {
+    let seed = |name, changes: &[(Slot, u8)], body: &str, reaches| {
         let mut setup = [0; SETUP];
         for &(at, byte) in changes {
-            setup[at] = byte;
+            setup[at as usize] = byte;
         }
         Seed::new(
             name,
@@ -581,8 +608,8 @@ fn seeds() -> Vec<Seed> {
         part("nobody wants this"),
         part("the last"),
     );
-    let ways = [(1, 0x21), (2, 0x30)];
-    let with = |more: &[(usize, u8)]| [&ways[..], more].concat();
+    let ways = [(Slot::FirstWishes, 0x21), (Slot::MoreWishes, 0x30)];
+    let with = |more: &[(Slot, u8)]| [&ways[..], more].concat();
     let raw = |name, boundary: &str, body: &str, reaches| {
         let input = [&[0; SETUP][..], boundary.as_bytes(), b"\n", body.as_bytes()];
         Seed::new(name, input.concat(), reaches)
@@ -592,36 +619,36 @@ fn seeds() -> Vec<Seed> {
     let not_text = {
         let (head, end) = text.split_at(part("").len());
         let mut setup = [0; SETUP];
-        setup[1] = 2;
+        setup[Slot::FirstWishes as usize] = 2;
         [&setup[..], b"b\n", head.as_bytes(), b"\xff", end.as_bytes()].concat()
     };
     let malformed = &["malformed"][..];
     let large = &["too large"][..];
     let good = &["form"][..];
     vec![
-        seed("several parts", &with(&[(0, 9)]), &several, good),
+        seed("several parts", &with(&[(Slot::Flags, 9)]), &several, good),
         seed(
             "several parts byte by byte",
-            &with(&[(0, 6), (13, 40)]),
+            &with(&[(Slot::Flags, 6), (Slot::Short, 40)]),
             &several,
             &["form", "cut in a boundary"],
         ),
         seed(
             "pieces of parts that nobody wants",
             &[
-                (0, 3),
-                (1, 0x43),
-                (2, 0x34),
-                (8, 4),
-                (9, 40),
-                (10, 90),
-                (11, 150),
-                (12, 220),
+                (Slot::Flags, 3),
+                (Slot::FirstWishes, 0x43),
+                (Slot::MoreWishes, 0x34),
+                (Slot::Count, 4),
+                (Slot::Cuts, 40),
+                (Slot::SecondCut, 90),
+                (Slot::ThirdCut, 150),
+                (Slot::FourthCut, 220),
             ],
             &several,
             good,
         ),
-        seed("no parts", &[(3, 1)], "--b--", &["empty form"]),
+        seed("no parts", &[(Slot::Parts, 1)], "--b--", &["empty form"]),
         raw(
             "all that a boundary can be",
             &widest,
@@ -646,68 +673,93 @@ fn seeds() -> Vec<Seed> {
         ),
         seed("one byte behind", &[], &format!("{text}\r"), malformed),
         seed("no end", &[], &part("abc\r\n--b"), malformed),
-        seed("half an end", &[(5, 4)], &part("abc\r\n--b-"), malformed),
-        seed("no end after all", &[(5, 4)], &part("abc\r\n--bX"), large),
+        seed(
+            "half an end",
+            &[(Slot::Part, 4)],
+            &part("abc\r\n--b-"),
+            malformed,
+        ),
+        seed(
+            "no end after all",
+            &[(Slot::Part, 4)],
+            &part("abc\r\n--bX"),
+            large,
+        ),
         seed(
             "a space behind a boundary",
-            &[(8, 1), (9, 230)],
+            &[(Slot::Count, 1), (Slot::Cuts, 230)],
             &part("abc\r\n--b \r\n--b--"),
             &["malformed", "cut in a boundary"],
         ),
         Seed::new("no text", not_text, malformed),
         // The limits, right at them and one past them.
-        seed("as many parts as may be", &[(3, 2)], &text, good),
-        seed("a part too many", &[(3, 1)], &text, large),
+        seed("as many parts as may be", &[(Slot::Parts, 2)], &text, good),
+        seed("a part too many", &[(Slot::Parts, 1)], &text, large),
         seed(
             "as large a part as may be",
-            &[(5, 4)],
+            &[(Slot::Part, 4)],
             &headers(X.trim_end()),
             good,
         ),
         seed(
             "too large a part",
-            &[(5, 3), (0, 4)],
+            &[(Slot::Part, 3), (Slot::Flags, 4)],
             &headers(X.trim_end()),
             large,
         ),
         seed(
             "too much to collect",
-            &[(1, 1), (7, 3)],
+            &[(Slot::FirstWishes, 1), (Slot::Cap, 3)],
             &headers(X.trim_end()),
             large,
         ),
-        seed("headers as long as may be", &[(4, 39)], &text, good),
-        seed("headers too long", &[(4, 38)], &text, large),
-        seed("headers without an end", &[(4, 1)], "--b\r\nabcd", large),
+        seed(
+            "headers as long as may be",
+            &[(Slot::Header, 39)],
+            &text,
+            good,
+        ),
+        seed("headers too long", &[(Slot::Header, 38)], &text, large),
+        seed(
+            "headers without an end",
+            &[(Slot::Header, 1)],
+            "--b\r\nabcd",
+            large,
+        ),
         // All of it comes in one read or byte by byte, and the answer is the same.
         seed(
             "malformed within the limit of the form",
-            &[(0, 4), (6, 6)],
+            &[(Slot::Flags, 4), (Slot::Total, 6)],
             "--b, and so on, for longer than the form may be",
             malformed,
         ),
         seed(
             "too large a form",
-            &[(0, 4), (6, 27)],
+            &[(Slot::Flags, 4), (Slot::Total, 27)],
             &part("abcdefghijklmnopqrstuvwxyz\r\n--b--"),
             large,
         ),
         seed(
             "a byte behind the end, and all within the limit",
-            &[(6, 4)],
+            &[(Slot::Total, 4)],
             "--b--X",
             malformed,
         ),
         seed(
             "a form that ends at its limit",
-            &[(0, 16 + 4), (6, 3)],
+            &[(Slot::Flags, 16 + 4), (Slot::Total, 3)],
             "--b--",
             &["empty form"],
         ),
-        seed("a form a byte too long", &[(6, 3)], "--b--", large),
+        seed(
+            "a form a byte too long",
+            &[(Slot::Total, 3)],
+            "--b--",
+            large,
+        ),
         seed(
             "a part that is given up",
-            &[(0, 4), (1, 0x55)],
+            &[(Slot::Flags, 4), (Slot::FirstWishes, 0x55)],
             &several,
             &["form", "cut in a boundary"],
         ),

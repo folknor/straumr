@@ -32,7 +32,7 @@ use crate::common::{Failure, Report};
 /// moved by any number of whole chunks is wrong.
 const PERIOD: usize = 1_048_573;
 /// How many names one READDIR reply holds, as with OpenSSH.
-const PAGE: u64 = 100;
+pub(super) const PAGE: u64 = 100;
 /// What `limits@openssh.com` gives for one read or write.
 const MOST_DATA: u64 = MAX_PACKET as u64 - 1024;
 /// What is written at once when many replies are ready.
@@ -191,7 +191,7 @@ impl Server {
     /// Waits for it to end, which it does once the client has.
     pub fn join(self) -> Result<Served, Failure> {
         let served = self.0.recv().map_err(|_| "the server thread panicked")?;
-        served.map_err(|e| format!("server: {e}"))
+        served.map_err(|e| format!("server: {e}").into())
     }
 }
 

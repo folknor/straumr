@@ -45,27 +45,64 @@ pub const KEEP: &str = "/keep/";
 pub const CLOSE: &str = "/close/";
 
 /// The ways a request can come, as they are counted.
-pub const ROUTES: [&str; 5] = ["direct", "connect", "forward", "socks4", "socks5"];
-const DIRECT: usize = 0;
-const CONNECT: usize = 1;
-const FORWARD: usize = 2;
-const SOCKS4: usize = 3;
-const SOCKS5: usize = 4;
+macro_rules! routes {
+    ($($variant:ident = $key:literal),+) => {
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub enum Route { $($variant),+ }
 
+        impl Route {
+            const ALL: [Self; [$(stringify!($variant)),+].len()] = [$(Self::$variant),+];
+
+            pub fn parse(s: &str) -> Result<Self, Failure> {
+                match s {
+                    $($key => Ok(Self::$variant),)+
+                    _ => Err(format!("unknown route {s}").into()),
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self { $(Self::$variant => $key),+ }
+            }
+        }
+
+        impl std::fmt::Display for Route {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.name())
+            }
+        }
+
+        const ROUTES: &[&str] = &[$($key, concat!("warm_", $key)),+];
+    };
+}
+routes!(
+    Direct = "direct",
+    Connect = "connect",
+    Forward = "forward",
+    Socks4 = "socks4",
+    Socks5 = "socks5"
+);
+#[derive(Default)]
+struct PerRoute<T>([T; Route::ALL.len()]);
+impl<T> std::ops::Index<Route> for PerRoute<T> {
+    type Output = T;
+    fn index(&self, route: Route) -> &Self::Output {
+        &self.0[route as usize]
+    }
+}
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn io_text(what: &'static str) -> impl Fn(io::Error) -> Failure {
-    move |e| format!("{what}: {e}")
+    move |e| format!("{what}: {e}").into()
 }
 
 #[derive(Default)]
 struct Counts {
     /// Connections accepted by the proxy and the measured origins.
     accepted: AtomicU64,
-    served: [AtomicU64; 5],
-    warm: [AtomicU64; 5],
+    served: PerRoute<AtomicU64>,
+    warm: PerRoute<AtomicU64>,
     mute: AtomicU64,
     bad: AtomicU64,
     /// The numbers at the end of the paths asked for, at the measured origins.
@@ -95,9 +132,9 @@ impl Counts {
             out.push_str(&value.to_string());
         };
         put("accepted", self.accepted.load(Relaxed));
-        for (i, route) in ROUTES.iter().enumerate() {
-            put(route, self.served[i].load(Relaxed));
-            put(&format!("warm_{route}"), self.warm[i].load(Relaxed));
+        for route in Route::ALL {
+            put(route.name(), self.served[route].load(Relaxed));
+            put(&format!("warm_{route}"), self.warm[route].load(Relaxed));
         }
         put("mute", self.mute.load(Relaxed));
         put("bad", self.bad.load(Relaxed));
@@ -112,26 +149,38 @@ impl Counts {
     }
 }
 
-/// The ports of the peer.
 #[derive(Clone, Copy)]
-pub struct Ports {
-    pub proxy: u16,
-    pub origin: u16,
-    pub warm: u16,
-    pub silent: u16,
-    pub mute: u16,
-    pub pair: u16,
+pub struct ProxyPort(pub u16);
+#[derive(Clone, Copy)]
+pub struct OriginPort(pub u16);
+/// Bind each listener by role on both sides of the greeting.
+macro_rules! ports {
+    ($($name:ident: $kind:ident),+) => {
+        #[derive(Clone, Copy)]
+        pub struct Ports {$(pub $name: $kind,)+}
+        impl Ports {
+            fn parse(line:&str) -> Result<Self, Failure> {
+                let values=crate::process::counters(line,&[$(stringify!($name)),+],&[])?;
+                let port = |key:&str| {
+                    values.get(key).and_then(|&n|u16::try_from(n).ok()).filter(|&p|p!=0)
+                        .ok_or_else(||crate::common::Class::Peer.error(format!("invalid port {key}")))
+                };
+                Ok(Self{$($name:$kind(port(stringify!($name))?),)+})
+            }
+            fn greeting(self)->String {
+                [$(format!("{}={}",stringify!($name),self.$name.0)),+].join(" ")
+            }
+        }
+    };
 }
+ports!(proxy:ProxyPort, origin:OriginPort, warm:OriginPort, silent:ProxyPort, mute:ProxyPort, pair:OriginPort);
 
-/// What a listener is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Proxy,
     Origin,
     Either,
 }
-
-const PORTS: [&str; 6] = ["proxy", "origin", "warm", "silent", "mute", "pair"];
 
 /// The peer as the instrument sees it.
 pub struct Peer {
@@ -141,60 +190,68 @@ pub struct Peer {
     pub ports: Ports,
 }
 
-const SCALARS: &[&str] = &[
-    "accepted",
-    "direct",
-    "connect",
-    "forward",
-    "socks4",
-    "socks5",
-    "warm_direct",
-    "warm_connect",
-    "warm_forward",
-    "warm_socks4",
-    "warm_socks5",
-    "mute",
-    "bad",
-    "paths",
-    "dns_a",
-    "dns_aaaa",
-    "dns_other",
-    "dns_names",
-    "dns_most",
-];
-
-/// One answer to a question for the counts.
-pub struct Reading(BTreeMap<String, u64>);
-
-impl Reading {
-    pub fn get(&self, name: &str) -> u64 {
-        *self.0.get(name).expect("validated peer scalar")
-    }
-    /// How much `name` has grown since `earlier`.
-    pub fn since(&self, earlier: &Self, name: &str) -> Result<u64, Failure> {
-        if name == "dns_most" {
-            return Err("dns_most is a resettable maximum".to_owned());
+macro_rules! reading {
+    ($($name:ident),+) => {
+        pub struct Reading {
+            $(pub $name: u64,)+
+            served: PerRoute<u64>,
+            warm: PerRoute<u64>,
+            pub dns_most: u64,
         }
-        self.get(name)
-            .checked_sub(earlier.get(name))
-            .ok_or_else(|| format!("peer counter {name} decreased"))
+
+        impl Reading {
+            fn parse(line: &str) -> Result<Self, Failure> {
+                let required = [&[$(stringify!($name),)+ "dns_most"][..], ROUTES].concat();
+                let values = crate::process::counters(line, &required, &[])?;
+                let value = |name: &str| values.get(name).copied().ok_or_else(|| format!("missing {name}"));
+                let mut served = PerRoute::default();
+                let mut warm = PerRoute::default();
+                for route in Route::ALL {
+                    served.0[route as usize] = value(route.name())?;
+                    warm.0[route as usize] = value(&format!("warm_{route}"))?;
+                }
+                Ok(Self {
+                    $($name: value(stringify!($name))?,)+
+                    dns_most: value("dns_most")?,
+                    served,
+                    warm,
+                })
+            }
+
+            $(pub fn $name(&self, earlier: &Self) -> Result<u64, Failure> {
+                self.$name.checked_sub(earlier.$name)
+                    .ok_or_else(|| concat!("decreasing ", stringify!($name)).into())
+            })+
+        }
+    };
+}
+reading!(
+    accepted, mute, bad, paths, dns_a, dns_aaaa, dns_other, dns_names
+);
+impl Reading {
+    pub fn warmed(&self, earlier: &Self, route: Route) -> Result<u64, Failure> {
+        self.warm[route]
+            .checked_sub(earlier.warm[route])
+            .ok_or_else(|| "decreasing warmup count".into())
     }
-    /// Fails unless `requests` were served since `earlier`, all by `route`.
-    pub fn all_by(&self, earlier: &Self, route: &str, requests: u64) -> Outcome {
-        for other in ROUTES {
-            let served = self.since(earlier, other)?;
+    pub fn all_by(&self, earlier: &Self, route: Route, requests: u64) -> Outcome {
+        for other in Route::ALL {
+            let served = self.served[other]
+                .checked_sub(earlier.served[other])
+                .ok_or("decreasing route count")?;
             let expected = if other == route { requests } else { 0 };
             if served != expected {
-                return Err(format!("{served} requests came by {other}, not {expected}"));
+                return Err(format!("{served} requests came by {other}, not {expected}").into());
             }
         }
-        if self.get("bad") > 0 {
-            return Err(format!("{} requests were wrong", self.get("bad")));
+        if self.bad(earlier)? != 0 || self.bad != 0 {
+            return Err(format!("{} requests were wrong", self.bad).into());
         }
+        self.paths(earlier)?;
         Ok(())
     }
 }
-
+straumr_bench::control_words!(Query{Counts="counts",Restart="restart"});
 impl Peer {
     pub fn start(dns: Duration) -> Result<Self, Failure> {
         let mut child = crate::process::Role::ProxyPeer
@@ -204,63 +261,40 @@ impl Peer {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn_peer()
-            .map_err(|e| format!("cannot start the peer: {e}"))?;
+            .map_err(|e| crate::common::Class::Peer.error(format!("cannot start the peer: {e}")))?;
         let stdin = child.stdin.take();
         let stdout = child.lines(|_| true)?;
-        let mut peer = Self {
+        let line = stdout.next("proxy peer ports", crate::process::Step::Progress.limit())?;
+        let ports = Ports::parse(&line)?;
+        Ok(Self {
             child,
             stdin,
             stdout,
-            ports: Ports {
-                proxy: 0,
-                origin: 0,
-                warm: 0,
-                silent: 0,
-                mute: 0,
-                pair: 0,
-            },
-        };
-        let said = peer.line(&PORTS)?;
-        let port = |name| {
-            let port = u16::try_from(said.get(name)).unwrap_or_default();
-            (port != 0)
-                .then_some(port)
-                .ok_or_else(|| format!("the peer has no port for {name}"))
-        };
-        peer.ports = Ports {
-            proxy: port("proxy")?,
-            origin: port("origin")?,
-            warm: port("warm")?,
-            silent: port("silent")?,
-            mute: port("mute")?,
-            pair: port("pair")?,
-        };
-        Ok(peer)
+            ports,
+        })
     }
 
-    fn line(&mut self, required: &[&str]) -> Result<Reading, Failure> {
+    fn line(&mut self) -> Result<Reading, Failure> {
         let line = self
             .stdout
             .next("proxy peer record", crate::process::Step::Progress.limit())?;
-        crate::common::counters(&line, required, &[]).map(Reading)
+        Reading::parse(&line)
     }
 
     /// What it has counted so far.
     pub fn counts(&mut self) -> Result<Reading, Failure> {
-        self.ask("counts\n")
+        self.ask(Query::Counts)
     }
 
     /// The same, and `dns_most` starts over.
     pub fn restart(&mut self) -> Result<Reading, Failure> {
-        self.ask("restart\n")
+        self.ask(Query::Restart)
     }
 
-    fn ask(&mut self, what: &str) -> Result<Reading, Failure> {
+    fn ask(&mut self, query: Query) -> Result<Reading, Failure> {
         let stdin = self.stdin.as_mut().ok_or("the peer is over")?;
-        stdin
-            .write_all(what.as_bytes())
-            .map_err(io_text("asking the peer"))?;
-        self.line(SCALARS)
+        writeln!(stdin, "{}", query.text()).map_err(io_text("asking the peer"))?;
+        self.line()
     }
 }
 
@@ -315,7 +349,7 @@ pub fn dropped() -> Result<u64, Failure> {
             pairs.find(|(name, _)| *name == "ListenOverflows")
         })
         .and_then(|(_, value)| value.parse().ok())
-        .ok_or_else(|| "no ListenOverflows in /proc/net/netstat".to_owned())
+        .ok_or_else(|| "no ListenOverflows in /proc/net/netstat".to_owned().into())
 }
 
 /// Fails unless a connection to this port of 127.0.0.1 gets no answer.
@@ -324,8 +358,8 @@ pub fn is_silent(port: u16) -> Outcome {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     match TcpStream::connect_timeout(&address, Duration::from_millis(50)) {
         Err(e) if e.kind() == io::ErrorKind::TimedOut && dropped()? > before => Ok(()),
-        Err(e) => Err(format!("the silent listener is not silent: {e}")),
-        Ok(_) => Err("the silent listener answers".to_owned()),
+        Err(e) => Err(format!("the silent listener is not silent: {e}").into()),
+        Ok(_) => Err("the silent listener answers".to_owned().into()),
     }
 }
 
@@ -345,14 +379,14 @@ pub fn run(args: &mut Args) -> Outcome {
         address.map(|address| address.port())
     };
     let warm_port = port(&warm)?;
-    let ports = [
-        port(&proxy)?,
-        port(&origin)?,
-        warm_port,
-        silent.port,
-        port(&mute)?,
-        half.port,
-    ];
+    let ports = Ports {
+        proxy: ProxyPort(port(&proxy)?),
+        origin: OriginPort(port(&origin)?),
+        warm: OriginPort(warm_port),
+        silent: ProxyPort(silent.port),
+        mute: ProxyPort(port(&mute)?),
+        pair: OriginPort(half.port),
+    };
     if !dns.is_zero() {
         name_server(dns, Arc::clone(&counts))?;
     }
@@ -377,24 +411,17 @@ pub fn run(args: &mut Args) -> Outcome {
         move || listen(stream, &counts)
     })?;
 
-    let said: Vec<_> = PORTS
-        .iter()
-        .zip(ports)
-        .map(|(name, port)| format!("{name}={port}"))
-        .collect();
     let mut out = io::stdout().lock();
     let mut say = |line: &str| {
         writeln!(out, "{line}").map_err(io_text("stdout"))?;
         out.flush().map_err(io_text("stdout"))
     };
-    say(&said.join(" "))?;
+    say(&ports.greeting())?;
     for line in io::stdin().lines() {
         let line = line.map_err(io_text("stdin"))?;
-        if !matches!(line.as_str(), "counts" | "restart") {
-            return Err(format!("unknown proxy peer command {line:?}"));
-        }
+        let query = Query::parse(&line)?;
         let shown = counts.show();
-        if line == "restart" {
+        if query == Query::Restart {
             let mut dns = lock(&counts.dns);
             dns.most = dns.open.len();
         }
@@ -418,8 +445,9 @@ fn accept<F: FnOnce() + Send + 'static>(
                     .spawn(begin(stream))
             });
             if let Err(e) = spawned {
-                eprintln!("error: the peer cannot serve a connection: {e}");
-                std::process::exit(1);
+                crate::common::Class::Peer
+                    .error(format!("the peer cannot serve a connection: {e}"))
+                    .terminate(true);
             }
         }
     };
@@ -474,7 +502,7 @@ fn bad<T>(what: impl Into<String>) -> Result<T, Trouble> {
 }
 
 /// A tunnel: how it was asked for, and the port it leads to.
-type Tunnel = (usize, u16);
+type Tunnel = (Route, u16);
 
 fn converse(
     wire: &mut Wire,
@@ -493,9 +521,9 @@ fn converse(
                 return bad("a handshake where no proxy is");
             }
             *tunnel = Some(if first == 4 {
-                (SOCKS4, socks4(wire)?)
+                (Route::Socks4, socks4(wire)?)
             } else {
-                (SOCKS5, socks5(wire)?)
+                (Route::Socks5, socks5(wire)?)
             });
             continue;
         }
@@ -509,7 +537,7 @@ fn converse(
             let route = match &*tunnel {
                 Some((route, _)) => *route,
                 None if place == Place::Proxy => return bad("bytes for a proxy itself"),
-                None => DIRECT,
+                None => Route::Direct,
             };
             counts.served[route].fetch_add(1, Relaxed);
             bulk(wire, method == "DOWN", count)?;
@@ -523,7 +551,7 @@ fn converse(
             if tunnel.is_some() || place == Place::Origin {
                 return bad("a CONNECT where no proxy is");
             }
-            *tunnel = Some((CONNECT, port_of(&target)?));
+            *tunnel = Some((Route::Connect, port_of(&target)?));
             wire.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
             continue;
         }
@@ -535,9 +563,9 @@ fn converse(
                 if authority != host {
                     return bad(format!("{authority} for the host {host}"));
                 }
-                (FORWARD, path)
+                (Route::Forward, path)
             }
-            (None, None) if place != Place::Proxy => (DIRECT, &*target),
+            (None, None) if place != Place::Proxy => (Route::Direct, &*target),
             (Some((route, to)), None) if *to == port => (*route, &*target),
             _ => return bad(format!("{target} of {host}, which is not for here")),
         };
@@ -584,16 +612,25 @@ fn take_line(wire: &mut Wire, line: &mut String) -> Result<(), Trouble> {
 
 /// The rest of a request's head. Returns its host.
 fn head(wire: &mut Wire, line: &mut String) -> Result<String, Trouble> {
+    let mut fields = straumr_bench::wire::Fields::default();
     let mut host = None;
     loop {
         take_line(wire, line)?;
         if line.is_empty() {
             return host.map_or_else(|| bad("a request without a host"), Ok);
         }
+        fields.add(line.as_bytes()).map_err(Trouble::Bad)?;
+        if !matches!(
+            fields.get(),
+            None | Some(straumr_bench::wire::Framing::Length(0))
+        ) {
+            return bad("body on a bodyless request");
+        }
         if let Some((name, value)) = line.split_once(':')
             && name.eq_ignore_ascii_case("host")
+            && host.replace(value.trim().to_owned()).is_some()
         {
-            host = Some(value.trim().to_owned());
+            return bad("duplicate host");
         }
     }
 }
@@ -769,11 +806,23 @@ fn resolve(question: &[u8]) -> Option<(String, u16, Vec<u8>)> {
 #[test]
 fn peer_record_requires_even_zero_counters() {
     let line = Counts::default().show();
-    let parse = |text: &str| crate::common::counters(text, SCALARS, &[]).map(Reading);
+    let parse = Reading::parse;
     let zero = parse(&line).unwrap();
     assert!(parse(&line.replace(" bad=0", "")).is_err());
     assert!(parse(&format!("{line} bad=1")).is_err());
     let earlier = parse(&line.replace("bad=0", "bad=1")).unwrap();
-    assert!(zero.since(&earlier, "bad").is_err());
-    assert!(zero.since(&earlier, "dns_most").is_err());
+    assert!(zero.bad(&earlier).is_err());
+    assert!(Route::parse("unknown").is_err());
+}
+
+#[test]
+fn ports_bind_by_role() {
+    let line = "origin=5 warm=6 proxy=2 pair=8 mute=3 silent=4";
+    let ports = Ports::parse(line).unwrap();
+    let again = Ports::parse(&ports.greeting()).unwrap();
+    assert_eq!((again.origin.0, again.proxy.0, again.pair.0), (5, 2, 8));
+    for bad in ["0", "65536", "-1"] {
+        assert!(Ports::parse(&line.replace("=5", &format!("={bad}"))).is_err());
+    }
+    assert!(Ports::parse(&format!("{line} origin=4")).is_err());
 }

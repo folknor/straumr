@@ -418,8 +418,16 @@ mod tests {
         ] {
             assert!(diff.lines().any(|line| line == change), "{diff}");
         }
-        for name in ["", ".", "../a", "a/b", "minimise", "replay", "--list"] {
+        for name in ["", ".", "../a", "a/b", "--list"] {
             assert!(smoke(&[Target { name, ..target }], root, "one | read").is_err());
+        }
+        for name in ["run", "minimise", "replay"] {
+            smoke(
+                &[Target { name, ..target }],
+                root,
+                &format!("{name} | read"),
+            )
+            .unwrap();
         }
         assert!(smoke(&[target, target], root, "one | read").is_err());
     }

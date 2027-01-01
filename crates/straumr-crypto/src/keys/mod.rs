@@ -12,9 +12,9 @@ mod identifier;
 pub use formats::PrivateFormat;
 use formats::only_private_key;
 #[cfg(not(test))]
-use identifier::Codec;
+use identifier::{Codec, Fixed};
 #[cfg(test)]
-pub(crate) use identifier::Codec;
+pub(crate) use identifier::{Codec, Fixed};
 pub mod pbes2;
 pub mod pkcs8;
 mod private;
@@ -26,7 +26,7 @@ pub use private::{
     PrivateKeyReadOptions, PrivateKeyType, SigningKeyRef,
 };
 pub use pss::{NamedDigests, PssParamsError, PssRestriction, PssRule};
-pub use public::{AnyPublicKey, PublicKeyError};
+pub use public::{AnyPublicKey, PublicKeyError, UnknownOid};
 
 mod spki;
 pub use spki::SubjectPublicKeyInfo;

@@ -18,19 +18,29 @@ fn session(up: Upgraded<Stream>, connection: Connection) -> io::Result<()> {
 }
 fn sockets() -> App {
     let mut app = App::default();
-    app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
-        let (head, connection) = match AcceptPolicy::new()
-            .with_endpoint(Endpoint::Known(Transport::Plain))
-            .upgrade(&req.http1().unwrap(), req.info().connection.id)
-        {
-            Ok(upgrade) => upgrade.into_parts(),
-            Err(refused) => return refused.response().into(),
-        };
-        Reply::takeover(head, move |up| session(up, connection))
-    });
-    app.blocking_route(straumr_server::Method::GET, "/tokio", BodyLimit(0), |_| {
-        Reply::upgrade(Response::switching_protocols("websocket"), ())
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/ws",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(|req| {
+            let (head, connection) = match AcceptPolicy::new()
+                .with_endpoint(Endpoint::Known(Transport::Plain))
+                .upgrade(&req.http1().unwrap(), req.info().connection.id)
+            {
+                Ok(upgrade) => upgrade.into_parts(),
+                Err(refused) => return refused.response().into(),
+            };
+            Reply::takeover(head, move |up| session(up, connection))
+        }),
+    );
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/tokio",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(|_| {
+            Reply::upgrade(Response::switching_protocols("websocket"), ())
+        }),
+    );
     app
 }
 
@@ -119,11 +129,11 @@ fn foreign_upgrades_and_abort() {
 
 fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
     let mut app = App::default();
-    app.blocking_route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/ws",
         BodyLimit(0),
-        move |req| {
+        straumr_server::web::Handler::blocking(move |req| {
             let subscribers = std::sync::Arc::<_>::clone(&subscribers);
             let (head, connection) = match AcceptPolicy::new()
                 .with_endpoint(Endpoint::Known(Transport::Plain))
@@ -160,7 +170,7 @@ fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
                     }
                 })
             })
-        },
+        }),
     );
     app
 }
@@ -241,9 +251,14 @@ fn demo<S: straumr_server::web::blocking::Session>(
     open: impl Fn(Upgraded<Stream>, Notify) -> io::Result<S> + Clone + Send + Sync + 'static,
 ) -> (Running, impl Fn(&Running) -> Client) {
     let mut app = App::default();
-    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        Reply::session(Response::switching_protocols("demo"), open.clone())
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            Reply::session(Response::switching_protocols("demo"), open.clone())
+        }),
+    );
     let mut server = Server::new(app);
     configure(&mut server);
     let connect = |server: &Running| {
@@ -804,11 +819,11 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     let (heard, end) = mpsc::channel();
     let (tries, tried) = mpsc::channel();
     let mut app = App::default();
-    app.blocking_route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/ws",
         BodyLimit(0),
-        move |req| {
+        straumr_server::web::Handler::blocking(move |req| {
             let (heard, goes_on) = (heard.clone(), tries.clone());
             let upgrade = AcceptPolicy::new()
                 .with_endpoint(Endpoint::Known(Transport::Plain))
@@ -845,7 +860,7 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
                     },
                 ))
             })
-        },
+        }),
     );
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = Server::new(app).with_events(tx);
@@ -881,17 +896,22 @@ fn a_session_that_took_over_hears_that_it_is_cut_off() {
     use straumr_server::Cancelled;
     let (heard, end) = mpsc::channel();
     let mut app = App::default();
-    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        let heard = heard.clone();
-        let head = Response::switching_protocols("demo");
-        Reply::takeover(head, move |mut up| {
-            heard.send(None).unwrap();
-            let error = up.stream.read(&mut [0; 8]).unwrap_err();
-            let cause = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
-            heard.send(Some((error.kind(), cause.copied()))).unwrap();
-            Ok(())
-        })
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            let heard = heard.clone();
+            let head = Response::switching_protocols("demo");
+            Reply::takeover(head, move |mut up| {
+                heard.send(None).unwrap();
+                let error = up.stream.read(&mut [0; 8]).unwrap_err();
+                let cause = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
+                heard.send(Some((error.kind(), cause.copied()))).unwrap();
+                Ok(())
+            })
+        }),
+    );
     let server = Running::start(Server::new(app));
     let mut peer = server.connect();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")

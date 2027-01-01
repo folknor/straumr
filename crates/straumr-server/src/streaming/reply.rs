@@ -386,10 +386,10 @@ impl AsyncRead for Closing {
 ///     headers::require_bearer(&req.head(), b"secret")
 /// }
 /// let mut app = App::default();
-/// app.route(Method::GET, "/", BodyLimit(0), |req| async move {
+/// app.routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::future(|req| async move {
 ///     authorized(&req)?;
 ///     Ok::<_, Reply>(Response::text(FinalStatus::OK, "hello"))
-/// });
+/// }));
 /// ```
 pub struct Reply {
     response: crate::AnswerHead,
@@ -521,11 +521,11 @@ impl Reply {
     /// use futures_lite::future::block_on;
     ///
     /// let mut app = App::default();
-    /// app.route(Method::GET, "/", BodyLimit(0), |_| async {
+    /// app.routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::future(|_| async {
     ///     let body = &b"rows"[..];
     ///     let done = async { Ok(Trailers::new().field("server-timing", "db;dur=53")) };
     ///     Reply::stream(FinalStatus::OK, None, body).trailers(done)
-    /// });
+    /// }));
     /// let bytes = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", Config::default()));
     /// assert!(bytes.unwrap().ends_with(b"rows\r\n0\r\nserver-timing: db;dur=53\r\n\r\n"));
     /// ```
@@ -742,6 +742,21 @@ impl Reply {
         self.response = self.response.header(name, value);
         self
     }
+    /// Discard the old coding, validators, range and digests before replacing
+    /// the representation. Also drops the entire pending trailer future,
+    /// including unrelated fields and any work it has not performed yet.
+    /// This does not change the bytes, media type, status or declared length.
+    #[must_use]
+    pub fn without_representation_fields(mut self) -> Self {
+        for name in straumr_http_core::fields::representation_fields() {
+            self = self.without_header(name);
+        }
+        if let Some(beside) = &mut self.beside {
+            beside.trailers = None;
+        }
+        self
+    }
+
     /// Remove every response header of this name. A layer that changes a body
     /// takes away what described the old one, such as an `etag` or a digest.
     #[must_use]
@@ -780,14 +795,14 @@ impl Reply {
     /// struct Delta;
     ///
     /// let mut app = App::default();
-    /// app.sync_layer(|req, next| {
+    /// app.routes.sync_layer(|req, next| {
     ///     let reply = next.run(req);
     ///     let _delta = reply.value::<Delta>().is_ok();
     ///     reply
     /// });
-    /// app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
+    /// app.routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::blocking(|_| {
     ///     Reply::from(Response::new(FinalStatus::OK)).with_value(Delta)
-    /// });
+    /// }));
     /// ```
     #[must_use]
     pub fn with_value<T: Any + Send>(mut self, value: T) -> Self {
@@ -954,13 +969,13 @@ impl Reply {
     /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Config, Reply}};
     ///
     /// let mut app = App::default();
-    /// app.route(Method::GET, "/", BodyLimit(0), |_| async {
+    /// app.routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::future(|_| async {
     ///     let pieces = stream::unfold(0, |n| async move {
     ///         // This would fetch it from somewhere.
     ///         (n < 3).then(|| (Ok(format!("part {n}\n")), n + 1))
     ///     });
     ///     Reply::chunks(FinalStatus::OK, Some(21), pieces)
-    /// });
+    /// }));
     /// let bytes = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", Config::default()));
     /// assert!(bytes.unwrap().ends_with(b"\r\n\r\npart 0\npart 1\npart 2\n"));
     /// ```
@@ -1023,11 +1038,11 @@ impl Reply {
     /// use straumr_server::{BodyLimit, Response, web::{App, Reply}};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route(straumr_server::Method::GET, "/numbers", BodyLimit(0), |_| {
+    /// app.routes.add(straumr_server::Method::GET, "/numbers", BodyLimit(0), straumr_server::web::Handler::blocking(|_| {
     ///     Reply::writer(straumr_server::FinalStatus::OK, None, |out| {
     ///         (0..3).try_for_each(|n| writeln!(out, "{n}"))
     ///     })
-    /// });
+    /// }));
     /// ```
     pub fn writer(
         head: impl Into<Head>,
@@ -1083,7 +1098,7 @@ impl Reply {
     /// use straumr_ws::{AcceptPolicy, Endpoint, Transport, blocking::WebSocket};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
+    /// app.routes.add(straumr_server::Method::GET, "/ws", BodyLimit(0), straumr_server::web::Handler::blocking(|req| {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     ///     let Some(wire) = req.http1() else {
     ///         return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
@@ -1097,7 +1112,7 @@ impl Reply {
     ///         ws.send_text("welcome").map_err(io::Error::other)?;
     ///         ws.shutdown().map_err(io::Error::other)
     ///     })
-    /// });
+    /// }));
     /// ```
     pub fn takeover(
         response: Response<Handoff>,
@@ -1125,7 +1140,7 @@ impl Reply {
     /// use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
     ///
     /// let mut app = App::default();
-    /// app.route(Method::GET, "/ws", BodyLimit(0), |req| async move {
+    /// app.routes.add(Method::GET, "/ws", BodyLimit(0), straumr_server::web::Handler::future(|req| async move {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     ///     let Some(wire) = req.http1() else {
     ///         return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
@@ -1144,7 +1159,7 @@ impl Reply {
     ///         }
     ///         Ok(())
     ///     })
-    /// });
+    /// }));
     /// ```
     #[cfg(feature = "tokio")]
     pub fn takeover_tokio<F>(
@@ -1179,7 +1194,7 @@ impl Reply {
     ///
     /// let mut app = App::default();
     /// let subscribers = Arc::new(Mutex::new(Vec::<Notify>::new()));
-    /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), move |req| {
+    /// app.routes.add(straumr_server::Method::GET, "/ws", BodyLimit(0), straumr_server::web::Handler::blocking(move |req| {
     ///     let subscribers = subscribers.clone();
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     ///     let Some(wire) = req.http1() else {
@@ -1207,7 +1222,7 @@ impl Reply {
     ///             }
     ///         })
     ///     })
-    /// });
+    /// }));
     /// ```
     pub fn session<S: blocking::Session>(
         response: Response<Handoff>,
@@ -1243,7 +1258,7 @@ impl Reply {
     /// }
     /// let sent = Arc::new(AtomicU64::new(0));
     /// let mut app = App::default();
-    /// app.layer(move |req, next| {
+    /// app.routes.layer(move |req, next| {
     ///     let count = Count(Arc::clone(&sent));
     ///     async move { next.run(req).await.filter_body(count) }
     /// });
@@ -1387,7 +1402,7 @@ impl Reply {
     /// use straumr_server::{Response, web::{App, Reply}};
     ///
     /// let mut app = App::default();
-    /// app.layer(|req, next| async move {
+    /// app.routes.layer(|req, next| async move {
     ///     let reply = next.run(req).await;
     ///     if reply.response().status() != 200 {
     ///         return reply;

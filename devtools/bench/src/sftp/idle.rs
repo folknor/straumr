@@ -1,3 +1,5 @@
+//! These cases compare the lifetime of the same held sessions. The selected case determines the duration and the evidence the plan requires.
+//!
 //! `sftp-idle`: what blocking sessions cost while nobody uses them, and how
 //! they let go of their stderr worker.
 //!
@@ -38,13 +40,19 @@ use straumr_host::stream::{AfterRead, after_read};
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
 
 use super::open::{Driver, Holders, WORKER, runtime, say, sftp_server};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use straumr_bench::procfs::threads_named;
 
 /// Runs `sftp-idle`.
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     if !cfg!(target_os = "linux") {
-        return Err("sftp-idle requires Linux thread counters in /proc".to_owned());
+        return Err("sftp-idle requires Linux thread counters in /proc"
+            .to_owned()
+            .into());
     }
     let case = args.string("case")?;
     let driver = Driver::take(args, report)?;
@@ -56,18 +64,18 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         let seconds = args.u64("seconds")?;
         args.finish()?;
         match driver {
-            Driver::Blocking => idle(&server, sessions, seconds, report, markers),
+            Driver::Blocking => idle(&server, sessions, seconds, report, setup),
             Driver::Tokio => {
-                runtime()?.block_on(tokio_idle(&server, sessions, seconds, report, markers))
+                runtime()?.block_on(tokio_idle(&server, sessions, seconds, report, setup))
             }
         }
     } else {
         let hold = args.u64("hold")?;
         args.finish()?;
         match driver {
-            Driver::Blocking => stop_to_join(&server, sessions, hold, report, markers),
+            Driver::Blocking => stop_to_join(&server, sessions, hold, report, setup),
             Driver::Tokio => {
-                runtime()?.block_on(tokio_stop(&server, sessions, hold, report, markers))
+                runtime()?.block_on(tokio_stop(&server, sessions, hold, report, setup))
             }
         }
     }
@@ -103,7 +111,8 @@ fn open(
         return Err(format!(
             "expected {count} {} threads, found {workers}",
             WORKER.thread_name()
-        ));
+        )
+        .into());
     }
     Ok(sessions)
 }
@@ -113,15 +122,15 @@ fn idle(
     count: u64,
     seconds: u64,
     report: &mut Report,
-    markers: &Markers,
-) -> Outcome {
-    let mut phases = Phases::start(markers);
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let options = options(seconds)?;
     let sessions = open(count, &options, || Ok(Command::new(server)))?;
 
-    phases.open_window();
+    let measuring = setup.open();
     thread::sleep(Duration::from_secs(seconds));
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
     let threads = threads_named(&WORKER.thread_name())?;
 
     let live = sessions.iter().filter(|s| s.is_usable()).count();
@@ -132,14 +141,15 @@ fn idle(
         return Err(format!(
             "{} of {count} sessions ended during the window",
             sessions.len() - live
-        ));
+        )
+        .into());
     }
     for (n, sftp) in sessions.into_iter().enumerate() {
         sftp.close()
             .map_err(|e| format!("closing session {n}: {e}"))?;
     }
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 fn stop_to_join(
@@ -147,9 +157,8 @@ fn stop_to_join(
     count: u64,
     hold: u64,
     report: &mut Report,
-    markers: &Markers,
-) -> Outcome {
-    let mut phases = Phases::start(markers);
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let options = options(hold)?;
     let mut holders = Holders::listen(count)?;
     let address = holders.address.clone();
@@ -160,10 +169,10 @@ fn stop_to_join(
         started_late(start, &holders.here, count)?;
         thread::sleep(Duration::from_millis(1));
     }
-    measure(sessions, &holders, hold, report, &mut phases)?;
+    let measured = measure(sessions, &holders, hold, report, setup)?;
     drop(holders);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 /// Starts `server` beside a descendant that inherits only stderr from the
@@ -171,7 +180,11 @@ fn stop_to_join(
 /// instrument exit.
 fn held_command(server: &Path, address: &str, hold: u64) -> Result<Command, Failure> {
     let exe = crate::process::executable()?;
-    let mut command = Command::new(straumr_test_support::require_path("sh"));
+    let mut command = Command::new(
+        straumr_test_support::HostTool::Sh
+            .try_path()
+            .map_err(|e| crate::common::Class::Unavailable.error(e))?,
+    );
     command
         .arg("-c")
         .arg(r#""$2" --peer "$5" --address "$3" --hold "$4" --start barrier </dev/null >/dev/null & exec "$1""#)
@@ -189,10 +202,7 @@ fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
     if start.elapsed() < crate::process::Step::Reply.limit() {
         return Ok(());
     }
-    Err(format!(
-        "{} holders started for {count} sessions",
-        holders.len()
-    ))
+    Err(format!("{} holders started for {count} sessions", holders.len()).into())
 }
 
 /// In the server's descendant, keep stderr open until teardown or the hold limit.
@@ -201,7 +211,7 @@ pub(super) fn holder(args: &mut Args) -> Outcome {
     let barrier = match args.optional("start")?.as_deref() {
         Some("barrier") => true,
         None => false, // The sessions workload starts its holder after stdin closes.
-        Some(_) => return Err("unknown holder start mode".to_owned()),
+        Some(_) => return Err("unknown holder start mode".to_owned().into()),
     };
     let hold = if barrier {
         args.u64("hold")?
@@ -216,7 +226,7 @@ pub(super) fn holder(args: &mut Args) -> Outcome {
         let mut start = [0];
         socket.read_exact(&mut start).map_err(say)?;
         if start != *b"!" {
-            return Err("invalid holder release".to_owned());
+            return Err("invalid holder release".to_owned().into());
         }
     }
     #[expect(clippy::disallowed_methods, reason = "a failed setup ends the holder")]
@@ -225,7 +235,7 @@ pub(super) fn holder(args: &mut Args) -> Outcome {
     match socket.read(&mut [0]) {
         Ok(_) => Ok(()),
         Err(e) if matches!(after_read(&e), AfterRead::NotReady) => Ok(()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e.to_string().into()),
     }
 }
 
@@ -241,20 +251,21 @@ fn measure(
     holders: &Holders,
     hold: u64,
     report: &mut Report,
-    phases: &mut Phases<'_>,
-) -> Outcome {
+    setup: straumr_bench::window::Setup,
+) -> Result<straumr_bench::window::Closed, Failure> {
     let baseline = threads_named(&WORKER.thread_name())?;
     if baseline != sessions.len() as u64 {
         return Err(format!(
             "expected one {} thread per session, found {baseline}",
             WORKER.thread_name()
-        ));
+        )
+        .into());
     }
     report.measure(field::STDERR_THREADS, baseline);
     let limit = Duration::from_secs(hold);
     release(holders)?;
-    phases.open_window();
-    let opened = Instant::now();
+    let measuring = setup.open();
+    let opened = measuring.started();
     let mut failure = None;
     for (n, sftp) in sessions.into_iter().enumerate() {
         if let Err(e) = sftp.close() {
@@ -268,7 +279,7 @@ fn measure(
         left = threads_named(&WORKER.thread_name())?;
     }
     let joined = opened.elapsed();
-    phases.close_window();
+    let measured = measuring.close();
 
     report.measure(field::HOLD_S, hold);
     report.measure(field::CLOSE_MS, crate::common::millis(closed));
@@ -277,7 +288,9 @@ fn measure(
     // Below the session count, some holder ended before the window did, and
     // the window may have waited for that rather than for a stop.
     report.measure(field::HOLDERS_ALIVE, holders.alive()?);
-    failure.map_or(Ok(()), Err)
+    failure
+        .map(crate::common::Failure::from)
+        .map_or(Ok(measured), Err)
 }
 
 /// Tasks of the current runtime. What the instrument itself awaits is none.
@@ -298,7 +311,7 @@ async fn tokio_open(
     }
     let found = tasks();
     if found != count {
-        return Err(format!("expected {count} stderr tasks, found {found}"));
+        return Err(format!("expected {count} stderr tasks, found {found}").into());
     }
     Ok(sessions)
 }
@@ -308,15 +321,15 @@ async fn tokio_idle(
     count: u64,
     seconds: u64,
     report: &mut Report,
-    markers: &Markers,
-) -> Outcome {
-    let mut phases = Phases::start(markers);
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let options = options(seconds)?;
     let sessions = tokio_open(count, &options, || Ok(Command::new(server))).await?;
 
-    phases.open_window();
+    let measuring = setup.open();
     ::tokio::time::sleep(Duration::from_secs(seconds)).await;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let live = sessions.iter().filter(|s| s.is_usable()).count() as u64;
     report.measure(field::OBSERVATION_S, window.as_secs_f64());
@@ -326,15 +339,16 @@ async fn tokio_idle(
         return Err(format!(
             "{} of {count} sessions ended during the window",
             count - live
-        ));
+        )
+        .into());
     }
     for (n, sftp) in sessions.into_iter().enumerate() {
         sftp.close()
             .await
             .map_err(|e| format!("closing session {n}: {e}"))?;
     }
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 async fn tokio_stop(
@@ -342,9 +356,8 @@ async fn tokio_stop(
     count: u64,
     hold: u64,
     report: &mut Report,
-    markers: &Markers,
-) -> Outcome {
-    let mut phases = Phases::start(markers);
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let options = options(hold)?;
     let mut holders = Holders::listen(count)?;
     let address = holders.address.clone();
@@ -357,8 +370,8 @@ async fn tokio_stop(
     }
     report.measure(field::STDERR_TASKS, tasks());
     release(&holders)?;
-    phases.open_window();
-    let opened = Instant::now();
+    let measuring = setup.open();
+    let opened = measuring.started();
     let mut failure = None;
     for (n, sftp) in sessions.into_iter().enumerate() {
         if let Err(e) = sftp.close().await {
@@ -372,7 +385,7 @@ async fn tokio_stop(
         left = tasks();
     }
     let joined = opened.elapsed();
-    phases.close_window();
+    let measured = measuring.close();
 
     report.measure(field::HOLD_S, hold);
     report.measure(field::CLOSE_MS, crate::common::millis(closed));
@@ -380,6 +393,8 @@ async fn tokio_stop(
     report.measure(field::STDERR_TASKS_LEFT, left);
     report.measure(field::HOLDERS_ALIVE, holders.alive()?);
     drop(holders);
-    phases.finish(report);
-    failure.map_or(Ok(()), Err)
+    let finished = measured.finish(report);
+    failure
+        .map(crate::common::Failure::from)
+        .map_or(Ok(finished), Err)
 }

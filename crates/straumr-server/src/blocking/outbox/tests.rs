@@ -247,14 +247,16 @@ fn a_read_is_refused_while_output_waits_and_is_owed_then() {
     let mut rig = Rig::new(usize::MAX, patience());
     rig.push(LOTS);
     assert!(rig.outbox.hear().unwrap());
-    assert!(!rig.outbox.deferred());
+    assert_eq!(rig.outbox.deferred(), None);
+    rig.outbox.interrupted();
+    assert_eq!(rig.outbox.deferred(), Some(Deferred::Interrupted));
     assert!(!rig.outbox.hear().unwrap());
     // It is owed also if the queue is empty before the call returns.
     rig.take(LOTS);
     assert!(matches!(rig.settled(), Rest::Sent));
-    assert!(rig.outbox.deferred());
+    assert_eq!(rig.outbox.deferred(), Some(Deferred::Output));
     assert!(rig.outbox.hear().unwrap());
-    assert!(!rig.outbox.deferred());
+    assert_eq!(rig.outbox.deferred(), None);
     rig.finish();
 }
 

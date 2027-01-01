@@ -21,7 +21,7 @@ fn system_judges_the_issuers_of_the_path() {
             .collect();
         super::judge(
             &server(&peer(&sent, &name, false, &now)),
-            &PlatformPath::Machine(path),
+            &machine_path(&sent, path)?,
             &crate::pki::ChainRules::new(
                 crate::signature_registry::SignaturePolicy::modern(),
                 Some(issuers.clone()),
@@ -46,7 +46,7 @@ fn system_judges_the_issuers_of_the_path() {
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
     let denied = super::judge(
         &server(&peer(&sent, &name, false, &now)),
-        &PlatformPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
+        &machine_path(&sent, vec![vec![leaf.clone(), strong_root.clone()]]).unwrap(),
         &crate::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::empty(),
             Some(strict.clone()),
@@ -134,7 +134,7 @@ fn system_counts_all_simple_chains_together() {
     let name = crate::ReferenceName::parse("server.example").unwrap();
     let now = wall();
     let judge = |second| {
-        let path = PlatformPath::Machine(vec![vec![leaf.clone()], second]);
+        let path = machine_path(&sent, vec![vec![leaf.clone()], second])?;
         super::judge(
             &server(&peer(&sent, &name, false, &now)),
             &path,
@@ -184,10 +184,14 @@ fn system_reports_a_revocation_before_an_issuer() {
         Some(response(&now, &pki.middle, &pki.root, &pki.ca, false)),
     ];
     let name = crate::ReferenceName::parse("server.example").unwrap();
-    let path = PlatformPath::Machine(vec![
-        vec![der(&leaf), der(&pki.middle)],
-        vec![der(&pki.middle), der(&pki.root)],
-    ]);
+    let path = machine_path(
+        &sent,
+        vec![
+            vec![der(&leaf), der(&pki.middle)],
+            vec![der(&pki.middle), der(&pki.root)],
+        ],
+    )
+    .unwrap();
     let strict = IssuerPolicy::refuse_p256();
     let said = super::judge(
         &server(&peer(&sent.with_responses(&ocsp), &name, false, &now)),

@@ -49,7 +49,9 @@ pub const TARGETS: &[Target] = &[Target {
 }];
 
 /// One rung more than a path can have authorities.
-const RUNGS: u8 = 10;
+// The first octet reserves one rung beyond the intermediate limit.
+// Moving that limit also moves the following script tags.
+const RUNGS: u8 = reference::INTERMEDIATES + 1;
 /// The anchor is the leaf as well.
 const PIN: u8 = RUNGS + 1;
 

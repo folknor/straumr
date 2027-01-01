@@ -61,7 +61,7 @@ impl PacFailureCause {
 /// What a failed request for a script says.
 #[cfg(feature = "pac")]
 fn of_request(error: &straumr_http::Error) -> Says {
-    use straumr_dial::{ConnectReason, DialKind, TlsSetupError};
+    use straumr_dial::DialKind;
     use straumr_http::LocalKind;
     use straumr_http::{ErrorKind as Kind, Party};
     match error.kind() {
@@ -71,12 +71,6 @@ fn of_request(error: &straumr_http::Error) -> Says {
         Kind::Local(_) => return Says::Host,
         Kind::PoolFull(_) => return Says::Full,
         _ => {}
-    }
-    // What loads the roots got no place or no thread, or ended without a result.
-    if let Some(ConnectReason::Setup(why)) = error.connector()
-        && matches!(&**why, TlsSetupError::Worker(_))
-    {
-        return Says::Host;
     }
     if let Some(DialKind::UnknownName | DialKind::NoRoute | DialKind::Invalid(_)) = error.dial() {
         // A new lookup may work immediately. Never cache this against the script.
@@ -682,8 +676,8 @@ pub enum RouteError {
         waiting: Option<straumr_dial::socket::DialWait>,
     },
     /// The TLS policy for an `https://` proxy could not build a session: its
-    /// roots failed to load, or its factory or the session setup failed. A
-    /// setting that cannot be used, so the dial it was for is not made and
+    /// roots failed to load, or its factory or the session setup failed. The
+    /// dial it was for is not made and
     /// no route behind this one is tried.
     ProxyTlsSetup(std::sync::Arc<straumr_dial::TlsSetupError>),
     /// TLS to an `https://` proxy failed while opening or asking for a tunnel.
@@ -745,7 +739,7 @@ impl fmt::Display for RouteError {
                 f.write_str("could not configure the tunnel for blocking I/O")
             }
             Self::Timeout { step, .. } => write!(f, "the time ran out {step}"),
-            Self::ProxyTlsSetup(_) => f.write_str("the TLS settings for the proxy cannot be used"),
+            Self::ProxyTlsSetup(_) => f.write_str("could not prepare TLS for the proxy"),
             Self::ProxyTls(_) => f.write_str("TLS to the proxy failed"),
             Self::Handshake(_) => f.write_str("proxy handshake failed"),
         }
@@ -782,7 +776,7 @@ impl RouteError {
             Self::BlockingSetup(e) => e.kind(),
             Self::BlockingStream => io::ErrorKind::Unsupported,
             Self::Timeout { .. } => io::ErrorKind::TimedOut,
-            Self::ProxyTlsSetup(_) => io::ErrorKind::InvalidInput,
+            Self::ProxyTlsSetup(e) => e.fault().io_kind(),
             Self::ProxyTls(source) => tls_io_kind(source),
             Self::Handshake(error) => error.io_kind(),
         }

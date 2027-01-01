@@ -6,7 +6,7 @@ use std::any::Any;
 use straumr_http_core::{Response, h1::RequestHead};
 
 use crate::engine::Connection;
-use crate::opening::server::{AcceptPolicy, Decision, RequestRefusal, ServerHandshake};
+use crate::opening::server::{AcceptPolicy, RequestRefusal, ServerHandshake};
 use straumr_base::ids::ConnectionId;
 
 /// An accepted WebSocket upgrade and the connection configured by the
@@ -55,41 +55,6 @@ impl AcceptPolicy {
             response: decision.response(),
             connection: decision.into_connection(),
         })
-    }
-}
-
-impl Decision<'_> {
-    fn response(&self) -> Response<straumr_http_core::Handoff> {
-        // The HTTP writer reserves both hop-by-hop fields and supplies
-        // them itself. Only the WebSocket fields belong in its header list.
-        let mut response = Response::switching_protocols(fields::WEBSOCKET);
-        for (name, value) in self.end_to_end() {
-            response = response.header(name, value);
-        }
-        response
-    }
-}
-
-impl RequestRefusal {
-    /// An empty closing HTTP response. A 426 names the protocol and the
-    /// version that would be accepted (RFC 9110 section 15.5.22).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let response = straumr_ws::RequestRefusal::UnsupportedVersion.response();
-    /// assert_eq!(response.status(), 426);
-    /// assert_eq!(response.header_value("sec-websocket-version"), Some(&b"13"[..]));
-    /// ```
-    #[must_use]
-    pub fn response(&self) -> Response {
-        if fields::required(self.status()) {
-            Response::upgrade_required(fields::WEBSOCKET)
-                .close()
-                .header(fields::VERSION_FIELD, fields::VERSION)
-        } else {
-            Response::new(self.status().into()).close()
-        }
     }
 }
 

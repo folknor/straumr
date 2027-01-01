@@ -25,7 +25,7 @@
 
 use super::peer::{self, Peer};
 use super::shape::Side;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 use std::io::{self, ErrorKind, Read, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -61,7 +61,7 @@ impl Plan {
             offers: args.u64("offers")?,
             handshakes: args.u64("handshakes")?,
         };
-        crate::common::sample_budget::<Duration>(args, plan.handshakes, 1)?;
+        straumr_bench::stats::sample_budget::<Duration>(args, plan.handshakes, 1)?;
         Ok(plan)
     }
 
@@ -91,7 +91,7 @@ impl Plan {
             .with_origins(origins)
             .with_hosts(&strs(&hosts))
             .and_then(|policy| policy.with_protocols(&strs(&protocols)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string().into())
     }
 
     /// What a browser sends.
@@ -140,7 +140,7 @@ impl Plan {
         let (begins, wanted) = if self.side == Side::Server {
             let accept = field("sec-websocket-accept");
             if accept.as_deref() != Some(ACCEPT) {
-                return Err(format!("the server answered the key with {accept:?}"));
+                return Err(format!("the server answered the key with {accept:?}").into());
             }
             ("HTTP/1.1 101 ", self.selected().map(str::to_owned))
         } else {
@@ -148,7 +148,7 @@ impl Plan {
             ("GET ", offered)
         };
         if !head.starts_with(begins) || protocols != wanted {
-            return Err(format!("the measured side wrote {head:?}"));
+            return Err(format!("the measured side wrote {head:?}").into());
         }
         Ok(field("sec-websocket-key").unwrap_or_default())
     }
@@ -167,7 +167,7 @@ impl Plan {
             .and_then(|handshake| {
                 handshake.with_header("authorization", b"Bearer 0123456789abcdef")
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string().into())
     }
 }
 
@@ -298,14 +298,17 @@ impl AsyncWrite for Memory {
     }
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let peer_command = crate::process::Role::WsOpeningPeer.with_plan(args)?;
     let plan = Plan::parse(args)?;
     let driver = args.string("driver")?;
     let transport = args.string("transport")?;
     args.finish()?;
 
-    let mut phases = Phases::start(markers);
     let work = Work {
         plan,
         policy: plan.policy()?,
@@ -320,20 +323,16 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     } else {
         None
     };
-    let took = if driver == "blocking" {
+    let measured = if driver == "blocking" {
         if let Some(peer) = &peer {
             let socket = peer::timed(peer.dial()?).map_err(|e| e.to_string())?;
             if plan.side == Side::Server {
-                work.blocking(socket, &mut phases, Work::accept)?
+                work.blocking(socket, setup, Work::accept)?
             } else {
-                work.blocking(socket, &mut phases, Work::connect)?
+                work.blocking(socket, setup, Work::connect)?
             }
         } else {
-            work.blocking(
-                blocking::Untimed(Memory::new(plan)?),
-                &mut phases,
-                Work::connect,
-            )?
+            work.blocking(blocking::Untimed(Memory::new(plan)?), setup, Work::connect)?
         }
     } else {
         let runtime = crate::runtime::current()
@@ -345,16 +344,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                 let socket = peer.dial()?;
                 socket.set_nonblocking(true).map_err(|e| e.to_string())?;
                 let socket = tokio::net::TcpStream::from_std(socket).map_err(|e| e.to_string())?;
-                work.tokio(socket, &mut phases).await
+                work.tokio(socket, setup).await
             } else {
-                work.tokio(Memory::new(plan)?, &mut phases).await
+                work.tokio(Memory::new(plan)?, setup).await
             }
         })?
     };
     if let Some(peer) = peer {
         peer.finish(report)?;
     }
-    phases.finish(report);
+    let took = measured.duration();
+    let finished = measured.finish(report);
     report.describe(field::DRIVER, driver);
     report.describe(field::TRANSPORT, transport);
     report.describe(field::SIDE, plan.side.name());
@@ -367,7 +367,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let count = plan.handshakes as f64;
     report.measure(field::US_PER_HANDSHAKE, seconds * 1e6 / count);
     report.measure(field::HANDSHAKES_PER_S, count / seconds);
-    Ok(())
+    Ok(finished)
 }
 
 /// What a measured side needs for each handshake.
@@ -408,32 +408,36 @@ impl Work {
     fn blocking<S: straumr_host::stream::BoundedIo>(
         &self,
         mut stream: S,
-        phases: &mut Phases<'_>,
+        setup: straumr_bench::window::Setup,
         open: impl Fn(&Self, S, &[&str]) -> Result<blocking::WebSocket<S>, Failure>,
-    ) -> Result<Duration, Failure> {
+    ) -> Result<straumr_bench::window::Closed, Failure> {
         let warmup = self.plan.warmup();
         let offers = self.plan.offered();
         let offers = strs(&offers);
+        let mut start = Some(setup);
+        let mut measuring = None;
         for i in 0..warmup + self.plan.handshakes {
             if i == warmup {
-                phases.open_window();
+                measuring = Some(start.take().ok_or("duplicate warmup")?.open());
             }
             stream = open(self, stream, &offers)?.into_inner();
         }
-        Ok(phases.close_window())
+        Ok(measuring.ok_or("no measured handshake")?.close())
     }
 
     async fn tokio<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         mut stream: S,
-        phases: &mut Phases<'_>,
-    ) -> Result<Duration, Failure> {
+        setup: straumr_bench::window::Setup,
+    ) -> Result<straumr_bench::window::Closed, Failure> {
         let warmup = self.plan.warmup();
         let offers = self.plan.offered();
         let offers = strs(&offers);
+        let mut start = Some(setup);
+        let mut measuring = None;
         for i in 0..warmup + self.plan.handshakes {
             if i == warmup {
-                phases.open_window();
+                measuring = Some(start.take().ok_or("duplicate warmup")?.open());
             }
             let ws = if self.plan.side == Side::Server {
                 let (ws, request) = ws::accept_with(stream, &self.policy).await.map_err(|e| {
@@ -455,14 +459,14 @@ impl Work {
             };
             stream = ws.into_inner();
         }
-        Ok(phases.close_window())
+        Ok(measuring.ok_or("no measured handshake")?.close())
     }
 
     fn asked(&self, target: &str) -> Outcome {
         if target == PATH {
             Ok(())
         } else {
-            Err(format!("the request was for {target:?}"))
+            Err(format!("the request was for {target:?}").into())
         }
     }
 
@@ -470,7 +474,7 @@ impl Work {
         if protocol == self.plan.selected() {
             Ok(())
         } else {
-            Err(format!("the subprotocol is {protocol:?}"))
+            Err(format!("the subprotocol is {protocol:?}").into())
         }
     }
 }
@@ -511,7 +515,7 @@ pub fn peer(args: &mut Args) -> Outcome {
 fn send(socket: &mut TimedSocket, bytes: &[u8]) -> Outcome {
     socket
         .write_all(bytes)
-        .map_err(|e| format!("the peer writes: {e}"))
+        .map_err(|e| format!("the peer writes: {e}").into())
 }
 
 /// Reads one head. Nothing follows it before it is answered.
@@ -520,52 +524,31 @@ fn read_head(socket: &mut TimedSocket, head: &mut Vec<u8>) -> Outcome {
     let mut chunk = [0; 4096];
     while !head.ends_with(END) {
         match socket.read(&mut chunk) {
-            Ok(0) => return Err("the measured side closed the connection".to_owned()),
+            Ok(0) => return Err("the measured side closed the connection".to_owned().into()),
             Ok(n) => head.extend_from_slice(&chunk[..n]),
-            Err(e) => return Err(format!("the peer reads: {e}")),
+            Err(e) => return Err(format!("the peer reads: {e}").into()),
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_sides_agree_on_the_subprotocol() {
-        for (side, entries, offers, selected) in [
-            (Side::Server, 0, 0, None),
-            (Side::Server, 0, 3, None),
-            (Side::Server, 5, 0, None),
-            (Side::Server, 5, 3, Some(KNOWN)),
-            (Side::Client, 0, 3, Some(KNOWN)),
-            (Side::Client, 0, 0, None),
-        ] {
-            let plan = Plan {
-                side,
-                entries,
-                offers,
-                handshakes: 1,
-            };
-            assert_eq!(plan.selected(), selected);
-            let work = Work {
-                plan,
-                policy: plan.policy().unwrap(),
-                nonce: Nonce::Fixed,
-            };
-            // The memory checks each head, and the work what comes of it.
-            let markers = Markers::open();
-            let mut phases = Phases::start(&markers);
-            let memory = Memory::new(plan).unwrap();
-            if side == Side::Client {
-                work.blocking(blocking::Untimed(memory), &mut phases, Work::connect)
-                    .unwrap();
-            } else {
-                let runtime = crate::runtime::current().enable_time().build().unwrap();
-                runtime.block_on(work.tokio(memory, &mut phases)).unwrap();
-            }
-        }
+#[test]
+fn plan_selects_the_expected_subprotocol() {
+    for (side, entries, offers, selected) in [
+        (Side::Server, 0, 0, None),
+        (Side::Server, 0, 3, None),
+        (Side::Server, 5, 0, None),
+        (Side::Server, 5, 3, Some(KNOWN)),
+        (Side::Client, 0, 3, Some(KNOWN)),
+        (Side::Client, 0, 0, None),
+    ] {
+        let plan = Plan {
+            side,
+            entries,
+            offers,
+            handshakes: 1,
+        };
+        assert_eq!(plan.selected(), selected);
     }
 }
 

@@ -601,6 +601,15 @@ enum Refusal {
     Peer(HttpRule),
 }
 
+impl From<straumr_http_core::h1::UpgradeScanError> for Refusal {
+    fn from(error: straumr_http_core::h1::UpgradeScanError) -> Self {
+        let straumr_http_core::h1::UpgradeScanError::Peer(rule) = error else {
+            panic!("allocation failed")
+        };
+        rule.into()
+    }
+}
+
 impl From<HttpRule> for Refusal {
     fn from(error: HttpRule) -> Self {
         match error {
@@ -629,10 +638,6 @@ fn head_end(bytes: &[u8], room: usize) -> Result<Option<usize>, Refusal> {
         let line = match rest.iter().position(|&b| b == b'\n') {
             Some(lf) if at + lf < room => &rest[..=lf],
             _ if bytes.len() >= room => return Err(Refusal::long(room)),
-            // A bare CR shows as soon as there is a byte behind it.
-            _ if rest.windows(2).any(|w| w[0] == b'\r') => {
-                return Err(Refusal::Peer(HttpRule::BareCr));
-            }
             _ => return Ok(None),
         };
         at += line.len();

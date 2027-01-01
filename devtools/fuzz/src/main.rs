@@ -1,7 +1,9 @@
-//! `straumr-fuzz TARGET SECONDS [SEED]`, or `replay TARGET FILE`.
+//! `straumr-fuzz run TARGET SECONDS [SEED]`, or `replay TARGET FILE`.
 //!
-//! What takes bytes from the network, beyond straumr-ws (which has its own
-//! package): the parsers, and the encoder of replies. The list of parsers to
+//! Parsers, drivers and reply encoders. HTTP body decoding is here.
+//! The HTTP pump and pool share the scripted line with WebSocket in
+//! the other package. Keeping the source sets separate lets that package
+//! reuse its passes when only the server or SFTP changes. The list of parsers to
 //! cover follows rama's `fuzz/fuzz_targets` (MIT OR Apache-2.0), mapped onto
 //! straumr's; DER and X.509 have no rama target and are designed here. Every target must
 //! not panic on any input, and most check a property besides.
@@ -55,6 +57,7 @@ mod tls_stream;
 mod tls_tunnel;
 mod tls_wire;
 mod tree;
+mod wake;
 mod x509;
 
 use straumr_fuzz_engine::Target;

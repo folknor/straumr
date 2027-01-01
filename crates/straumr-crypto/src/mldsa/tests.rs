@@ -218,7 +218,7 @@ fn container(set: ParameterSet, version: u8, inner: &[u8], extra: &[u8]) -> Vec<
     encode_sequence(
         &[
             encode_integer(&[version]),
-            crate::keys::Codec::MlDsa(set).fixed(),
+            crate::keys::Fixed::MlDsa(set).fixed().into_bytes(),
             encode_octet_string(inner),
             extra.to_vec(),
         ]
@@ -245,9 +245,13 @@ fn strict_der() {
     let seed = encode_octet_string(&[42; 32]);
     let expanded = encode_octet_string(key.expanded_bytes());
     let pair = |parts: &[&[u8]]| encode_sequence(&parts.concat());
-    let inner = encode_tlv(0x80, &[42; 32]);
+    let inner = encode_tlv(crate::der::tag::Tag::fixed::<0x80>(), &[42; 32]);
     let wrong_tag = |expected, found| {
-        crate::keys::PrivateKeyError::Der(DerError::UnexpectedTag { expected, found })
+        crate::keys::PrivateKeyError::Der(DerError::invalid(
+            28,
+            expected,
+            crate::der::Fault::UnexpectedTag(found),
+        ))
     };
     for (inner, expected) in [
         (&inner[..], None),
@@ -266,7 +270,7 @@ fn strict_der() {
             ),
         ),
         (
-            &encode_tlv(0x80, &[42; 31]),
+            &encode_tlv(crate::der::tag::Tag::fixed::<0x80>(), &[42; 31]),
             Some(
                 Error::InvalidKey {
                     set,
@@ -277,7 +281,7 @@ fn strict_der() {
             ),
         ),
         (
-            &encode_tlv(0x80, &[42; 33]),
+            &encode_tlv(crate::der::tag::Tag::fixed::<0x80>(), &[42; 33]),
             Some(
                 Error::InvalidKey {
                     set,
@@ -311,24 +315,40 @@ fn strict_der() {
         ),
         (
             &pair(&[&seed]),
-            Some(crate::keys::PrivateKeyError::Der(DerError::Truncated)),
+            Some(crate::keys::PrivateKeyError::Der(DerError::invalid(
+                56,
+                4,
+                crate::der::Fault::Truncated,
+            ))),
         ),
         (&pair(&[&inner, &expanded]), Some(wrong_tag(4, 0x80))),
         (
             &pair(&[&seed, &expanded, &seed]),
-            Some(crate::keys::PrivateKeyError::Der(DerError::TrailingData)),
+            Some(crate::keys::PrivateKeyError::Der(DerError::trailing(
+                28 + seed.len() + expanded.len(),
+            ))),
         ),
         (
-            &encode_tlv(0xa0, &seed),
-            Some(crate::keys::PrivateKeyError::Der(DerError::Malformed)),
+            &encode_tlv(crate::der::tag::Tag::fixed::<0xa0>(), &seed),
+            Some(crate::keys::PrivateKeyError::Der(DerError::At {
+                position: 20,
+                expected: None,
+                fault: crate::der::Fault::MlDsaForm,
+            })),
         ),
         (
             &inner[..33],
-            Some(crate::keys::PrivateKeyError::Der(DerError::Truncated)),
+            Some(crate::keys::PrivateKeyError::Der(DerError::At {
+                position: 20,
+                expected: None,
+                fault: crate::der::Fault::Truncated,
+            })),
         ),
         (
             &[&inner[..], &[0]].concat(),
-            Some(crate::keys::PrivateKeyError::Der(DerError::TrailingData)),
+            Some(crate::keys::PrivateKeyError::Der(DerError::trailing(
+                20 + inner.len(),
+            ))),
         ),
     ] {
         let read = crate::keys::PrivateKeyReadOptions::new()
@@ -349,7 +369,10 @@ fn strict_der() {
     );
 
     // A seed does not say which set it is for. The public key beside it tells them apart.
-    let public = encode_tlv(0x81, &[&[0][..], key.public_key().as_bytes()].concat());
+    let public = encode_tlv(
+        crate::der::tag::Tag::fixed::<0x81>(),
+        &[&[0][..], key.public_key().as_bytes()].concat(),
+    );
     let read = crate::keys::PrivateKeyReadOptions::new()
         .read_der_as::<MlDsaPrivateKey>(&container(SETS[1], 1, &inner, &public));
     assert_eq!(
@@ -384,8 +407,8 @@ fn a_public_key_says_what_is_wrong_with_it() {
         (
             algorithm_identifier(oid, crate::der::Parameters::Null),
             key,
-            PublicKeyError::Der(DerError::TrailingData),
-            Some(PublicKeyError::Der(DerError::TrailingData)),
+            PublicKeyError::Der(DerError::trailing(17)),
+            Some(PublicKeyError::Der(DerError::trailing(17))),
         ),
         (
             algorithm_identifier(
@@ -394,8 +417,8 @@ fn a_public_key_says_what_is_wrong_with_it() {
                     .expect("one encoded parameter"),
             ),
             key,
-            PublicKeyError::Der(DerError::TrailingData),
-            Some(PublicKeyError::Der(DerError::TrailingData)),
+            PublicKeyError::Der(DerError::trailing(17)),
+            Some(PublicKeyError::Der(DerError::trailing(17))),
         ),
         (
             algorithm_identifier(oid, crate::der::Parameters::Absent),
@@ -427,7 +450,10 @@ fn a_public_key_says_what_is_wrong_with_it() {
         ),
     ] {
         let spki = encode_sequence(&[algorithm, encode_bit_string(key)].concat());
-        assert_eq!(MlDsaPublicKey::from_spki_der(&spki).err(), Some(expected));
+        assert_eq!(
+            MlDsaPublicKey::from_spki_der(&spki).err(),
+            Some(expected.clone())
+        );
         if let Some(any) = any {
             let error = AnyPublicKey::from_spki_der(&spki).unwrap_err();
             assert_eq!(error, any);
@@ -451,10 +477,13 @@ fn a_public_key_says_what_is_wrong_with_it() {
     );
     truncated.pop();
     let error = AnyPublicKey::from_spki_der(&truncated).unwrap_err();
-    assert_eq!(error, PublicKeyError::Der(DerError::Truncated));
+    assert_eq!(
+        error,
+        PublicKeyError::Der(DerError::invalid(0, 0x30, crate::der::Fault::Truncated))
+    );
     assert_eq!(
         error.source().unwrap().downcast_ref::<DerError>(),
-        Some(&DerError::Truncated)
+        Some(&DerError::invalid(0, 0x30, crate::der::Fault::Truncated))
     );
 }
 

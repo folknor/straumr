@@ -417,13 +417,18 @@ fn h2_a_late_head_lets_an_open_request_finish() {
     for stays in [false, true] {
         let (answer, answers) = async_channel::bounded::<()>(1);
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            let answers = answers.clone();
-            async move {
-                answers.recv().await.unwrap();
-                Response::new(FinalStatus::OK)
-            }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(move |_| {
+                let answers = answers.clone();
+                async move {
+                    answers.recv().await.unwrap();
+                    Response::new(FinalStatus::OK)
+                }
+            }),
+        );
         let (info, threads) = (ContextInfo::default(), Threads::shared());
         let cfg = clocked();
         let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
@@ -593,7 +598,12 @@ fn h2_a_head_is_not_late_once_the_server_does_not_wait_for_it() {
 fn h2_an_idle_head_timeout_does_not_wait_for_room_for_goaway() {
     let mut app = App::default();
     let endless = |_| std::future::pending::<Response>();
-    app.route(Method::GET, "/", BodyLimit(0), endless);
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(endless),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.transport.write_timeout = straumr_base::time::Timeout::Off;

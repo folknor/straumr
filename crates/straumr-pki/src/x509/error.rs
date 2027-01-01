@@ -3,10 +3,18 @@ use super::{Fault, MAX_SCTS, extension, fault, limits};
 use alloc::sync::Arc;
 use straumr_crypto::der::{Oid, OidBuf};
 
+/// Document error retaining unknown public key identifiers for inspection.
+pub type Error = DocumentError<straumr_crypto::keys::UnknownOid>;
+/// What an event may retain of a document failure.
+pub type ReportedError = DocumentError<Redacted>;
+/// The identifier is withheld from events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redacted;
+
 /// Errors from X.509 encoding, parsing, and verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Error {
+pub enum DocumentError<I> {
     /// A DER/PEM decoding error.
     Der(straumr_crypto::der::Error),
     /// A public key failed validation.
@@ -19,6 +27,7 @@ pub enum Error {
     Ec(straumr_crypto::ec::VerificationFailed),
     MlDsa(straumr_crypto::mldsa::VerifyError),
     /// Local signing or generation.
+    EcdsaSigning(straumr_crypto::rng::NonceExhausted),
     RsaSigning(straumr_crypto::rsa::SignError),
     RsaGeneration(straumr_crypto::rsa::GenerationError),
     MlDsaSigning(straumr_crypto::mldsa::SignError),
@@ -28,6 +37,10 @@ pub enum Error {
     ScalarExhausted,
     /// An algorithm or a kind of key that this crate does not support.
     UnsupportedAlgorithm,
+    /// Unknown public key algorithm in SubjectPublicKeyInfo.
+    UnknownKeyAlgorithm(I),
+    /// Unknown named curve in SubjectPublicKeyInfo.
+    UnknownKeyCurve(I),
     /// The PSS identifier requires unsupported parameters, including implicit SHA-1 defaults.
     UnsupportedPssParameters,
     /// A key for agreement cannot sign a document.
@@ -62,6 +75,42 @@ pub enum Error {
     /// [`CertificationRequest::requested_alt_names`](super::CertificationRequest::requested_alt_names)
     /// does. That says nothing about whether the rest is sound either.
     UnsupportedName,
+}
+
+impl Error {
+    /// Preserve the precise fault but no peer-chosen identifier.
+    pub fn reported(&self) -> ReportedError {
+        match self {
+            Self::Der(a) => ReportedError::Der(*a),
+            Self::RsaKey(a) => ReportedError::RsaKey(*a),
+            Self::EcKey(a) => ReportedError::EcKey(*a),
+            Self::MlDsaKey(a) => ReportedError::MlDsaKey(*a),
+            Self::Rsa(a) => ReportedError::Rsa(*a),
+            Self::EcSignature(a) => ReportedError::EcSignature(*a),
+            Self::Ec(a) => ReportedError::Ec(*a),
+            Self::MlDsa(a) => ReportedError::MlDsa(*a),
+            Self::EcdsaSigning(a) => ReportedError::EcdsaSigning(*a),
+            Self::RsaSigning(a) => ReportedError::RsaSigning(*a),
+            Self::RsaGeneration(a) => ReportedError::RsaGeneration(*a),
+            Self::MlDsaSigning(a) => ReportedError::MlDsaSigning(*a),
+            Self::Entropy(a) => ReportedError::Entropy(*a),
+            Self::ScalarExhausted => ReportedError::ScalarExhausted,
+            Self::UnsupportedAlgorithm => ReportedError::UnsupportedAlgorithm,
+            Self::UnknownKeyAlgorithm(_) => ReportedError::UnknownKeyAlgorithm(Redacted),
+            Self::UnknownKeyCurve(_) => ReportedError::UnknownKeyCurve(Redacted),
+            Self::UnsupportedPssParameters => ReportedError::UnsupportedPssParameters,
+            Self::NotSigningKey => ReportedError::NotSigningKey,
+            Self::BlankNamePart(a) => ReportedError::BlankNamePart(*a),
+            Self::KeyMismatch => ReportedError::KeyMismatch,
+            Self::DisallowedAlgorithm => ReportedError::DisallowedAlgorithm,
+            Self::DisallowedKey => ReportedError::DisallowedKey,
+            Self::Malformed(a) => ReportedError::Malformed(*a),
+            Self::LimitExceeded(a) => ReportedError::LimitExceeded(*a),
+            Self::DocumentLimit(a) => ReportedError::DocumentLimit(*a),
+            Self::ExtensionLimit(a, b) => ReportedError::ExtensionLimit(*a, *b),
+            Self::UnsupportedName => ReportedError::UnsupportedName,
+        }
+    }
 }
 
 /// The allowance that a document exceeds, each with its maximum. A caller sets that of a CRL or an
@@ -160,6 +209,8 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
             PublicKeyError::Ec(cause) => Error::EcKey(cause),
             PublicKeyError::MlDsa(cause) => Error::MlDsaKey(cause),
             PublicKeyError::PssAlgorithm => Error::UnsupportedPssParameters,
+            PublicKeyError::UnknownAlgorithm(oid) => Error::UnknownKeyAlgorithm(oid),
+            PublicKeyError::UnknownCurve(oid) => Error::UnknownKeyCurve(oid),
             PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
             PublicKeyError::PssParameters(rule) => fault::PssField::PublicKey.breaks(rule),
             PublicKeyError::X25519Length => Error::Malformed(Fault::X25519KeyLength),
@@ -167,36 +218,38 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
     }
 }
 
-impl core::fmt::Display for Error {
+impl<I> core::fmt::Display for DocumentError<I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::Der(_) => f.write_str("the X.509 structure cannot be read"),
-            Error::ScalarExhausted => f.write_str("EC key generation exhausted its scalar draws"),
-            Error::Entropy(_) => f.write_str("randomness unavailable for the X.509 operation"),
-            Error::Ec(_) | Error::EcKey(_) | Error::EcSignature(_) => {
+            Self::Der(_) => f.write_str("the X.509 structure cannot be read"),
+            Self::ScalarExhausted => f.write_str("EC key generation exhausted its scalar draws"),
+            Self::Entropy(_) => f.write_str("randomness unavailable for the X.509 operation"),
+            Self::EcdsaSigning(_) | Self::Ec(_) | Self::EcKey(_) | Self::EcSignature(_) => {
                 f.write_str("an elliptic curve key or signature cannot be used")
             }
-            Error::Rsa(_) | Error::RsaKey(_) | Error::RsaSigning(_) | Error::RsaGeneration(_) => {
+            Self::Rsa(_) | Self::RsaKey(_) | Self::RsaSigning(_) | Self::RsaGeneration(_) => {
                 f.write_str("an RSA key or signature cannot be used")
             }
-            Error::MlDsa(_) | Error::MlDsaKey(_) | Error::MlDsaSigning(_) => {
+            Self::MlDsa(_) | Self::MlDsaKey(_) | Self::MlDsaSigning(_) => {
                 f.write_str("an ML-DSA key or signature cannot be used")
             }
-            Error::NotSigningKey => f.write_str("the key cannot sign documents"),
-            Error::BlankNamePart(field) => write!(f, "{field} has a part that is blank"),
-            Error::UnsupportedPssParameters => {
+            Self::NotSigningKey => f.write_str("the key cannot sign documents"),
+            Self::BlankNamePart(field) => write!(f, "{field} has a part that is blank"),
+            Self::UnsupportedPssParameters => {
                 f.write_str("the RSA-PSS parameters are not supported")
             }
-            Error::UnsupportedAlgorithm => {
+            Self::UnknownKeyAlgorithm(_) => f.write_str("unknown X.509 public key algorithm"),
+            Self::UnknownKeyCurve(_) => f.write_str("unknown X.509 public key curve"),
+            Self::UnsupportedAlgorithm => {
                 f.write_str("the algorithm or the kind of key is not supported")
             }
-            Error::DisallowedAlgorithm => {
+            Self::DisallowedAlgorithm => {
                 f.write_str("the signature policy does not permit the signature algorithm")
             }
-            Error::KeyMismatch => f.write_str("signature algorithm does not fit the key"),
-            Error::DisallowedKey => f.write_str("the signature policy does not permit the key"),
-            Error::Malformed(fault) => core::fmt::Display::fmt(fault, f),
-            Error::DocumentLimit(limit) => {
+            Self::KeyMismatch => f.write_str("signature algorithm does not fit the key"),
+            Self::DisallowedKey => f.write_str("the signature policy does not permit the key"),
+            Self::Malformed(fault) => core::fmt::Display::fmt(fault, f),
+            Self::DocumentLimit(limit) => {
                 let (max, unit) = match limit {
                     DocumentLimit::DerBytes(max) => (max, "bytes of DER"),
                     DocumentLimit::PemBytes(max) => (max, "bytes of PEM"),
@@ -204,12 +257,12 @@ impl core::fmt::Display for Error {
                 };
                 write!(f, "the document has more than {max} {unit}")
             }
-            Error::ExtensionLimit(field, index) => write!(
+            Self::ExtensionLimit(field, index) => write!(
                 f,
                 "extension {index} in {field:?} exceeds the limit of {}",
                 ParseLimit::Extensions.max()
             ),
-            Error::LimitExceeded(limit) => {
+            Self::LimitExceeded(limit) => {
                 let entries = match limit {
                     ParseLimit::Extensions => "X.509 extensions",
                     ParseLimit::CertificatePolicies => "certificate policies",
@@ -219,7 +272,7 @@ impl core::fmt::Display for Error {
                 };
                 write!(f, "more {entries} than the {} that are read", limit.max())
             }
-            Error::UnsupportedName => {
+            Self::UnsupportedName => {
                 f.write_str("a name is of a form, or has a type of value, that is not supported")
             }
         }
@@ -236,6 +289,7 @@ where
             Self::Der(cause) => Some(cause),
             Self::Rsa(cause) => Some(cause),
             Self::RsaKey(cause) => Some(cause),
+            Self::EcdsaSigning(cause) => Some(cause),
             Self::RsaSigning(cause) => Some(cause),
             Self::RsaGeneration(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),

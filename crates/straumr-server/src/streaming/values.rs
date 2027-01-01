@@ -15,11 +15,11 @@ use std::{
 /// struct User(String);
 ///
 /// let mut app = App::default();
-/// app.route(Method::GET, "/me", BodyLimit(0), |req| async move {
+/// app.routes.add(Method::GET, "/me", BodyLimit(0), straumr_server::web::Handler::future(|req| async move {
 ///     // Without the layer this is a 500.
 ///     let user = req.value::<User>()?;
 ///     Ok::<_, NoValue>(Response::text(FinalStatus::OK, &user.0))
-/// })
+/// }))
 /// .layer(|mut req, next| async move {
 ///     if let Err(reply) = headers::require_bearer(&req.head(), b"secret") {
 ///         return reply;

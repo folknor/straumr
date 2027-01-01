@@ -21,9 +21,14 @@ fn last(name: &Name, id: Oid<'_>) -> Option<String> {
 #[test]
 fn the_readers_agree() {
     fn atv(tag_byte: u8, value: &[u8]) -> Vec<u8> {
-        let a =
-            encode_sequence(&[encode_oid(oid::COMMON_NAME), encode_tlv(tag_byte, value)].concat());
-        encode_sequence(&encode_tlv(tag::SET, &a))
+        let a = encode_sequence(
+            &[
+                encode_oid(oid::COMMON_NAME),
+                encode_tlv(straumr_crypto::der::tag::Tag::new(tag_byte).unwrap(), value),
+            ]
+            .concat(),
+        );
+        encode_sequence(&encode_tlv(tag::Tag::SET, &a))
     }
     let mut names = alloc::vec![
         DistinguishedName::common_name("x")
@@ -49,7 +54,7 @@ fn the_readers_agree() {
         atv(0x04, b"octets"),
         name_with(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[4, 0xa0]),
         name_with(oid::X500_UNIQUE_IDENTIFIER, 0x04, b"octets"),
-        encode_sequence(&encode_tlv(tag::SET, &[])),
+        encode_sequence(&encode_tlv(tag::Tag::SET, &[])),
     ];
     names.push([names[0].clone(), alloc::vec![0x00]].concat());
     let agree = |der: &[u8]| {
@@ -99,8 +104,14 @@ fn the_readers_agree() {
 
 /// A name of one attribute.
 fn name_with(id: Oid<'_>, tag_byte: u8, value: &[u8]) -> Vec<u8> {
-    let atv = encode_sequence(&[encode_oid(id), encode_tlv(tag_byte, value)].concat());
-    encode_sequence(&encode_tlv(tag::SET, &atv))
+    let atv = encode_sequence(
+        &[
+            encode_oid(id),
+            encode_tlv(straumr_crypto::der::tag::Tag::new(tag_byte).unwrap(), value),
+        ]
+        .concat(),
+    );
+    encode_sequence(&encode_tlv(tag::Tag::SET, &atv))
 }
 
 /// Which values are read, and whose fault it is if one is not.
@@ -207,7 +218,10 @@ fn values_that_are_no_strings() {
         assert_eq!(expected, Ok(()), "{case}");
         let attribute = name.attributes().next().unwrap();
         assert_eq!((attribute.oid(), attribute.tag()), (id, tag_byte));
-        assert_eq!(attribute.value_der(), encode_tlv(tag_byte, value));
+        assert_eq!(
+            attribute.value_der(),
+            encode_tlv(straumr_crypto::der::tag::Tag::new(tag_byte).unwrap(), value)
+        );
         let shown = match tag_byte {
             tag::BIT_STRING => NameValue::Bits(value),
             _ => NameValue::Text(core::str::from_utf8(value).unwrap().into()),
@@ -231,10 +245,16 @@ fn types_can_be_of_any_size() {
 fn a_malformed_name_is_never_just_unsupported() {
     const POSTAL_ADDRESS: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 16);
     let one = |id: Oid<'_>, tag_byte, value: &[u8]| {
-        let atv = encode_sequence(&[encode_oid(id), encode_tlv(tag_byte, value)].concat());
-        encode_tlv(tag::SET, &atv)
+        let atv = encode_sequence(
+            &[
+                encode_oid(id),
+                encode_tlv(straumr_crypto::der::tag::Tag::new(tag_byte).unwrap(), value),
+            ]
+            .concat(),
+        );
+        encode_tlv(tag::Tag::SET, &atv)
     };
-    let line = encode_string(tag::UTF8_STRING, "1 Street");
+    let line = encode_string(tag::TextTag::UTF8_STRING, "1 Street");
     let foreign = one(POSTAL_ADDRESS, tag::SEQUENCE, &line);
     let read = |rdns: &[&[u8]]| Name::from_der(&encode_sequence(&rdns.concat())).err();
     let good = one(oid::COMMON_NAME, tag::UTF8_STRING, b"x");
@@ -243,7 +263,7 @@ fn a_malformed_name_is_never_just_unsupported() {
     // A tag number of 31 and more is another type too, but a common name is a string.
     let high = |id: Oid<'_>, value: &[u8]| {
         let atv = encode_sequence(&[&encode_oid(id)[..], value].concat());
-        encode_tlv(tag::SET, &atv)
+        encode_tlv(tag::Tag::SET, &atv)
     };
     let far = high(POSTAL_ADDRESS, &[0x9f, 0x1f, 1, 0]);
     assert_eq!(read(&[&far, &good]), Some(Error::UnsupportedName));
@@ -252,7 +272,7 @@ fn a_malformed_name_is_never_just_unsupported() {
             high(oid::COMMON_NAME, &[0x9f, 0x1f, 1, 0]),
             NameRule::NotText,
         ),
-        (encode_tlv(tag::SET, &[]), NameRule::EmptyRdn),
+        (encode_tlv(tag::Tag::SET, &[]), NameRule::EmptyRdn),
         (
             one(oid::COMMON_NAME, tag::UTF8_STRING, b"\n"),
             NameRule::Control,
@@ -281,23 +301,29 @@ fn a_name_lists_all_of_it() {
     const LOCALITY: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 7);
     const PRIVATE: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99_999, 1);
     let atv = |id: Oid<'_>, tag, value: &[u8]| {
-        encode_sequence(&[encode_oid(id), encode_tlv(tag, value)].concat())
+        encode_sequence(
+            &[
+                encode_oid(id),
+                encode_tlv(straumr_crypto::der::tag::Tag::new(tag).unwrap(), value),
+            ]
+            .concat(),
+        )
     };
     let ou = |tag, value| atv(oid::ORGANIZATIONAL_UNIT, tag, value);
     let der = encode_sequence(
         &[
-            encode_tlv(tag::SET, &ou(tag::PRINTABLE_STRING, b"North")),
+            encode_tlv(tag::Tag::SET, &ou(tag::PRINTABLE_STRING, b"North")),
             encode_tlv(
-                tag::SET,
+                tag::Tag::SET,
                 &[
                     atv(LOCALITY, tag::BMP_STRING, &[0, b'O']),
                     atv(PRIVATE, tag::UTF8_STRING, b"n"),
                 ]
                 .concat(),
             ),
-            encode_tlv(tag::SET, &ou(tag::UTF8_STRING, b"North")),
+            encode_tlv(tag::Tag::SET, &ou(tag::UTF8_STRING, b"North")),
             encode_tlv(
-                tag::SET,
+                tag::Tag::SET,
                 &atv(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[4, 0xa0]),
             ),
         ]
@@ -359,10 +385,10 @@ fn a_name_is_written_from_its_parts() {
             oid::EMAIL_ADDRESS
         ]
     );
-    assert!(
-        name.to_der()
-            .ends_with(&encode_string(tag::IA5_STRING, "alice@example.com"))
-    );
+    assert!(name.to_der().ends_with(&encode_string(
+        tag::TextTag::IA5_STRING,
+        "alice@example.com"
+    )));
     assert!(DistinguishedName::new().to_name().unwrap().is_empty());
     use NameRule::{Control, Encoding};
     let cn = DistinguishedName::common_name;
@@ -409,8 +435,14 @@ fn a_name_is_written_from_its_parts() {
 fn a_blank_name_is_not_signed() {
     const UID: Oid<'_> = oid::X500_UNIQUE_IDENTIFIER;
     let one = |id: Oid<'_>, tag_byte, value: &[u8]| {
-        let atv = encode_sequence(&[encode_oid(id), encode_tlv(tag_byte, value)].concat());
-        encode_tlv(tag::SET, &atv)
+        let atv = encode_sequence(
+            &[
+                encode_oid(id),
+                encode_tlv(straumr_crypto::der::tag::Tag::new(tag_byte).unwrap(), value),
+            ]
+            .concat(),
+        );
+        encode_tlv(tag::Tag::SET, &atv)
     };
     let cn = |tag_byte, value: &[u8]| one(oid::COMMON_NAME, tag_byte, value);
     let empty = cn(tag::UTF8_STRING, b"");
@@ -451,10 +483,18 @@ fn a_blank_name_is_not_signed() {
 fn a_subject_is_read_with_every_address() {
     let der = encode_sequence(
         &[
-            rdn(oid::COMMON_NAME, tag::UTF8_STRING, "x"),
-            rdn(oid::EMAIL_ADDRESS, tag::IA5_STRING, "a@example.com"),
-            rdn(oid::COMMON_NAME, tag::UTF8_STRING, "y"),
-            rdn(oid::EMAIL_ADDRESS, tag::IA5_STRING, "b@example.org"),
+            rdn(oid::COMMON_NAME, tag::TextTag::UTF8_STRING, "x"),
+            rdn(
+                oid::EMAIL_ADDRESS,
+                tag::TextTag::IA5_STRING,
+                "a@example.com",
+            ),
+            rdn(oid::COMMON_NAME, tag::TextTag::UTF8_STRING, "y"),
+            rdn(
+                oid::EMAIL_ADDRESS,
+                tag::TextTag::IA5_STRING,
+                "b@example.org",
+            ),
         ]
         .concat(),
     );
@@ -477,7 +517,7 @@ fn name_with_cn(value: &[u8]) -> Vec<u8> {
     atv.push(u8::try_from(value.len()).unwrap());
     atv.extend_from_slice(value);
     let atv = encode_sequence(&atv); // AttributeTypeAndValue SEQUENCE
-    let set = encode_tlv(tag::SET, &atv); // RelativeDistinguishedName SET
+    let set = encode_tlv(tag::Tag::SET, &atv); // RelativeDistinguishedName SET
     encode_sequence(&set) // Name SEQUENCE OF RDN
 }
 
@@ -492,7 +532,13 @@ fn decode_accepts_clean_common_name() {
 /// Encodes one AttributeTypeAndValue SEQUENCE with `id` as the type and
 /// a UTF8String `value`.
 fn atv(id: Oid<'_>, value: &str) -> Vec<u8> {
-    encode_sequence(&[encode_oid(id), encode_string(tag::UTF8_STRING, value)].concat())
+    encode_sequence(
+        &[
+            encode_oid(id),
+            encode_string(tag::TextTag::UTF8_STRING, value),
+        ]
+        .concat(),
+    )
 }
 
 #[test]
@@ -501,13 +547,13 @@ fn decode_parses_multi_valued_rdn() {
     // surfaced - dropping the trailing one would let two distinct names
     // render identically.
     let set = encode_tlv(
-        tag::SET,
+        tag::Tag::SET,
         &[atv(oid::COMMON_NAME, "leaf"), atv(oid::ORGANIZATION, "org")].concat(),
     );
     let unsorted = encode_sequence(&set);
     assert!(decode(&mut Reader::new(&unsorted)).is_err());
     let set = encode_tlv(
-        tag::SET,
+        tag::Tag::SET,
         &[atv(oid::ORGANIZATION, "org"), atv(oid::COMMON_NAME, "leaf")].concat(),
     );
     let der = encode_sequence(&set);
@@ -521,7 +567,7 @@ fn decode_parses_multi_valued_rdn() {
 fn decode_rejects_empty_rdn_set() {
     // RelativeDistinguishedName ::= SET SIZE (1..MAX): an empty SET is
     // malformed.
-    let set = encode_tlv(tag::SET, &[]);
+    let set = encode_tlv(tag::Tag::SET, &[]);
     let der = encode_sequence(&set);
     let mut r = Reader::new(&der);
     assert!(decode(&mut r).is_err());
@@ -531,9 +577,13 @@ fn decode_rejects_empty_rdn_set() {
 fn decode_rejects_trailing_bytes_inside_atv() {
     // An AttributeTypeAndValue with trailing garbage after the value must
     // be rejected, not silently accepted.
-    let mut inner = [encode_oid(oid::COMMON_NAME), encode_string(0x0c, "x")].concat();
+    let mut inner = [
+        encode_oid(oid::COMMON_NAME),
+        encode_string(straumr_crypto::der::tag::TextTag::fixed::<0x0c>(), "x"),
+    ]
+    .concat();
     inner.push(0x00); // trailing junk inside the ATV SEQUENCE
-    let set = encode_tlv(tag::SET, &encode_sequence(&inner));
+    let set = encode_tlv(tag::Tag::SET, &encode_sequence(&inner));
     let der = encode_sequence(&set);
     let mut r = Reader::new(&der);
     assert!(decode(&mut r).is_err());
@@ -547,7 +597,10 @@ fn name_with_cn_tag(tag: u8, body: &[u8]) -> Vec<u8> {
     atv.push(u8::try_from(body.len()).unwrap());
     atv.extend_from_slice(body);
     let atv = encode_sequence(&atv);
-    let set = encode_tlv(straumr_crypto::der::tag::SET, &atv);
+    let set = encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<{ straumr_crypto::der::tag::SET }>(),
+        &atv,
+    );
     encode_sequence(&set)
 }
 

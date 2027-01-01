@@ -590,9 +590,9 @@ mod tests {
         let mut roots = RootCertStore::new();
         assert_eq!(
             roots.add_der(&der[..]),
-            Err(StoreError::Certificate(refused))
+            Err(StoreError::Certificate(refused.clone()))
         );
-        assert_eq!(CertificateRef::read(&der).err(), Some(refused));
+        assert_eq!(CertificateRef::read(&der).err(), Some(refused.clone()));
         assert_eq!(Certificate::from_der(der).err(), Some(refused));
     }
 }

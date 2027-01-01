@@ -884,7 +884,7 @@ fn app(row: &Row, calls: &Calls) -> App {
     let mut app = App::default();
     app.max_workers(row.max_workers);
     let tunnels = Arc::clone(calls);
-    app.layer(move |req, next| {
+    app.routes.layer(move |req, next| {
         let tunnel = (req.head().method() == Method::CONNECT).then(|| {
             tunnels.fetch_add(1, Ordering::SeqCst);
             plain(&req.head()).unwrap()
@@ -898,11 +898,16 @@ fn app(row: &Row, calls: &Calls) -> App {
     });
     let mut get = |path: &'static str, reply: fn(&web::Request) -> Reply| {
         let calls = Arc::clone(calls);
-        app.route(Method::GET, path, BodyLimit(0), move |req| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let reply = reply(&req);
-            async move { reply }
-        });
+        app.routes.add(
+            Method::GET,
+            path,
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |req| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let reply = reply(&req);
+                async move { reply }
+            }),
+        );
     };
     for path in [
         "/text",
@@ -1099,23 +1104,33 @@ fn app(row: &Row, calls: &Calls) -> App {
         })
     });
     if row.needs == Needs::Runtime {
-        app.sync_layer(|req, next| next.run(req));
+        app.routes.sync_layer(|req, next| next.run(req));
     }
     let timed = Arc::clone(calls);
-    app.route(Method::GET, "/timer", BodyLimit(0), move |_| {
-        timed.fetch_add(1, Ordering::SeqCst);
-        async {
-            // real-time: a timer is what needs the runtime.
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            Response::new(FinalStatus::OK).body(TEXT)
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/timer",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            timed.fetch_add(1, Ordering::SeqCst);
+            async {
+                // real-time: a timer is what needs the runtime.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Response::new(FinalStatus::OK).body(TEXT)
+            }
+        }),
+    );
 
     let panicked = Arc::clone(calls);
-    app.blocking_route(Method::GET, "/panic", BodyLimit(0), move |_| -> Response {
-        panicked.fetch_add(1, Ordering::SeqCst);
-        panic!("{}", PANIC)
-    });
+    app.routes.add(
+        Method::GET,
+        "/panic",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| -> Response {
+            panicked.fetch_add(1, Ordering::SeqCst);
+            panic!("{}", PANIC)
+        }),
+    );
     // There is room for a request in the content of these.
     for path in [
         "/early",
@@ -1125,19 +1140,24 @@ fn app(row: &Row, calls: &Calls) -> App {
         "/swapped",
     ] {
         let calls = Arc::clone(calls);
-        let route = app.blocking_route(Method::POST, path, BodyLimit(64), move |req| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            match path {
-                "/early" => plain(&req.head()).unwrap().into(),
-                "/fail-early" => io::Error::from(ErrorKind::NotFound).into(),
-                "/panic-early" => panic!("{}", PANIC),
-                _ => {
-                    let mut byte = [0];
-                    req.body().blocking().read_exact(&mut byte).unwrap();
-                    Reply::from(Response::new(FinalStatus::OK).body(byte.to_vec()))
+        let route = app.routes.add(
+            Method::POST,
+            path,
+            BodyLimit(64),
+            straumr_server::web::Handler::blocking(move |req| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                match path {
+                    "/early" => plain(&req.head()).unwrap().into(),
+                    "/fail-early" => io::Error::from(ErrorKind::NotFound).into(),
+                    "/panic-early" => panic!("{}", PANIC),
+                    _ => {
+                        let mut byte = [0];
+                        req.body().blocking().read_exact(&mut byte).unwrap();
+                        Reply::from(Response::new(FinalStatus::OK).body(byte.to_vec()))
+                    }
                 }
-            }
-        });
+            }),
+        );
         if path == "/swapped" {
             route.layer(|_, next| {
                 let other = web::Request::build(Method::POST, "/").header("host", "a");
@@ -1147,10 +1167,15 @@ fn app(row: &Row, calls: &Calls) -> App {
     }
     let mut post = |path: &'static str, reply: fn(web::Request) -> Reply| {
         let calls = Arc::clone(calls);
-        app.blocking_route(Method::POST, path, BodyLimit(LIMIT), move |req| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            reply(req)
-        });
+        app.routes.add(
+            Method::POST,
+            path,
+            BodyLimit(LIMIT),
+            straumr_server::web::Handler::blocking(move |req| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                reply(req)
+            }),
+        );
     };
     post("/pass", |req| {
         let body = req.body().blocking().collect(BodyLimit(u64::MAX));
@@ -1181,13 +1206,18 @@ fn app(row: &Row, calls: &Calls) -> App {
         Response::new(FinalStatus::OK).into()
     });
     let relayed = Arc::clone(calls);
-    app.route(Method::POST, "/relay", BodyLimit(LIMIT), move |mut req| {
-        relayed.fetch_add(1, Ordering::SeqCst);
-        async move {
-            req.reader().read_exact(&mut [0]).await.unwrap();
-            Reply::stream(FinalStatus::OK, Some(1), req.body().take(1))
-        }
-    });
+    app.routes.add(
+        Method::POST,
+        "/relay",
+        BodyLimit(LIMIT),
+        straumr_server::web::Handler::future(move |mut req| {
+            relayed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                req.reader().read_exact(&mut [0]).await.unwrap();
+                Reply::stream(FinalStatus::OK, Some(1), req.body().take(1))
+            }
+        }),
+    );
     app
 }
 

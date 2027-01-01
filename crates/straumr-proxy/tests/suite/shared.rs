@@ -66,7 +66,7 @@ fn get(connector: HttpConnector, url: &str) -> straumr_http::Result<String> {
         connector: Arc::new(connector),
         ..Config::default()
     })?;
-    client.send(Request::get(url)?)?.text()
+    client.send(Request::get(url).build()?)?.text()
 }
 
 /// Whether the proxy's refusal was known, so that no password went out.

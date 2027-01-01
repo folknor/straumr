@@ -120,10 +120,15 @@ impl AsyncWrite for Gone {
 /// Its reply to HTTP/1.0 ends with the connection.
 fn unmeasured() -> (App, &'static [u8]) {
     let mut app = App::default();
-    app.route(crate::Method::GET, "/", crate::BodyLimit(0), |_| async {
-        let response = crate::FinalStatus::OK;
-        crate::streaming::Reply::reader(response, None, &b"all of it"[..])
-    });
+    app.routes.add(
+        crate::Method::GET,
+        "/",
+        crate::BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            let response = crate::FinalStatus::OK;
+            crate::streaming::Reply::reader(response, None, &b"all of it"[..])
+        }),
+    );
     (app, b"GET / HTTP/1.0\r\n\r\n")
 }
 
@@ -278,9 +283,12 @@ async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
     use crate::streaming::{Reply, sse};
     use crate::{BodyLimit, Method, clock::hand};
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::sse(sse::Unfinished::default())
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async { Reply::sse(sse::Unfinished::default()) }),
+    );
     let mut config = Config {
         silence: straumr_base::time::Timeout::After(Duration::from_nanos(1)),
         ..Config::default()
@@ -372,10 +380,15 @@ async fn web_driver_expiry_inside_a_handler_prevents_output() {
     cfg.transport.clocks = hand::clocks();
     cfg.transport.connection_timeout = straumr_base::time::Timeout::After(Duration::from_secs(1));
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        hand::pass(Duration::from_secs(1));
-        Response::new(FinalStatus::OK)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            hand::pass(Duration::from_secs(1));
+            Response::new(FinalStatus::OK)
+        }),
+    );
     let mut output = Vec::new();
     let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
     let failed = serve_connection(
@@ -404,10 +417,15 @@ async fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
     const EVENT: usize = 300;
     let (events, source) = async_channel::unbounded::<Vec<u8>>();
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), move |_| {
-        let source = Box::pin(source.clone()).map(Ok);
-        async { Reply::chunks(crate::FinalStatus::OK, None, source) }
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(move |_| {
+            let source = Box::pin(source.clone()).map(Ok);
+            async { Reply::chunks(crate::FinalStatus::OK, None, source) }
+        }),
+    );
     let mut cfg = Config {
         silence: straumr_base::time::Timeout::Off,
         ..Config::default()
@@ -613,9 +631,14 @@ async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_discon
         cfg.transport.clocks = hand::clocks();
         cfg.transport.connection_timeout = cfg.silence;
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| async move {
-            Reply::stream(FinalStatus::OK, None, Late(ready))
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(move |_| async move {
+                Reply::stream(FinalStatus::OK, None, Late(ready))
+            }),
+        );
         // A look behind the request would find EOF.
         let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], tokio::io::sink());
         let info = ContextInfo::default();
@@ -652,10 +675,15 @@ async fn web_driver_cancelling_the_listener_signals_its_workers() {
     let addr = listener.local_addr().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut app = App::default();
-    app.blocking_route(Method::GET, "/", BodyLimit(0), move |req| {
-        tx.try_send(req.info().clone()).unwrap();
-        Response::new(FinalStatus::OK)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::blocking(move |req| {
+            tx.try_send(req.info().clone()).unwrap();
+            Response::new(FinalStatus::OK)
+        }),
+    );
     let serving = tokio::spawn(Server::new(app).tcp(listener, std::future::pending()));
     let mut peer = TcpStream::connect(addr).await.unwrap();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
@@ -898,9 +926,12 @@ async fn no_request_is_served_once_the_stop_is_there() {
         let mut cfg = Config::default();
         cfg.transport.clocks.monotonic = Some(clock.handle());
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Response::new(FinalStatus::OK)
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(|_| async { Response::new(FinalStatus::OK) }),
+        );
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let mut output = Vec::new();
         let stream = tokio::io::join(Input(input, asked), &mut output);
@@ -971,9 +1002,12 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
         cfg.transport.clocks.monotonic = Some(clock.handle());
         cfg.http2 = Some(crate::streaming::Http2::default().with_prior_knowledge(true));
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Response::new(FinalStatus::OK)
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(|_| async { Response::new(FinalStatus::OK) }),
+        );
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let mut ask = || {
             let parts = RequestParts {
@@ -1289,10 +1323,15 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
         let (enter, entered) = tokio::sync::oneshot::channel::<()>();
         let enter = std::sync::Mutex::new(Some(enter));
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| {
-            enter.lock().unwrap().take().unwrap().send(()).unwrap();
-            std::future::pending::<Response>()
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(move |_| {
+                enter.lock().unwrap().take().unwrap().send(()).unwrap();
+                std::future::pending::<Response>()
+            }),
+        );
         let (tx, events) = std::sync::mpsc::sync_channel(16);
         let mut server = Server::new(app).with_events(tx);
         server.admission.drain_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
@@ -1416,11 +1455,16 @@ async fn what_the_application_gave_a_server_is_dropped_in_time() {
         let (stop, hook_saw) = <(Arc<std::sync::OnceLock<_>>, Arc<AtomicBool>)>::default();
         let told = Arc::clone(&stop);
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |req| {
-            told.set(req.info().stop.clone()).unwrap();
-            tx.send(req.info().stop.clone()).unwrap();
-            async { Response::new(FinalStatus::OK) }
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(move |req| {
+                told.set(req.info().stop.clone()).unwrap();
+                tx.send(req.info().stop.clone()).unwrap();
+                async { Response::new(FinalStatus::OK) }
+            }),
+        );
         let seen = Arc::new(AtomicBool::new(false));
         let (ready, is_ready) = tokio::sync::oneshot::channel();
         let shutdown = Shutdown {
@@ -1568,3 +1612,36 @@ async fn local_listener_retirement_leaves_the_runtime_free() {
 
 #[cfg(test)]
 use crate::web::{App, runtime::Server};
+
+#[test]
+fn a_driver_with_no_runtime_can_only_use_a_configured_clock() {
+    let mut cfg = Config::default();
+    assert!(matches!(
+        own_clock(&mut cfg),
+        Err(straumr_host::TokioUnavailable::NoRuntime(_))
+    ));
+    let clock = crate::clock::system();
+    cfg.transport.clocks.monotonic = Some(Arc::clone(&clock));
+    assert!(Arc::ptr_eq(&own_clock(&mut cfg).unwrap(), &clock));
+}
+
+#[cfg(unix)]
+#[cfg(panic = "unwind")]
+#[test]
+fn binding_reports_a_missing_runtime_or_io_driver() {
+    let scratch = straumr_test_support::Scratch::new("no-driver");
+    let path = scratch.path().join("s.sock");
+    let bare = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let missing = futures_lite::future::block_on(Local::bind(&path));
+    let disabled = bare.block_on(Local::bind(&path));
+    for result in [missing, disabled] {
+        let Err(error) = result else {
+            panic!("bound without an I/O driver")
+        };
+        assert!(error.get_ref().is_some_and(
+            <dyn std::error::Error + Send + Sync>::is::<straumr_host::TokioUnavailable>
+        ));
+    }
+}

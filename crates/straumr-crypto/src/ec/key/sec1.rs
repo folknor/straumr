@@ -12,13 +12,12 @@ fn check_embedded_public_key(
     seq: &mut crate::der::Reader<'_>,
     key: &EcdsaPrivateKey,
 ) -> Result<(), Error> {
-    use crate::der::{Reader, tag};
+    use crate::der::tag;
     if seq.peek_tag() != Some(tag::context::<1>()) {
         // Absent: the field is OPTIONAL, so this is a perfectly good key.
         return Ok(());
     }
-    let field = seq.read_tlv(tag::context::<1>())?;
-    let mut pr = Reader::new(field);
+    let mut pr = seq.read_nested(tag::context::<1>())?;
     let bits = pr.read_bit_string()?;
     pr.finish()?;
     check_public_point(key, bits)
@@ -40,15 +39,19 @@ fn check_public_point(key: &EcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
 impl EcdsaPrivateKey {
     /// Encodes a SEC1 `ECPrivateKey` with the named-curve OID and public key.
     pub fn to_sec1_der(&self) -> SecretBytes {
-        use crate::der::{encode_bit_string, encode_context, encode_integer, tag};
-        let scalar = crate::der::SecretWriter::tlv(tag::OCTET_STRING, &self.to_bytes());
-        // parameters [0] EXPLICIT ECParameters.
-        let params = encode_context::<0>(&self.curve().to_ec_parameters_der());
-        // publicKey [1] EXPLICIT BIT STRING (uncompressed SEC1 point).
-        let pubkey = encode_context::<1>(&encode_bit_string(&self.public_key().to_sec1()));
-        let body =
-            crate::der::SecretWriter::concat(&[&encode_integer(&[1]), &scalar, &params, &pubkey]);
-        crate::der::SecretWriter::tlv(tag::SEQUENCE, &body)
+        self.sec1_element().into_bytes()
+    }
+    pub(crate) fn sec1_element(&self) -> crate::der::SecretElement {
+        use crate::der::{Encoded, SecretWriter, tag};
+        let scalar = SecretWriter::tlv(tag::Tag::OCTET_STRING, &self.to_bytes());
+        let params = Encoded::oid(self.curve().named_curve_oid()).explicit::<0>();
+        let pubkey = Encoded::bits(&self.public_key().to_sec1()).explicit::<1>();
+        SecretWriter::sequence(&[
+            (&Encoded::integer(&[1])).into(),
+            (&scalar).into(),
+            (&params).into(),
+            (&pubkey).into(),
+        ])
     }
 
     /// Parses a SEC1 `ECPrivateKey` DER structure. The parameters are a
@@ -62,13 +65,16 @@ impl EcdsaPrivateKey {
     /// 2015. The optional `[1]` publicKey must match the scalar. Trailing
     /// data after the structure is rejected.
     pub fn from_sec1_der(der: &[u8]) -> Result<Self, Error> {
-        Self::parse_sec1(der, None)
+        Self::parse_sec1(crate::der::Reader::key(der), None)
     }
 
     // PKCS#8 can supply the curve when the inner ECPrivateKey omits it.
-    pub(crate) fn parse_sec1(der: &[u8], outer_curve: Option<CurveId>) -> Result<Self, Error> {
-        use crate::der::{Reader, tag};
-        let mut outer = Reader::new(der);
+    pub(crate) fn parse_sec1(
+        mut outer: crate::der::Reader<'_>,
+        outer_curve: Option<CurveId>,
+    ) -> Result<Self, Error> {
+        use crate::der::tag;
+
         let mut seq = outer.read_sequence()?;
         outer.finish()?;
         // version: ecPrivkeyVer1 (RFC 5915 §3).
@@ -77,11 +83,9 @@ impl EcdsaPrivateKey {
         }
         let priv_bytes = seq.read_octet_string()?;
         let curve = if seq.peek_tag() == Some(tag::context::<0>()) {
-            let params = seq.read_tlv(tag::context::<0>())?;
-            let inner = CurveId::from_ec_parameters_der(
-                crate::ec::EcParameterFormat::NamedOrExplicit,
-                params,
-            )?;
+            let params = seq.read_nested(tag::context::<0>())?;
+            let inner =
+                CurveId::read_parameters(crate::ec::EcParameterFormat::NamedOrExplicit, params)?;
             if outer_curve.is_some_and(|outer| outer != inner) {
                 return Err(Error::ConflictingCurves);
             }

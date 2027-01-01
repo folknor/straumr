@@ -158,7 +158,7 @@ fn a_refused_login_is_told_also_when_the_total_time_is_over() {
                 ..Config::default()
             })
             .unwrap();
-            let request = Request::get("http://example.invalid/").unwrap();
+            let request = Request::get("http://example.invalid/").build().unwrap();
             let error = client.send(request).err().unwrap();
             assert_eq!(
                 error.kind(),
@@ -205,7 +205,7 @@ fn queued_lookup_timeout_has_a_local_cause() {
         ..Config::default()
     })
     .unwrap();
-    let request = Request::get("http://example.invalid/").unwrap();
+    let request = Request::get("http://example.invalid/").build().unwrap();
     let error = client.send(request).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
     assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));

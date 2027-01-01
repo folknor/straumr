@@ -8,16 +8,17 @@ mod algorithm;
 mod oid;
 mod pem;
 mod writer;
-pub(crate) use writer::SecretWriter;
 pub use writer::encode_unsigned;
+pub use writer::{Encoded, Fields};
+pub(crate) use writer::{SecretElement, SecretWriter};
 
 pub use algorithm::{AlgorithmIdentifier, Parameters, algorithm_identifier};
 pub use oid::{InvalidOidArcs, Oid, OidBuf};
 pub(crate) use pem::private_candidate;
 pub use pem::{
-    CheckedPemLabel, InvalidPemLabel, PemBlock, PemBlocks, PemError, PemLabel, base64_decode,
-    base64_decode_secret, base64_encode, pem_blocks, pem_decode, pem_decode_secret, pem_encode,
-    pem_encode_secret,
+    CheckedPemLabel, CrlBoundary, InvalidPemLabel, PemBlock, PemBlocks, PemError, PemLabel,
+    base64_decode, base64_decode_secret, base64_encode, pem_blocks, pem_decode, pem_decode_secret,
+    pem_encode, pem_encode_secret,
 };
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
@@ -29,9 +30,9 @@ mod integer;
 mod reader;
 /// DER tag bytes for the supported types.
 pub mod tag;
-pub use error::Error;
-pub(crate) use integer::unsigned_magnitude;
+pub use error::{Error, Fault};
 pub use integer::{SmallCode, UnsignedInteger, integer_magnitude, unsigned_integer, unsigned_u32};
+pub(crate) use integer::{unsigned_at, unsigned_magnitude};
 pub use reader::{DerElement, Reader, is_canonical_bit_string};
 #[cfg(test)]
 mod tests;

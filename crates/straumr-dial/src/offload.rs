@@ -10,13 +10,13 @@
 //!
 //! A waker is the executor's code. It can poll the task at once, or panic. So one is
 //! called with no lock held and only after everything is up to date that a task could look
-//! at: the result, and the place, which is free or already the next caller's.
+//! at: the result, and the place, which has been returned to its pool.
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct WaiterId(u64);
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct RegistrationId(u64);
 
-use crate::locks::{LaterLock, PlacesLock};
+use crate::locks::{GroupLock, LaterLock, PlacesLock};
 use crate::socket::tuning::WAITERS;
 use std::{
     collections::BTreeMap,
@@ -33,6 +33,32 @@ use straumr_base::{
 use straumr_diagnostics::gather;
 use straumr_host::NamedThread;
 
+/// Only the queues can vouch for capacity. A thread may fail to start
+/// with the very same I/O kind.
+#[derive(Debug)]
+struct Full;
+impl std::fmt::Display for Full {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the queue for blocking work is full")
+    }
+}
+impl std::error::Error for Full
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Full {}
+
+fn full() -> io::Error {
+    io::Error::new(io::ErrorKind::QuotaExceeded, Full)
+}
+pub(crate) fn refused(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Full>)
+}
+
 /// Runs `work` on a thread of its own, and a panic of it goes on here. An error is that of the
 /// thread, which did not start.
 ///
@@ -43,11 +69,11 @@ use straumr_host::NamedThread;
 /// A logger can need what this is for, such as the roots of a policy, and nobody but this thread
 /// can give it to it. So events of the work, or that there is no thread, are told once all of that is done, unless
 /// whoever asked gathers them.
-pub(crate) async fn run<T: Send + 'static>(
+pub(crate) fn run<T: Send + 'static>(
     place: Place,
     work: impl FnOnce() -> T + Send + 'static,
     settle: impl FnOnce(Option<&T>) + Send + 'static,
-) -> io::Result<T> {
+) -> impl Future<Output = io::Result<T>> {
     let (promise, done) = channel();
     let body = move || {
         // panic: goes to whoever waits. If nobody does, `Contained` drops it.
@@ -63,23 +89,29 @@ pub(crate) async fn run<T: Send + 'static>(
                 Err(panic)
             }
         };
-        promise.put(Contained::new(outcome));
+        // Publish before returning capacity, but give those already waiting
+        // for work a wake before this caller can ask again.
+        let ready = promise.publish(Contained::new(outcome));
         drop(place);
+        drop(ready);
         drop(all);
         events.deliver();
     };
     // Somebody waits for it, so its events go where that one's go.
     let body = straumr_diagnostics::carry(body);
     // Without a thread the place and what `settle` has are given back here.
-    straumr_diagnostics::told_after(|| {
+    let started = straumr_diagnostics::told_after(|| {
         let _all = Together::begin();
         NamedThread::new(straumr_host::ThreadRole::Offload).spawn(body)
-    })?;
-    let mut result: Contained<thread::Result<T>> = done.take().await?;
-    // Leave a harmless payload in the containment guard.
-    let outcome = mem::replace(&mut *result, Err(Box::new(())));
-    // panic: Resume the worker panic on the awaiting task.
-    Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
+    });
+    async move {
+        started?;
+        let mut result: Contained<thread::Result<T>> = done.take().await?;
+        // Leave a harmless payload in the containment guard.
+        let outcome = mem::replace(&mut *result, Err(Box::new(())));
+        // panic: Resume the worker panic on the awaiting task.
+        Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
+    }
 }
 
 struct Later<T>(LaterLock<Held<T>>);
@@ -92,10 +124,8 @@ fn channel<T>() -> (Sender<T>, Receiver<T>) {
 }
 
 impl<T> Sender<T> {
-    fn publish(mut self, value: T) -> Arc<Later<T>> {
-        let cell = self.0.take().unwrap();
-        cell.complete(Some(value));
-        cell
+    fn publish(mut self, value: T) -> Ready {
+        self.0.take().unwrap().complete(Some(value))
     }
 
     pub(crate) fn put(self, value: T) {
@@ -138,11 +168,34 @@ impl<T> Shared<T> {
     }
 }
 
+// A pool can ask all callers of one load to try starting it. A wake
+// consumes their wakers, but each still counts until it stops waiting.
+impl<T: Send + Sync> std::task::Wake for Shared<T> {
+    fn wake(self: Arc<Self>) {
+        let wakes: Vec<_> = self
+            .0
+            .0
+            .lock()
+            .waiting
+            .values_mut()
+            .filter_map(Option::take)
+            .collect();
+        handoff(wakes);
+    }
+}
+
+struct Ready(BTreeMap<WaiterId, Option<CallerWaker>>);
+impl Drop for Ready {
+    fn drop(&mut self) {
+        handoff(mem::take(&mut self.0).into_values().flatten());
+    }
+}
+
 struct Held<T> {
     complete: bool,
     value: Option<T>,
     /// One for each wait that was polled and is not over, with that of its last poll.
-    waiting: BTreeMap<WaiterId, CallerWaker>,
+    waiting: BTreeMap<WaiterId, Option<CallerWaker>>,
     next: u64,
 }
 
@@ -158,13 +211,11 @@ impl<T> Default for Later<T> {
 }
 
 impl<T> Later<T> {
-    fn complete(&self, value: Option<T>) {
+    fn complete(&self, value: Option<T>) -> Ready {
         let mut held = self.0.lock();
         held.complete = true;
         held.value = value;
-        let waiting = mem::take(&mut held.waiting);
-        drop(held);
-        handoff(waiting.into_values());
+        Ready(mem::take(&mut held.waiting))
     }
 
     async fn ready(&self) -> io::Result<()> {
@@ -188,13 +239,13 @@ impl<T> Waiting<'_, T> {
         let result = if held.complete {
             Poll::Ready(Ok(()))
         } else if self.id.is_none() && held.waiting.len() >= WAITERS {
-            Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()))
+            Poll::Ready(Err(full()))
         } else {
             let id = *self.id.get_or_insert_with(|| {
                 held.next += 1;
                 WaiterId(held.next)
             });
-            waker = held.waiting.insert(id, waker.take().unwrap());
+            waker = held.waiting.insert(id, waker.take()).flatten();
             Poll::Pending
         };
         drop(held);
@@ -214,19 +265,54 @@ impl<T> Drop for Waiting<'_, T> {
     }
 }
 
-/// How many pieces of work can run at a time. Whoever finds no place free gets one in the order
-/// of asking.
+/// A release wakes all registered callers in order. The next poll that
+/// finds a free place takes it. A newcomer can overtake a waiting caller.
 pub struct Places(PlacesLock<Queue>, pub(crate) usize);
+pub(crate) struct Group(GroupLock<Queue>);
 
 struct Queue {
     free: usize,
     limit: usize,
     next: u64,
-    waiting: BTreeMap<RegistrationId, Sender<Place>>,
+    // A wake drains the map in one pass, even when every task immediately
+    // returns its place. It does not remove anyone from the queue.
+    registered: usize,
+    waiting: BTreeMap<RegistrationId, CallerWaker>,
 }
 
-/// The right to run. Dropped, it is the next one's.
-pub struct Place(Option<Arc<Places>>);
+impl Queue {
+    fn new(free: usize, limit: usize) -> Self {
+        Self {
+            free,
+            limit,
+            next: 0,
+            registered: 0,
+            waiting: BTreeMap::new(),
+        }
+    }
+
+    fn join(&mut self) -> io::Result<RegistrationId> {
+        if self.registered >= self.limit {
+            return Err(full());
+        }
+        self.registered += 1;
+        self.next += 1;
+        Ok(RegistrationId(self.next))
+    }
+
+    fn leave(&mut self, id: RegistrationId) -> Option<CallerWaker> {
+        self.registered -= 1;
+        self.waiting.remove(&id)
+    }
+
+    fn release(&mut self) -> BTreeMap<RegistrationId, CallerWaker> {
+        self.free += 1;
+        mem::take(&mut self.waiting)
+    }
+}
+
+/// The right to run, held by the worker until it returns.
+pub struct Place(Arc<Places>, Option<Arc<Group>>);
 
 impl Places {
     pub(crate) fn new(count: usize) -> Arc<Self> {
@@ -234,23 +320,14 @@ impl Places {
     }
 
     pub fn bounded(count: usize, limit: usize) -> Arc<Self> {
-        Arc::new(Self(
-            PlacesLock::new(Queue {
-                free: count,
-                waiting: BTreeMap::new(),
-                limit,
-                next: 0,
-            }),
-            count,
-        ))
+        Arc::new(Self(PlacesLock::new(Queue::new(count, limit)), count))
     }
 
-    /// A place, if one is free.
     #[cfg(test)]
     pub(crate) fn try_take(self: &Arc<Self>) -> Option<Place> {
         let mut queue = self.0.lock();
         queue.free = queue.free.checked_sub(1)?;
-        Some(Place(Some(Arc::clone(self))))
+        Some(Place(Arc::clone(self), None))
     }
 
     #[cfg(test)]
@@ -262,50 +339,143 @@ impl Places {
         struct Registration<'a>(&'a Places, RegistrationId);
         impl Drop for Registration<'_> {
             fn drop(&mut self) {
-                let sender = self.0.0.lock().waiting.remove(&self.1);
-                drop(sender);
+                let old = self.0.0.lock().leave(self.1);
+                drop(old);
             }
         }
-        let (mine, _registration) = {
+        let registration = {
             let mut queue = self.0.lock();
-            if let Some(free) = queue.free.checked_sub(1) {
-                queue.free = free;
-                return Ok(Place(Some(Arc::clone(self))));
+            if queue.free != 0 {
+                queue.free -= 1;
+                return Ok(Place(Arc::clone(self), None));
             }
-            if queue.waiting.len() >= queue.limit {
-                return Err(io::ErrorKind::QuotaExceeded.into());
-            }
-            let (send, mine) = channel();
-            queue.next += 1;
-            let id = RegistrationId(queue.next);
-            queue.waiting.insert(id, send);
-            (mine, Registration(self, id))
+            Registration(self, queue.join()?)
         };
-        // Report only after admission and outside the queue lock.
         queued();
-        mine.take().await
+        std::future::poll_fn(|cx| {
+            // Retire the last task before taking capacity. Even its destructor
+            // may need a place. Recheck after the callback and any foreign clone.
+            let old = self.0.lock().waiting.remove(&registration.1);
+            drop(old);
+            loop {
+                let mut queue = self.0.lock();
+                if queue.free != 0 {
+                    queue.free -= 1;
+                    return Poll::Ready(Ok(Place(Arc::clone(self), None)));
+                }
+                drop(queue);
+                let wake = CallerWaker::new(cx.waker());
+                let mut queue = self.0.lock();
+                if queue.free == 0 {
+                    queue.waiting.insert(registration.1, wake);
+                    return Poll::Pending;
+                }
+                drop(queue);
+                drop(wake);
+            }
+        })
+        .await
+    }
+}
+
+impl Group {
+    pub(crate) fn bounded(count: usize, limit: usize) -> Arc<Self> {
+        Arc::new(Self(GroupLock::new(Queue::new(count, limit))))
+    }
+}
+
+/// One registration per load. The group and process limits are checked
+/// together. Only the queue that currently prevents the start counts it.
+pub(crate) struct Admission {
+    places: Arc<Places>,
+    group: Option<Arc<Group>>,
+    waiting: Option<Pool>,
+}
+
+#[derive(Clone, Copy)]
+enum Pool {
+    Group(RegistrationId),
+    Process(RegistrationId),
+}
+
+impl Admission {
+    pub(crate) fn new(places: Arc<Places>, group: Option<Arc<Group>>) -> Self {
+        Self {
+            places,
+            group,
+            waiting: None,
+        }
     }
 
-    /// Who gets a place that is given back. If nobody waits it is free.
-    fn next(&self) -> Option<Sender<Place>> {
-        let mut queue = self.0.lock();
-        if let Some((_, next)) = queue.waiting.pop_first() {
-            return Some(next);
-        }
-        queue.free += 1;
-        None
+    pub(crate) fn queued(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    // The caller supplies the internal wake of the shared load and disposes
+    // of it (or its predecessor) once the start lock too is released.
+    pub(crate) fn poll(&mut self, wake: &mut Option<CallerWaker>) -> Poll<io::Result<Place>> {
+        let mut group = self.group.as_ref().map(|g| g.0.lock());
+        let mut process = self.places.0.lock();
+        // A load can find its group full again after waiting in the
+        // process queue. If the new queue is full too, refuse the load
+        // here. Staying in the old queue could miss the next release.
+        let target = match group.as_mut() {
+            Some(local) if local.free == 0 => match self.waiting {
+                Some(Pool::Group(id)) => Pool::Group(id),
+                _ => Pool::Group(local.join()?),
+            },
+            _ if process.free == 0 => match self.waiting {
+                Some(Pool::Process(id)) => Pool::Process(id),
+                _ => Pool::Process(process.join()?),
+            },
+            _ => {
+                process.free -= 1;
+                if let Some(local) = group.as_mut() {
+                    local.free -= 1;
+                }
+                return Poll::Ready(Ok(Place(Arc::clone(&self.places), self.group.clone())));
+            }
+        };
+        // Leave the old queue only after successful admission to the new
+        // one. A spurious poll can find a group full again before the
+        // process has woken us, so even a move can retire a waker.
+        let old = match (self.waiting.replace(target), target) {
+            (Some(Pool::Group(id)), Pool::Process(_)) => group.as_mut().unwrap().leave(id),
+            (Some(Pool::Process(id)), Pool::Group(_)) => process.leave(id),
+            _ => None,
+        };
+        let (queue, id) = match target {
+            Pool::Group(id) => (&mut **group.as_mut().unwrap(), id),
+            Pool::Process(id) => (&mut *process, id),
+        };
+        *wake = queue.waiting.insert(id, wake.take().unwrap()).or(old);
+        Poll::Pending
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let old = match self.waiting {
+            Some(Pool::Group(id)) => self.group.as_ref().unwrap().0.lock().leave(id),
+            Some(Pool::Process(id)) => self.places.0.lock().leave(id),
+            None => None,
+        };
+        drop(old);
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        while let Some(places) = self.0.take() {
-            let Some(next) = places.next() else { return };
-            let next = next.publish(Self(Some(places)));
-            // If that one has given up meanwhile, the place is here again.
-            let back = Arc::into_inner(next).and_then(|later| later.0.into_inner().value);
-            self.0 = back.and_then(|mut place| place.0.take());
-        }
+        let mut group = self.1.as_ref().map(|g| g.0.lock());
+        let process = self.0.0.lock().release();
+        let local = group.as_mut().map(|g| g.release());
+        drop(group);
+        handoff(
+            local
+                .into_iter()
+                .flat_map(BTreeMap::into_values)
+                .chain(process.into_values()),
+        );
     }
 }
 
@@ -361,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_after_handoff_passes_the_place_on() {
+    fn a_parked_waiter_leaves_the_place_free() {
         let places = Places::new(1);
         let held = places.try_take().unwrap();
         let mut first = Box::pin(places.take());
@@ -369,12 +539,29 @@ mod tests {
         assert!(block_on(poll_once(&mut first)).is_none());
         assert!(block_on(poll_once(&mut second)).is_none());
         drop(held);
-        assert!(block_on(poll_once(&mut second)).is_none());
-        drop(first);
         let next = block_on(poll_once(&mut second)).unwrap().unwrap();
         assert!(places.try_take().is_none());
         drop(next);
+        let resumed = block_on(poll_once(&mut first)).unwrap().unwrap();
+        assert!(places.try_take().is_none());
+        drop(resumed);
         assert!(places.try_take().is_some());
+    }
+
+    #[test]
+    fn waking_does_not_forget_the_queue_bound() {
+        let places = Places::bounded(1, 1);
+        let held = places.try_take().unwrap();
+        let mut first = Box::pin(places.take());
+        assert!(block_on(poll_once(&mut first)).is_none());
+        drop(held);
+        let newcomer = places.try_take().unwrap();
+        assert!(matches!(block_on(poll_once(places.take())), Some(Err(e)) if refused(&e)));
+        drop(first);
+        let mut next = Box::pin(places.take());
+        assert!(block_on(poll_once(&mut next)).is_none());
+        drop(newcomer);
+        assert!(matches!(block_on(poll_once(next)), Some(Ok(_))));
     }
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -478,6 +665,7 @@ mod tests {
             assert!(matches!(places.take().await,Err(e) if e.kind()==io::ErrorKind::QuotaExceeded));
         });
         assert!(places.0.lock().waiting.is_empty());
+        assert_eq!(places.0.lock().registered, 0);
         assert!(load.0.0.lock().waiting.is_empty());
     }
 
@@ -487,8 +675,9 @@ mod tests {
         let held =
             futures_lite::future::block_on(places.take_reporting(|| panic!("free place"))).unwrap();
         let next = futures_lite::future::block_on(places.take_reporting(|| {
+            assert_eq!(places.0.lock().registered, 1);
             drop(held);
-            assert!(places.try_take().is_none());
+            assert!(places.try_take().is_some());
         }))
         .unwrap();
         drop(next);
@@ -496,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn a_place_goes_to_whoever_asked_first() {
+    fn queued_tasks_are_woken_before_the_worker_caller() {
         let places = Places::new(1);
         let (release, hold) = mpsc::channel::<()>();
         let (tell, told) = mpsc::channel();
@@ -615,7 +804,7 @@ mod tests {
         });
     }
 
-    /// Also one that was given a place and did not come back for it.
+    /// Giving up after a wake returns just the registration.
     #[test]
     fn whoever_gives_up_leaves_the_place_to_the_next() {
         let places = Places::new(1);
@@ -630,8 +819,8 @@ mod tests {
             let given = waits.remove(1);
             drop(waits.remove(0));
             drop(held);
-            // It is the second one's by now, though nothing is free.
-            assert!(places.try_take().is_none());
+            assert_eq!(places.0.lock().registered, 3);
+            assert!(places.try_take().is_some());
             drop(given);
             drop(waits);
             drop(last.await.unwrap());

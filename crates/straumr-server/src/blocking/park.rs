@@ -5,18 +5,14 @@
 //! through the system's readiness poller (epoll on Linux and Android, kqueue on the BSDs and
 //! macOS, `poll` elsewhere) and hands each that has work to the server's
 //! [`Threads`], which reuses threads that have just finished.
-// Every parked session hangs on this, so it must not end in a panic: docs/lints.md. Tests are
-// left out, and so is the library as they are built with it.
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
+// Every parked session hangs on this, so it must not end in a panic: docs/lints.md.
+#![deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
 )]
 use super::{bell::Bell, endpoint::Endpoint};
 use crate::{
@@ -64,6 +60,8 @@ pub(crate) enum Interest {
     /// Nothing of the socket: the application waits, and calls
     /// [`Poller::rouse`] through its waker.
     Called,
+    /// A probe was interrupted. The application may still wake it before the retry.
+    Retry,
     /// Either of these, a ring or a call, whichever comes first: a connection
     /// with many things under way. With neither it waits like one that is called.
     Duplex {
@@ -98,7 +96,7 @@ impl Interest {
                 pump: true,
                 deferred: self == Self::Later,
             },
-            Self::Called => Signals {
+            Self::Called | Self::Retry => Signals {
                 input: false,
                 room: false,
                 notification: false,
@@ -505,6 +503,10 @@ impl Poller {
             assert!(closed, "parked twice");
             task(WakeReason::Finished);
             return None;
+        }
+        if interest == Interest::Retry {
+            // real-time: the socket cannot tell us when to retry.
+            times.look_at(SystemWake::after(crate::tuning::PACE));
         }
         let later = interest.signals().deferred;
         let mut token = None;

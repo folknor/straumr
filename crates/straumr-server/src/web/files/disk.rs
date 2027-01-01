@@ -1,4 +1,11 @@
-use super::*;
+use super::{Conditions, MediaType, Reply, Representation, method_refusal, ranked, unavailable};
+use std::{
+    io::{self, Read, Seek},
+    time::SystemTime,
+};
+use straumr_http_core::{ContentCoding, StrongTag};
+mod root;
+pub use root::RootError;
 use std::{
     fs::{File, Metadata},
     path::Path,
@@ -149,27 +156,27 @@ impl Directory {
     /// For date-only clients advance modification times by at least a second.
     /// Siblings must be strictly newer and published together. Use a release
     /// on coarse clocks.
-    pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, RootError> {
         let root = root.as_ref();
         if !root.is_absolute() {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(RootError::RelativeRoot);
         }
         #[cfg(unix)]
         let dir = {
             use rustix::fs::{Mode, OFlags, open};
-            File::from(open(
-                root,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NONBLOCK,
-                Mode::empty(),
-            )?)
+            File::from(
+                open(
+                    root,
+                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NONBLOCK,
+                    Mode::empty(),
+                )
+                .map_err(io::Error::from)?,
+            )
         };
         #[cfg(windows)]
         let dir = windows::open_root(root)?;
         if !dir.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "the document root is not a directory",
-            ));
+            return Err(RootError::NotDirectory(None));
         }
         Ok(Self {
             root: dir,
@@ -178,14 +185,18 @@ impl Directory {
     }
 
     /// Resolve a trusted relative configuration against an explicit absolute base.
-    pub fn open_at(base: &Path, root: &Path) -> io::Result<Self> {
-        if !base.is_absolute()
-            || root.has_root()
-            || root
-                .components()
-                .any(|c| matches!(c, std::path::Component::Prefix(_)))
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
+    pub fn open_at(base: &Path, root: &Path) -> Result<Self, RootError> {
+        if !base.is_absolute() {
+            return Err(RootError::RelativeBase);
+        }
+        if root.has_root() {
+            return Err(RootError::RootedChild);
+        }
+        if matches!(
+            root.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
+            return Err(RootError::PrefixedChild);
         }
         Self::open(base.join(root))
     }
@@ -200,7 +211,7 @@ impl Directory {
     /// A strong tag stands for these very bytes, so
     /// `App::compress` leaves these replies alone, as it does
     /// those of [`open`](Self::open) for their date. Deploy the siblings that clients should get.
-    pub fn open_release(root: impl AsRef<Path>, revision: Revision) -> io::Result<Self> {
+    pub fn open_release(root: impl AsRef<Path>, revision: Revision) -> Result<Self, RootError> {
         let mut directory = Self::open(root)?;
         directory.publication = Publication::Release(revision);
         Ok(directory)
@@ -218,19 +229,16 @@ impl Directory {
     /// stands for dots counts as a dot at the start.
     ///
     /// `mime` is that of this file, so one directory can have files of several types. Make
-    /// the [`ContentType`]s at setup.
+    /// the [`MediaType`]s at setup.
     ///
-    /// `now` is the wall time of the driver, `req.info().clocks.time()`, as for
-    /// [`conditional::plan`]. It also bounds the Last-Modified date when
-    /// the file's timestamp is ahead of that clock.
+    /// Pass [crate::web::Request::conditions] so the driver clock also bounds Last-Modified.
     pub fn serve(
         &self,
-        h: &RequestMessage<'_>,
+        conditions: Conditions<'_>,
         raw: crate::web::RawPath<'_>,
-        mime: ContentType<'_>,
-        now: Option<UnixTime>,
+        mime: MediaType<'_>,
     ) -> Reply {
-        match self.find(h, raw, mime, now) {
+        match self.find(conditions, raw, mime) {
             Ok(Some(reply)) => reply,
             Ok(None) => crate::FinalStatus::NOT_FOUND.into(),
             Err(error) => error.into(),
@@ -238,11 +246,11 @@ impl Directory {
     }
     fn find(
         &self,
-        h: &RequestMessage<'_>,
+        conditions: Conditions<'_>,
         raw: crate::web::RawPath<'_>,
-        mime: ContentType<'_>,
-        now: Option<UnixTime>,
+        mime: MediaType<'_>,
     ) -> io::Result<Option<Reply>> {
+        let h = &conditions.head;
         let root = Attempt {
             tail_bytes: raw.as_str().len(),
             representation: ContentCoding::Identity,
@@ -310,15 +318,15 @@ impl Directory {
                 .publication
                 .tag(&mut file, encoding)
                 .map_err(|e| attempt.error(FileOperation::Validate, e))?;
-            let delivery = Meta {
+            let delivery = Representation {
+                negotiated: true,
                 len: meta.len(),
                 tag: &tag,
                 modified,
                 encoding,
                 mime,
-            }
-            .plan(h, now);
-            return Ok(Some(delivery.send(|r, start, count| {
+            };
+            return Ok(Some(delivery.answer(conditions, |r, start, count| {
                 if let Err(e) = file.seek(io::SeekFrom::Start(start)) {
                     return attempt.error(FileOperation::Seek, e).into();
                 }

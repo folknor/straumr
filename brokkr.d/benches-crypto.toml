@@ -25,61 +25,6 @@
 # ChaCha20 and Poly1305 by themselves are in no public API. straumr_crypto::bench,
 # which only a bench build has, gives them to the bench chacha20poly1305.
 
-[data.tls_identity.ecdsa-p256.root.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
-[data.tls_identity.ecdsa-p256.leaf.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
-[data.tls_identity.ecdsa-p256.key.p8]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
-[data.tls_identity.ecdsa-p256.client-root.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/client-root.der"
-[data.tls_identity.ecdsa-p256.client-leaf.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p256/client-leaf.der"
-
-[data.tls_identity.rsa2048.root.der]
-file = "devtools/bench/fixtures/tls/rsa2048/root.der"
-[data.tls_identity.rsa2048.leaf.der]
-file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
-[data.tls_identity.rsa2048.key.p8]
-file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
-[data.tls_identity.rsa2048.client-root.der]
-file = "devtools/bench/fixtures/tls/rsa2048/client-root.der"
-[data.tls_identity.rsa2048.client-leaf.der]
-file = "devtools/bench/fixtures/tls/rsa2048/client-leaf.der"
-
-[data.tls_identity.ecdsa-p384.root.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p384/root.der"
-[data.tls_identity.ecdsa-p384.leaf.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf.der"
-[data.tls_identity.ecdsa-p384.key.p8]
-file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf-key.p8"
-[data.tls_identity.ecdsa-p384.client-root.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p384/client-root.der"
-[data.tls_identity.ecdsa-p384.client-leaf.der]
-file = "devtools/bench/fixtures/tls/ecdsa-p384/client-leaf.der"
-
-[data.tls_identity.rsa3072.root.der]
-file = "devtools/bench/fixtures/tls/rsa3072/root.der"
-[data.tls_identity.rsa3072.leaf.der]
-file = "devtools/bench/fixtures/tls/rsa3072/leaf.der"
-[data.tls_identity.rsa3072.key.p8]
-file = "devtools/bench/fixtures/tls/rsa3072/leaf-key.p8"
-[data.tls_identity.rsa3072.client-root.der]
-file = "devtools/bench/fixtures/tls/rsa3072/client-root.der"
-[data.tls_identity.rsa3072.client-leaf.der]
-file = "devtools/bench/fixtures/tls/rsa3072/client-leaf.der"
-
-[data.tls_identity.mldsa65.root.der]
-file = "devtools/bench/fixtures/tls/mldsa65/root.der"
-[data.tls_identity.mldsa65.leaf.der]
-file = "devtools/bench/fixtures/tls/mldsa65/leaf.der"
-[data.tls_identity.mldsa65.key.p8]
-file = "devtools/bench/fixtures/tls/mldsa65/leaf-key.p8"
-[data.tls_identity.mldsa65.client-root.der]
-file = "devtools/bench/fixtures/tls/mldsa65/client-root.der"
-[data.tls_identity.mldsa65.client-leaf.der]
-file = "devtools/bench/fixtures/tls/mldsa65/client-leaf.der"
-
 # The keys of the signature bench. Only the RSA ones are files: the instrument
 # makes the others from fixed bytes, which gives the same key on any revision.
 [data.signature_key.ecdsa-p256.none]
@@ -100,18 +45,13 @@ build = { from = "data.build", default = "sandybridge", help = "compile for this
 [bench_params.crypto_mask]
 mask = { choices = ["none", "alderlake", "haswell", "sandybridge", "westmere", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 
-[bench_params.tls_identity]
-identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; tls-handshake and TLS 1.2 bulk suites require ecdsa-p256, and mldsa65 is for tls-negotiation alone" }
-root = { from = "data.tls_identity.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
-leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
-key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
-
 [bench.tls-bulk]
 script_file = "../benches/crypto/tls-bulk.lua"
 description = "Application data one way through an in-memory TLS client/server pair, one forced suite"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: seal and open of a fixed byte count through Connection, suite forced on both sides" },
 ]
@@ -126,9 +66,10 @@ params.bytes = { integer = "u64", max = 9007199254740991, min = 1, help = "plain
 [bench.tls-handshake]
 script_file = "../benches/crypto/tls-handshake.lua"
 description = "Fresh full TLS 1.2 ECDHE-ECDSA handshakes offering AES-GCM and ChaCha20 in a chosen order"
-version = 3
-date = 2026-12-31
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-31, note = "The key exchange is P-384 and no longer X25519, which public servers refuse, and fewer handshakes by default" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: a fixed count of full handshakes, no resumption, counting the suite each selected" },
@@ -143,9 +84,10 @@ params.count = { integer = "u64", max = 9007199254740991, min = 1, default = "90
 [bench.tls-key-exchange]
 script_file = "../benches/crypto/tls-key-exchange.lua"
 description = "TLS 1.3 ClientHellos or whole handshakes, by the groups the client sends key shares for"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-22, note = "Added: a fixed count of first ClientHellos or full handshakes against a server that takes one group" },
 ]
@@ -161,9 +103,10 @@ params.count = { integer = "u64", max = 9007199254740991, min = 1, default = "50
 [bench.tls-negotiation]
 script_file = "../benches/crypto/tls-negotiation.lua"
 description = "Whole TLS handshakes by the versions, group and identity of the ends, with client authentication, or refused"
-version = 3
-date = 2026-12-30
+version = 4
+date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "Other certificates for the client" },
   { version = 1, date = 2026-12-25, note = "Added: a fixed count of handshakes between two Connections, each held to what the first one settled" },
@@ -183,9 +126,10 @@ params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "hands
 [bench.signature]
 script_file = "../benches/crypto/signature.lua"
 description = "Sign, verify or generate a key as a TLS 1.3 handshake does, on one or more threads that share the key"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: LocalSigner and the signature registry over fixed keys, messages and randomness" },
 ]
@@ -210,9 +154,10 @@ features = []
 [bench.key-agreement]
 script_file = "../benches/crypto/key-agreement.lua"
 description = "One end of an X25519, P-256 or P-384 key exchange: a new key, its share and the secret"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: straumr_crypto::ec, the only way to a P-256 exchange, which no server of straumr-tls takes" },
 ]
@@ -226,9 +171,10 @@ params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "key e
 [bench.p256-arithmetic]
 script_file = "../benches/crypto/p256-arithmetic.lua"
 description = "P-256 field multiplication and squaring or projective point addition and doubling"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-29, note = "Fixed public operands with an independent fixed-base check" }]
 target = "straumr-bench"
@@ -241,9 +187,10 @@ params.count = { integer = "u32", min = 1, default = "10000000", help = "operati
 [bench.digest]
 script_file = "../benches/crypto/digest.lua"
 description = "One streaming hash over a fixed byte count through straumr_crypto::hash"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: SHA-1, SHA-2, SHA3-256 and SHAKE128 over a fixed byte count in fixed-size updates" },
 ]
@@ -258,9 +205,10 @@ params.bytes = { integer = "u64", max = 9007199254740991, min = 1, help = "bytes
 [bench.chacha20poly1305]
 script_file = "../benches/crypto/chacha20poly1305.lua"
 description = "ChaCha20-Poly1305 over messages of one size, or its cipher or authenticator alone"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-28, note = "Added: the parts through straumr_crypto::bench and the AEAD through its public API" },
 ]
@@ -275,9 +223,10 @@ params.bytes = { integer = "u64", max = 9007199254740991, min = 1, help = "bytes
 [bench.mlkem]
 script_file = "../benches/crypto/mlkem.lua"
 description = "A fixed count of ML-KEM-768 or -1024 keygen, encapsulate or decapsulate through straumr_crypto::mlkem"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { date = 2026-12-25, note = "Added --set 1024. Without it the work, and what runs pair on, is as before" },
   { version = 1, date = 2026-12-21, note = "Added: deterministic ML-KEM-768 operations, the public caller of the multi-lane Keccak" },
@@ -293,9 +242,10 @@ params.count = { integer = "u64", max = 9007199254740991, min = 1, default = "30
 [bench.ct-eq]
 script_file = "../benches/crypto/ct-eq.lua"
 description = "A fixed count of [u8]::ct_eq comparisons of one length, equal or not"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: ct_eq over a batch of opaque buffer pairs" },
 ]

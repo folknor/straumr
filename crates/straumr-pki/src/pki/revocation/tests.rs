@@ -263,14 +263,27 @@ fn a_crl_counts_by_its_number() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-    let integer = |body: &[u8]| encode_tlv(tag::INTEGER, body);
-    let octets = encode_tlv(tag::OCTET_STRING, &[1]);
-    let malformed = der::Error::Malformed;
+    let integer = |body: &[u8]| encode_tlv(tag::Tag::INTEGER, body);
+    let octets = encode_tlv(tag::Tag::OCTET_STRING, &[1]);
+    let malformed = |fault| der::Error::At {
+        position: 0,
+        expected: Some(tag::INTEGER),
+        fault,
+    };
     for (number, error) in [
         (None, None),
-        (Some(integer(&[0x80])), Some(malformed)),
-        (Some(integer(&[0, 0x7f])), Some(malformed)),
-        (Some(integer(&[])), Some(malformed)),
+        (
+            Some(integer(&[0x80])),
+            Some(malformed(der::Fault::NegativeInteger)),
+        ),
+        (
+            Some(integer(&[0, 0x7f])),
+            Some(malformed(der::Fault::NonMinimalInteger)),
+        ),
+        (
+            Some(integer(&[])),
+            Some(malformed(der::Fault::EmptyInteger)),
+        ),
         (
             Some([integer(&[1]), vec![5, 0]].concat()),
             Some(der::Error::TrailingData),

@@ -29,7 +29,8 @@ use std::{
     task::{Context, Poll, ready},
 };
 use straumr_base::panics::discard;
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
+#[cfg(feature = "tokio")]
 mod tests;
 
 /// Counts running synchronous calls against a limit, without a queue. The

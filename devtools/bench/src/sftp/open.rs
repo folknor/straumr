@@ -7,14 +7,13 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use straumr_bench::figure::field;
 
 use straumr_sftp::tokio::{Sftp as TokioSftp, TokioClock};
-use straumr_sftp::{ChunkSize, Clock, SessionOptions, Sftp, Sleep, TransferWindow};
+use straumr_sftp::{ChunkSize, SessionOptions, Sftp, TransferWindow};
 #[cfg(unix)]
 use tokio::net::unix::pipe;
 use tokio::runtime::{Handle, Runtime};
@@ -32,7 +31,7 @@ pub(super) const WORKER: straumr_host::ThreadRole = straumr_host::ThreadRole::St
 
 /// Any error, as the instruments report it.
 pub(super) fn say(error: impl std::error::Error) -> Failure {
-    straumr_sftp::WithCauses(error).to_string()
+    straumr_sftp::WithCauses(error).to_string().into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,7 +46,8 @@ impl Driver {
         report.describe(field::DRIVER, name.as_str());
         Ok(match name.as_str() {
             "blocking" => Self::Blocking,
-            _ => Self::Tokio,
+            "tokio-current" => Self::Tokio,
+            _ => return Err(crate::common::Class::Defect.error("unhandled choice")),
         })
     }
 }
@@ -58,7 +58,7 @@ pub(super) fn runtime() -> Result<Runtime, Failure> {
     crate::runtime::current()
         .enable_all()
         .build()
-        .map_err(|e| format!("runtime: {e}"))
+        .map_err(|e| format!("runtime: {e}").into())
 }
 
 /// The `sftp-server` that was named, or the one that the repository's own tests
@@ -66,12 +66,14 @@ pub(super) fn runtime() -> Result<Runtime, Failure> {
 pub(super) fn sftp_server(args: &mut Args) -> Result<PathBuf, Failure> {
     if let Some(path) = args.raw("sftp-server") {
         let path = std::path::absolute(path).map_err(say)?;
-        straumr_test_support::executable(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        straumr_test_support::executable(&path).map_err(|e| {
+            crate::common::Class::Unavailable.error(format!("{}: {e}", path.display()))
+        })?;
         return Ok(path);
     }
-    straumr_test_support::sftp_server_path().ok_or_else(|| {
-        "no sftp-server found; install OpenSSH's sftp-server or pass --sftp-server".to_owned()
-    })
+    straumr_test_support::HostTool::SftpServer
+        .try_path()
+        .map_err(|e| crate::common::Class::Unavailable.error(e))
 }
 
 /// A process whose stderr goes to the session, and which cannot write markers.
@@ -101,30 +103,12 @@ pub(super) struct Opener {
 
 /// A clock whose timers are those of a runtime that another thread runs.
 struct SharedClock {
-    armed: Arc<Counted>,
+    timers: Arc<Timers>,
     /// Runs the timers until this goes.
     _runtime: Runtime,
 }
 
-struct Counted {
-    clock: TokioClock,
-    armed: AtomicU64,
-}
-
-impl Clock for Counted {
-    fn base(&self) -> straumr_base::time::TimeBase {
-        self.clock.base()
-    }
-    fn now(&self) -> Instant {
-        self.clock.now()
-    }
-
-    fn sleep_until(&self, at: Instant) -> Sleep {
-        self.armed.fetch_add(1, Ordering::Relaxed);
-        self.clock.sleep_until(at)
-    }
-}
-
+use straumr_bench::clock::{CountingClock, Timers};
 impl Opener {
     /// Takes `--driver`, `--transport`, `--sftp-server`, `--rtt-ms` and
     /// `--clock`.
@@ -163,13 +147,11 @@ impl Opener {
                 .enable_time()
                 .build()
                 .map_err(|e| format!("clock runtime: {e}"))?;
-            let armed = Arc::new(Counted {
-                clock: TokioClock::from(runtime.handle().clone()),
-                armed: AtomicU64::new(0),
-            });
-            self.options.clock = Some(Arc::<Counted>::clone(&armed));
+            let timers = Arc::new(Timers::default());
+            let clock = TokioClock::try_new(runtime.handle().clone()).map_err(say)?;
+            self.options.clock = Some(Arc::new(CountingClock::new(clock, &timers)));
             self.clock = Some(SharedClock {
-                armed,
+                timers,
                 _runtime: runtime,
             });
         }
@@ -194,10 +176,10 @@ impl Opener {
     pub fn put_clock(&self, report: &mut Report) {
         if let Some(clock) = &self.clock {
             // From the handshake to the end of the last session.
-            report.measure(
-                field::TIMERS_ARMED,
-                clock.armed.armed.load(Ordering::Relaxed),
-            );
+            let sample = clock.timers.snapshot();
+            report.measure(field::TIMERS_ARMED, sample.armed);
+            report.measure(field::TIMERS_FIRED, sample.fired);
+            report.measure(field::TIMERS_CANCELLED, sample.cancelled);
         }
     }
 
@@ -239,7 +221,9 @@ impl Opener {
                 // Tokio reads and writes anonymous pipes on Unix alone.
                 #[cfg(not(unix))]
                 {
-                    Err("--transport io with --driver tokio-current is for Unix".to_owned())
+                    Err("--transport io with --driver tokio-current is for Unix"
+                        .to_owned()
+                        .into())
                 }
             }
             Transport::Process(server) => {
@@ -270,7 +254,8 @@ pub(super) fn put_live(opener: &Opener, report: &mut Report) -> Result<(), Failu
     if (readers, stderr) != wanted {
         return Err(format!(
             "{readers} reading threads and {stderr} readers of stderr, not {wanted:?}"
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -282,7 +267,11 @@ pub(super) fn put_live(opener: &Opener, report: &mut Report) -> Result<(), Failu
 /// takes no notice.
 pub(super) fn stubborn_command(server: &Path, address: &str) -> Result<Command, Failure> {
     let exe = crate::process::executable()?;
-    let mut command = Command::new(straumr_test_support::require_path("sh"));
+    let mut command = Command::new(
+        straumr_test_support::HostTool::Sh
+            .try_path()
+            .map_err(|e| crate::common::Class::Unavailable.error(e))?,
+    );
     command
         .arg("-c")
         .arg(r#""$1"; exec "$2" --peer "$4" --address "$3""#)
@@ -348,10 +337,10 @@ impl Holders {
         for socket in &self.here {
             match socket.peek(&mut [0]) {
                 Ok(0) => {}
-                Ok(_) => return Err("a holder wrote something".to_owned()),
+                Ok(_) => return Err("a holder wrote something".to_owned().into()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => alive += 1,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-                Err(e) => return Err(format!("looking after a holder: {e}")),
+                Err(e) => return Err(format!("looking after a holder: {e}").into()),
             }
         }
         Ok(alive)

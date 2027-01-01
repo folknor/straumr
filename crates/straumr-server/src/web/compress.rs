@@ -1,4 +1,4 @@
-use super::{App, BodyFilter, Reply, coding::Preferences};
+use super::{App, BodyFilter, MediaType, Reply, coding::Preferences};
 use crate::RequestMessage;
 use crate::tuning::application::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
 use straumr_http_core::{ContentCoding, EntityTag, grammar::trim_ows};
@@ -95,20 +95,19 @@ pub struct Compression {
     /// [`Reply::compress_with`].
     pub min_length: u64,
     /// Whether a body of this media type gets smaller, by default
-    /// [`worth_compressing`]. It is given what `content-type` says ahead of
-    /// any parameters, in lower case. Skipped when the client refuses identity.
-    /// A missing or unreadable type passes this check.
+    /// [`worth_compressing`]. Missing types pass. Repeated or malformed types
+    /// skip compression when identity is acceptable. Event streams are never compressed.
     ///
     /// ```
     /// use straumr_server::web::{Compression, worth_compressing};
     ///
     /// let compression = Compression {
-    ///     worth_compressing: std::sync::Arc::new(|kind| kind != "application/x-tiles" && worth_compressing(kind)),
+    ///     worth_compressing: std::sync::Arc::new(|kind| !kind.is("application","x-tiles") && worth_compressing(kind)),
     ///     ..Compression::default()
     /// };
-    /// assert!((compression.worth_compressing)("application/json"));
+    /// assert!((compression.worth_compressing)(&straumr_server::web::MediaType::JSON));
     /// ```
-    pub worth_compressing: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    pub worth_compressing: std::sync::Arc<dyn Fn(&MediaType<'_>) -> bool + Send + Sync>,
 }
 impl std::fmt::Debug for Compression {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -138,8 +137,10 @@ impl Default for Compression {
 /// SVG, audio, video, web fonts, compressed files and archives, documents that
 /// are a zip inside, and PDF. Nor is a `multipart/x-mixed-replace`, a stream of
 /// parts that somebody waits for.
-pub fn worth_compressing(media_type: &str) -> bool {
-    let (kind, name) = media_type.split_once('/').unwrap_or((media_type, ""));
+pub fn worth_compressing(media_type: &MediaType<'_>) -> bool {
+    let kind = media_type.kind().to_ascii_lowercase();
+    let name = media_type.subtype().to_ascii_lowercase();
+    let (kind, name) = (kind.as_str(), name.as_str());
     let packed = ["+zip", "+gzip", "+zstd"]
         .iter()
         .any(|suffix| name.ends_with(suffix));
@@ -203,9 +204,9 @@ impl App {
     ///
     /// let mut app = App::default();
     /// app.compress(Compression::default());
-    /// app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
+    /// app.routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::blocking(|_| {
     ///     Response::text(straumr_server::FinalStatus::OK, &"hello ".repeat(100))
-    /// });
+    /// }));
     /// let request = Request::build(Method::GET, "/")
     ///     .header("host", "localhost")
     ///     .header("accept-encoding", "gzip")
@@ -215,7 +216,7 @@ impl App {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn compress(&mut self, options: Compression) {
-        self.compression = Some(options);
+        self.outer.compression = Some(options);
     }
 }
 
@@ -265,12 +266,23 @@ impl Reply {
         {
             return self;
         }
-        // Content-Type is one media type. Only what is before the first
-        // parameter matters here.
-        let media_type = r.header_value("content-type").and_then(|value| {
-            let value = super::field::essence(value);
-            Some(std::str::from_utf8(value).ok()?.trim().to_ascii_lowercase())
-        });
+        // Even an ambiguous declaration must not turn a possible event stream
+        // into a buffered reply. All other invalid types fail the size heuristic.
+        let mut media_type = None;
+        for field in r.header_all("content-type") {
+            if trim_ows(super::field::essence(field))
+                .eq_ignore_ascii_case(super::sse::MEDIA_TYPE.as_bytes())
+            {
+                return self;
+            }
+            media_type = Some(if media_type.is_some() {
+                None
+            } else {
+                std::str::from_utf8(field)
+                    .ok()
+                    .and_then(|s| MediaType::new(s).ok())
+            });
+        }
         // A weak tag can describe equivalent encodings. A date has no
         // explicit strength and a recipient may use it to resume a download.
         let mut tags = r.header_all("etag");
@@ -281,33 +293,26 @@ impl Reply {
         let allowed = !self.takes_over()
             && !self.has_trailers()
             && allows_encoding
-            && [
-                "last-modified",
-                "content-range",
-                "digest",
-                "content-digest",
-                "repr-digest",
-                "content-md5",
-            ]
-            .iter()
-            .all(|k| r.header_value(k).is_none())
-            && media_type.as_deref() != Some(super::sse::MEDIA_TYPE)
+            && straumr_http_core::fields::fixed_representation_fields()
+                .all(|k| r.header_value(k).is_none())
             && !r
                 .header_list("cache-control")
                 .any(|s| s.eq_ignore_ascii_case(b"no-transform"));
         if !allowed {
             return self;
         }
-        self = self.vary();
         if unchanged {
-            return self;
+            return self.vary();
         }
         if accepts.accept(ContentCoding::Identity)
             && (self.length().is_some_and(|n| n < options.min_length)
-                || media_type.is_some_and(|kind| !(options.worth_compressing)(&kind)))
+                || media_type.is_some_and(|parsed| {
+                    parsed.is_none_or(|kind| !(options.worth_compressing)(&kind))
+                }))
         {
-            return self;
+            return self.vary();
         }
+        self = self.vary();
         let setup = match accepts.ranked().find_map(|coding| options.offer(coding)) {
             Some(Offer::Encode(setup)) => setup,
             Some(Offer::Identity) => return self,
@@ -363,18 +368,14 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::{super::coding::ranked, *};
+    use crate::web::test_head;
     use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
-    use straumr_http_core::h1::{ServerConn, ServerEvent};
 
     #[test]
     fn live_encoder_admission_respects_identity_and_close() {
         for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 503)] {
-            let mut conn = ServerConn::new();
-            let wire = format!("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {offer}\r\n\r\n");
-            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
-            let ServerEvent::Request(head) = conn.poll().unwrap() else {
-                panic!("request")
-            };
+            let owned = test_head(&crate::Method::GET, &format!("Accept-Encoding: {offer}"));
+            let head = owned.view();
             let response = crate::Response::new(crate::FinalStatus::OK)
                 .header("vary", "Origin")
                 .body(vec![1; 512])
@@ -398,12 +399,8 @@ mod tests {
     #[test]
     fn a_304_varies_as_its_200_does() {
         for offer in ["gzip", "identity", "*;q=0"] {
-            let mut conn = ServerConn::new();
-            let wire = format!("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {offer}\r\n\r\n");
-            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
-            let ServerEvent::Request(head) = conn.poll().unwrap() else {
-                panic!("request")
-            };
+            let owned = test_head(&crate::Method::GET, &format!("Accept-Encoding: {offer}"));
+            let head = owned.view();
             for (field, value, varies) in [
                 ("etag", "W/\"a\"", true),
                 ("etag", "\"a\"", false),
@@ -431,12 +428,8 @@ mod tests {
 
     #[test]
     fn compression_refusal_keeps_the_request_to_close() {
-        let mut conn = ServerConn::new();
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *;q=0\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("request")
-        };
+        let owned = test_head(&crate::Method::GET, "Accept-Encoding: *;q=0");
+        let head = owned.view();
         let ok = crate::Response::new(crate::FinalStatus::OK).close();
         let reply = Reply::from(ok).compress(&head);
         assert_eq!(reply.response().status(), 406);
@@ -445,12 +438,8 @@ mod tests {
 
     #[test]
     fn compression_replaces_all_identity_fields() {
-        let mut conn = ServerConn::new();
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, identity;q=0\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("request")
-        };
+        let owned = test_head(&crate::Method::GET, "Accept-Encoding: gzip, identity;q=0");
+        let head = owned.view();
         for size in [12, crate::tuning::EAGER_COMPRESSION + 1] {
             let response = crate::Response::new(crate::FinalStatus::OK)
                 .header("content-encoding", "IDENTITY, identity")
@@ -468,12 +457,8 @@ mod tests {
 
     #[test]
     fn an_explicit_empty_body_keeps_its_encoded_length_for_head() {
-        let mut conn = ServerConn::new();
-        let wire = b"HEAD / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, identity;q=0\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("request")
-        };
+        let owned = test_head(&crate::Method::HEAD, "Accept-Encoding: gzip, identity;q=0");
+        let head = owned.view();
         let ok = crate::Response::new(crate::FinalStatus::OK);
         let mut empty = Reply::from(ok.clone().body("")).compress(&head);
         empty.for_method(&crate::Method::HEAD);
@@ -485,12 +470,8 @@ mod tests {
 
     #[test]
     fn compression_keeps_the_bytes_described_by_trailers() {
-        let mut conn = ServerConn::new();
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("request")
-        };
+        let owned = test_head(&crate::Method::GET, "Accept-Encoding: gzip");
+        let head = owned.view();
         let ok = crate::FinalStatus::OK;
         let mut reply = Reply::stream(ok, None, Cursor::new(b"abc"))
             .trailers(async { Ok(crate::web::Trailers::new().field("etag", "\"plain\"")) })
@@ -508,13 +489,32 @@ mod tests {
     }
 
     #[test]
+    fn replacing_bytes_can_discard_the_metadata_and_pending_trailers() {
+        let mut reply = Reply::from(crate::Head::new(crate::FinalStatus::OK))
+            .header("want-content-digest", "sha-256=10")
+            .trailers(async { Ok(crate::web::Trailers::new().field("etag", "\"old\"")) });
+        for name in straumr_http_core::fields::representation_fields() {
+            reply = reply.header(name, "old");
+        }
+        let reply = reply.without_representation_fields();
+        assert!(!reply.has_trailers());
+        for name in straumr_http_core::fields::representation_fields() {
+            assert!(reply.response().header_value(name).is_none());
+        }
+        assert!(
+            reply
+                .response()
+                .header_value("want-content-digest")
+                .is_some()
+        );
+    }
+    #[test]
     fn compression_checks_list_members_and_unencoded_length() {
-        let mut conn = ServerConn::new();
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: , gzip,\r\nAccept-Encoding: identity;q=0\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("request")
-        };
+        let owned = test_head(
+            &crate::Method::GET,
+            "Accept-Encoding: , gzip,\r\nAccept-Encoding: identity;q=0",
+        );
+        let head = owned.view();
         let response = crate::Head::new(crate::FinalStatus::OK)
             .header("Cache-Control", r#"example="x,no-transform,y""#);
         let denied = Reply::from(
@@ -541,17 +541,48 @@ mod tests {
 
     #[test]
     fn malformed_quoted_coding_cannot_hide_an_exclusion() {
-        let mut conn = ServerConn::new();
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *, \"oops, gzip;q=0\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let ServerEvent::Request(head) = conn.poll().unwrap() else {
-            panic!("request")
-        };
+        let owned = test_head(&crate::Method::GET, "Accept-Encoding: *, \"oops, gzip;q=0");
+        let head = owned.view();
         assert!(ranked(&head).next().is_none());
     }
 
     #[test]
+    fn compression_distinguishes_missing_invalid_and_event_types() {
+        let check = |fields: &[&str], offer: &str| {
+            let h = test_head(&crate::Method::GET, &format!("Accept-Encoding: {offer}"));
+            let mut r = crate::Response::new(crate::FinalStatus::OK);
+            for field in fields {
+                r = r.header("content-type", field.as_bytes());
+            }
+            let reply = Reply::from(r.body(vec![0; 1024])).compress(&h.view());
+            let response = reply.response();
+            (
+                response.header_value("content-encoding").is_some(),
+                response.header_value("vary").is_some(),
+            )
+        };
+        assert_eq!(check(&[], "gzip"), (true, true));
+        for fields in [
+            &["text/plain; bad"][..],
+            &["text/plain", "text/html"],
+            &["\u{a0}text/plain"],
+        ] {
+            assert_eq!(check(fields, "gzip"), (false, true));
+            assert_eq!(check(fields, "gzip, identity;q=0"), (true, true));
+        }
+        assert_eq!(
+            check(
+                &["text/html", "Text/Event-Stream; bad"],
+                "gzip, identity;q=0"
+            ),
+            (false, false)
+        );
+    }
+    #[test]
     fn worth_compressing_goes_by_what_a_type_is_made_of() {
+        for bad in ["nonsense", "", "image/svg+xml, image/png", "image"] {
+            assert!(MediaType::new(bad).is_err());
+        }
         for kind in [
             "application/json",
             "text/html",
@@ -562,15 +593,13 @@ mod tests {
             "application/x-tar",
             "application/msword",
             "multipart/mixed",
-            "nonsense",
-            "",
+            "Image/Svg+Xml; a=b",
         ] {
-            assert!(worth_compressing(kind), "{kind}");
+            assert!(worth_compressing(&MediaType::new(kind).unwrap()), "{kind}");
         }
         for kind in [
             "image/png",
-            "image/svg+xml, image/png",
-            "image",
+            "IMAGE/PNG",
             "audio/ogg",
             "video/mp4",
             "font/woff2",
@@ -584,7 +613,7 @@ mod tests {
             "application/vnd.oasis.opendocument.text",
             "multipart/x-mixed-replace",
         ] {
-            assert!(!worth_compressing(kind), "{kind}");
+            assert!(!worth_compressing(&MediaType::new(kind).unwrap()), "{kind}");
         }
     }
 

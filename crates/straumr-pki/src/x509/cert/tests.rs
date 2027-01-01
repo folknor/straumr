@@ -416,7 +416,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     fn build(f: &Fields) -> CertificateInspection {
         let mut tbs = [
             encode_context::<0>(&encode_integer(&[2])),
-            encode_tlv(tag::INTEGER, &f.serial),
+            encode_tlv(tag::Tag::INTEGER, &f.serial),
             f.algorithm.clone(),
             f.issuer.clone(),
             f.validity.to_der().unwrap(),
@@ -468,6 +468,34 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         ..base.clone()
     };
     Certificate::from_der((build(&known).to_der()).to_vec()).unwrap();
+    let unknown = Oid::from_body(&[42; 4096]).unwrap();
+    for curve in [true, false] {
+        let mut fields = known.clone();
+        let mut identifier = if curve {
+            encode_oid(algorithm_oid::EC_PUBLIC_KEY)
+        } else {
+            Vec::new()
+        };
+        identifier.extend(encode_oid(unknown));
+        fields.spki[0] = encode_sequence(&identifier);
+        let inspected = build(&fields);
+        let error = inspected.subject_public_key().unwrap_err();
+        assert_eq!(
+            Certificate::from_der(inspected.to_der().to_vec()).unwrap_err(),
+            error
+        );
+        assert!(alloc::format!("{error:?} {error}").len() < 192);
+        use crate::x509::ReportedError;
+        match (&error, error.reported()) {
+            (Error::UnknownKeyCurve(id), ReportedError::UnknownKeyCurve(_)) if curve => {
+                assert_eq!(id.oid(), unknown);
+            }
+            (Error::UnknownKeyAlgorithm(id), ReportedError::UnknownKeyAlgorithm(_)) if !curve => {
+                assert_eq!(id.oid(), unknown);
+            }
+            _ => panic!("{error:?}"),
+        }
+    }
     let check = |change: &dyn Fn(&mut Fields)| {
         let (mut fields, mut known) = (base.clone(), known.clone());
         change(&mut fields);
@@ -476,7 +504,21 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         if checked.is_err() {
             // Nothing but this change can be the reason.
             let strict = Certificate::from_der((build(&known).to_der()).to_vec());
-            assert_eq!(strict.err(), checked.err());
+            let mut expected = checked.clone().err();
+            // The RSA BIT STRING takes the outer SPKI into long-form length.
+            if let Some(Error::Der(straumr_crypto::der::Error::At { position, .. })) = &mut expected
+                && (fields.spki.first() == known.spki.first()
+                    || fields.spki.get(1) == known.spki.get(1))
+            {
+                let header = |f: &Fields| {
+                    let body = f.spki.concat();
+                    encode_sequence(&body).len() - body.len()
+                };
+                *position += header(&known) - header(&fields);
+                // For a damaged BIT STRING, account for the identifier before it too.
+                *position += known.spki[0].len() - fields.spki[0].len();
+            }
+            assert_eq!(strict.err(), expected);
         }
         checked
     };
@@ -507,14 +549,14 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         empty.clone(),
         null.clone(),
         encode_sequence(&null),
-        encode_sequence(&encode_tlv(tag::OID, &[0x80, 1])),
+        encode_sequence(&encode_tlv(tag::Tag::OID, &[0x80, 1])),
         algorithm(&[null.clone(), null.clone()].concat()),
         algorithm(&[5]),
     ] {
         assert!(check(&|f| f.algorithm = bad.clone()).is_err(), "{bad:02x?}");
         assert!(check(&|f| f.spki[0] = bad.clone()).is_err(), "{bad:02x?}");
     }
-    let nothing = encode_tlv(tag::BIT_STRING, &[0]);
+    let nothing = encode_tlv(tag::Tag::BIT_STRING, &[0]);
     assert_eq!(
         check(&|f| f.signature = nothing.clone()),
         Err(Error::Malformed(Fault::EmptySignature))
@@ -523,7 +565,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         check(&|f| f.spki[1] = nothing.clone()),
         Err(Error::Malformed(Fault::EmptyPublicKey))
     );
-    let partial = encode_tlv(tag::BIT_STRING, &[1, 2]);
+    let partial = encode_tlv(tag::Tag::BIT_STRING, &[1, 2]);
     assert!(check(&|f| f.signature = partial.clone()).is_err());
     assert!(check(&|f| f.spki[1] = partial.clone()).is_err());
     for spki in [
@@ -589,7 +631,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     // The two refusals over what this crate reads.
     let foreign = |value: Vec<u8>| {
         let atv = encode_sequence(&[encode_oid(straumr_crypto::oid!(1, 2, 3, 6)), value].concat());
-        encode_sequence(&encode_tlv(tag::SET, &atv))
+        encode_sequence(&encode_tlv(tag::Tag::SET, &atv))
     };
     let foreign = foreign(null);
     assert_eq!(
@@ -888,7 +930,7 @@ fn key_usage_rejects_invalid_unused_bits() {
 
     // BIT STRING { unused=0xFF, bits=0x80 }: structurally a BIT STRING
     // (the parser reads the TLV), but `unused > 7` is illegal.
-    let bad_bs = encode_tlv(tag::BIT_STRING, &[0xff, 0x80]);
+    let bad_bs = encode_tlv(tag::Tag::BIT_STRING, &[0xff, 0x80]);
     let ext = Extension {
         oid: oid::KEY_USAGE.into(),
         critical: true,
@@ -923,7 +965,7 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
 
     // BIT STRING { unused=1, bits=0x81 }: declares 1 unused trailing bit,
     // but that bit (the LSB) is set - illegal per DER.
-    let bad_bs = encode_tlv(tag::BIT_STRING, &[0x01, 0x81]);
+    let bad_bs = encode_tlv(tag::Tag::BIT_STRING, &[0x01, 0x81]);
     let ext = Extension {
         oid: oid::KEY_USAGE.into(),
         critical: true,
@@ -941,7 +983,7 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
     ));
 
     // A named bit list must omit all seven trailing zeros.
-    let good_bs = encode_tlv(tag::BIT_STRING, &[0x07, 0x80]);
+    let good_bs = encode_tlv(tag::Tag::BIT_STRING, &[0x07, 0x80]);
     let ext = Extension {
         oid: oid::KEY_USAGE.into(),
         critical: true,
@@ -998,7 +1040,7 @@ fn cert_rejects_intra_sequence_trailing_bytes() {
     let algid = seq.read_element().unwrap().encoded();
     let sig_bit = seq.read_element().unwrap().encoded();
     // Stray trailer: a BOOLEAN(false). 0x01 / 0x01 / 0x00.
-    let trailer = encode_tlv(0x01, &[0x00]);
+    let trailer = encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x01>(), &[0x00]);
 
     let mut body = alloc::vec::Vec::new();
     body.extend_from_slice(tbs);
@@ -1106,13 +1148,16 @@ fn a_fault_that_has_no_part_in_trust_is_that_of_its_field() {
         let cert = Certificate::from_der(forged.to_der().to_vec()).unwrap();
         let fault = read(&cert);
         assert!(fault.is_some(), "{id:?} {value:02x?}");
-        assert_eq!((inspect(&forged), unsigned), (fault, fault));
+        assert_eq!((inspect(&forged), unsigned), (fault.clone(), fault.clone()));
         let mut roots = crate::RootCertStore::new();
         roots.add_der(cert.to_der()).unwrap();
 
         let (forged, unsigned) = with(true);
         let refused = Certificate::from_der(forged.to_der().to_vec()).err();
-        assert_eq!((refused, inspect(&forged), unsigned), (fault, fault, fault));
+        assert_eq!(
+            (refused, inspect(&forged), unsigned),
+            (fault.clone(), fault.clone(), fault.clone())
+        );
         roots.add_der(forged.to_der()).unwrap_err();
     }
 }
@@ -1494,12 +1539,12 @@ fn key_usage_rejects_non_minimal_bit_string() {
         let ext = Extension {
             oid: oid::KEY_USAGE.into(),
             critical: true,
-            value: encode_tlv(tag::BIT_STRING, content),
+            value: encode_tlv(tag::Tag::BIT_STRING, content),
         };
         let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
         let issued = Certificate::fixture_self(&signer, &name, &validity(), 1, &[ext]);
         let usage = cert.key_usage();
-        assert_eq!(issued.err(), usage.as_ref().err().copied());
+        assert_eq!(issued.err(), usage.as_ref().err().cloned());
         usage
     };
     // Trailing zero octet.

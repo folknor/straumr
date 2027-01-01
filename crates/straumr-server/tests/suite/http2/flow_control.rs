@@ -234,18 +234,17 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
         let limit = Concurrency::new(1).queue(WAITING, straumr_base::time::Timeout::Off);
         let (entered, seen) = mpsc::channel();
         let mut app = app();
-        app.sync_route(
+        app.routes.add(
             Method::POST,
             "/one",
             BodyLimit(1 << 20),
-            &limit,
-            move |req| {
+            straumr_server::web::Handler::limited(&limit, move |req| {
                 entered.send(()).unwrap();
                 match req.body().blocking().collect(BodyLimit(1 << 20)) {
                     Ok(body) => Reply::from(ok().body(body.len().to_string().into_bytes())),
                     Err(error) => error.into(),
                 }
-            },
+            }),
         );
         let server = start(at, app);
         let mut client = server.client();
@@ -308,9 +307,14 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
     everywhere(|at| {
         let limit = Concurrency::new(1).queue(ROOM - 1, straumr_base::time::Timeout::Off);
         let mut app = app();
-        app.collected_route(Method::POST, "/", BodyLimit(1 << 20), &limit, |_, body| {
-            ok().body(body.len().to_string().into_bytes())
-        });
+        app.routes.add(
+            Method::POST,
+            "/",
+            BodyLimit(1 << 20),
+            straumr_server::web::Handler::collected_bytes(&limit, |_, body| {
+                ok().body(body.len().to_string().into_bytes())
+            }),
+        );
         let server = start(at, app);
         let mut client = server.client();
         let mut uploads: Vec<_> = (0..ROOM).map(|_| client.post("/")).collect();

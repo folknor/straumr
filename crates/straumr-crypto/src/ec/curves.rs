@@ -218,6 +218,7 @@ macro_rules! value_on_a_curve {
 
 value_on_a_curve! {
     /// The point of a public key.
+    #[derive(PartialEq, Eq)]
     PointOn(Affine);
     /// The scalar of a private key.
     SecretOn(SecretScalar);

@@ -270,33 +270,49 @@ fn a_san_names_somebody() {
     // A form or an attribute that only this crate cannot read.
     let rdn = |id: Oid<'_>, value: Vec<u8>| {
         encode_tlv(
-            tag::SET,
+            tag::Tag::SET,
             &encode_sequence(&[encode_oid(id), value].concat()),
         )
     };
-    let line = encode_string(tag::UTF8_STRING, "1 Street");
+    let line = encode_string(tag::TextTag::UTF8_STRING, "1 Street");
     let postal_address = rdn(straumr_crypto::oid!(2, 5, 4, 16), encode_sequence(&line));
-    let directory = |rdns: &[u8]| encode_tlv(0xa4, &encode_sequence(rdns));
+    let directory = |rdns: &[u8]| {
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa4>(),
+            &encode_sequence(rdns),
+        )
+    };
     let id = [&[0x69, 0x83][..], &[0xff; 17], &[0x7f]].concat();
     // Forms by their type, with a value beside an `otherName`'s OID.
     let type_id = [6, 3, 0x2a, 3, 4];
-    let other = |value: &[u8]| encode_tlv(0xa0, &[&type_id[..], value].concat());
-    let party = |value: &[u8]| encode_tlv(0xa5, value);
+    let other = |value: &[u8]| {
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa0>(),
+            &[&type_id[..], value].concat(),
+        )
+    };
+    let party = |value: &[u8]| encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0xa5>(), value);
     // The type "a" with the value "b", and the common name "x".
     let domain_defined = [0x30, 8, 0x30, 6, 0x13, 1, b'a', 0x13, 1, b'b'];
     let extended = [0x31, 10, 0x30, 8, 0x80, 1, 1, 0xa1, 3, 0x13, 1, b'x'];
     let unread = [
-        encode_tlv(0x88, &[0x2b, 6, 1]),
-        encode_tlv(0x88, &id),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+            &[0x2b, 6, 1],
+        ),
+        encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x88>(), &id),
         other(&[0xa0, 3, tag::UTF8_STRING, 1, b'x']),
         // Its type can have a tag number that nothing here uses.
         other(&[0xa0, 3, 0x9f, 0x1f, 0]),
         encode_tlv(
-            0xa0,
-            &[&encode_tlv(tag::OID, &id)[..], &[0xa0, 2, 5, 0]].concat(),
+            straumr_crypto::der::tag::Tag::fixed::<0xa0>(),
+            &[&encode_tlv(tag::Tag::OID, &id)[..], &[0xa0, 2, 5, 0]].concat(),
         ),
-        encode_tlv(0xa3, &[0x30, 0]),
-        encode_tlv(0xa3, &[&[0x30, 0][..], &domain_defined, &extended].concat()),
+        encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0xa3>(), &[0x30, 0]),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+            &[&[0x30, 0][..], &domain_defined, &extended].concat(),
+        ),
         party(&[0xa1, 3, tag::UTF8_STRING, 1, b'x']),
         party(&[0xa0, 3, 0x13, 1, b'x', 0xa1, 4, 0x1e, 2, 0, b'x']),
     ]
@@ -328,30 +344,54 @@ fn a_san_names_somebody() {
             let mut trailing = san;
             trailing.value.extend([5, 0]);
             let expected = Error::Der(straumr_crypto::der::Error::TrailingData);
-            assert_eq!(read(&trailing), Err(expected));
+            assert_eq!(read(&trailing), Err(expected.clone()));
             assert_eq!(issue(&[trailing]).err(), Some(expected));
         }
     }
-    let empty_rdn = encode_tlv(tag::SET, &[]);
+    let empty_rdn = encode_tlv(tag::Tag::SET, &[]);
     for bad in [
         directory(&[&postal_address[..], &empty_rdn].concat()),
         directory(&[&empty_rdn[..], &postal_address].concat()),
-        encode_tlv(0x88, &[0x2b, 0x80, 1]),
-        encode_tlv(0xa0, &[0xff]),
-        encode_tlv(0xa0, &[6, 2, 0x2b, 0x80, 0xa0, 2, 5, 0]),
-        encode_tlv(0xa0, &[0x30, 9, 6, 3, 0x2a, 3, 4, 0xa0, 2, 5, 0]),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+            &[0x2b, 0x80, 1],
+        ),
+        encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0xa0>(), &[0xff]),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa0>(),
+            &[6, 2, 0x2b, 0x80, 0xa0, 2, 5, 0],
+        ),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa0>(),
+            &[0x30, 9, 6, 3, 0x2a, 3, 4, 0xa0, 2, 5, 0],
+        ),
         other(&[]),
         other(&[0xa0, 0]),
         other(&[0xa0, 4, 5, 0, 5, 0]),
         other(&[0xa0, 2, 5, 0, 5, 0]),
         other(&[0xa1, 2, 5, 0]),
-        encode_tlv(0xa3, &[5, 0]),
-        encode_tlv(0xa3, &[0x30, 0, 0x30, 0]),
-        encode_tlv(0xa3, &[0x30, 0, 0x31, 0]),
+        encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0xa3>(), &[5, 0]),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+            &[0x30, 0, 0x30, 0],
+        ),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+            &[0x30, 0, 0x31, 0],
+        ),
         // An extended attribute is a SEQUENCE.
-        encode_tlv(0xa3, &[0x30, 0, 0x31, 3, 2, 1, 1]),
-        encode_tlv(0xa3, &[0x30, 0, 0x31, 3, 0x9f, 0x1f, 0]),
-        encode_tlv(0xa3, &[0x30, 0, 5, 0]),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+            &[0x30, 0, 0x31, 3, 2, 1, 1],
+        ),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+            &[0x30, 0, 0x31, 3, 0x9f, 0x1f, 0],
+        ),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+            &[0x30, 0, 5, 0],
+        ),
         party(&[0x30, 0]),
         party(&[0xa1, 3, tag::PRINTABLE_STRING, 1, 0]),
         // U+1F600 is beyond the plane that a BMPString has.
@@ -372,8 +412,14 @@ fn a_san_names_somebody() {
     }
     // An identifier that is none is the same defect as anywhere else.
     for bad in [
-        encode_tlv(0x88, &[0x2b, 0x80, 1]),
-        encode_tlv(0xa0, &[6, 2, 0x2b, 0x80, 0xa0, 2, 5, 0]),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+            &[0x2b, 0x80, 1],
+        ),
+        encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa0>(),
+            &[6, 2, 0x2b, 0x80, 0xa0, 2, 5, 0],
+        ),
     ] {
         let san = raw(false, &[bad]);
         let expected = Error::Der(straumr_crypto::der::Error::Malformed);
@@ -389,12 +435,24 @@ fn a_san_names_somebody() {
         (
             directory(&rdn(
                 oid::COMMON_NAME,
-                encode_string(tag::UTF8_STRING, "\n"),
+                encode_string(tag::TextTag::UTF8_STRING, "\n"),
             )),
             name(NameRule::Control),
         ),
-        (encode_tlv(0xa3, &[0x30, 0, 0x30, 0]), Fault::X400Attributes),
-        (encode_tlv(0xa3, &[0x30, 0, 0x31, 0]), Fault::X400Extensions),
+        (
+            encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+                &[0x30, 0, 0x30, 0],
+            ),
+            Fault::X400Attributes,
+        ),
+        (
+            encode_tlv(
+                straumr_crypto::der::tag::Tag::fixed::<0xa3>(),
+                &[0x30, 0, 0x31, 0],
+            ),
+            Fault::X400Extensions,
+        ),
         (
             party(&[0xa0, 2, tag::UTF8_STRING, 0, 0xa1, 2, tag::UTF8_STRING, 0]),
             part(PartyNameField::NameAssigner, PartyNameRule::Empty),
@@ -419,8 +477,14 @@ fn a_san_names_somebody() {
             party(&[0xa1, 3, tag::IA5_STRING, 1, b'x']),
             party_name(PartyNameRule::Type),
         ),
-        (encode_tlv(0x89, b"x"), Fault::AltNameForm),
-        (encode_tlv(0x87, &[10, 0, 0]), Fault::AltAddressLength),
+        (
+            encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x89>(), b"x"),
+            Fault::AltNameForm,
+        ),
+        (
+            encode_tlv(straumr_crypto::der::tag::Tag::fixed::<0x87>(), &[10, 0, 0]),
+            Fault::AltAddressLength,
+        ),
     ] {
         let foreign = directory(&postal_address);
         for entries in [
@@ -444,7 +508,13 @@ fn a_san_names_somebody() {
         (0x88, Fault::EmptyAltName(GeneralNameForm::RegisteredId)),
     ] {
         for is_critical in [false, true] {
-            let san = raw(is_critical, &[encode_tlv(form, &[])]);
+            let san = raw(
+                is_critical,
+                &[encode_tlv(
+                    straumr_crypto::der::tag::Tag::new(form).unwrap(),
+                    &[],
+                )],
+            );
             assert_eq!(read(&san), Err(Error::Malformed(fault)), "{form:02x}");
             assert_eq!(
                 issue(&[san]).err(),
@@ -456,7 +526,13 @@ fn a_san_names_somebody() {
 
     // It can be read and names nobody.
     let blank = cn(" ").to_der();
-    let san = raw(false, &[encode_tlv(0xa4, &blank)]);
+    let san = raw(
+        false,
+        &[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa4>(),
+            &blank,
+        )],
+    );
     assert_eq!(read(&san), Ok(()));
     assert_eq!(
         issue(&[san]).err(),
@@ -471,7 +547,13 @@ fn a_san_names_somebody() {
         straumr_crypto::der::encode_null(),
     ]
     .concat();
-    let san = raw(false, &[encode_tlv(0xa4, &trailing)]);
+    let san = raw(
+        false,
+        &[encode_tlv(
+            straumr_crypto::der::tag::Tag::fixed::<0xa4>(),
+            &trailing,
+        )],
+    );
     let expected = Some(Error::Der(straumr_crypto::der::Error::TrailingData));
     assert_eq!(issue(core::slice::from_ref(&san)).err(), expected);
     assert_eq!(read(&san).err(), expected);
@@ -645,7 +727,7 @@ fn an_unreadable_extension_hides_nothing() {
                 &order.extensions,
             )),
         );
-        assert_eq!(prepared.err(), issued.as_ref().err().copied());
+        assert_eq!(prepared.err(), issued.as_ref().err().cloned());
         issued
     };
     // No key is smaller than what the reader of certificates takes.
@@ -826,9 +908,15 @@ fn what_a_ca_issues_has_its_exact_name() {
     const LOCALITY: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 7);
     const SERIAL_NUMBER: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 5);
     let atv = |id: Oid<'_>, tag, text: &str| {
-        encode_sequence(&[encode_oid(id), encode_string(tag, text)].concat())
+        encode_sequence(
+            &[
+                encode_oid(id),
+                encode_string(straumr_crypto::der::tag::TextTag::new(tag).unwrap(), text),
+            ]
+            .concat(),
+        )
     };
-    let rdn = |atvs: &[Vec<u8>]| encode_tlv(tag::SET, &atvs.concat());
+    let rdn = |atvs: &[Vec<u8>]| encode_tlv(tag::Tag::SET, &atvs.concat());
     let der = encode_sequence(
         &[
             rdn(&[atv(oid::COMMON_NAME, tag::PRINTABLE_STRING, "ca")]),

@@ -288,14 +288,14 @@ impl Body {
     /// let received = Arc::new(AtomicU64::new(0));
     /// let count = Arc::clone(&received);
     /// let mut app = App::default();
-    /// app.layer(move |mut req, next| {
+    /// app.routes.layer(move |mut req, next| {
     ///     req.watch(Count(Arc::clone(&count)));
     ///     next.run(req)
     /// });
-    /// app.blocking_route(Method::POST, "/", BodyLimit(9), |req| {
+    /// app.routes.add(Method::POST, "/", BodyLimit(9), straumr_server::web::Handler::blocking(|req| {
     ///     let _data = req.body().blocking().collect(BodyLimit(9))?;
     ///     Ok::<_, BodyError>(FinalStatus::NO_CONTENT)
-    /// });
+    /// }));
     /// let request = Request::build(Method::POST, "/").header("host", "localhost").body("hello")?;
     /// app.call_blocking(request);
     /// assert_eq!(received.load(Ordering::Relaxed), 5);

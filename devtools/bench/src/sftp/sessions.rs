@@ -27,7 +27,7 @@ use super::open::{
     Driver, Holders, Opener, Transport, runtime, say, server_command, sftp_server, stubborn_command,
 };
 use super::server::Server;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Args, Failure, Outcome, Report, millis};
 
 /// How long the processes have to start, to see the end of their input, or to
 /// be gone.
@@ -82,8 +82,11 @@ struct Churn {
 }
 
 /// Runs `sftp-session`.
-pub fn churn(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+pub fn churn(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let mut opener = Opener::take(args, report)?;
     let sessions = args.u64("sessions")?;
     let concurrency = args.u64("concurrency")?;
@@ -109,23 +112,23 @@ pub fn churn(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     };
     let opener = Arc::new(opener);
     let tally = Arc::new(Tally::default());
-    match opener.driver {
-        Driver::Blocking => blocking::churn(&opener, &work, &tally, report, &mut phases)?,
+    let measured = match opener.driver {
+        Driver::Blocking => blocking::churn(&opener, &work, &tally, report, setup)?,
         Driver::Tokio => {
-            runtime()?.block_on(tokio::churn(&opener, &work, &tally, report, &mut phases))?;
+            runtime()?.block_on(tokio::churn(&opener, &work, &tally, report, setup))?
         }
-    }
+    };
     let done = tally.done.load(Ordering::Relaxed);
     if done != sessions {
-        return Err(format!("{done} sessions were closed"));
+        return Err(format!("{done} sessions were closed").into());
     }
     report.measure(field::SESSIONS_DONE, done);
     report.measure(field::PEAK_SESSIONS, tally.peak.load(Ordering::Relaxed));
     report.measure(field::OPEN_MS_MEAN, tally.mean(&tally.open_nanos));
     report.measure(field::CLOSE_MS_MEAN, tally.mean(&tally.close_nanos));
     opener.put_clock(report);
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 /// Options for sessions that are to stay for as long as the bench runs.
@@ -147,8 +150,11 @@ struct Closed {
 }
 
 /// Runs `sftp-close`.
-pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+pub fn close(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::take(args, report)?;
     let server = sftp_server(args)?;
     let count = args.u64("sessions")?;
@@ -164,7 +170,7 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             let sessions = (0..count)
                 .map(|n| {
                     Sftp::from_command(command()?, options.clone())
-                        .map_err(|e| format!("session {n}: {e}"))
+                        .map_err(|e| format!("session {n}: {e}").into())
                 })
                 .collect::<Result<Vec<_>, Failure>>()?;
             let start = Arc::new(Barrier::new(sessions.len() + 1));
@@ -180,15 +186,15 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
                     })
                 })
                 .collect();
-            phases.open_window();
-            let opened = Instant::now();
+            let measuring = setup.open();
+            let opened = measuring.started();
             start.wait();
             let closed = closers
                 .into_iter()
                 .map(|closer| closer.join().map_err(|_| "a close panicked".to_owned()))
                 .collect::<Result<Vec<_>, _>>()?;
-            phases.close_window();
-            (opened, closed)
+            let measured = measuring.close();
+            (opened, closed, measured)
         }
         Driver::Tokio => runtime()?.block_on(async {
             let mut sessions = Vec::new();
@@ -196,8 +202,8 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
                 let sftp = straumr_sftp::tokio::Sftp::from_command(command()?, options.clone());
                 sessions.push(sftp.await.map_err(|e| format!("session {n}: {e}"))?);
             }
-            phases.open_window();
-            let opened = Instant::now();
+            let measuring = setup.open();
+            let opened = measuring.started();
             let closers: Vec<_> = sessions
                 .into_iter()
                 .map(|sftp| {
@@ -212,11 +218,11 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             for closer in closers {
                 closed.push(closer.await.map_err(|e| format!("a close: {e}"))?);
             }
-            phases.close_window();
-            Ok::<_, Failure>((opened, closed))
+            let measured = measuring.close();
+            Ok::<_, Failure>((opened, closed, measured))
         })?,
     };
-    let (opened, closed) = closed;
+    let (opened, closed, measured) = closed;
     let closed: Vec<_> = closed
         .into_iter()
         .map(|(began, took, result)| Closed {
@@ -245,9 +251,7 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     report.measure(field::INPUTS_ENDED, ended);
     report.measure(field::PROCESSES_LEFT, left);
     if ended != count {
-        return Err(format!(
-            "{ended} of {count} servers saw the end of their input"
-        ));
+        return Err(format!("{ended} of {count} servers saw the end of their input").into());
     }
     for (n, closed) in closed.into_iter().enumerate() {
         closed
@@ -255,10 +259,10 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             .map_err(|e| format!("closing session {n}: {e}"))?;
     }
     if shortest < timeout {
-        return Err("a close returned before its time was up".to_owned());
+        return Err("a close returned before its time was up".to_owned().into());
     }
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 macro_rules! on_thread {
@@ -311,8 +315,8 @@ macro_rules! churns {
             work: &Churn,
             tally: &Arc<Tally>,
             report: &mut Report,
-            phases: &mut Phases<'_>,
-        ) -> Outcome {
+            setup: straumr_bench::window::Setup,
+        ) -> Result<straumr_bench::window::Closed,Failure> {
             let closers = if work.closing { work.beside } else { 0 };
             let mut holders = Holders::listen(closers)?;
             let options = lasting()?;
@@ -337,7 +341,7 @@ macro_rules! churns {
             let end = Instant::now() + session_limit();
             while !holders.complete()? {
                 if Instant::now() >= end {
-                    return Err(format!("{} servers saw the end of their input", holders.here.len()));
+                    return Err(format!("{} servers saw the end of their input", holders.here.len()).into());
                 }
                 $sleep(PAUSE) $($wait)*;
             }
@@ -347,7 +351,7 @@ macro_rules! churns {
             }
 
             let share = work.sessions / work.concurrency;
-            phases.open_window();
+            let measuring = setup.open();
             let mut workers = Vec::new();
             for _ in 0..work.concurrency {
                 let (opener, tally) = (Arc::clone(opener), Arc::clone(tally));
@@ -356,7 +360,7 @@ macro_rules! churns {
             for worker in workers {
                 worker $($join)* .map_err(|_| "a worker panicked")??;
             }
-            phases.close_window();
+            let measured=measuring.close();
 
             let live = if work.closing {
                 closing.len() as u64 - ended.load(Ordering::Relaxed)
@@ -365,7 +369,7 @@ macro_rules! churns {
             };
             report.measure(field::BESIDE_AFTER, live);
             if live != work.beside || holders.alive()? != closers {
-                return Err(format!("{live} of {} sessions beside are left", work.beside));
+                return Err(format!("{live} of {} sessions beside are left", work.beside).into());
             }
             // This lets the processes end, and with them the closes.
             drop(holders);
@@ -375,7 +379,7 @@ macro_rules! churns {
             for sftp in idle {
                 sftp.close() $($wait)* .map_err(say)?;
             }
-            Ok(())
+            Ok(measured)
         }
     };
 }

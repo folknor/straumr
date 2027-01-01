@@ -1,6 +1,6 @@
 #[cfg(test)]
 #[cfg(feature = "h2")]
-mod defaults;
+mod defaults_tests;
 pub(crate) mod dial;
 mod policy;
 mod repeat;
@@ -11,7 +11,8 @@ pub(crate) mod pool;
 
 use super::*;
 use crate::body::budget::{BodyBudget, BodyFailure};
-use crate::limits::{CHUNK, DEFAULT_REPRESENTATION_LIMIT};
+use crate::limits::DEFAULT_REPRESENTATION_LIMIT;
+use crate::tuning::body::CHUNK;
 use crate::{
     body::Reader,
     held_to,
@@ -160,39 +161,6 @@ impl BlockingClient {
         block_on(self.0.send_within(r, cutoff)).map(BlockingResponse)
     }
 }
-#[cfg(all(test, feature = "blocking"))]
-#[test]
-fn every_client_purpose_checks_the_connector() {
-    struct Rejected;
-    impl Connector for Rejected {
-        fn check(&self) -> ConnectResult<()> {
-            Err(ConnectError::new(ConnectReason::InvalidSettings))
-        }
-        fn connect(&self, _: Target) -> Connect<'_> {
-            panic!("invalid connector was dialed")
-        }
-    }
-    let cfg = || Config {
-        connector: Arc::new(Rejected),
-        ..Config::default()
-    };
-    assert_eq!(
-        BlockingClient::for_purpose(cfg(), ClientPurpose::PacScript)
-            .err()
-            .unwrap()
-            .kind(),
-        ErrorKind::Invalid
-    );
-    assert_eq!(
-        BlockingClient::try_new(cfg()).err().unwrap().kind(),
-        ErrorKind::Invalid
-    );
-    #[cfg(feature = "tokio")]
-    assert_eq!(
-        Client::try_tokio(cfg()).err().unwrap().kind(),
-        ErrorKind::Invalid
-    );
-}
 #[cfg(feature = "blocking")]
 impl Default for BlockingClient {
     fn default() -> Self {
@@ -205,35 +173,71 @@ mod body_tests;
 #[cfg(all(test, feature = "blocking"))]
 mod clock_tests;
 
-#[cfg(all(test, feature = "tokio"))]
-#[tokio::test]
-async fn spent_outer_cutoff_preserves_dispatch() {
-    let clock = Driver::Tokio.try_clock().unwrap();
-    let spent = Cutoff::after(Arc::clone(&clock), Duration::ZERO);
-    let client = Client::try_tokio(Config::default()).unwrap();
-    let request = Request::get("http://127.0.0.1/").unwrap();
-    let error = client.send_within(request, &spent).await.err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
-    assert_eq!(error.dispatch(), Some(crate::Dispatch::NotSent));
-}
-
-#[cfg(all(test, feature = "tokio"))]
-#[test]
-fn send_outside_tokio() {
-    let client = Client::try_tokio(Config::default()).unwrap();
-    let request = Request::get("http://example.org/").unwrap();
-    let origin = request.url.origin();
-    let result = futures_lite::future::block_on(client.send(request));
-    let Err(error) = result else {
-        panic!("request succeeded outside Tokio");
-    };
-    assert_eq!(error.kind(), ErrorKind::Invalid);
-    assert_eq!(error.origin(), Some(&origin));
-    assert_eq!(error.dispatch(), Some(crate::Dispatch::NotSent));
-    assert!(error.unprocessed());
-    let source = std::error::Error::source(&error).unwrap();
-    assert_eq!(
-        source.downcast_ref::<ContextError>(),
-        Some(&ContextError::Runtime)
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(all(test, feature = "blocking"))]
+    #[test]
+    fn every_client_purpose_checks_the_connector() {
+        struct Rejected;
+        impl Connector for Rejected {
+            fn check(&self) -> ConnectResult<()> {
+                Err(ConnectError::new(ConnectReason::InvalidSettings))
+            }
+            fn connect(&self, _: Target) -> Connect<'_> {
+                panic!("invalid connector was dialed")
+            }
+        }
+        let cfg = || Config {
+            connector: Arc::new(Rejected),
+            ..Config::default()
+        };
+        assert_eq!(
+            BlockingClient::for_purpose(cfg(), ClientPurpose::PacScript)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            BlockingClient::try_new(cfg()).err().unwrap().kind(),
+            ErrorKind::Invalid
+        );
+        #[cfg(feature = "tokio")]
+        assert_eq!(
+            Client::try_tokio(cfg()).err().unwrap().kind(),
+            ErrorKind::Invalid
+        );
+    }
+    #[cfg(all(test, feature = "tokio"))]
+    #[tokio::test]
+    async fn spent_outer_cutoff_preserves_dispatch() {
+        let clock = Driver::Tokio.try_clock().unwrap();
+        let spent = Cutoff::after(Arc::clone(&clock), Duration::ZERO);
+        let client = Client::try_tokio(Config::default()).unwrap();
+        let request = Request::get("http://127.0.0.1/").build().unwrap();
+        let error = client.send_within(request, &spent).await.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(error.dispatch(), Some(crate::Dispatch::NotSent));
+    }
+    #[cfg(all(test, feature = "tokio"))]
+    #[test]
+    fn send_outside_tokio() {
+        let client = Client::try_tokio(Config::default()).unwrap();
+        let request = Request::get("http://example.org/").build().unwrap();
+        let origin = request.url.origin();
+        let result = futures_lite::future::block_on(client.send(request));
+        let Err(error) = result else {
+            panic!("request succeeded outside Tokio");
+        };
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        assert_eq!(error.origin(), Some(&origin));
+        assert_eq!(error.dispatch(), Some(crate::Dispatch::NotSent));
+        assert!(error.unprocessed());
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(
+            source.downcast_ref::<ContextError>(),
+            Some(&ContextError::Runtime)
+        );
+    }
 }

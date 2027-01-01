@@ -16,7 +16,6 @@ use crate::tls::config::{
     AlpnList,
     compile::{ServerEngine, ServerEngines},
 };
-use crate::tls::connection::ConfigRng;
 use crate::tls::crypto::{Transcript, kex::tls13::ClientExchange};
 use crate::tls::{Alert, ContentType, Error, RecordRule, VersionFault};
 use crate::tls::{Due, Role, Versions};
@@ -220,25 +219,27 @@ enum ClientOpening {
     Legacy(Client12, Flight<Ephemerals>),
 }
 
+// Keep the settings here even when selection consumes a flight and then
+// fails. Session takes the queued alert before it drops Start. On success
+// the selected engine shares the settings before Start goes away.
 enum Pending {
     Client {
         plan: Arc<crate::tls::Offer>,
-        first: Box<ClientOpening>,
-        rng: ConfigRng,
+        first: Option<Box<ClientOpening>>,
+        common: Arc<crate::tls::opts::ClientCommon>,
     },
-    Server(Arc<ServerEngines>, AlpnList),
-    Routed(Arc<ServerEngines>, AlpnList, Box<DecodedHello>),
+    Server(Arc<ServerEngines>, AlpnList, Option<Box<DecodedHello>>),
 }
 
 pub(crate) enum Started {
     Client13(Box<ClientConnection>),
     Client12(Box<ClientConnection12>),
-    Server13(Box<ServerConnection<ConfigRng>>),
-    Server12(Box<ServerConnection12<ConfigRng>>),
+    Server13(Box<ServerConnection>),
+    Server12(Box<ServerConnection12>),
 }
 
 pub(crate) struct Start {
-    pending: Option<Pending>,
+    pending: Pending,
     reader: Opening,
     pub(crate) io: RecordBuffers,
     // Preserve the wire limit on an undecided offer without retaining records.
@@ -248,10 +249,7 @@ pub(crate) struct Start {
 impl Start {
     pub(crate) fn server(config: &crate::tls::ServerConfig) -> Self {
         Self {
-            pending: Some(Pending::Server(
-                Arc::clone(&config.engines),
-                config.alpn.clone(),
-            )),
+            pending: Pending::Server(Arc::clone(&config.engines), config.alpn.clone(), None),
             reader: Opening::default(),
             io: RecordBuffers::default(),
             received: 0,
@@ -267,11 +265,11 @@ impl Start {
     ) -> Self {
         reader.at = 0;
         Self {
-            pending: Some(Pending::Routed(
+            pending: Pending::Server(
                 Arc::clone(&config.engines),
                 config.alpn.clone(),
-                Box::new(offer),
-            )),
+                Some(Box::new(offer)),
+            ),
             reader,
             io: RecordBuffers::default(),
             received: 0,
@@ -280,7 +278,7 @@ impl Start {
 
     pub(crate) fn client(config: &crate::tls::ClientTarget) -> Result<Self, Error> {
         let engines = &config.engines;
-        let mut rng = ConfigRng::new(&engines.common.rng);
+        let mut rng = &engines.common.rng;
         let name = config.server_name.clone();
         let plan = Arc::clone(&engines.plan);
 
@@ -299,11 +297,11 @@ impl Start {
         let mut io = RecordBuffers::default();
         io.output.plain(ContentType::Handshake, &hello)?;
         Ok(Self {
-            pending: Some(Pending::Client {
+            pending: Pending::Client {
                 plan,
-                first: Box::new(first),
-                rng,
-            }),
+                first: Some(Box::new(first)),
+                common: Arc::clone(&engines.common),
+            },
             reader: Opening::default(),
             io,
             received: 0,
@@ -311,43 +309,40 @@ impl Start {
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.pending.is_some()
+        !self.io.sent_close_notify()
     }
     pub(crate) fn close(&mut self) -> Result<(), Error> {
         self.io.send_close_notify()?;
-        self.end();
-        Ok(())
-    }
-    fn end(&mut self) {
-        self.pending = None;
+        // A closed opening can still report a suppressed fatal alert. Release
+        // key shares and signing material now, keeping the settings alive.
+        if let Pending::Client { first, .. } = &mut self.pending {
+            *first = None;
+        }
         self.reader = Opening::default();
         self.io.discard_input();
+        Ok(())
     }
     pub(crate) fn abort(&mut self, description: crate::tls::AlertDescription) {
         self.io.send_alert(description);
-        self.end();
     }
 
     pub(crate) fn advance(&mut self, chunk: &[u8]) -> Result<Option<Started>, Error> {
-        let Some(pending) = &self.pending else {
+        if !self.active() {
             return Err(Error::InappropriateState);
-        };
-        let (role, versions) = match pending {
+        }
+        let (role, versions) = match &self.pending {
             Pending::Client { plan, .. } => (Role::Client, plan.versions),
-            Pending::Server(config, _) | Pending::Routed(config, _, _) => {
-                (Role::Server, config.plan.versions)
-            }
+            Pending::Server(config, _, _) => (Role::Server, config.plan.versions),
         };
         self.io.feed(chunk);
         match self.read(role, versions, chunk.len()) {
             Err(Error::AlertReceived(alert)) => {
                 let error = match &self.pending {
-                    Some(Pending::Client { plan, .. }) => Error::OfferRefused(
+                    Pending::Client { plan, .. } => Error::OfferRefused(
                         crate::tls::OfferRefused::new(alert, Arc::clone(plan), None),
                     ),
                     _ => Error::AlertReceived(alert),
                 };
-                self.end();
                 Err(error)
             }
             Err(error) => {
@@ -371,18 +366,23 @@ impl Start {
             }
             return Ok(None);
         }
-        let pending = self.pending.take().ok_or(InternalFault::HandshakeState)?;
-        Ok(Some(match pending {
-            Pending::Server(config, alpn) => {
-                let offer = self.reader.decode(DecodedHello::decode)?;
+        Ok(Some(match &mut self.pending {
+            Pending::Server(config, alpn, routed) => {
+                let offer = match routed.take() {
+                    Some(offer) => *offer,
+                    None => self.reader.decode(DecodedHello::decode)?,
+                };
+                let config = Arc::clone(config);
+                let alpn = alpn.clone();
                 self.select_server(&config, alpn, offer)?
             }
-            Pending::Routed(config, alpn, offer) => self.select_server(&config, alpn, *offer)?,
             Pending::Client {
                 first,
                 plan,
-                mut rng,
+                common,
             } => {
+                let first = first.take().ok_or(InternalFault::HandshakeState)?;
+                let plan = Arc::clone(plan);
                 let hello = self.reader.decode(ServerHello::decode)?;
                 let version = super::client::server_version(&hello, versions, false)?;
                 let (side, flight) = match *first {
@@ -405,7 +405,7 @@ impl Start {
                                 common: side.common,
                                 server_name: side.server_name,
                             },
-                            flight.tls12(&mut rng)?,
+                            flight.tls12(&mut &common.rng)?,
                         )
                     }
                 };
@@ -424,7 +424,6 @@ impl Start {
         alpn: AlpnList,
         offer: DecodedHello,
     ) -> Result<Started, Error> {
-        let rng = ConfigRng::new(&config.common.rng);
         let tls12 = match &config.engine {
             ServerEngine::Tls12(old) => old,
             ServerEngine::Both { tls12, .. } if !offer.offers_tls13()? => tls12,
@@ -436,7 +435,6 @@ impl Start {
                 return Ok(Started::Server13(Box::new(ServerConnection::opened(
                     Arc::clone(tls13),
                     alpn,
-                    rng,
                     opened,
                 ))));
             }
@@ -449,7 +447,6 @@ impl Start {
         Ok(Started::Server12(Box::new(ServerConnection12::opened(
             Arc::clone(tls12),
             alpn,
-            rng,
             opened,
         ))))
     }

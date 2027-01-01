@@ -102,7 +102,7 @@ impl<S> TlsStream<S> {
         self.waiters = waiters;
         let result = match result {
             Ok(value) => Attempt::Done(value),
-            Err(Stop::Failed(error)) => Attempt::Failed(StreamError(error)),
+            Err(Stop::Failed(error)) => Attempt::Failed(StreamError(error.take())),
             Err(Stop::Later(halt)) => {
                 let needs = match halt {
                     Halt::PutOff => {

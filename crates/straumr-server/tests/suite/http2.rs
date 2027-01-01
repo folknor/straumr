@@ -498,35 +498,50 @@ fn echo(body: Body) -> impl futures_lite::Stream<Item = io::Result<Vec<u8>>> + S
 /// An app with what most of the tests ask for.
 fn app() -> App {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |req| async move {
-        let head = req.head();
-        let host = head.host().unwrap().as_bytes().to_vec();
-        ok().body(host)
-    });
-    app.blocking_route(
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|req| async move {
+            let head = req.head();
+            let host = head.host().unwrap().as_bytes().to_vec();
+            ok().body(host)
+        }),
+    );
+    app.routes.add(
         Method::POST,
         "/collect",
         BodyLimit(1 << 24),
-        |req| match req.body().blocking().collect(BodyLimit(1 << 24)) {
-            Ok(body) => Reply::from(ok().body(body.len().to_string().into_bytes())),
-            Err(error) => error.into(),
-        },
+        straumr_server::web::Handler::blocking(|req| {
+            match req.body().blocking().collect(BodyLimit(1 << 24)) {
+                Ok(body) => Reply::from(ok().body(body.len().to_string().into_bytes())),
+                Err(error) => error.into(),
+            }
+        }),
     );
-    app.route(
+    app.routes.add(
         Method::POST,
         "/echo",
         BodyLimit(1 << 24),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             Reply::chunks(FinalStatus::OK, None, echo(req.body()))
                 .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
-        },
+        }),
     );
-    app.route(Method::POST, "/refuse", BodyLimit(1 << 24), |_| async {
-        Response::new(FinalStatus::FORBIDDEN).body(&b"no"[..])
-    });
-    app.route(Method::GET, "/large", BodyLimit(0), |_| async {
-        ok().body(vec![7; LARGE])
-    });
+    app.routes.add(
+        Method::POST,
+        "/refuse",
+        BodyLimit(1 << 24),
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(FinalStatus::FORBIDDEN).body(&b"no"[..])
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/large",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { ok().body(vec![7; LARGE]) }),
+    );
     app
 }
 /// How many streams were refused since work goes on for others.
@@ -560,10 +575,15 @@ fn failures(events: &[ListenerEvent]) -> Vec<(Phase, FailureCause)> {
 fn the_scheme_reaches_the_app_beside_the_transport() {
     everywhere(|at| {
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |req| async move {
-            let scheme = req.http2_scheme().unwrap().as_str();
-            ok().body(format!("{scheme} {}", req.info().tls.is_some()).into_bytes())
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|req| async move {
+                let scheme = req.http2_scheme().unwrap().as_str();
+                ok().body(format!("{scheme} {}", req.info().tls.is_some()).into_bytes())
+            }),
+        );
         let server = start(at, app);
         let mut client = server.client();
         for scheme in [Scheme::Http, Scheme::Https] {
@@ -585,14 +605,14 @@ fn a_nested_deadline_uses_the_http2_driver_even_after_request_replacement() {
         inner.request_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
         let inner = Arc::new(inner);
         let mut outer = App::default();
-        outer.layer(|_, next| async move {
+        outer.routes.layer(|_, next| async move {
             let replacement = straumr_server::web::Request::build(Method::GET, "/")
                 .header("host", "localhost")
                 .body("")
                 .unwrap();
             next.run(replacement).await
         });
-        outer.layer(move |req, _| {
+        outer.routes.layer(move |req, _| {
             let inner = Arc::clone(&inner);
             async move { inner.call(req).await }
         });
@@ -652,9 +672,12 @@ fn many_requests_share_a_connection() {
 fn a_call_streams_both_ways_and_ends_with_trailers() {
     everywhere(|at| {
         let mut app = app();
-        app.route(Method::POST, "/fail", BodyLimit(1 << 20), |_| async {
-            ok().header("grpc-status", "12")
-        });
+        app.routes.add(
+            Method::POST,
+            "/fail",
+            BodyLimit(1 << 20),
+            straumr_server::web::Handler::future(|_| async { ok().header("grpc-status", "12") }),
+        );
         let server = start(at, app);
         let window = conn::ClientConfig::default()
             .try_stream_window(WINDOW)
@@ -712,14 +735,19 @@ fn endless() -> (App, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let (begun, dropped): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
     let mut app = app();
     let counts = (Arc::clone(&begun), Arc::clone(&dropped));
-    app.route(Method::GET, "/forever", BodyLimit(0), move |_| {
-        let guard = Guard(Arc::clone(&counts.1));
-        counts.0.fetch_add(1, Ordering::SeqCst);
-        async move {
-            let _guard = guard;
-            std::future::pending::<Response>().await
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/forever",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let guard = Guard(Arc::clone(&counts.1));
+            counts.0.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let _guard = guard;
+                std::future::pending::<Response>().await
+            }
+        }),
+    );
     (app, begun, dropped)
 }
 
@@ -806,12 +834,17 @@ fn a_body_that_nobody_reads_is_not_waited_for() {
 fn a_body_that_is_too_large_is_refused() {
     everywhere(|at| {
         let mut app = app();
-        app.route(Method::POST, "/small", BodyLimit(1000), |req| async move {
-            match req.body().collect(BodyLimit(1000)).await {
-                Ok(_) => Reply::from(ok()),
-                Err(error) => error.into(),
-            }
-        });
+        app.routes.add(
+            Method::POST,
+            "/small",
+            BodyLimit(1000),
+            straumr_server::web::Handler::future(|req| async move {
+                match req.body().collect(BodyLimit(1000)).await {
+                    Ok(_) => Reply::from(ok()),
+                    Err(error) => error.into(),
+                }
+            }),
+        );
         let server = start(at, app);
         let mut client = server.client();
         let declared = [("content-length", "1001")];
@@ -851,18 +884,26 @@ fn head_is_told_no_length_that_nobody_declared() {
                 ("/filter-bare", true, false),
                 ("/filter-empty", true, true),
             ] {
-                app.route(Method::GET, path, BodyLimit(0), |_| async {
-                    ok().body(&b"content"[..])
-                });
-                app.route(Method::HEAD, path, BodyLimit(0), move |_| async move {
-                    let head = if declared { ok().body(&b""[..]) } else { ok() };
-                    let reply = Reply::from(head);
-                    if filtered {
-                        reply.filter_body(Same)
-                    } else {
-                        reply
-                    }
-                });
+                app.routes.add(
+                    Method::GET,
+                    path,
+                    BodyLimit(0),
+                    straumr_server::web::Handler::future(|_| async { ok().body(&b"content"[..]) }),
+                );
+                app.routes.add(
+                    Method::HEAD,
+                    path,
+                    BodyLimit(0),
+                    straumr_server::web::Handler::future(move |_| async move {
+                        let head = if declared { ok().body(&b""[..]) } else { ok() };
+                        let reply = Reply::from(head);
+                        if filtered {
+                            reply.filter_body(Same)
+                        } else {
+                            reply
+                        }
+                    }),
+                );
             }
             let server = start_with(at, app, |setup| {
                 let exchange = &mut setup.config.exchange;
@@ -901,22 +942,42 @@ fn head_is_told_no_length_that_nobody_declared() {
 fn a_panic_ends_one_request_and_a_broken_reply_too() {
     everywhere(|at| {
         let mut app = app();
-        app.route(Method::GET, "/panic", BodyLimit(0), |_| async {
-            if true {
-                panic!("on purpose");
-            }
-            ok()
-        });
-        app.route(Method::GET, "/short", BodyLimit(0), |_| async {
-            Reply::stream(FinalStatus::OK, Some(9), &b"part"[..])
-        });
-        app.route(Method::GET, "/switch", BodyLimit(0), |_| async {
-            Reply::upgrade(Response::switching_protocols("websocket"), ())
-        });
-        app.route(Method::GET, "/trailers", BodyLimit(0), |_| async {
-            Reply::from(ok().body(&b"x"[..]))
-                .trailers(async { Ok(Trailers::new().field("content-length", "9")) })
-        });
+        app.routes.add(
+            Method::GET,
+            "/panic",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                if true {
+                    panic!("on purpose");
+                }
+                ok()
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/short",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::stream(FinalStatus::OK, Some(9), &b"part"[..])
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/switch",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::upgrade(Response::switching_protocols("websocket"), ())
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/trailers",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::from(ok().body(&b"x"[..]))
+                    .trailers(async { Ok(Trailers::new().field("content-length", "9")) })
+            }),
+        );
         let server = start(at, app);
         let mut client = server.client();
         let call = client.post("/echo");
@@ -1027,15 +1088,25 @@ fn http2_is_agreed_on() {
 fn a_quiet_event_stream_has_heartbeats_and_a_silent_source_ends() {
     everywhere(|at| {
         let mut app = app();
-        app.route(Method::GET, "/events", BodyLimit(0), |_| async {
-            Reply::sse(futures_lite::io::AsyncReadExt::chain(
-                &b"data: 1\n\n"[..],
-                Never,
-            ))
-        });
-        app.route(Method::GET, "/silent", BodyLimit(0), |_| async {
-            Reply::stream(FinalStatus::OK, None, Never)
-        });
+        app.routes.add(
+            Method::GET,
+            "/events",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::sse(futures_lite::io::AsyncReadExt::chain(
+                    &b"data: 1\n\n"[..],
+                    Never,
+                ))
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/silent",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::stream(FinalStatus::OK, None, Never)
+            }),
+        );
         let server = start_with(at, app, |setup| {
             setup.config.silence = straumr_base::time::Timeout::After(MOMENT * 2);
             setup.config.heartbeat = straumr_base::time::Timeout::After(
@@ -1095,10 +1166,15 @@ fn an_upload_that_stops_has_a_time() {
 fn trailers_reach_a_client_of_http1() {
     everywhere(|at| {
         let mut app = app();
-        app.route(Method::GET, "/counted", BodyLimit(0), |_| async {
-            Reply::stream(FinalStatus::OK, None, &b"abc"[..])
-                .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
-        });
+        app.routes.add(
+            Method::GET,
+            "/counted",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::stream(FinalStatus::OK, None, &b"abc"[..])
+                    .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
+            }),
+        );
         let server = start(at, app);
         let mut stream = server.stream(&[b"http/1.1"]);
         stream
@@ -1132,10 +1208,15 @@ fn a_hook_offers_what_its_server_speaks() {
         let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
         let acceptor = Acceptor::new(identity.clone()).unwrap();
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), |req| async move {
-            let known = req.info().tls.as_ref().map(|tls| tls.alpn);
-            Response::text(FinalStatus::OK, &format!("{known:?}"))
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|req| async move {
+                let known = req.info().tls.as_ref().map(|tls| tls.alpn);
+                Response::text(FinalStatus::OK, &format!("{known:?}"))
+            }),
+        );
         let mut server = runtime::Server::new(app);
         // Prior knowledge is not for TLS, whoever has made it.
         server.config.http2 = http2;
@@ -1366,9 +1447,14 @@ setTimeout(() => fail('too slow'), 8000).unref();
 fn a_writer_panic_before_the_head_ends_only_its_stream() {
     everywhere(|at| {
         let mut app = app();
-        app.route(Method::GET, "/writer", BodyLimit(0), |_| async {
-            Reply::writer(FinalStatus::OK, Some(0), |_| panic!("empty writer"))
-        });
+        app.routes.add(
+            Method::GET,
+            "/writer",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::writer(FinalStatus::OK, Some(0), |_| panic!("empty writer"))
+            }),
+        );
         let server = start(at, app);
         let mut client = server.client();
         let stream = client.get("/writer");
@@ -1414,7 +1500,7 @@ fn a_watcher_sees_an_upload_that_goes_on_beside_its_reply() {
         let (tx, seen) = mpsc::channel();
         let mut app = app();
         app.rewrite_path(|path| path.trim_end_matches('/').into());
-        app.layer(move |mut req, next| {
+        app.routes.layer(move |mut req, next| {
             assert_ne!(req.head().path(), "/echo/");
             req.watch(Count(Vec::new(), false, tx.clone()));
             next.run(req)

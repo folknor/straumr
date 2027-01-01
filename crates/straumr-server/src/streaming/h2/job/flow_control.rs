@@ -107,10 +107,10 @@ fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
     let crate::streaming::reply::ReplyBody::Stream(body) =
         Reply::sse(sse::Unfinished::default()).into_body()
     else {
-        unreachable!("just made")
+        panic!("just made")
     };
     let crate::streaming::reply::Source::Async(mut source) = body.source else {
-        unreachable!("it is asynchronous")
+        panic!("it is asynchronous")
     };
     let mut out = [0; 64];
     let first = std::pin::pin!(page.source(&mut source, &mut out)).poll(&mut cx);

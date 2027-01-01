@@ -43,10 +43,9 @@ use crate::cipher::{
     Aead, AeadKey, AeadTag, Aes256, CBC_BLOCK_LEN, Nonce96, cbc_decrypt_unpad, cbc_pad_encrypt,
     valid_cbc_ciphertext_len,
 };
-use crate::der::{
-    AlgorithmIdentifier, PemLabel, Reader, algorithm_identifier, encode_integer,
-    encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
-};
+use crate::der::{AlgorithmIdentifier, Encoded, PemLabel, Reader, pem_decode_secret, pem_encode};
+#[cfg(test)]
+use crate::der::{algorithm_identifier, encode_integer, encode_octet_string, encode_sequence};
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::{Password, Salt, pbkdf2_array};
 use crate::rng::{CryptoRng, RngError};
@@ -172,8 +171,6 @@ impl From<ParameterError> for Error {
 /// Failures while writing an encrypted key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncryptError {
-    /// Internal padding or parameter encoding failed.
-    Encoding,
     /// Storage for the payload could not be reserved.
     Capacity,
     /// The generator could not supply the salt or initialization vector.
@@ -186,7 +183,6 @@ impl core::fmt::Display for EncryptError {
         match self {
             Self::Entropy(_) => f.write_str("PBES2 could not obtain randomness"),
             Self::Encryption(_) => f.write_str("PBES2 encryption failed"),
-            Self::Encoding => f.write_str("PBES2 encoding failed"),
             Self::Capacity => f.write_str("cannot reserve PBES2 payload storage"),
         }
     }
@@ -200,7 +196,7 @@ where
         match self {
             Self::Entropy(e) => Some(e),
             Self::Encryption(e) => Some(e),
-            Self::Capacity | Self::Encoding => None,
+            Self::Capacity => None,
         }
     }
 }
@@ -354,19 +350,16 @@ pub fn encrypt(
     };
 
     // 4. PBES2-params SEQUENCE.
-    let pbes2_params =
-        encode_sequence(&[encode_pbkdf2_algid(&salt, &params.kdf), cipher_algid].concat());
+    let pbes2_params = Encoded::sequence([encode_pbkdf2_algid(&salt, &params.kdf), cipher_algid]);
 
     // 5. Outer AlgorithmIdentifier.
-    let outer_algid = algorithm_identifier(
+    let outer_algid = Encoded::algorithm(
         algorithm_oid::PBES2,
-        crate::der::Parameters::element(&pbes2_params).map_err(|_cause| EncryptError::Encoding)?,
+        crate::der::Parameters::Encoded(&pbes2_params),
     );
 
     // 6. Final EncryptedPrivateKeyInfo.
-    Ok(encode_sequence(
-        &[outer_algid, encode_octet_string(&ciphertext)].concat(),
-    ))
+    Ok(Encoded::sequence([outer_algid, Encoded::octets(&ciphertext)]).into_bytes())
 }
 
 /// Decrypts the encrypted-PKCS#8 envelope with `password` under
@@ -401,7 +394,7 @@ fn open_envelope(
     limits: &Pbes2Limits,
 ) -> Result<(SecretBytes, CipherChoice), Error> {
     // ---- EncryptedPrivateKeyInfo ----
-    let mut outer = Reader::only_sequence(encrypted_pkcs8_der)?;
+    let mut outer = Reader::key(encrypted_pkcs8_der).into_sequence()?;
     let scheme = AlgorithmIdentifier::read(&mut outer)?;
     let ciphertext = outer.read_octet_string()?;
     outer.finish()?;
@@ -569,7 +562,11 @@ fn iteration_envelope(iterations: u32) -> Vec<u8> {
         ]
         .concat(),
     );
-    envelope(&params, encode_aes256_cbc_algid(&[0; 16]), &[0; 16])
+    envelope(
+        &params,
+        encode_aes256_cbc_algid(&[0; 16]).into_bytes(),
+        &[0; 16],
+    )
 }
 
 #[cfg(test)]

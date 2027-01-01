@@ -1,7 +1,7 @@
 //! What the bodies of this family are made of. Both ends know it, so each can
 //! check what it was sent at the ends of every piece, whatever its size.
 
-use crate::common::{Failure, read_fixture};
+use crate::common::Failure;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -32,7 +32,9 @@ impl Content {
     }
 
     pub fn file(path: &Path) -> Result<Self, Failure> {
-        Ok(Self::File(read_fixture(path)?.into()))
+        Ok(Self::File(
+            straumr_bench::fixture::Fixture::Roads.read(path)?.into(),
+        ))
     }
 
     pub fn len(&self) -> u64 {
@@ -78,7 +80,8 @@ impl Content {
             Err(format!(
                 "the body has something else at bytes {at} to {end} of {}",
                 self.len()
-            ))
+            )
+            .into())
         }
     }
 }

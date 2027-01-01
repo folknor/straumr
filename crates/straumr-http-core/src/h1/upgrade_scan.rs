@@ -20,9 +20,8 @@ use crate::{FieldSpan, HttpRule, Limits};
 /// refuses the call, and not the head. One line and the fields together may have at
 /// most 16 MiB each, whatever is left.
 ///
-/// A bare CR is refused as soon as the byte after it arrives, so a line that
-/// breaks more than one rule can be refused as [`HttpRule::BareCr`] when it
-/// comes in pieces and by the first rule it broke when it comes whole.
+/// Like the connection parser, this judges a line when it ends or runs out of room.
+/// If the field index cannot grow, the scan resets so the same bytes can be retried.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct UpgradeHeadScan {
     lines: LineScan,
@@ -53,12 +52,50 @@ struct UpgradeFields {
     spill: Vec<FieldSpan>,
 }
 
+/// A peer error or a local failure to store the field index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UpgradeScanError {
+    Peer(HttpRule),
+    AllocationFailed,
+}
+
+impl From<HttpRule> for UpgradeScanError {
+    fn from(error: HttpRule) -> Self {
+        Self::Peer(error)
+    }
+}
+impl From<crate::OverLimit> for UpgradeScanError {
+    fn from(limit: crate::OverLimit) -> Self {
+        Self::Peer(limit.into())
+    }
+}
+impl std::fmt::Display for UpgradeScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Peer(error) => std::fmt::Display::fmt(error, f),
+            Self::AllocationFailed => f.write_str("cannot allocate the upgrade field index"),
+        }
+    }
+}
+impl std::error::Error for UpgradeScanError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for UpgradeScanError {}
+
 impl FieldSink for UpgradeFields {
-    type Error = HttpRule;
-    fn put(&mut self, field: FieldSpan) -> Result<(), HttpRule> {
+    type Error = UpgradeScanError;
+    fn put(&mut self, field: FieldSpan) -> Result<(), Self::Error> {
         if let Some(slot) = self.inline.get_mut(self.len) {
             *slot = field;
         } else {
+            let additional = self.len + 1 - self.spill.len();
+            self.spill
+                .try_reserve(additional)
+                .or_else(|_| self.spill.try_reserve_exact(additional))
+                .map_err(|_| UpgradeScanError::AllocationFailed)?;
             if self.spill.is_empty() {
                 self.spill.extend_from_slice(&self.inline);
             }
@@ -86,12 +123,13 @@ impl UpgradeHeadScan {
     ///
     /// # Errors
     ///
-    /// Returns a syntax, framing or limit error as for [`crate::h1::parse_request_head`].
+    /// Returns [UpgradeScanError::AllocationFailed] if the index cannot grow,
+    /// otherwise a syntax, framing or limit error as for [`crate::h1::parse_request_head`].
     pub fn request<'a>(
         &'a mut self,
         bytes: &'a [u8],
         max_bytes: usize,
-    ) -> Result<crate::h1::Parsed<crate::h1::ParsedRequest<'a>>, HttpRule> {
+    ) -> Result<crate::h1::Parsed<crate::h1::ParsedRequest<'a>>, UpgradeScanError> {
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::h1::Parsed::Partial);
         };
@@ -109,18 +147,19 @@ impl UpgradeHeadScan {
     ///
     /// # Errors
     ///
-    /// Returns a syntax, framing or limit error as for [`crate::h1::parse_response_head`].
+    /// Returns [UpgradeScanError::AllocationFailed] if the index cannot grow,
+    /// otherwise a syntax, framing or limit error as for [`crate::h1::parse_response_head`].
     pub fn response<'a>(
         &'a mut self,
         bytes: &'a [u8],
         max_bytes: usize,
         method: crate::h1::ResponseContext,
-    ) -> Result<crate::h1::Parsed<crate::h1::ParsedResponse<'a>>, HttpRule> {
+    ) -> Result<crate::h1::Parsed<crate::h1::ParsedResponse<'a>>, UpgradeScanError> {
         self.follow(bytes)?;
         // Said of this reading only: the scan is that of either message, and
         // a request may have the line.
         if bytes[..bytes.len().min(max_bytes)].starts_with(b"\r\n") {
-            return Err(HttpRule::InvalidStartLine);
+            return Err(HttpRule::InvalidStartLine.into());
         }
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::h1::Parsed::Partial);
@@ -138,6 +177,8 @@ impl UpgradeHeadScan {
         if let Some(Err(e)) = self.outcome {
             return Err(e);
         }
+        // A shorter replacement cannot even be sliced at the saved offsets.
+        // For all other replacements the final pass validates the spans.
         if bytes.len() < self.seen {
             *self = Self::default();
         }
@@ -154,7 +195,7 @@ impl UpgradeHeadScan {
         &mut self,
         bytes: &[u8],
         max_bytes: usize,
-    ) -> Result<Option<(usize, Limits)>, HttpRule> {
+    ) -> Result<Option<(usize, Limits)>, UpgradeScanError> {
         self.follow(bytes)?;
         let limits = Limits::head_left(max_bytes);
         if max_bytes < self.lines.skipped() + self.lines.scanned() {
@@ -176,21 +217,27 @@ impl UpgradeHeadScan {
             self.fields.spill.clear();
             result = self.scan_lines(bytes, &limits);
         }
-        self.outcome = result.transpose();
+        self.outcome = match result {
+            Ok(done) => done.map(Ok),
+            Err(UpgradeScanError::Peer(error)) => Some(Err(error)),
+            Err(UpgradeScanError::AllocationFailed) => {
+                // The line was charged before put failed. Never charge it twice.
+                *self = Self::default();
+                return Err(UpgradeScanError::AllocationFailed);
+            }
+        };
         Ok(result?.map(|len| (len, limits)))
     }
 
-    fn scan_lines(&mut self, bytes: &[u8], limits: &Limits) -> Result<Option<usize>, HttpRule> {
+    fn scan_lines(
+        &mut self,
+        bytes: &[u8],
+        limits: &Limits,
+    ) -> Result<Option<usize>, UpgradeScanError> {
         let rest = &bytes[self.lines.skipped()..];
         let msg = &rest[self.lines.skip_empty_lines(rest, limits)..];
-        let from = self.lines.scanned().saturating_sub(1);
         let head = HeadKind::Head;
         let ScanResult::Done(len) = self.lines.advance(msg, limits, head, &mut self.fields)? else {
-            // Refuse a bare CR as soon as its following byte arrives.
-            let new = &msg[from..self.lines.scanned()];
-            if new.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') {
-                return Err(HttpRule::BareCr);
-            }
             return Ok(None);
         };
         Ok(Some(len))

@@ -236,22 +236,23 @@ fn three_prime_pkcs1_der_rejections() {
     );
     assert!(crt_exponent(&c.e, &d_of_two, &c.r).is_err());
 
-    use crate::der::Error::{Malformed, TrailingData, Truncated};
+    use crate::der::{Error as DerError, Fault, tag};
+    let end = pkcs1_blob(1, &c, &c.d, &[], false).len();
     let cases: [(&str, Vec<u8>, Error); 6] = [
         (
             "version 0 with otherPrimeInfos",
             pkcs1_blob(0, &c, &c.d, &[(&c.r, &d3, &t3)], false),
-            Error::Der(TrailingData),
+            Error::Der(DerError::trailing(end)),
         ),
         (
             "version 1 without otherPrimeInfos",
             pkcs1_blob(1, &c, &c.d, &[], false),
-            Error::Der(Truncated),
+            Error::Der(DerError::invalid(end, tag::SEQUENCE, Fault::Truncated)),
         ),
         (
             "version 1 with empty otherPrimeInfos",
             pkcs1_blob(1, &c, &c.d, &[], true),
-            Error::Der(Malformed),
+            Error::Der(DerError::invalid(end, tag::SEQUENCE, Fault::Contents)),
         ),
         (
             "r does not divide n",

@@ -90,12 +90,6 @@ impl<'a> RawHead<'a> {
         self.line
     }
 
-    /// The exact minor digit on the wire, before HTTP/1.1 compatibility rules.
-    #[must_use]
-    pub fn wire_minor(&self) -> u8 {
-        self.version().of(self.bytes)[7] - b'0'
-    }
-
     /// The protocol version as received (`HTTP/1.0`, `HTTP/1.1`, or another
     /// `HTTP/1.x`, which `version()` reports as `Http11`).
     ///

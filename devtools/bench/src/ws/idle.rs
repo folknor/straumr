@@ -3,7 +3,7 @@
 //! its CPU time while nothing happens, and a broadcast to all of them. The
 //! clients run in a process of their own, started by this one.
 
-use crate::common::{Args, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Args, Outcome, Report, millis};
 use crate::common::{Origin, Unit};
 use crate::process::SpawnPeer as _;
 use std::{
@@ -36,41 +36,46 @@ const BROADCASTS: usize = 5;
 /// Clients per loopback source address: ephemeral ports run out otherwise.
 const PER_ADDRESS: usize = 10_000;
 
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    measure(name, args, report, markers)
-        .map_err(|e| format!("{name}: {}", straumr_proxy::WithCauses(&*e)))
-}
-
-fn measure(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Result<()> {
+fn runtime(args: &mut Args) -> Result<(usize, tokio::runtime::Runtime)> {
     if !cfg!(target_os = "linux") {
         return Err("ws-idle requires Linux process counters in /proc".into());
     }
-
     let count = usize::try_from(args.u64("connections")?)?;
-    let addr = if name == "ws-client" {
-        Some(args.string("address")?.parse()?)
-    } else {
-        None
-    };
     args.finish()?;
-    let runtime = crate::runtime::host().enable_all().build()?;
     #[cfg(target_os = "linux")]
     preflight(count)?;
-    let workers = runtime.metrics().num_workers();
-    if let Some(addr) = addr {
-        println!("workers={workers}");
-        runtime.block_on(async {
+    Ok((count, crate::runtime::host().enable_all().build()?))
+}
+pub fn peer(args: &mut Args) -> Outcome {
+    fn client_run(args: &mut Args) -> Result<()> {
+        let addr = args.string("address")?.parse()?;
+        let (count, rt) = runtime(args)?;
+        println!("workers={}", rt.metrics().num_workers());
+        rt.block_on(async {
             tokio::time::timeout(
                 PING * 2 + crate::process::Step::Reply.limit(),
                 client(addr, count),
             )
             .await?
         })
-    } else {
-        crate::runtime::observed(report, workers);
-        report.measure(field::SERVER_WORKERS, workers);
-        runtime.block_on(server(count, report, markers))
     }
+    client_run(args).map_err(|e| format!("ws-client: {}", straumr_proxy::WithCauses(&*e)).into())
+}
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    let (count, rt) = runtime(args).map_err(|e| crate::common::Class::Unavailable.error(e))?;
+    let workers = rt.metrics().num_workers();
+    crate::runtime::observed(report, workers);
+    report.measure(field::SERVER_WORKERS, workers);
+    rt.block_on(server(count, report, setup)).map_err(|e| {
+        match e.downcast::<crate::common::Failure>() {
+            Ok(error) => *error,
+            Err(e) => format!("ws-idle: {}", straumr_proxy::WithCauses(&*e)).into(),
+        }
+    })
 }
 
 async fn serve(
@@ -102,8 +107,11 @@ async fn serve(
     }
 }
 
-async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<()> {
-    let mut phases = Phases::start(markers);
+async fn server(
+    count: usize,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> Result<straumr_bench::window::Finished> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let mut child = crate::process::Role::WsClient
@@ -166,7 +174,7 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         field::IDLE_BYTES_PER_CONNECTION,
         idle.saturating_sub(before) * 1024 / count,
     );
-    phases.open_window();
+    let measuring = setup.open();
     let ticks = cpu()?;
     sleep(Duration::from_secs(10)).await;
     report.measure(field::IDLE_TICKS, cpu()?.saturating_sub(ticks));
@@ -174,7 +182,7 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     let ticks = cpu()?;
     sleep(PING).await;
     report.measure(field::KEEPALIVE_TICKS, cpu()?.saturating_sub(ticks));
-    let _ = phases.close_window();
+    let measured = measuring.close();
     for sequence in 0..BROADCASTS {
         let update = PreparedMessage::new(&payload(sequence), &Default::default())?;
         if send.send(update)? != count {
@@ -221,15 +229,17 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     if broadcasts != BROADCASTS {
         return Err("missing broadcast timings".into());
     }
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 // No keepalive can have been armed before the first accept. Reject even a
 // possible overlap, including scheduler delays during the ten idle seconds.
 fn check_idle(elapsed: Duration) -> Result<()> {
     if elapsed >= PING {
-        return Err("setup and idle sample reached the first ping deadline".into());
+        return Err(crate::common::Class::Void
+            .error("setup and idle sample reached the first ping deadline")
+            .into());
     }
     Ok(())
 }
@@ -313,7 +323,7 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
 }
 
 #[test]
-fn peer_idle_arrivals_between_polls() {
+fn idle_arrivals_between_polls() {
     assert!(check_idle(PING).is_err());
     assert!(check_idle(PING - Duration::from_millis(1)).is_ok());
     let first = Instant::now();
@@ -382,7 +392,7 @@ fn plan(count: usize, available: u64, range: &str, reserved: &str) -> Result<u8>
 }
 
 #[test]
-fn peer_idle_resources_cover_each_source() {
+fn idle_resources_cover_each_source() {
     assert!(plan(2, 9, "100 200", "").is_err());
     assert!(plan(2, 10, "100 104", "101-102,104").is_err());
     assert_eq!(plan(2, 10, "100 104", "101-102").unwrap(), 1);

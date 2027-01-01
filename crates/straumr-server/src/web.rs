@@ -12,7 +12,7 @@
 //! on [`blocking::Server`], which needs no async runtime, on a Tokio listener
 //! with the `tokio` feature, or over a stream of your own with
 //! [`serve_connection`]. Write handlers as async closures with
-//! [`App::route`], or as plain ones with [`App::blocking_route`]. Both kinds
+//! [`Handler::future`], or as plain ones with [`Handler::blocking`]. Both kinds
 //! work on every server. [`Routes`] are the part of an application that a module
 //! makes, with layers of its own, and [`Values`] go from a layer to a handler and
 //! back. With the `extract` feature a handler can also be a function of what it needs of
@@ -23,7 +23,7 @@
 //! use futures_lite::{AsyncReadExt, future::block_on};
 //!
 //! let mut app = App::default();
-//! app.route(straumr_server::Method::POST, "/count", BodyLimit(1 << 34), |mut request| async move {
+//! app.routes.add(straumr_server::Method::POST, "/count", BodyLimit(1 << 34), straumr_server::web::Handler::future(|mut request| async move {
 //!     let mut buf = [0u8; 8192];
 //!     let mut size = 0u64;
 //!     loop {
@@ -34,24 +34,20 @@
 //!             Err(error) => return Err(error),
 //!         }
 //!     }
-//! });
+//! }));
 //! let input = b"POST /count HTTP/1.1\r\nHost: test\r\nContent-Length: 3\r\n\r\nabc";
 //! let bytes = block_on(app.exchange(input, Config::default())).unwrap();
 //! assert!(bytes.ends_with(b"\r\n\r\n3"));
 //! ```
 // What a peer sends and the order in which calls come must not end in a panic. A state that
-// has to be there is part of a type, or its absence is an error: docs/lints.md. Tests are
-// left out, and so is the library as they are built with it.
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
+// has to be there is part of a type, or its absence is an error: docs/lints.md.
+#![deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
 )]
 use crate::events::Whose;
 
@@ -78,7 +74,9 @@ use crate::streaming::{Task, body};
 pub use app::{App, Next, RewriteError};
 pub use build::RequestBuilder;
 pub use params::{Params, RawPath};
-pub use routes::{CollectionLimits, Route, Routes};
+mod collection;
+pub use collection::CollectionLimits;
+pub use routes::{Handler, Route, Routes};
 pub use sync::SyncNext;
 pub mod blocking;
 #[cfg(any(feature = "compression", feature = "files"))]
@@ -97,12 +95,21 @@ pub mod conditional;
 pub mod files;
 pub mod headers;
 #[cfg(any(
+    feature = "compression",
+    feature = "files",
     feature = "json",
     feature = "form",
-    feature = "multipart",
-    feature = "files"
+    feature = "multipart"
 ))]
 mod media;
+#[cfg(any(
+    feature = "compression",
+    feature = "files",
+    feature = "json",
+    feature = "form",
+    feature = "multipart"
+))]
+pub use media::MediaType;
 #[cfg(feature = "multipart")]
 pub mod multipart;
 
@@ -167,4 +174,19 @@ pub fn serve_connection<S: crate::blocking::Stream>(
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, crate::ConnectionError> {
     crate::streaming::drive::serve_connection(stream, app, cfg, info, resources)
+}
+
+#[cfg(test)]
+fn test_head(method: &crate::Method, fields: &str) -> crate::OwnedRequestHead {
+    let fields = fields.lines().map(|line| {
+        let (name, value) = line.split_once(':').unwrap();
+        (name, value.trim_ascii().as_bytes())
+    });
+    crate::OwnedRequestHead::build(
+        method,
+        "/",
+        std::iter::once(("Host", b"a".as_slice())).chain(fields),
+        &Default::default(),
+    )
+    .unwrap()
 }

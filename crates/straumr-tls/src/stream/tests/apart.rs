@@ -54,9 +54,78 @@ impl Nosy {
         self.0.intrude(what);
     }
 }
+impl fmt::Debug for Nosy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.1)
+    }
+}
+impl fmt::Display for Nosy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.1)
+    }
+}
+impl std::error::Error for Nosy {}
 impl Drop for Nosy {
     fn drop(&mut self) {
         self.0.intrude(self.1);
+    }
+}
+
+#[test]
+fn a_pause_discarded_by_a_read_has_no_part_in_it() {
+    use crate::stream::drive::{Port, Stop};
+    let mut stream = open(TLS13);
+    stream.get_mut().room = 0;
+    let seen = Arc::new(Seen::default());
+    stream.get_mut().intruder = Some(Arc::clone(&seen));
+    seen.beside(|| assert_eq!(stream.write(b"request").unwrap(), 7));
+    seen.saw_nothing(&["write error"]);
+    let seen = Arc::new(Seen::default());
+    stream.get_mut().intruder = Some(Arc::clone(&seen));
+    stream.get_mut().say(b"answer");
+    let mut out = [0; 6];
+    let result = seen.beside(|| stream.read_immediate(&mut out));
+    assert!(matches!(result, Attempt::Done(Received::Data(_))));
+    assert_eq!(&out, b"answer");
+    seen.saw_nothing(&["write error"]);
+
+    // Two pauses compete for one slot. Exercise both clearing the slot
+    // and leaving a pause in it when the call ends.
+    for clear in [true, false] {
+        let seen = Arc::new(Seen::default());
+        stream.get_mut().intruder = Some(Arc::clone(&seen));
+        seen.beside(|| {
+            let mut port = Blocking::default();
+            let mut next = || {
+                let Err(Stop::Later(pause)) = Blocking::default().write(stream.get_mut(), b"x")
+                else {
+                    panic!("there is no room");
+                };
+                pause
+            };
+            <Blocking as Port<Pipe>>::no_room(&mut port, next());
+            <Blocking as Port<Pipe>>::no_room(&mut port, next());
+            if clear {
+                <Blocking as Port<Pipe>>::may_wait(&mut port);
+            }
+        });
+        seen.saw_nothing(&["write error"]);
+    }
+}
+
+#[test]
+fn the_last_look_drops_the_read_error_apart() {
+    for silence in [ErrorKind::WouldBlock, ErrorKind::ConnectionReset] {
+        let mut stream = open(TLS13);
+        hang_up(&mut stream);
+        assert_eq!(stream.write(b"x").unwrap(), 1);
+        let seen = Arc::new(Seen::default());
+        stream.get_mut().silence = silence;
+        stream.get_mut().intruder = Some(Arc::clone(&seen));
+        let (result, deferred) = ambient::poll(|| stream.read_past_output(&mut [0]));
+        assert_eq!(kind(result), ErrorKind::BrokenPipe);
+        assert!(!deferred);
+        seen.saw_nothing(&["read error"]);
     }
 }
 

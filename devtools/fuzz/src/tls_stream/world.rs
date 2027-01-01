@@ -474,6 +474,8 @@ impl World {
                 self.fresh.extend_from_slice(&buf[..*n]);
                 self.given += n;
                 self.call.reads += 1;
+                // This orders events within the driver call. A timestamp
+                // on the wire cannot order two operations at the same time.
                 self.call.read_after_loss = self.lost.is_some();
                 self.call.answers = [0; 2];
                 self.search = [0; 2];

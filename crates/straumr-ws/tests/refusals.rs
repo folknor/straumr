@@ -183,7 +183,7 @@ mod polled {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
     fn within(limit: Duration) -> Cutoff {
-        Cutoff::after(Arc::new(ws::TokioClock::current()), limit)
+        Cutoff::after(Arc::new(ws::TokioClock::try_current().unwrap()), limit)
     }
 
     /// The time for the opening can end in the goodbye, or together with it.

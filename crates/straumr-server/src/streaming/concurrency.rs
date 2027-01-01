@@ -20,24 +20,27 @@ use std::{
 use straumr_base::time::Timeout;
 use straumr_base::{
     RankedGuard,
-    wakers::{CallerWaker, wake_all},
+    wakers::{CallerWaker, handoff},
 };
 pub use timers::ManualQueueClock;
 
 /// So many at once, and the others wait or are turned away. A clone is the same
 /// limit, so it can be shared: by several routes, see
-/// [`App::sync_route`](crate::web::App::sync_route) and
-/// [`App::collected_route`](crate::web::App::collected_route), by layers and handlers
+/// [`Handler::limited`](crate::web::Handler::limited) and
+/// [`Handler::collected_bytes`](crate::web::Handler::collected_bytes), by layers and handlers
 /// with [`acquire`](Self::acquire), and by apps and servers.
 ///
-/// Whoever has waited longest gets the next place. Nobody who comes later takes
-/// it, also if the one it went to is slow to pick it up. The timeout is for the
-/// wait until then. It goes by the system's clock and not by the
+/// Returning a place wakes all callers waiting for one, in the order they
+/// arrived. The first to poll takes it. Even a newcomer can win, so a busy
+/// limit can leave a caller waiting indefinitely without a timeout. Each
+/// release can cost a poll per waiter. The timeout runs until the poll that
+/// takes the place, including time after a wake. It goes by the system clock
+/// independently of the
 /// [`Clocks`](crate::Clocks) of a server, since several may share the limit. All limits share the process timer queue by default.
 /// [`Self::queue_clock`] allows explicit control over time.
 ///
 /// An upload that is received before its call waits, see
-/// [`App::collected_route`](crate::web::App::collected_route), counts as one that
+/// [`Handler::collected_bytes`](crate::web::Handler::collected_bytes), counts as one that
 /// waits from its beginning, and keeps others out that would have to wait. It has
 /// no place yet, and takes a free one from nobody. So one that finds none left at
 /// its end waits in any case, also if as many do as may. Only without a queue
@@ -57,8 +60,8 @@ struct Shared {
     line: TurnsLock<Line>,
 }
 /// Whoever has a place and whoever waits. Each place that is taken belongs to
-/// one [`Place`], or to a grant that its caller has not collected yet. While
-/// there is a free one, nobody waits.
+/// one [`Place`]. A wake leaves the ticket and deadline in the line.
+/// Only a poll that found the limit full leaves a waker.
 #[derive(Default)]
 struct Line {
     taken: usize,
@@ -73,6 +76,7 @@ struct Line {
     /// In the order they came. All have the same time, so the first is also
     /// the next to run out of it.
     waiting: BTreeMap<WaiterId, Waiter>,
+    wakers: BTreeMap<WaiterId, CallerWaker>,
     // Timer cancellation takes other locks. Drain after unlocking.
     retired: Vec<timers::Registration>,
 }
@@ -80,11 +84,9 @@ struct Waiter {
     // Once removed from the line, only the waiting future retains the outcome.
     outcome: Arc<OnceLock<Outcome>>,
     end: Deadline,
-    waker: CallerWaker,
     timer: Option<timers::Registration>,
 }
 enum Outcome {
-    Granted,
     Late,
     Stopped,
 }
@@ -94,22 +96,16 @@ impl Line {
         while let Some(first) = self.waiting.first_entry()
             && first.get().end.passed(now).unwrap_or(true)
         {
-            let waiter = first.remove();
+            let (id, waiter) = first.remove_entry();
             assert!(waiter.outcome.set(Outcome::Late).is_ok());
             self.retired.extend(waiter.timer);
-            wakes.push(waiter.waker);
+            wakes.extend(self.wakers.remove(&id));
         }
     }
-    /// A place is given back, and goes to the first who waits.
     fn release(&mut self, now: straumr_base::time::Reading, wakes: &mut Vec<CallerWaker>) {
         self.expire(now, wakes);
-        if let Some((_, waiter)) = self.waiting.pop_first() {
-            assert!(waiter.outcome.set(Outcome::Granted).is_ok());
-            self.retired.extend(waiter.timer);
-            wakes.push(waiter.waker);
-        } else {
-            self.taken -= 1;
-        }
+        self.taken -= 1;
+        wakes.extend(std::mem::take(&mut self.wakers).into_values());
     }
 }
 impl Shared {
@@ -129,7 +125,7 @@ impl Shared {
         let timers = std::mem::take(&mut line.retired);
         drop(line);
         drop(timers);
-        wake_all(wakes);
+        handoff(wakes);
     }
 }
 
@@ -177,13 +173,13 @@ impl Concurrency {
     ///
     /// let limit = Concurrency::new(2);
     /// let mut app = App::default();
-    /// app.route(Method::GET, "/", BodyLimit(0), move |_| {
+    /// app.routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::future(move |_| {
     ///     let limit = limit.clone();
     ///     async move {
     ///         let _place = limit.acquire().await?;
     ///         Ok::<_, NoPlace>(Response::new(FinalStatus::NO_CONTENT))
     ///     }
-    /// });
+    /// }));
     /// ```
     ///
     /// # Errors
@@ -193,7 +189,7 @@ impl Concurrency {
     pub async fn acquire(&self) -> Result<Place, NoPlace> {
         Ok(self.turn(Stake::None).await?.place)
     }
-    /// A non-queuing place for an encoder. A free place implies an empty queue.
+    /// A non-queuing place for an encoder. Any free place is available.
     #[cfg(feature = "compression")]
     pub(crate) fn try_acquire(&self) -> Result<Place, NoPlace> {
         let mut line = self.0.line();
@@ -300,8 +296,8 @@ pub(crate) struct Held {
     place: Place,
 }
 
-/// The FIFO index owns a waiter until it settles this ticket under the
-/// line lock. Only the caller retains a settled grant or expiration.
+/// The queue owns a waiter until it takes a place, cancels or expires.
+/// Only the caller retains a settled error.
 struct Ticket {
     id: WaiterId,
     outcome: Arc<OnceLock<Outcome>>,
@@ -345,7 +341,8 @@ impl Future for Turn<'_> {
     type Output = Result<Held, NoPlace>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // The line is not locked while a waker is cloned or dropped.
-        let mut waker = CallerWaker::new(cx.waker());
+        let waker = CallerWaker::new(cx.waker());
+        let mut replaced = None;
         let limit = self.limit;
         let shared = &limit.0;
         let mut wakes = Vec::new();
@@ -355,17 +352,20 @@ impl Future for Turn<'_> {
         let mut arm = None;
         let done = if let Some(Ticket { id, outcome }) = &self.ticket {
             match outcome.get() {
-                Some(Outcome::Granted) => Poll::Ready(Ok(self.granted())),
                 Some(Outcome::Stopped) => Poll::Ready(Err(NoPlace::TimerStopped)),
                 Some(Outcome::Late) => Poll::Ready(Err(NoPlace::TimedOut)),
-                None => {
+                None if line.taken < shared.parallel => {
                     #[expect(
                         clippy::expect_used,
-                        reason = "whoever takes a waiter off the line settles it under the \
-                                  same lock, and a wait that nobody ends is worse than a panic"
+                        reason = "a ticket without an error is still in the line"
                     )]
-                    let waiter = line.waiting.get_mut(id).expect("neither settled nor gone");
-                    std::mem::swap(&mut waiter.waker, &mut waker);
+                    let waiter = line.waiting.remove(id).expect("neither settled nor gone");
+                    line.retired.extend(waiter.timer);
+                    line.taken += 1;
+                    Poll::Ready(Ok(self.granted()))
+                }
+                None => {
+                    replaced = line.wakers.insert(*id, waker);
                     Poll::Pending
                 }
             }
@@ -395,10 +395,10 @@ impl Future for Turn<'_> {
                 Waiter {
                     end,
                     timer: None,
-                    waker,
                     outcome: std::sync::Arc::clone(&outcome),
                 },
             );
+            line.wakers.insert(id, waker);
             self.ticket = Some(Ticket { id, outcome });
             Poll::Pending
         };
@@ -406,6 +406,7 @@ impl Future for Turn<'_> {
             self.ticket = None;
         }
         shared.tell(line, wakes);
+        drop(replaced);
         if let Some((id, at)) = arm {
             // Startup, inline expiry and cancellation can all run other code.
             let registration = shared.register(id, at);
@@ -414,7 +415,7 @@ impl Future for Turn<'_> {
                 match registration {
                     Ok(timer) => waiter.timer = Some(timer),
                     Err(error) => {
-                        let old = line.waiting.remove(&id);
+                        let old = (line.waiting.remove(&id), line.wakers.remove(&id));
                         drop(line);
                         drop(old);
                         self.ticket = None;
@@ -435,18 +436,14 @@ impl Drop for Turn<'_> {
             line.bodies -= 1;
             return;
         }
-        let Some(Ticket { id, outcome }) = self.ticket.take() else {
+        let Some(Ticket { id, .. }) = self.ticket.take() else {
             return;
         };
-        let shared = &self.limit.0;
-        let mut wakes = Vec::new();
-        let mut line = shared.line();
+        let mut line = self.limit.0.line();
         let waiter = line.waiting.remove(&id);
-        if let Some(Outcome::Granted) = outcome.get() {
-            line.release(shared.queue_time(), &mut wakes);
-        }
-        shared.tell(line, wakes);
-        drop(waiter);
+        let waker = line.wakers.remove(&id);
+        drop(line);
+        drop((waiter, waker));
     }
 }
 
@@ -512,7 +509,46 @@ mod tests {
     }
 
     #[test]
-    fn places_go_round_in_the_order_of_the_line() {
+    fn a_release_inside_a_wake_does_not_recurse() {
+        // The last reference to each waker owns the next place to release.
+        struct Release {
+            _place: Place,
+            bell: Arc<Bell>,
+        }
+        impl Wake for Release {
+            fn wake(self: Arc<Self>) {
+                Arc::clone(&self.bell).wake();
+            }
+        }
+        let limits: Vec<_> = (0..4096)
+            .map(|_| Concurrency::new(1).queue(1, Timeout::Off))
+            .collect();
+        let bell = Arc::<Bell>::default();
+        let mut waker = Waker::from(Arc::clone(&bell));
+        let mut turns = Vec::new();
+        for limit in &limits {
+            let place = limit.acquire_blocking().unwrap();
+            let mut turn = Box::pin(limit.acquire());
+            assert!(
+                turn.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            turns.push(turn);
+            waker = Waker::from(Arc::new(Release {
+                _place: place,
+                bell: Arc::clone(&bell),
+            }));
+        }
+        drop(waker);
+        assert_eq!(bell.rung(), limits.len());
+        for turn in turns {
+            assert!(matches!(block_on(poll_once(turn)), Some(Ok(_))));
+        }
+    }
+
+    #[test]
+    fn a_parked_turn_cannot_keep_a_place() {
         let limit = Concurrency::new(1).queue(2, Timeout::Off);
         let first = limit.acquire_blocking().unwrap();
         let bells = [Arc::<Bell>::default(), Arc::default()];
@@ -521,25 +557,45 @@ mod tests {
         assert!(matches!(now(&limit), Some(Err(NoPlace::Full))));
         assert!(limit.seat().is_none());
         drop(first);
-        assert_eq!((bells[0].rung(), bells[1].rung()), (1, 0));
-        // It is the first one's, though that has not picked it up. Another one
-        // can wait behind.
+        assert_eq!((bells[0].rung(), bells[1].rung()), (1, 1));
+        assert_eq!(counts(&limit), (0, 2, 0));
         assert!(limit.seat().is_some());
-        assert!(poll(&mut b, &bells[1]).is_pending());
-        let mut c = join(&limit, &bells[1]);
-        let Poll::Ready(Ok(place)) = poll(&mut a, &bells[0]) else {
-            panic!("no place");
-        };
-        drop(place);
-        assert_eq!(bells[1].rung(), 1);
         let Poll::Ready(Ok(place)) = poll(&mut b, &bells[1]) else {
+            panic!("a parked caller took the place");
+        };
+        assert!(poll(&mut a, &bells[0]).is_pending());
+        let mut c = join(&limit, &bells[1]);
+        drop(place);
+        assert_eq!((bells[0].rung(), bells[1].rung()), (2, 2));
+        let Poll::Ready(Ok(place)) = poll(&mut a, &bells[0]) else {
             panic!("no place");
         };
         assert!(poll(&mut c, &bells[1]).is_pending());
         drop((place, c));
         assert_eq!(counts(&limit), (0, 0, 0));
-        // No time was to be kept.
         assert!(limit.0.line().retired.is_empty());
+    }
+
+    #[test]
+    fn the_deadline_lasts_until_the_place_is_taken() {
+        let start = Instant::now();
+        let clock = ManualQueueClock::new(start);
+        let limit = Concurrency::new(1).queue_clock(clock.clone(), 1, Timeout::After(SHORT));
+        let held = limit.acquire_blocking().unwrap();
+        let bell = Arc::default();
+        let mut parked = join(&limit, &bell);
+        drop(held);
+        assert_eq!(bell.rung(), 1);
+        assert_eq!(clock.pending(), 1);
+        let live = now(&limit).unwrap().unwrap();
+        clock.advance_to(start + SHORT);
+        assert_eq!(counts(&limit), (1, 0, 0));
+        assert!(matches!(
+            poll(&mut parked, &bell),
+            Poll::Ready(Err(NoPlace::TimedOut))
+        ));
+        drop(live);
+        assert_eq!(counts(&limit), (0, 0, 0));
     }
 
     #[test]
@@ -552,8 +608,8 @@ mod tests {
         let mut c = join(&limit, &last);
         drop(b);
         drop(place);
-        assert_eq!((bell.rung(), last.rung()), (1, 0));
-        // It had the place already, which goes on to the next.
+        assert_eq!((bell.rung(), last.rung()), (1, 1));
+        // Giving up after a wake has no second place to return.
         drop(a);
         assert_eq!((bell.rung(), last.rung()), (1, 1));
         assert!(matches!(poll(&mut c, &last), Poll::Ready(Ok(_))));

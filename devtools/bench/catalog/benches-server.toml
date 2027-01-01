@@ -23,12 +23,13 @@ instrument.required = "setup_ms window_ms teardown_ms requests answered requests
 script_file = "../benches/server/server-reply.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "server_load", "tls_identity"]
+uses = ["build", "server_load", "wire_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Replies of a web server to many standing connections, by handler, kind of reply and layers"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -51,12 +52,13 @@ instrument.required = "setup_ms window_ms teardown_ms requests answered mb_per_s
 script_file = "../benches/server/server-upload.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "server_load", "tls_identity"]
+uses = ["build", "server_load", "wire_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Uploads to a web server over many standing connections, by who reads them, framing and size"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -79,12 +81,13 @@ target = "straumr-bench"
 profile = "release"
 # It counts events, see "The observer" in benches.toml.
 features = ["observer"]
-uses = ["build", "server_load", "tls_identity"]
+uses = ["build", "server_load", "wire_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Connections with one request each: accept, admission, the end, a wait for a place or an eviction"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -109,15 +112,16 @@ instrument.required = "setup_ms window_ms teardown_ms bodies answered refused_50
 script_file = "../benches/server/server-bodies.lua"
 target = "straumr-bench"
 profile = "release"
-uses = ["build", "server_load", "tls_identity"]
+uses = ["build", "server_load", "wire_identity"]
 rustflags = [{ from_param = "build" }]
 # A fixed observation, not a ranked wall: one iteration, and its record is
 # the result.
 iterations = 1
 description = "Memory a web server holds for uploads that come at once with few places to go to, and who is refused"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -131,15 +135,15 @@ params.queue = { integer = "u32", min = 0, max = 1048576, default = "8", help = 
 params.settle-ms = { integer = "u32", min = 1, max = 20000, default = "3000", help = "the observation, from the start of the uploads" }
 
 [bench.server-cancel]
-instrument.linux = true
 instrument.runtime = "current"
-instrument.run = "server/load::cancel::run"
+instrument.run = "server::cancel::run"
 instrument.required = "setup_ms window_ms teardown_ms connections completed cancelled retired"
 script_file = "../benches/server/server-cancel.lua"
 description = "In-memory HTTP/2 connection lifecycle including both endpoints, a response, cancellation and graceful retirement"
-version = 2
-date = 2026-12-30
+version = 3
+date = 2027-01-01
 changelog = [
+  { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-29, note = "One completed and one cancelled request per connection" }]
 target = "straumr-bench"
@@ -147,3 +151,86 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.count = { integer = "u32", min = 1, max = 100000, default = "10000", help = "connections in the window" }
+
+[bench.http-reply]
+instrument.isolation = "network"
+instrument.runtime = "driver"
+instrument.run = "server::reply::run"
+instrument.required = "setup_ms window_ms teardown_ms driver reply depth requests body_bytes reply_headers request_fields us_per_request"
+script_file = "../benches/server/http-reply.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Replies of one kind from the blocking or the Tokio web server over one loopback HTTP/1.1 connection"
+version = 5
+date = 2027-01-01
+changelog = [
+  { version = 5, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
+  { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 3, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
+  { version = 2, date = 2026-12-25, note = "Sizes, headers, request fields, shared and asynchronous bodies; content depends on its place and is compared there" },
+  { version = 1, date = 2026-12-22, note = "First version" },
+]
+params.driver = { choices = ["blocking", "tokio-current"], default = "blocking", help = "blocking: web::blocking::Server; tokio-current: web::runtime::Server on a current-thread runtime" }
+params.reply = { choices = ["buffered", "reader", "writer", "async", "shared", "pieces", "chunked-pieces", "async-pieces", "async-chunked-pieces", "flushes"], default = "buffered", help = "buffered, reader (sized), writer (chunked), async (sized): two bytes; shared: 64 KiB the application holds for all replies; pieces, chunked-pieces: 64 KiB from a reader that gives 64 bytes a read; async-pieces, async-chunked-pieces: the same from a stream; flushes: 64 KiB from a writer that flushes every 64 bytes" }
+params.depth = { integer = "u32", min = 1, max = 64, default = "1", help = "requests sent at a time" }
+params.requests = { integer = "u64", max = 9007199254740991, min = 1, default = "20000", help = "requests in the window; enough for the 64 KiB kinds, take 500000 or so for the others" }
+params.bytes = { integer = "u32", min = 1, max = 16777216, help = "the size of the body, if not the kind's own" }
+params.headers = { integer = "u32", min = 0, max = 64, help = "fields of the application's on every reply, none if not given" }
+params.fields = { integer = "u32", min = 0, max = 64, help = "more fields on every request, none if not given" }
+
+[data.fixtures.json.roads]
+file = "devtools/bench/fixtures/json/roads.json"
+
+[bench.http-compress]
+instrument.run = "server::compress::run"
+instrument.required = "setup_ms window_ms teardown_ms coding observed_coding type reply requests body_bytes reply_bytes mb_per_s us_per_request"
+script_file = "../benches/server/http-compress.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Compress one JSON reply after another in the web layer, or find it not worth it, without a connection"
+version = 4
+date = 2027-01-01
+changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 2, date = 2026-12-25, note = "Sizes, a type that is not compressed, streamed bodies; the coding and the bytes of every reply are checked" },
+  { version = 1, date = 2026-12-24, note = "First version" },
+]
+params.coding = { choices = ["gzip", "zstd"], default = "gzip", help = "what the client accepts" }
+params.body = { from = "data.fixtures.json", default = "roads", help = "the body: a MiB of made-up map data" }
+params.requests = { integer = "u64", max = 9007199254740991, min = 1, default = "5000", help = "requests in the window (2 to 3 ms each for the whole body in calibration; take a million or more for a small one)" }
+params.bytes = { integer = "u32", min = 1, max = 1049331, help = "take so many bytes of the body, all of it if not given" }
+params.type = { choices = ["json", "png"], help = "json, also if not given: application/json; png: the same bytes as image/png, which is never compressed" }
+params.reply = { choices = ["buffered", "stream", "writer"], help = "buffered, also if not given; stream: an asynchronous stream of 4 KiB pieces; writer: a closure that writes 4 KiB at a time. The last two have no length and are always compressed" }
+
+[bench.server-idle]
+instrument.isolation = "network"
+instrument.runtime = "server"
+instrument.run = "server/idle::observe"
+instrument.required = "setup_ms window_ms teardown_ms server state protocol connections observation_s resident_baseline_kib bytes_per_connection end_bytes_per_connection threads_baseline threads_start threads_end threads_seen_only_at_start threads_seen_only_at_end cpu_ticks voluntary_switches voluntary_switches_per_connection_s switches_over_ms"
+script_file = "../benches/server/server-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Memory, threads, CPU time and context switches of a web server whose connections all rest or wait"
+version = 4
+date = 2027-01-01
+changelog = [
+  { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
+  { version = 1, date = 2026-12-25, note = "First version" },
+]
+params.server = { choices = ["blocking", "tokio-current", "callback"], default = "blocking", help = "blocking: web::blocking::Server; tokio-current: web::runtime::Server on a current-thread runtime; callback: blocking::Server" }
+params.state = { choices = ["idle", "async", "sync", "watched", "session", "stalled"], default = "idle", help = "idle: between requests; async, sync: in a handler that waits; watched: sync on the callback server with Monitoring::Disconnect; session: parked in Reply::session; stalled: sending to a Unix socket nobody reads" }
+params.protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1; h2: HTTP/2 with prior knowledge over cleartext, for idle, async and sync on the web servers" }
+params.connections = { integer = "u32", min = 1, max = 10000, default = "1000", help = "loopback connections, held by another process. At most 4096 where each has a thread, 1000 for watched and stalled" }
+params.seconds = { integer = "u32", min = 1, max = 600, default = "30", help = "the observation, in seconds" }

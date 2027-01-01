@@ -99,16 +99,16 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
             let mut app = App::default();
             if layered {
                 let handle = handle.clone();
-                app.layer(move |req, next| {
+                app.routes.layer(move |req, next| {
                     let task = handle.spawn(next.run(req));
                     async { task.await.unwrap() }
                 });
             }
-            app.route(
+            app.routes.add(
                 straumr_server::Method::POST,
                 "/",
                 BodyLimit(6),
-                move |mut req| {
+                straumr_server::web::Handler::future(move |mut req| {
                     use futures_lite::AsyncReadExt;
                     let tx = tx.clone();
                     // It has to wait twice, for each half.
@@ -125,7 +125,7 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
                         let body = task.await.unwrap();
                         Response::new(straumr_server::FinalStatus::OK).body(body)
                     }
-                },
+                }),
             );
             app
         });
@@ -151,15 +151,15 @@ fn a_synchronous_handler_can_wait_for_a_body_read_elsewhere() {
     let (tx, reads) = std::sync::mpsc::channel();
     let mut moved = Moved::start(support::BEYOND, |handle| {
         let mut app = App::default();
-        app.blocking_route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(6),
-            move |req| {
+            straumr_server::web::Handler::blocking(move |req| {
                 let read = waiting(tx.clone(), req.body().collect(BodyLimit(6)));
                 let body = futures_lite::future::block_on(handle.spawn(read)).unwrap()?;
                 io::Result::Ok(Response::new(straumr_server::FinalStatus::OK).body(body))
-            },
+            }),
         );
         app
     });
@@ -176,11 +176,11 @@ fn a_synchronous_handler_can_wait_for_a_body_read_elsewhere() {
 fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
     let mut moved = Moved::start(SHORT * 4, |handle| {
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(6),
-            move |req| {
+            straumr_server::web::Handler::future(move |req| {
                 let task = handle.spawn(async move {
                     let mut body = req.body();
                     let mut buf = [0; 6];
@@ -197,7 +197,7 @@ fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
                     task.await.unwrap();
                     Response::text(straumr_server::FinalStatus::OK, "early")
                 }
-            },
+            }),
         );
         app
     });
@@ -215,11 +215,11 @@ fn a_body_read_can_race_something_else_on_the_blocking_server() {
     let (given_up, gone_on) = std::sync::mpsc::channel();
     let mut moved = Moved::start(support::BEYOND, |_| {
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(6),
-            move |req| {
+            straumr_server::web::Handler::future(move |req| {
                 let (cancelled, tx, given_up) = (cancelled.clone(), tx.clone(), given_up.clone());
                 async move {
                     let (mut body, mut buf) = (req.body(), [0; 6]);
@@ -235,7 +235,7 @@ fn a_body_read_can_race_something_else_on_the_blocking_server() {
                     let rest = body.blocking().collect(BodyLimit(6));
                     Response::new(straumr_server::FinalStatus::OK).body(rest.unwrap())
                 }
-            },
+            }),
         );
         app
     });
@@ -257,11 +257,11 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
     let mut moved = Moved::start(support::BEYOND, |handle| {
         let (tx, readers) = async_channel::bounded(1);
         let mut inner = App::default();
-        inner.route(
+        inner.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(6),
-            move |req| {
+            straumr_server::web::Handler::future(move |req| {
                 let (begun, reads) = std::sync::mpsc::channel();
                 let read = handle.spawn(waiting(begun, req.body().collect(BodyLimit(6))));
                 let tx = tx.clone();
@@ -270,15 +270,15 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
                     reads.recv_timeout(patience()).expect("the read blocks");
                     Response::text(straumr_server::FinalStatus::OK, "early")
                 }
-            },
+            }),
         );
         let inner = std::sync::Arc::new(inner);
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(6),
-            move |req| {
+            straumr_server::web::Handler::future(move |req| {
                 let (inner, readers) = (std::sync::Arc::clone(&inner), readers.clone());
                 async move {
                     let reply = inner.call(req).await;
@@ -286,7 +286,7 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
                     assert_eq!(read.unwrap_err().io_kind(), io::ErrorKind::UnexpectedEof);
                     reply
                 }
-            },
+            }),
         );
         app
     });
@@ -302,11 +302,11 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
     use std::sync::Arc;
     let (tx, readers) = async_channel::bounded(1);
     let mut inner = App::default();
-    inner.route(
+    inner.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(6),
-        move |req| {
+        straumr_server::web::Handler::future(move |req| {
             let tx = tx.clone();
             async move {
                 let (begun, reads) = std::sync::mpsc::channel();
@@ -317,15 +317,15 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
                 tx.send(read).await.unwrap();
                 Response::text(straumr_server::FinalStatus::OK, "early")
             }
-        },
+        }),
     );
     let inner = Arc::new(inner);
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(6),
-        move |req| {
+        straumr_server::web::Handler::future(move |req| {
             let (inner, readers) = (Arc::clone(&inner), readers.clone());
             async move {
                 let reply = inner.call(req).await;
@@ -333,7 +333,7 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
                 assert_eq!(read.unwrap_err().io_kind(), io::ErrorKind::UnexpectedEof);
                 reply
             }
-        },
+        }),
     );
     let (stream, mut peer) = tokio::io::duplex(1024);
     peer.write_all(UPLOAD).await.unwrap();
@@ -374,11 +374,11 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
     let (release, gate) = async_channel::bounded::<()>(1);
     let (kept, body) = async_channel::bounded(1);
     let mut inner = App::default();
-    inner.route(
+    inner.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(6),
-        move |mut req| {
+        straumr_server::web::Handler::future(move |mut req| {
             let kept = kept.clone();
             async move {
                 let mut buf = [0; 6];
@@ -387,15 +387,15 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
                 kept.send(req.body()).await.unwrap();
                 Response::text(straumr_server::FinalStatus::OK, "early")
             }
-        },
+        }),
     );
     let inner = Arc::new(inner);
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(6),
-        move |req| {
+        straumr_server::web::Handler::future(move |req| {
             let (inner, gate, body) = (Arc::clone(&inner), gate.clone(), body.clone());
             async move {
                 let reply = inner.call(req).await;
@@ -403,7 +403,7 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
                 drop(body.recv().await.unwrap());
                 reply
             }
-        },
+        }),
     );
     let (stream, mut peer) = tokio::io::duplex(1024);
     peer.write_all(
@@ -451,11 +451,14 @@ fn a_refused_body_ends_the_wait(routed: bool) {
     let mut moved = Moved::start(SHORT * 4, move |_| {
         let mut inner = App::default();
         if routed {
-            inner.route(straumr_server::Method::POST, "/", BodyLimit(5), |_| async {
-                panic!("refused") as Response
-            });
+            inner.routes.add(
+                straumr_server::Method::POST,
+                "/",
+                BodyLimit(5),
+                straumr_server::web::Handler::future(|_| async { panic!("refused") as Response }),
+            );
         }
-        inner.layer(|mut req, _| async move {
+        inner.routes.layer(|mut req, _| async move {
             // Past the time for an upload, which a thread would spend at the socket.
             // real-time: nothing tells that none does.
             std::thread::sleep(SHORT * 6);
@@ -465,11 +468,11 @@ fn a_refused_body_ends_the_wait(routed: bool) {
         });
         let inner = std::sync::Arc::new(inner);
         let mut app = App::default();
-        app.route(
+        app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(6),
-            move |mut req| {
+            straumr_server::web::Handler::future(move |mut req| {
                 let inner = std::sync::Arc::clone(&inner);
                 async move {
                     let mut buf = [0; 6];
@@ -478,7 +481,7 @@ fn a_refused_body_ends_the_wait(routed: bool) {
                     assert!(first.is_none());
                     inner.call(req).await
                 }
-            },
+            }),
         );
         app
     });
@@ -502,17 +505,17 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     });
     let (tx, reads) = std::sync::mpsc::channel();
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(6),
-        move |req| {
+        straumr_server::web::Handler::future(move |req| {
             let read = waiting(tx.clone(), req.body().collect(BodyLimit(6)));
             async {
                 assert!(read.await.is_err());
                 Response::new(straumr_server::FinalStatus::OK)
             }
-        },
+        }),
     );
     let listener = std::net::TcpListener::loopback();
     let mut peer = Client::connect(listener.local_addr().unwrap(), patience());
@@ -564,16 +567,21 @@ async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = App::default();
         if sync {
-            app.sync_layer(|req, next| next.run(req));
+            app.routes.sync_layer(|req, next| next.run(req));
         }
-        app.layer(move |req, next| {
+        app.routes.layer(move |req, next| {
             let handle = handle.clone();
             async move { handle.spawn(next.run(req)).await.unwrap() }
         });
-        app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-            tx.send(std::thread::current().id()).unwrap();
-            Response::new(straumr_server::FinalStatus::NO_CONTENT)
-        });
+        app.routes.add(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            straumr_server::web::Handler::blocking(move |_| {
+                tx.send(std::thread::current().id()).unwrap();
+                Response::new(straumr_server::FinalStatus::NO_CONTENT)
+            }),
+        );
         (app, rx)
     };
     let (executor, handle) = (

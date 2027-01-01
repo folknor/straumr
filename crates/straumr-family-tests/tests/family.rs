@@ -41,17 +41,19 @@ fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
 
 fn app() -> App {
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_http_core::Method::GET,
         "/",
         BodyLimit(0),
-        |_| async { Response::text(straumr_http_core::FinalStatus::OK, "family") },
+        straumr_server::web::Handler::future(|_| async {
+            Response::text(straumr_http_core::FinalStatus::OK, "family")
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_http_core::Method::POST,
         "/echo",
         BodyLimit(PAYLOAD.len() as u64),
-        |request| async move {
+        straumr_server::web::Handler::future(|request| async move {
             assert_eq!(request.head().content_length(), None);
             assert_eq!(
                 request.head().body_size(),
@@ -73,26 +75,26 @@ fn app() -> App {
                 None,
                 io::Cursor::new(data),
             )
-        },
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_http_core::Method::POST,
         "/form",
         BodyLimit(PAYLOAD.len() as u64),
-        |mut request| async move {
+        straumr_server::web::Handler::future(|mut request| async move {
             let mut form = request.multipart(Default::default()).unwrap();
             let mut names = Vec::new();
             while let Some(part) = form.next().await.unwrap() {
                 names.push((part.name.clone(), part.filename.clone()));
             }
             Response::text(straumr_http_core::FinalStatus::OK, &format!("{names:?}"))
-        },
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_http_core::Method::GET,
         "/ws",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             match ws::AcceptPolicy::new().upgrade(&req.http1().unwrap(), req.info().connection.id) {
                 Ok(upgrade) => {
                     let (response, state) = upgrade.into_state();
@@ -100,7 +102,7 @@ fn app() -> App {
                 }
                 Err(refused) => refused.response().into(),
             }
-        },
+        }),
     );
     app
 }
@@ -217,7 +219,9 @@ fn family_blocking_http1_and_connect() {
             Some((way, proxy.as_ref().map_or(address, |p| p.0))),
         ))
         .unwrap();
-        let response = client.send(Request::get(&url(address)).unwrap()).unwrap();
+        let response = client
+            .send(Request::get(&url(address)).build().unwrap())
+            .unwrap();
         assert_eq!(response.protocol, HttpProtocol::Http1);
         assert_eq!(response.status, 200);
         assert_eq!(response.text().unwrap(), "family");
@@ -233,9 +237,10 @@ fn family_blocking_http1_and_connect() {
 fn family_blocking_streaming() {
     let (address, roots, server) = blocking_origin();
     let client = http::BlockingClient::try_new(client_config(roots, None)).unwrap();
-    let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
-        .unwrap()
-        .body(Body::reader(PAYLOAD, None));
+    let request = Request::builder(Method::POST, &format!("{}/echo", url(address)))
+        .body(Body::reader(PAYLOAD, None))
+        .build()
+        .unwrap();
     let mut response = client.send(request).unwrap();
     assert_eq!(response.status, 200);
     assert_eq!(response.headers["transfer-encoding"], "chunked");
@@ -258,8 +263,12 @@ fn family_form_names() {
         .text("a\"; filename=\"b", "1")
         .part("a\\", Some("C:\\b\\"), "text/plain", Body::bytes("2"))
         .part("a\nb", Some("%22\r\n"), "text/plain", Body::bytes("3"));
-    let request = Request::new(Method::POST, &format!("{}/form", url(address))).unwrap();
-    let response = client.send(request.multipart(form).unwrap()).unwrap();
+    let request = Request::builder(Method::POST, &format!("{}/form", url(address)))
+        .build()
+        .unwrap();
+    let response = client
+        .send(request.into_builder().multipart(form).build().unwrap())
+        .unwrap();
     let names = [
         ("a%22; filename=%22b", None),
         ("a\\", Some("C:\\b\\")),
@@ -352,7 +361,7 @@ mod asynchronous {
             )))
             .unwrap();
             let response = client
-                .send(Request::get(&url(address)).unwrap())
+                .send(Request::get(&url(address)).build().unwrap())
                 .await
                 .unwrap();
             assert_eq!(response.protocol, protocol);
@@ -371,9 +380,10 @@ mod asynchronous {
         for protocol in [HttpProtocol::Http1, HttpProtocol::Http2] {
             let (address, roots, server) = origin(protocol).await;
             let client = http::Client::try_tokio(newer(client_config(roots, None))).unwrap();
-            let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
-                .unwrap()
-                .body(Body::tokio(PAYLOAD, None));
+            let request = Request::builder(Method::POST, &format!("{}/echo", url(address)))
+                .body(Body::tokio(PAYLOAD, None))
+                .build()
+                .unwrap();
             let mut response = client.send(request).await.unwrap();
             assert_eq!(
                 (response.status.as_u16(), response.protocol),
@@ -429,21 +439,29 @@ mod asynchronous {
             let (shutdown, stopped) = tokio::sync::oneshot::channel();
             let mut app = app();
             let method = straumr_http_core::Method::GET;
-            app.route(method, "/echo", BodyLimit(0), |req| async move {
-                let accepted = ws::AcceptPolicy::new()
-                    .upgrade(&req.http1().unwrap(), req.info().connection.id);
-                let (response, connection) = accepted.unwrap().into_parts();
-                Reply::takeover_tokio(response, |up| async move {
-                    let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");
-                    assert_eq!(tls.server_name.as_deref(), Some("localhost"));
-                    let mut socket =
-                        ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection)
-                            .unwrap();
-                    let message = socket.recv().await.unwrap().map_err(io::Error::other)?;
-                    socket.send(message).await.map_err(io::Error::other)?;
-                    socket.finish().await.map_err(io::Error::other)
-                })
-            });
+            app.routes.add(
+                method,
+                "/echo",
+                BodyLimit(0),
+                straumr_server::web::Handler::future(|req| async move {
+                    let accepted = ws::AcceptPolicy::new()
+                        .upgrade(&req.http1().unwrap(), req.info().connection.id);
+                    let (response, connection) = accepted.unwrap().into_parts();
+                    Reply::takeover_tokio(response, |up| async move {
+                        let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");
+                        assert_eq!(tls.server_name.as_deref(), Some("localhost"));
+                        let mut socket = ws::tokio::WebSocket::from_upgraded(
+                            up.stream,
+                            &up.leftover,
+                            connection,
+                        )
+                        .unwrap();
+                        let message = socket.recv().await.unwrap().map_err(io::Error::other)?;
+                        socket.send(message).await.map_err(io::Error::other)?;
+                        socket.finish().await.map_err(io::Error::other)
+                    })
+                }),
+            );
             let mut server = web::runtime::Server::new(app);
             server.config = server_config();
             let stop = async { stopped.await.unwrap() };
@@ -452,7 +470,7 @@ mod asynchronous {
             let client =
                 http::Client::try_tokio(newer(client_config(roots.clone(), None))).unwrap();
             let response = client
-                .send(Request::get(&url(address)).unwrap())
+                .send(Request::get(&url(address)).build().unwrap())
                 .await
                 .unwrap();
             assert_eq!(
@@ -566,7 +584,11 @@ fn client_consumes_server_framing() {
         })
         .unwrap();
         let response = client
-            .send(Request::new(method, &format!("http://{addr}/")).unwrap())
+            .send(
+                Request::builder(method, &format!("http://{addr}/"))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(response.status, http::StatusCode::OK);
         if head {
@@ -611,11 +633,12 @@ fn family_http2_without_a_runtime() {
             let (client, url) = (client.clone(), url(address));
             tokio::spawn(async move {
                 let request = if n % 2 == 0 {
-                    Request::get(&url).unwrap()
+                    Request::get(&url).build().unwrap()
                 } else {
-                    Request::new(Method::POST, &format!("{url}/echo"))
-                        .unwrap()
+                    Request::builder(Method::POST, &format!("{url}/echo"))
                         .body(Body::tokio(PAYLOAD, None))
+                        .build()
+                        .unwrap()
                 };
                 let response = client.send(request).await.unwrap();
                 assert_eq!(response.protocol, HttpProtocol::Http2);

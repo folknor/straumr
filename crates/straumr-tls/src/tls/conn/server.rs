@@ -35,7 +35,7 @@ use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::rng::CryptoRng;
+use straumr_crypto::rng::RngCore;
 
 /// Configuration for a TLS server: a certificate chain and its signing key.
 ///
@@ -88,13 +88,11 @@ impl ServerConfig {
 }
 
 /// A TLS 1.3 server connection.
-pub(crate) type ServerConnection<R> = Engine<Server13<R>>;
+pub(crate) type ServerConnection = Engine<Server13>;
 
-/// What a TLS 1.3 server keeps. `rng` supplies the server
-/// random, the ephemeral key share, and (for RSA) the PSS salt.
-pub(crate) struct Server13<R> {
+/// What a TLS 1.3 server keeps.
+pub(crate) struct Server13 {
     config: ServerSetup<ServerConfig>,
-    rng: R,
 }
 
 /// The server handshake progress, by what is due.
@@ -250,23 +248,17 @@ fn first_change(first: &ClientHello, second: &ClientHello) -> Option<Field> {
 #[cfg(test)]
 mod retry_tests;
 
-impl<R: CryptoRng> ServerConnection<R> {
-    pub(crate) fn opened(
-        config: Arc<ServerConfig>,
-        alpn: AlpnList,
-        rng: R,
-        opened: super::Opened,
-    ) -> Self {
+impl ServerConnection {
+    pub(crate) fn opened(config: Arc<ServerConfig>, alpn: AlpnList, opened: super::Opened) -> Self {
         let side = Server13 {
             config: ServerSetup::Handshake(config),
-            rng,
         };
         let state = ServerState::ClientHello(alpn, Box::new(opened.offer));
         Engine::at(side, ConnectionCore::new(Role::Server, opened.io), state)
     }
 }
 
-impl<R: CryptoRng> Side for Server13<R> {
+impl Side for Server13 {
     type Records = ConnectionCore;
     type State = ServerState;
 
@@ -353,13 +345,13 @@ impl<R: CryptoRng> Side for Server13<R> {
 
 /// Handles a ClientHello, which is the second one if we `asked` for that. `read` is what is in
 /// the message, if that was read before.
-fn on_client_hello<R: CryptoRng>(
-    cx: &mut Cx<'_, Server13<R>>,
+fn on_client_hello(
+    cx: &mut Cx<'_, Server13>,
     protocols: AlpnList,
     read: impl FnOnce() -> Result<DecodedHello, Error>,
     asked: Option<Box<Asked>>,
     message: Received<'_>,
-) -> Step<Server13<R>> {
+) -> Step<Server13> {
     cx.records
         .require_handshake_boundary(Message::ClientHello)?;
     let offer = read()?;
@@ -487,7 +479,7 @@ fn on_client_hello<R: CryptoRng>(
         ProtocolVersion::TLSv1_3,
         scheme,
         &content,
-        Some(&mut cx.side.rng),
+        Some(&mut &config.common.rng),
     )?
     else {
         let unsigned = Unsigned { scheme, content };
@@ -499,14 +491,14 @@ fn on_client_hello<R: CryptoRng>(
 
 /// Emits a HelloRetryRequest (RFC 8446 §4.1.4) that asks for a `key_share` of `group`.
 /// `transcript` has the first hello.
-fn ask_again<R: CryptoRng>(
-    cx: &mut Cx<'_, Server13<R>>,
+fn ask_again(
+    cx: &mut Cx<'_, Server13>,
     mut transcript: Transcript,
     first: Ch1Immutable,
     suite: Suite13,
     group: crate::tls::NamedGroup,
     alpn: AlpnList,
-) -> Step<Server13<R>> {
+) -> Step<Server13> {
     // RFC 8446 §4.4.1: rewrite the transcript so that subsequent hashes
     // see `message_hash(Hash(CH1)) || HRR || ...`.
     transcript.replace_with_message_hash();
@@ -546,8 +538,8 @@ struct Wanted {
 }
 
 /// Our flight as far as our Certificate, for the `share` of the client.
-fn start_flight<R: CryptoRng>(
-    cx: &mut Cx<'_, Server13<R>>,
+fn start_flight(
+    cx: &mut Cx<'_, Server13>,
     ch: &ClientHello,
     mut transcript: Transcript,
     suite: Suite13,
@@ -557,12 +549,10 @@ fn start_flight<R: CryptoRng>(
 ) -> Result<Signing, Error> {
     // Server random and ephemeral key share.
     let mut random = ServerRandom([0; 32]);
-    cx.side
-        .rng
-        .try_fill_bytes(&mut random.0)
-        .map_err(Error::Entropy)?;
+    let mut rng = &cx.side.config.active()?.common.rng;
+    rng.try_fill_bytes(&mut random.0).map_err(Error::Entropy)?;
     let group = share.group;
-    let answer = kex::tls13::server(group, share.bytes, &mut cx.side.rng)?;
+    let answer = kex::tls13::server(group, share.bytes, &mut rng)?;
 
     // ServerHello with the selected suite and key share.
     let server_hello = ServerHello {
@@ -674,12 +664,12 @@ impl Signing {
     /// The rest of the flight, with the `signature` for our `CertificateVerify` (RFC 8446
     /// §4.4.3): that and the server `Finished`. The 1-RTT application secrets come from
     /// `Hash(CH..server Finished)`, and we write under ours from here on.
-    fn finish<R: CryptoRng>(
+    fn finish(
         self,
-        cx: &mut Cx<'_, Server13<R>>,
+        cx: &mut Cx<'_, Server13>,
         scheme: SignatureScheme,
         signature: &[u8],
-    ) -> Step<Server13<R>> {
+    ) -> Step<Server13> {
         let Self {
             exchange,
             mut transcript,

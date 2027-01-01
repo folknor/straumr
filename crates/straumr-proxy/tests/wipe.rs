@@ -523,9 +523,10 @@ fn forwarded(partial: bool, basic: bool) {
         ..Config::default()
     })
     .unwrap();
-    let request = Request::new(Method::POST, "http://o.test/")
-        .unwrap()
-        .body(Body::bytes(vec![0; 65536]));
+    let request = Request::builder(Method::POST, "http://o.test/")
+        .body(Body::bytes(vec![0; 65536]))
+        .build()
+        .unwrap();
     assert!(client.send(request).is_err());
     assert!(seen.load(SeqCst));
 }

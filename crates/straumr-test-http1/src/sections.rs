@@ -5,8 +5,7 @@
 //!
 //! The parsers scan a head before they interpret it. A section the reference
 //! refuses must be refused with the same error, and one it finds incomplete
-//! must leave the parser waiting; the upgrade scanner alone may answer
-//! sooner, at a bare CR's next byte. A section the reference accepts must be
+//! must leave the parser waiting. A section the reference accepts must be
 //! accepted with the same fields and length, unless what its fields say is
 //! wrong for the head around it: which those are is worked out here too, so
 //! neither a wrong refusal nor a wrong accept passes.
@@ -157,6 +156,7 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
                 wire.len() + 1,
                 straumr_http_core::h1::ResponseContext::origin(Method::CONNECT),
             )
+            .map_err(peer)
             .map(|p| match p {
                 Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
                 Parsed::Partial => None,
@@ -186,6 +186,7 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
     check_upgrade("request", data, section, &right, |state, end| {
         state
             .request(&wire[..REQUEST.len() + end], wire.len() + 1)
+            .map_err(peer)
             .map(|p| match p {
                 Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
                 Parsed::Partial => None,
@@ -193,23 +194,14 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
     });
 }
 
-/// How many bytes of the section show a bare CR in the line that is refused
-/// or incomplete: the upgrade scanner refuses it there, before the line ends.
-fn early_bare_cr(data: &[u8], section: &Section) -> Option<usize> {
-    let (Section::Refused { line, .. } | Section::Incomplete { line }) = section else {
-        return None;
+fn peer(error: straumr_http_core::h1::UpgradeScanError) -> HttpRule {
+    let straumr_http_core::h1::UpgradeScanError::Peer(rule) = error else {
+        panic!("allocation failed")
     };
-    data[*line..]
-        .split(|&b| b == b'\n')
-        .next()
-        .and_then(|l| l.windows(2).position(|w| w[0] == b'\r'))
-        .map(|at| line + at + 2)
+    rule
 }
 
-/// The upgrade scanner on the first `end` bytes of the section, for each
-/// `end`. Given all of it, it answers `right`, or refuses a bare CR in a line
-/// still incomplete. One byte at a time it waits, and then answers at exactly
-/// one byte: a bare CR's next byte, or the end of the line that decides.
+/// The whole section and every prefix must agree at the deciding line ending.
 fn check_upgrade(
     what: &str,
     data: &[u8],
@@ -217,27 +209,23 @@ fn check_upgrade(
     right: &Read,
     read: impl Fn(&mut UpgradeHeadScan, usize) -> Read,
 ) {
-    let early = early_bare_cr(data, section);
-    let whole = match section {
-        Section::Incomplete { .. } if early.is_some() => &Err(HttpRule::BareCr),
-        _ => right,
-    };
     let got = read(&mut UpgradeHeadScan::default(), data.len());
-    assert_eq!(&got, whole, "upgrade {what}");
-
-    let (at, answer) = match (early, section) {
-        (Some(at), _) => (at, &Err(HttpRule::BareCr)),
-        (None, Section::Complete { len, .. }) => (*len, right),
-        (None, Section::Refused { line, .. }) => {
-            let lf = data[*line..].iter().position(|&b| b == b'\n');
-            (line + lf.expect("a refused line ends") + 1, right)
+    assert_eq!(&got, right, "upgrade {what}");
+    let at = match section {
+        Section::Complete { len, .. } => *len,
+        Section::Refused { line, .. } => {
+            line + data[*line..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .expect("a refused line ends")
+                + 1
         }
-        (None, Section::Incomplete { .. }) => (data.len() + 1, right),
+        Section::Incomplete { .. } => data.len() + 1,
     };
     let mut state = UpgradeHeadScan::default();
     for end in 0..=data.len().min(at) {
         let got = read(&mut state, end);
-        let wanted = if end < at { &Ok(None) } else { answer };
+        let wanted = if end < at { &Ok(None) } else { right };
         assert_eq!(&got, wanted, "upgrade {what}, {end} bytes");
     }
 }

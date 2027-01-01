@@ -141,6 +141,23 @@ pub fn check(run: &Outcome) -> Vec<Got> {
                 .iter()
                 .map(|(name, value)| (&name[..], &value[..])))
         );
+        if let Some(protocol) = &entry.protocol {
+            let name = protocol.as_bytes();
+            let mut tokens = name.split(|&b| b == b'/');
+            assert!(
+                plain::is_token(tokens.next().unwrap())
+                    && tokens.next().is_none_or(plain::is_token)
+                    && tokens.next().is_none()
+            );
+            assert!(
+                asked
+                    .fields
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(b"upgrade"))
+                    .flat_map(|(_, value)| value.split(|&b| b == b','))
+                    .any(|value| value.trim_ascii() == name)
+            );
+        }
         assert!(asked.head <= entry.at, "before its head was there");
         assert!(!entry.stopped, "a request after the stop");
         assert!(asked.body.starts_with(&entry.read), "another body");
@@ -211,17 +228,9 @@ fn seed(setup: [u8; SETUP], bytes: &[u8]) -> Vec<u8> {
 }
 
 pub fn seeds() -> Vec<Seed> {
-    // Cut in four places, with every kind of answer from the stream.
-    let cut = [
-        0, 0, 0, 0, 0, 0, 0, 0, 4, 20, 90, 130, 220, 0, 60, 200, 10, 30, 45, 75,
-    ];
-    let with = |changes: &[(usize, u8)]| {
-        let mut setup = cut;
-        for &(at, byte) in changes {
-            setup[at] = byte;
-        }
-        setup
-    };
+    use super::Slot;
+    let with = |changes: &[(Slot, u8)]| super::prefix(0, super::SHORT, changes);
+    let cut = with(&[]);
     let bodies = b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc\
         POST /c HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nabcde\
         POST /d HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n\
@@ -235,14 +244,15 @@ pub fn seeds() -> Vec<Seed> {
     let short = b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabc";
     let long = b"GET /e HTTP/1.1\r\nHost: a\r\n\r\nGET /j HTTP/1.1\r\nHost: a\r\n\r\n";
     // The stream puts everything off twice, and then takes one byte.
+    use straumr_fuzz_engine::wire::{Cue, code};
     let slow = [
-        (1, 2),
-        (14, 0),
-        (15, 0),
-        (16, 64),
-        (17, 0),
-        (18, 0),
-        (19, 64),
+        (Slot::EndReady, 2),
+        (Slot::First, code(0, Cue::Yielded)),
+        (Slot::Second, code(0, Cue::Yielded)),
+        (Slot::Third, code(64, Cue::Take(1))),
+        (Slot::Fourth, code(0, Cue::Yielded)),
+        (Slot::Fifth, code(0, Cue::Yielded)),
+        (Slot::Sixth, code(64, Cue::Take(1))),
     ];
     let many = b"GET /e HTTP/1.1\r\nHost: a\r\n\r\n".repeat(4);
     vec![
@@ -253,7 +263,7 @@ pub fn seeds() -> Vec<Seed> {
         ),
         Seed::new(
             "HTTP/1.1: bodies",
-            seed(with(&[(1, 2)]), bodies),
+            seed(with(&[(Slot::EndReady, 2)]), bodies),
             &["HTTP/1.1"],
         ),
         Seed::new(
@@ -263,12 +273,12 @@ pub fn seeds() -> Vec<Seed> {
         ),
         Seed::new(
             "HTTP/1.0: the end of the connection is that of the answer",
-            seed(with(&[(2, 3), (3, 200)]), last),
+            seed(with(&[(Slot::FaultTime, 3), (Slot::After, 200)]), last),
             &["HTTP/1.1"],
         ),
         Seed::new(
             "HTTP/1.1: malformed",
-            seed(with(&[(6, 1)]), malformed),
+            seed(with(&[(Slot::Stop, 1)]), malformed),
             &["HTTP/1.1", "refused"],
         ),
         Seed::new(
@@ -278,23 +288,37 @@ pub fn seeds() -> Vec<Seed> {
         ),
         Seed::new(
             "HTTP/1.1: no room for a long answer, and a source that fails",
-            seed(with(&[(1, 2), (2, 6), (3, 100), (4, 1)]), long),
+            seed(
+                with(&[
+                    (Slot::EndReady, 2),
+                    (Slot::FaultTime, 6),
+                    (Slot::After, 100),
+                    (Slot::ScaleWindow, 1),
+                ]),
+                long,
+            ),
             &["HTTP/1.1"],
         ),
         Seed::new(
             "HTTP/1.1: pieces that are ready",
-            seed(with(&[(1, 2 + 3 * 0b11_1111)]), pieces),
+            seed(
+                with(&[(Slot::EndReady, super::end_ready(2, 0b11_1111))]),
+                pieces,
+            ),
             &["HTTP/1.1", "joined pieces"],
         ),
         Seed::new(
             "HTTP/1.1: pieces of which some are ready",
-            seed(with(&[(1, 2 + 3 * 0b110)]), pieces),
+            seed(
+                with(&[(Slot::EndReady, super::end_ready(2, 0b110))]),
+                pieces,
+            ),
             &["HTTP/1.1", "joined pieces"],
         ),
         Seed::new(
             "HTTP/1.1: a source that fails behind a piece",
             seed(
-                with(&[(1, 2 + 3 * 0b11_1111)]),
+                with(&[(Slot::EndReady, super::end_ready(2, 0b11_1111))]),
                 b"GET /l HTTP/1.1\r\nHost: a\r\n\r\n",
             ),
             &[],
@@ -302,7 +326,10 @@ pub fn seeds() -> Vec<Seed> {
         Seed::new(
             "HTTP/1.1: a handler that takes longer than the connection may",
             seed(
-                with(&[(1, 2), (2, 8 * 4)]),
+                with(&[
+                    (Slot::EndReady, 2),
+                    (Slot::FaultTime, super::fault_time(0, 4)),
+                ]),
                 b"GET /f HTTP/1.1\r\nHost: a\r\n\r\n",
             ),
             &["HTTP/1.1", "out of time"],

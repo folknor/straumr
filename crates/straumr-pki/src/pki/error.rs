@@ -69,6 +69,20 @@ macro_rules! certificate_reasons {
         #[derive(Clone, PartialEq, Eq)]
         #[non_exhaustive]
         pub enum CertificateReason {
+            /// The signature on it does not verify. Where this crate has checked it, that is with the
+            /// key of the issuer that was tried, and the cause has what the verification
+            /// found. Not every algorithm tells a malformed signature from one by another key or over
+            /// other data. A system or another verifier may give no cause.
+            InvalidSignature(Option<crate::x509::Error>),
+            /// It is not a certificate this crate can read, or its public key is
+            /// mathematically impossible. The cause is what was wrong with it, unless
+            /// only the system knows. With
+            /// [`ExtensionLimit`](crate::x509::Error::ExtensionLimit),
+            /// [`LimitExceeded`](crate::x509::Error::LimitExceeded),
+            /// [`DocumentLimit`](crate::x509::Error::DocumentLimit) or
+            /// [`UnsupportedName`](crate::x509::Error::UnsupportedName) that is a limit of this
+            /// crate and need not be a defect.
+            Malformed(Option<crate::x509::Error>),
             $($(#[$doc])* $name $(($ty))?,)*
             /// It has a critical extension that this crate does not know or cannot process where the
             /// certificate stands, or one with something in it that it does not know, such as a
@@ -100,6 +114,8 @@ macro_rules! certificate_reasons {
                     $(Self::$name $(($field))? => {
                         f.debug_tuple(stringify!($name)) $(.field($field))? .finish()
                     })*
+                    Self::Malformed(cause) => f.debug_tuple("Malformed").field(cause).finish(),
+                    Self::InvalidSignature(cause) => f.debug_tuple("InvalidSignature").field(cause).finish(),
                     Self::UnsupportedCritical(extension) => {
                         f.debug_tuple("UnsupportedCritical").field(extension).finish()
                     }
@@ -121,6 +137,8 @@ macro_rules! certificate_reasons {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[non_exhaustive]
         pub enum CertificateRejection {
+            InvalidSignature(Option<crate::x509::ReportedError>),
+            Malformed(Option<crate::x509::ReportedError>),
             $($name $(($ty))?,)*
             UnsupportedCritical,
             OcspResponse,
@@ -138,6 +156,8 @@ macro_rules! certificate_reasons {
                 use CertificateRejection as Cause;
                 match self {
                     $(Self::$name $(($field))? => Cause::$name $((*$field))?,)*
+                    Self::Malformed(cause) => Cause::Malformed(cause.as_ref().map(crate::x509::Error::reported)),
+                    Self::InvalidSignature(cause) => Cause::InvalidSignature(cause.as_ref().map(crate::x509::Error::reported)),
                     Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
                     Self::RejectedIssuerCandidate(reason) => reason.diagnostic(),
                     Self::OcspResponse(why) => match why {
@@ -158,15 +178,6 @@ macro_rules! certificate_reasons {
     };
 }
 certificate_reasons! {
-    /// It is not a certificate this crate can read, or its public key is
-    /// mathematically impossible. The cause is what was wrong with it, unless
-    /// only the system knows. With
-    /// [`ExtensionLimit`](crate::x509::Error::ExtensionLimit),
-    /// [`LimitExceeded`](crate::x509::Error::LimitExceeded),
-    /// [`DocumentLimit`](crate::x509::Error::DocumentLimit) or
-    /// [`UnsupportedName`](crate::x509::Error::UnsupportedName) that is a limit of this
-    /// crate and need not be a defect.
-    Malformed(value: Option<crate::x509::Error>),
     /// Its serial number is zero. With a negative one it is
     /// [`Malformed`](Self::Malformed).
     InvalidSerial,
@@ -224,11 +235,6 @@ certificate_reasons! {
     UnsupportedAlgorithm,
     /// Its signature algorithm is not one the signature policy allows.
     DisallowedAlgorithm,
-    /// The signature on it does not verify. Where this crate has checked it, that is with the
-    /// key of the issuer that was tried, and the cause has what the verification
-    /// found. Not every algorithm tells a malformed signature from one by another key or over
-    /// other data. A system or another verifier may give no cause.
-    InvalidSignature(value: Option<crate::x509::Error>),
     /// The verifier did not specify which end of validity was exceeded.
     OutsideValidity,
     /// The evaluation time precedes the validity period.
@@ -510,6 +516,8 @@ impl CertificateReason {
         use straumr_crypto::rsa;
         match error {
             Error::RsaKey(rsa::Error::ModulusBits { .. })
+            | Error::UnknownKeyAlgorithm(_)
+            | Error::UnknownKeyCurve(_)
             | Error::UnsupportedAlgorithm
             | Error::UnsupportedPssParameters
             | Error::DisallowedKey => Self::DisallowedKey,
@@ -540,7 +548,7 @@ impl From<OcspCheckError> for CertificateReason {
 }
 
 /// What a check of one certificate's signature under one key found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SignatureFault {
     /// Nothing was checked.
     Refused(SignatureRefusal),
@@ -721,7 +729,7 @@ impl StapleRejection {
             }
             OcspCheckError::KeyPolicy
             | OcspCheckError::SignaturePolicy
-            | OcspCheckError::X509(Error::UnsupportedAlgorithm | Error::UnsupportedPssParameters) => {
+            | OcspCheckError::X509(Error::UnsupportedAlgorithm | Error::UnknownKeyAlgorithm(_) | Error::UnknownKeyCurve(_) | Error::UnsupportedPssParameters) => {
                 StapleRejection::Algorithm
             }
             OcspCheckError::InvalidSignature(_) => StapleRejection::Signature,
@@ -751,12 +759,25 @@ impl StapleRejection {
 }
 
 #[cfg(test)]
+mod preservation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn staple_diagnostics_preserve_freshness_and_exhaustion() {
         let event = |error| CertificateReason::from(error).diagnostic();
+        let oid = straumr_crypto::oid!(1, 2, 3, 4);
+        for error in [
+            crate::x509::Error::UnknownKeyAlgorithm(oid.into()),
+            crate::x509::Error::UnknownKeyCurve(oid.into()),
+        ] {
+            assert_eq!(
+                event(OcspCheckError::X509(error)),
+                CertificateRejection::OcspCheck(StapleRejection::Algorithm)
+            );
+        }
         assert_eq!(
             event(OcspCheckError::Stale),
             CertificateRejection::OcspCheck(StapleRejection::NotCurrent)

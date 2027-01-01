@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     coverage::{Counters, hits},
-    execution::{check_seeds, measured},
+    execution::{RunError, check_seeds, measured},
     target::Target,
     watchdog::Watch,
 };
@@ -152,7 +152,11 @@ pub(crate) struct Minimised {
 }
 
 /// Prunes the corpus of `target`. All files are run before the first is removed.
-pub(crate) fn minimise(watch: &mut Watch, root: &Path, target: &Target) -> io::Result<Minimised> {
+pub(crate) fn minimise(
+    watch: &mut Watch,
+    root: &Path,
+    target: &Target,
+) -> Result<Minimised, RunError> {
     let mut counters = Counters::new()?;
     let stated = check_seeds(watch, target, &target.checked_seeds()?)?;
     let files = inputs(&root.join("corpus").join(target.name))?;
@@ -163,7 +167,7 @@ pub(crate) fn minimise(watch: &mut Watch, root: &Path, target: &Target) -> io::R
         let input = read(&path)?;
         charge(&mut remaining, input.len(), &path)?;
         let (_, counts) = measured(watch, &mut counters, target, &stated, &input)?
-            .map_err(|failed| io::Error::other(format!("{path:?} {failed}")))?;
+            .map_err(|failed| RunError::Finding(format!("{path:?} {failed}")))?;
         let mut seen = Vec::new();
         let capacity = remaining / size_of::<(usize, u8)>();
         hits(counts, |edge, bit| {
@@ -191,7 +195,8 @@ pub(crate) fn minimise(watch: &mut Watch, root: &Path, target: &Target) -> io::R
             return Err(io::Error::other(format!(
                 "{} changed during minimisation",
                 path.display()
-            )));
+            ))
+            .into());
         }
         fs::remove_file(path)
             .map_err(|e| io::Error::other(format!("remove {}: {e}", path.display())))?;

@@ -156,12 +156,22 @@ async fn only_the_paused_reply_clears_the_kernel_timer() {
     }
 
     let mut app = App::default();
-    app.route(Method::GET, "/pause", BodyLimit(0), |_| async {
-        Reply::from(Response::new(FinalStatus::OK)).write_timeout(Timeout::Off)
-    });
-    app.route(Method::GET, "/long", BodyLimit(0), |_| async {
-        Reply::from(Response::new(FinalStatus::OK)).write_timeout(Duration::from_secs(130))
-    });
+    app.routes.add(
+        Method::GET,
+        "/pause",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Reply::from(Response::new(FinalStatus::OK)).write_timeout(Timeout::Off)
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/long",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Reply::from(Response::new(FinalStatus::OK)).write_timeout(Duration::from_secs(130))
+        }),
+    );
     let listener = TcpListener::loopback();
     let mut peer = TcpStream::dial(listener.local_addr().unwrap())
         .await
@@ -252,22 +262,32 @@ async fn a_connection_has_one_descriptor() {
     for way in [Way::Tcp, Way::Mixed, Way::Hook] {
         let (tx, mut timers) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::default();
-        app.route(Method::GET, "/pause", BodyLimit(0), |_| async {
-            Reply::from(Response::new(FinalStatus::OK)).write_timeout(Timeout::Off)
-        });
-        app.route(Method::GET, "/takeover", BodyLimit(0), move |_| {
-            let tx = tx.clone();
-            async move {
-                let head = Response::switching_protocols("test");
-                Reply::takeover_tokio(head, move |mut up| async move {
-                    up.stream.try_set_write_timeout(Timeout::Off)?;
-                    let stream = up.stream.downcast::<TcpStream>().unwrap();
-                    let time = socket2::SockRef::from(&*stream).tcp_user_timeout()?;
-                    let _sent = tx.send((time, stream));
-                    Ok(())
-                })
-            }
-        });
+        app.routes.add(
+            Method::GET,
+            "/pause",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(|_| async {
+                Reply::from(Response::new(FinalStatus::OK)).write_timeout(Timeout::Off)
+            }),
+        );
+        app.routes.add(
+            Method::GET,
+            "/takeover",
+            BodyLimit(0),
+            straumr_server::web::Handler::future(move |_| {
+                let tx = tx.clone();
+                async move {
+                    let head = Response::switching_protocols("test");
+                    Reply::takeover_tokio(head, move |mut up| async move {
+                        up.stream.try_set_write_timeout(Timeout::Off)?;
+                        let stream = up.stream.downcast::<TcpStream>().unwrap();
+                        let time = socket2::SockRef::from(&*stream).tcp_user_timeout()?;
+                        let _sent = tx.send((time, stream));
+                        Ok(())
+                    })
+                }
+            }),
+        );
         let listener = TcpListener::loopback();
         let local = listener.local_addr().unwrap();
         let mut peer = TcpStream::dial(local).await.unwrap();
@@ -324,9 +344,15 @@ async fn the_end_of_a_paused_reply_keeps_the_kernel_timer_off() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::from(Response::new(FinalStatus::OK)).write_timeout(straumr_base::time::Timeout::Off)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Reply::from(Response::new(FinalStatus::OK))
+                .write_timeout(straumr_base::time::Timeout::Off)
+        }),
+    );
     let listener = TcpListener::loopback();
     let mut peer = TcpStream::dial(listener.local_addr().unwrap())
         .await

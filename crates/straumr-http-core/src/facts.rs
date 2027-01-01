@@ -22,6 +22,8 @@ pub(crate) struct FieldFacts {
     pub(crate) proxy_close: bool,
     pub(crate) keep_alive: bool,
     pub(crate) upgrade_token: bool,
+    pub(crate) malformed_connection: bool,
+    pub(crate) malformed_upgrade: bool,
     /// An `Upgrade` element other than `h2c`.
     pub(crate) upgrade_offer: bool,
     pub(crate) expectations: Expectations,
@@ -142,6 +144,8 @@ pub(crate) fn scan_fields(
                     continue;
                 }
                 for token in connection_options(value) {
+                    // A bad member spoils strict negotiation but must never hide close.
+                    facts.malformed_connection |= !proxy && !crate::grammar::is_token(token);
                     if token.eq_ignore_ascii_case(b"close") {
                         facts.close |= !proxy;
                         facts.proxy_close |= proxy;
@@ -153,7 +157,10 @@ pub(crate) fn scan_fields(
                 }
             }
             Role::Upgrade => {
-                facts.upgrade_offer |= list_elements(value).any(is_upgrade_protocol);
+                for product in list_elements(value) {
+                    facts.malformed_upgrade |= !crate::grammar::is_protocol(product);
+                    facts.upgrade_offer |= is_upgrade_protocol(product);
+                }
             }
             Role::Host => {
                 facts.host = match facts.host {

@@ -160,7 +160,9 @@ fn a_timeout_with_the_failure_of_a_worker_behind_it_is_one() {
             ..straumr_http::Config::default()
         })
         .unwrap();
-        let request = straumr_http::Request::get("https://pac.test/").unwrap();
+        let request = straumr_http::Request::get("https://pac.test/")
+            .build()
+            .unwrap();
         let error = client.send(request).err().unwrap();
         assert_eq!(error.kind(), straumr_http::ErrorKind::TotalTimeout);
         assert!(matches!(error.tls(), Some((_, Tls::Worker(_)))));

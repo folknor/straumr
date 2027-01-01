@@ -66,9 +66,9 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
         AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted),
         AnyPublicKey::MlDsa(ml.public_key().clone()),
     ] {
-        assert_eq!(cert.verify_signature_with(&key), Err(mismatch));
-        assert_eq!(crl.verify_signature_with(&key), Err(mismatch));
-        assert_eq!(response.verify_signature_with(&key), Err(mismatch));
+        assert_eq!(cert.verify_signature_with(&key), Err(mismatch.clone()));
+        assert_eq!(crl.verify_signature_with(&key), Err(mismatch.clone()));
+        assert_eq!(response.verify_signature_with(&key), Err(mismatch.clone()));
         for policy in [&modern, &private] {
             assert_eq!(
                 judged(&key, policy),
@@ -76,16 +76,16 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
             );
             assert_eq!(
                 Fault::signature(SignatureRefusal::Mismatch, None, None).reason,
-                Reason::InvalidSignature(Some(mismatch))
+                Reason::InvalidSignature(Some(mismatch.clone()))
             );
-            let failed = Err(crate::x509::Unverified::Failed(mismatch));
+            let failed = Err(crate::x509::Unverified::Failed(mismatch.clone()));
             assert_eq!(cert.verify_signature_with_policy(&key, policy), failed);
             assert_eq!(crl.verify_signature_with_policy(&key, policy), failed);
             assert_eq!(
                 response
                     .verify_signature_with_policy(&key, policy)
                     .map_err(OcspCheckError::from),
-                Err(OcspCheckError::InvalidSignature(mismatch))
+                Err(OcspCheckError::InvalidSignature(mismatch.clone()))
             );
         }
     }
@@ -128,7 +128,7 @@ fn excluded_curves_are_no_keys_for_any_use() {
         for usage in [Use::Proof, Use::Chain] {
             assert!(matches!(
                 policy().key_from_spki(usage, &spki),
-                Err(crate::x509::Error::UnsupportedAlgorithm)
+                Err(crate::x509::Error::UnknownKeyCurve(id)) if id.oid()==curve
             ));
         }
     }

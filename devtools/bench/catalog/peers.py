@@ -11,7 +11,7 @@ PEERS = {
     'ws-peer': 'ws::peer::run',
     'ws-opening-peer': 'ws::handshake::peer',
     'ws-blocking-peer': 'ws::rest::peer',
-    'ws-client': 'ws::idle::run',
+    'ws-client': 'ws::idle::peer',
 }
 
 SHARED = {

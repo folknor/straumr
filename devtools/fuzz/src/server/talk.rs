@@ -13,7 +13,7 @@ use straumr_http_core::{H2_PREFACE, HeaderField, h2::hpack::Encoder};
 use straumr_server::FailureCause;
 use straumr_test_support::http2 as wire;
 
-use super::{Act, Entry, Got, Mute, Outcome, Peer, SETUP, Setup, UPGRADE, h1, h2, long, run};
+use super::{Act, Entry, Got, Mute, Outcome, Peer, Setup, UPGRADE, application::long, h1, h2, run};
 
 /// Few enough for the time of an input, and for the streams that the server takes at once.
 const MOST: usize = 12;
@@ -367,6 +367,9 @@ fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
     let mut wire = H2_PREFACE.to_vec();
     let settings = [&[0, 4][..], &window.to_be_bytes()].concat();
     wire.extend(wire::built(wire::SETTINGS, 0, 0, &settings));
+    // Keep the encoded conversation, including dynamic indexing and cuts.
+    // Check it against the intended fields before either server reads it.
+    let mut reader = straumr_test_support::hpack::Reader::default();
     let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
     let mut client = Client2 {
         server: h2::Server::new(),
@@ -398,6 +401,14 @@ fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
         }
         let mut block = Vec::new();
         encoder.encode(&fields, &mut block).unwrap();
+        let decoded = reader.read(&block, usize::MAX).expect("encoded request");
+        assert!(
+            decoded
+                .iter()
+                .map(|field| (field.name.as_slice(), field.value.as_slice()))
+                .eq(fields.iter().map(|field| (field.name, field.value))),
+            "request fields changed during encoding"
+        );
         let end = u8::from(!upload);
         if ask.shape & 16 != 0 {
             let (first, rest) = block.split_at(block.len() / 2);
@@ -484,7 +495,7 @@ pub fn check(setup: &Setup, content: &[u8], marks: &mut Marks) {
         return;
     }
     if setup.http2() {
-        let window = u32::from(setup.0[4]) * 300;
+        let window = u32::from(setup.byte(super::Slot::ScaleWindow)) * 300;
         let run2 = |leaves, make: &dyn Fn(&[u8]) -> super::Script| {
             let (wire, mut client) = wire2(&wanted, window, leaves);
             (run(setup, make(&wire), &mut client), client)
@@ -534,22 +545,19 @@ pub fn check(setup: &Setup, content: &[u8], marks: &mut Marks) {
 }
 
 pub fn seeds() -> Vec<Seed> {
-    let setup = |changes: &[(usize, u8)]| {
-        let mut setup = [0; SETUP];
-        setup[8..].copy_from_slice(&[4, 20, 90, 130, 220, 0, 60, 200, 10, 30, 45, 250]);
-        for &(at, byte) in changes {
-            setup[at] = byte;
-        }
-        setup.to_vec()
-    };
+    use super::Slot;
     let at = |letter: u8| letter - b'a';
     let asks = |records: &[[u8; RECORD]]| -> Vec<u8> {
         let records = records.iter();
         let records = records.map(|&[letter, shape, size]| [at(letter), shape, size]);
         records.flatten().collect()
     };
-    let seed = |changes: &[(usize, u8)], records: &[[u8; RECORD]]| {
-        [setup(changes), asks(records)].concat()
+    let seed = |changes: &[(Slot, u8)], records: &[[u8; RECORD]]| {
+        [
+            super::prefix(0, super::WHOLE, changes).to_vec(),
+            asks(records),
+        ]
+        .concat()
     };
     let pipeline = [
         [b'a', 1, 9],
@@ -579,42 +587,66 @@ pub fn seeds() -> Vec<Seed> {
     vec![
         Seed::new(
             "a pipeline",
-            seed(&[(0, 1)], &pipeline),
+            seed(&[(Slot::Flags, 1)], &pipeline),
             &["HTTP/1.1 conversation", "handoff"],
         ),
         Seed::new(
             "the end of a chunked body is not looked for",
-            seed(&[(0, 1), (2, 6)], &chunked),
+            seed(&[(Slot::Flags, 1), (Slot::FaultTime, 6)], &chunked),
             &["HTTP/1.1 conversation"],
         ),
         Seed::new(
             "the body of a request in its answer",
-            seed(&[(0, 1), (1, 2), (6, 9)], &echo),
+            seed(
+                &[(Slot::Flags, 1), (Slot::EndReady, 2), (Slot::Stop, 9)],
+                &echo,
+            ),
             &["HTTP/1.1 conversation"],
         ),
         Seed::new(
             "streams",
-            seed(&[(0, 3), (1, 1), (4, 255)], &streams),
+            seed(
+                &[
+                    (Slot::Flags, 3),
+                    (Slot::EndReady, 1),
+                    (Slot::ScaleWindow, 255),
+                ],
+                &streams,
+            ),
             &["HTTP/2 conversation", "late credit"],
         ),
         Seed::new(
             "a pipeline whose client says no more",
-            seed(&[(0, 17)], &pipeline),
+            seed(&[(Slot::Flags, 17)], &pipeline),
             &["HTTP/1.1 conversation", "handoff"],
         ),
         Seed::new(
             "streams whose client says no more",
-            seed(&[(0, 19), (1, 2), (4, 255)], &streams),
+            seed(
+                &[
+                    (Slot::Flags, 19),
+                    (Slot::EndReady, 2),
+                    (Slot::ScaleWindow, 255),
+                ],
+                &streams,
+            ),
             &["HTTP/2 conversation", "answers behind the end"],
         ),
         Seed::new(
             "no credit to begin with",
-            seed(&[(0, 7), (6, 21)], &long),
+            seed(&[(Slot::Flags, 7), (Slot::Stop, 21)], &long),
             &["HTTP/2 conversation", "late credit"],
         ),
         Seed::new(
             "streams of pieces that are ready",
-            seed(&[(0, 3), (1, 1 + 3 * 63), (4, 255)], &streams),
+            seed(
+                &[
+                    (Slot::Flags, 3),
+                    (Slot::EndReady, super::end_ready(1, 63)),
+                    (Slot::ScaleWindow, 255),
+                ],
+                &streams,
+            ),
             &["HTTP/2 conversation", "late credit"],
         ),
     ]

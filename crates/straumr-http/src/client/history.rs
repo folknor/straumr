@@ -87,44 +87,48 @@ impl History {
     }
 }
 
-#[test]
-fn delayed_writes_and_lost_attempts_survive_a_long_chain() {
-    let progress = || {
-        Arc::new(session::Progress::new(ClientConnection::next(
-            ClientPurpose::Application,
-        )))
-    };
-    let delayed = progress();
-    let mut history = History {
-        origin: Arc::new(url::Origin::new_opaque()),
-        progress: Some(std::sync::Arc::clone(&delayed)),
-        earlier: Redirects::default(),
-        lost: None,
-    };
-    history.redirect();
-    for _ in 0..128 {
-        let lost = progress();
-        lost.finish(Dispatch::NotSent);
-        history.progress = Some(lost);
-        history.lose(Error::new(crate::Reason::Transport));
-        let answered = progress();
-        answered.finish(Dispatch::MaybeSent);
-        history.progress = Some(answered);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delayed_writes_and_lost_attempts_survive_a_long_chain() {
+        let progress = || {
+            Arc::new(session::Progress::new(ClientConnection::next(
+                ClientPurpose::Application,
+            )))
+        };
+        let delayed = progress();
+        let mut history = History {
+            origin: Arc::new(url::Origin::new_opaque()),
+            progress: Some(std::sync::Arc::clone(&delayed)),
+            earlier: Redirects::default(),
+            lost: None,
+        };
         history.redirect();
+        for _ in 0..128 {
+            let lost = progress();
+            lost.finish(Dispatch::NotSent);
+            history.progress = Some(lost);
+            history.lose(Error::new(crate::Reason::Transport));
+            let answered = progress();
+            answered.finish(Dispatch::MaybeSent);
+            history.progress = Some(answered);
+            history.redirect();
+        }
+        assert_eq!(history.earlier.live.len(), 1);
+        let before = history.failure(Error::new(crate::Reason::Truncated));
+        delayed.finish(Dispatch::Sent);
+        let after = history.failure(Error::new(crate::Reason::Truncated));
+        assert_eq!(before.dispatch(), Some(Dispatch::MaybeSent));
+        assert_eq!(after.dispatch(), Some(Dispatch::Sent));
+        assert!(after.redirected() && !after.unprocessed());
+        assert_eq!(after.lost_attempts().len(), 128);
+        assert!(
+            after
+                .lost_attempts()
+                .iter()
+                .all(|loss| loss.unprocessed() && !loss.redirected())
+        );
+        assert!(std::ptr::eq(before.lost_attempts(), after.lost_attempts()));
     }
-    assert_eq!(history.earlier.live.len(), 1);
-    let before = history.failure(Error::new(crate::Reason::Truncated));
-    delayed.finish(Dispatch::Sent);
-    let after = history.failure(Error::new(crate::Reason::Truncated));
-    assert_eq!(before.dispatch(), Some(Dispatch::MaybeSent));
-    assert_eq!(after.dispatch(), Some(Dispatch::Sent));
-    assert!(after.redirected() && !after.unprocessed());
-    assert_eq!(after.lost_attempts().len(), 128);
-    assert!(
-        after
-            .lost_attempts()
-            .iter()
-            .all(|loss| loss.unprocessed() && !loss.redirected())
-    );
-    assert!(std::ptr::eq(before.lost_attempts(), after.lost_attempts()));
 }

@@ -2,11 +2,11 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Child, Stdio},
+    process::Stdio,
 };
 use straumr_crypto::{ec::CurveId as Curve, hash::HashId, mldsa::ParameterSet};
 use straumr_test_host::Peer as Socket;
-use straumr_test_support::eventually;
+use straumr_test_support::{child::Running, eventually, patience};
 use straumr_test_tls::KeyKind;
 use straumr_tls::{
     TlsStream,
@@ -16,37 +16,50 @@ use straumr_tls::{
     },
 };
 
-struct Peer(Child);
-impl Drop for Peer {
-    fn drop(&mut self) {
-        drop(self.0.kill());
-        drop(self.0.wait());
-    }
-}
-/// Reads the address a `s_server -accept 127.0.0.1:0` bound from its
-/// `ACCEPT` line, then keeps draining its output so it never blocks on it.
-/// The peer owns its port from the start, so nothing can take it in between,
-/// and a peer that fails to start is reported here at once.
-fn accept_addr(peer: &mut Peer) -> std::net::SocketAddr {
-    let mut out = BufReader::new(peer.0.stdout.take().unwrap());
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if out.read_line(&mut line).unwrap() == 0 {
+/// Wait for one line of interest, then drain the rest so the peer can keep
+/// writing. Only the reader owns the pipe. The test can still reap the peer
+/// if the line never arrives or a descendant keeps stdout open.
+fn peer_line(peer: &mut Running, prefix: &'static str) -> String {
+    let mut out = BufReader::new(peer.stdout.take().unwrap());
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match out.read_line(&mut line) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) => {
+                    let _sent = send.send(Err(error));
+                    return;
+                }
+            }
+            if let Some(value) = line.strip_prefix(prefix) {
+                if send.send(Ok(value.to_owned())).is_ok() {
+                    let _drained = std::io::copy(&mut out, &mut std::io::sink());
+                }
+                return;
+            }
+        }
+    });
+    receive
+        .recv_timeout(patience())
+        .unwrap_or_else(|error| {
             panic!(
-                "openssl s_server exited before listening: {:?}",
-                peer.0.wait()
-            );
-        }
-        if let Some(addr) = line.trim_end().strip_prefix("ACCEPT ") {
-            let addr = addr.parse().unwrap();
-            std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-            return addr;
-        }
-    }
+                "waiting for OpenSSL output {prefix:?}: {error}, status {:?}",
+                peer.try_wait()
+            )
+        })
+        .unwrap()
 }
+
+/// s_server owns its ephemeral port from the start.
+fn accept_addr(peer: &mut Running) -> std::net::SocketAddr {
+    peer_line(peer, "ACCEPT ").trim_end().parse().unwrap()
+}
+
 fn bound(s: TcpStream) -> Socket {
-    Socket::new(s, straumr_test_support::patience())
+    Socket::new(s, patience())
 }
 
 fn exchange(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str) {
@@ -220,9 +233,9 @@ fn openssl_clients_meet_the_groups_of_a_public_server() {
             .args(["-connect", &listener.local_addr().unwrap().to_string()])
             .args(["-servername", "localhost", "-verify_hostname", "localhost"])
             .args(["-CAfile", "cert.pem", "-verify_return_error"]);
-        let mut peer = Peer(cmd.spawn().unwrap());
-        peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
-        let socket = bound(listener.accept().unwrap().0);
+        let mut peer = Running::spawn(&mut cmd).unwrap();
+        peer.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+        let socket = Socket::accept(&listener, patience());
         let handshake = TlsStream::new(socket, Connection::server(&ours));
         let Some(expected) = expected else {
             let error = handshake.expect_err(groups);
@@ -275,7 +288,7 @@ fn openssl_servers_meet_the_groups_of_a_public_client() {
             .args(["s_server", "-accept", "127.0.0.1:0", "-rev", flag])
             .args(["-groups", group.name(), "-alpn", "h2"])
             .args(["-cert", "cert.pem", "-key", "key.pem"]);
-        let mut peer = Peer(cmd.spawn().unwrap());
+        let mut peer = Running::spawn(&mut cmd).unwrap();
         let addr = accept_addr(&mut peer);
         for (policy, reaches) in [
             (ClientPolicy::public(), true),
@@ -570,7 +583,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str, ca
             }
             _ => (),
         }
-        let mut peer = Peer(cmd.spawn().unwrap());
+        let mut peer = Running::spawn(&mut cmd).unwrap();
         let peer_addr = (!server).then(|| accept_addr(&mut peer));
         let mut found = None;
         eventually("a connection", || {
@@ -579,7 +592,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str, ca
                 None => TcpStream::connect(peer_addr.unwrap()),
             };
             found = socket.ok();
-            assert!(found.is_some() || peer.0.try_wait().unwrap().is_none());
+            assert!(found.is_some() || peer.try_wait().unwrap().is_none());
             found.is_some()
         });
         let socket = bound(found.unwrap());
@@ -705,7 +718,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str, ca
                 .eq_ignore_ascii_case(group)
         );
         if server {
-            peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+            peer.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
         }
         tls.write_all(b"ping\n").unwrap();
         let mut buf = [0; 5];
@@ -713,11 +726,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str, ca
         assert_eq!(&buf, b"gnip\n");
         tls.close().unwrap();
         if server {
-            let mut line = String::new();
-            BufReader::new(peer.0.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line, "ping\n");
+            assert_eq!(peer_line(&mut peer, ""), "ping\n");
         }
     }
 }
@@ -969,7 +978,7 @@ fn openssl_staples_for_the_whole_chain() {
             .args(["-cert", "cert.pem", "-key", "key.pem"])
             .args(["-cert_chain", "chain.pem", "-status_all"])
             .args(["-status_file", "leaf.ocsp", "-status_file", "middle.ocsp"]);
-        let mut peer = Peer(cmd.spawn().unwrap());
+        let mut peer = Running::spawn(&mut cmd).unwrap();
         let socket = bound(TcpStream::connect(accept_addr(&mut peer)).unwrap());
         let config = ClientConfig::builder(
             ClientPolicy::public().versions(&[TLSv1_3]),
@@ -1081,16 +1090,8 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
             .args(["-servername", "localhost", "-verify_hostname", "localhost"])
             .args(["-CAfile", "cert.pem", "-verify_return_error"])
             .args(more);
-        Peer(cmd.spawn().unwrap())
+        Running::spawn(&mut cmd).unwrap()
     };
-    let first_line = |peer: &mut Peer| {
-        let mut line = String::new();
-        BufReader::new(peer.0.stdout.as_mut().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        line
-    };
-
     // A session of an OpenSSL server that allows early data.
     {
         let mut cmd = openssl.command();
@@ -1100,11 +1101,11 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
             .args(["s_server", "-accept", "127.0.0.1:0", "-rev", "-tls1_3"])
             .args(["-cert", "cert.pem", "-key", "key.pem"])
             .args(["-max_early_data", "16384"]);
-        let mut issuer = Peer(cmd.spawn().unwrap());
+        let mut issuer = Running::spawn(&mut cmd).unwrap();
         let addr = accept_addr(&mut issuer);
         let mut peer = client(addr, "X25519:secp384r1", &["-sess_out", "session.pem"]);
-        peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
-        assert_eq!(first_line(&mut peer), "ping\n");
+        peer.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+        assert_eq!(peer_line(&mut peer, ""), "ping\n");
     }
     assert!(dir.join("session.pem").exists(), "no session was issued");
 
@@ -1119,8 +1120,8 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
                 "secp384r1"
             };
             let mut peer = client(listener.local_addr().unwrap(), groups, offer);
-            peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
-            let socket = bound(listener.accept().unwrap().0);
+            peer.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+            let socket = Socket::accept(&listener, patience());
             let offered = offered_extensions(&socket);
             assert_eq!(offered.last(), Some(&PRE_SHARED_KEY));
             assert_eq!(offered.contains(&EARLY_DATA), sends_early);
@@ -1140,7 +1141,7 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
             tls.read_exact(&mut buf).unwrap();
             assert_eq!(&buf, b"gnip\n", "early {sends_early}, retry {retry}");
             tls.write_all(b"ping\n").unwrap();
-            assert_eq!(first_line(&mut peer), "ping\n");
+            assert_eq!(peer_line(&mut peer, ""), "ping\n");
             tls.close().unwrap();
         }
     }
@@ -1175,8 +1176,8 @@ fn openssl_clients_that_refuse_the_certificate_are_understood() {
             .arg(listener.local_addr().unwrap().to_string())
             .args(["-CAfile", "trusted.pem", "-verify_return_error"])
             .args(flags);
-        let _client = Peer(cmd.spawn().unwrap());
-        let socket = bound(listener.accept().unwrap().0);
+        let _client = Running::spawn(&mut cmd).unwrap();
+        let socket = Socket::accept(&listener, patience());
         let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
         let config = ServerConfig::builder(ServerPolicy::public(), identity);
         let error = TlsStream::new(socket, Connection::server(&config.build().unwrap()))
@@ -1220,7 +1221,7 @@ fn openssl_ed25519_identities_find_no_scheme() {
                 .stdout(Stdio::piped())
                 .args(args)
                 .args([flag, "-cert", "cert.pem", "-key", "key.pem"]);
-            Peer(cmd.spawn().unwrap())
+            Running::spawn(&mut cmd).unwrap()
         };
         let cause = |error: straumr_tls::StreamError| {
             let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
@@ -1243,7 +1244,7 @@ fn openssl_ed25519_identities_find_no_scheme() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let _client = peer(&["s_client", "-connect", &address, "-CAfile", "trusted.pem"]);
-        let socket = bound(listener.accept().unwrap().0);
+        let socket = Socket::accept(&listener, patience());
         let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
         let server = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity)
             .client_auth(

@@ -109,7 +109,10 @@ fn policy_extension_entry_caps() {
 
     let duplicate = Error::Malformed(crate::x509::Fault::DuplicatePolicy);
     let repeated = vec![many_refs[0]; cap + 1];
-    assert_eq!(extension::certificate_policies(&repeated), Err(duplicate));
+    assert_eq!(
+        extension::certificate_policies(&repeated),
+        Err(duplicate.clone())
+    );
     let both = build(&[join(
         extension::certificate_policies(&repeated[..1]).unwrap(),
         &extension::certificate_policies(&many_refs[..cap]).unwrap(),
@@ -119,7 +122,7 @@ fn policy_extension_entry_caps() {
     let forbidden = Error::Malformed(crate::x509::Fault::MappedFromAnyPolicy);
     let mut invalid = map_pairs.clone();
     invalid[0].issuer = &ANY;
-    assert_eq!(extension::policy_mappings(&invalid), Err(forbidden));
+    assert_eq!(extension::policy_mappings(&invalid), Err(forbidden.clone()));
     let mut first = extension::policy_mappings(&map_pairs[..1]).unwrap();
     first.value = vec![0x30, 12, 0x30, 10, 6, 4, 0x55, 0x1d, 0x20, 0, 6, 2, 42, 3];
     let both = build(&[join(

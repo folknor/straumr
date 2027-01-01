@@ -1,7 +1,7 @@
 -- Contract tests for the proxy benches (brokkr.d/benches-proxy.toml): the argv
 -- each script builds, the record it keeps, and the reports it refuses.
 
-local ROOT = project_root .. "/benches/proxy/"
+local ROOT = project_root .. "/devtools/bench/fixtures/pac/"
 
 -- The instrument's block: `values` over `base`, one line for each key.
 local function block(base, values)

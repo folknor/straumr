@@ -36,9 +36,12 @@ mod mutation;
 mod run;
 mod target;
 mod watchdog;
+// The shared test line and the fuzz drivers both need the transport.
+// Its calls to the host announce real deferrals and output losses to
+// those drivers. Moving it to a third crate would retain those hooks.
 pub mod wire;
 
-pub use cli::{MAX_SECONDS, main};
+pub use cli::main;
 pub use execution::{INPUT_LIMIT, TURN_LIMIT, turn};
 pub use mutation::{MAX_INPUT, Rng, edit};
 pub use run::smoke;

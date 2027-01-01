@@ -51,13 +51,17 @@ fn secret_der_helpers_match_generic_encoders() {
         let integer = crate::der::SecretWriter::integer(&content);
         assert_eq!(integer.as_ref(), encode_integer(&content).as_slice());
         assert_eq!(
-            crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &content).as_ref(),
+            crate::der::SecretWriter::tlv(crate::der::tag::Tag::OCTET_STRING, &content).as_ref(),
             encode_octet_string(&content).as_slice()
         );
     }
     assert_eq!(
-        crate::der::SecretWriter::concat(&[&[1, 2], &[], &[3]]).as_ref(),
-        &[1, 2, 3][..]
+        crate::der::SecretWriter::sequence(&[
+            (&crate::der::Encoded::integer(&[1, 2])).into(),
+            (&crate::der::SecretWriter::integer(&[3])).into(),
+        ])
+        .as_ref(),
+        &[0x30, 7, 2, 2, 1, 2, 2, 1, 3][..]
     );
 }
 

@@ -247,7 +247,14 @@ fn a_staple_on_an_issuer_is_judged_like_one_on_the_leaf() {
         (
             "no DER at all",
             Some(vec![0]),
-            unreadable(straumr_crypto::der::Error::Malformed.into()),
+            unreadable(
+                straumr_crypto::der::Error::At {
+                    position: 0,
+                    expected: Some(straumr_crypto::der::tag::SEQUENCE),
+                    fault: straumr_crypto::der::Fault::ReservedTag,
+                }
+                .into(),
+            ),
         ),
         (
             "no status",
@@ -757,13 +764,13 @@ fn a_signature_that_does_not_verify_says_why() {
             odd_response
                 .check_for_cert(&leaf, &ca.cert, &now())
                 .map(crate::tls::VerifiedStaple::into_status),
-            Err(OcspCheckError::InvalidSignature(cause))
+            Err(OcspCheckError::InvalidSignature(cause.clone()))
         );
         assert_eq!(
             odd_delegate
                 .check_for_cert(&leaf, &ca.cert, &now())
                 .map(crate::tls::VerifiedStaple::into_status),
-            Err(OcspCheckError::ResponderSignature(cause))
+            Err(OcspCheckError::ResponderSignature(cause.clone()))
         );
         let staple = |response: crate::x509::OcspResponse| Some(response.to_der().to_vec());
         let sound = leaf.to_der().to_vec();
@@ -771,13 +778,13 @@ fn a_signature_that_does_not_verify_says_why() {
             (
                 odd_leaf,
                 None,
-                refused(Reason::InvalidSignature(Some(cause))),
+                refused(Reason::InvalidSignature(Some(cause.clone()))),
             ),
             (
                 sound.clone(),
                 staple(odd_response),
                 unreliable(
-                    OcspCheckError::InvalidSignature(cause),
+                    OcspCheckError::InvalidSignature(cause.clone()),
                     crate::tls::ChainIndex(0),
                     crate::tls::OcspIndex(0),
                 ),
@@ -786,7 +793,7 @@ fn a_signature_that_does_not_verify_says_why() {
                 sound,
                 staple(odd_delegate),
                 unreliable(
-                    OcspCheckError::ResponderSignature(cause),
+                    OcspCheckError::ResponderSignature(cause.clone()),
                     crate::tls::ChainIndex(0),
                     crate::tls::OcspIndex(0),
                 ),

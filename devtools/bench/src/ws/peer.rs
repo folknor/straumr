@@ -30,7 +30,7 @@ impl Peer {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn_peer()
-            .map_err(|e| format!("cannot start the peer: {e}"))?;
+            .map_err(|e| crate::common::Class::Peer.error(format!("cannot start the peer: {e}")))?;
         let stdout = child.lines(|_| true)?;
         let mut peer = Self {
             child,
@@ -42,7 +42,9 @@ impl Peer {
             .trim()
             .strip_prefix("port ")
             .and_then(|port| port.parse().ok())
-            .ok_or_else(|| format!("the peer said {line:?}, not its port"))?;
+            .ok_or_else(|| {
+                crate::common::Class::Peer.error(format!("the peer said {line:?}, not its port"))
+            })?;
         Ok(peer)
     }
 
@@ -50,7 +52,7 @@ impl Peer {
     pub fn dial(&self) -> Result<TcpStream, Failure> {
         TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
             .and_then(prompt)
-            .map_err(|e| format!("connecting to the peer: {e}"))
+            .map_err(|e| format!("connecting to the peer: {e}").into())
     }
 
     /// Tells it to go on to what comes next.
@@ -58,18 +60,19 @@ impl Peer {
         let stdin = self.child.stdin.as_mut().ok_or("the peer has no stdin")?;
         stdin
             .write_all(b"\n")
-            .map_err(|e| format!("telling the peer to go on: {e}"))
+            .map_err(|e| format!("telling the peer to go on: {e}").into())
     }
 
     /// Ends its input, waits for it, and puts what it saw into `report`.
     pub fn finish(mut self, report: &mut Report) -> Outcome {
+        report.describe(straumr_bench::figure::field::LATENCY_RESOLUTION, "exact");
         drop(self.child.stdin.take());
         let said = self.stdout.rest()?;
         self.child.finish()?;
         for line in said {
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| format!("the peer said {line:?}"))?;
+            let (key, value) = line.split_once('=').ok_or_else(|| {
+                crate::common::Class::Peer.error(format!("the peer said {line:?}"))
+            })?;
             match key {
                 "peer_checked"
                 | "exchanges_due"
@@ -96,7 +99,7 @@ impl Peer {
                         value.parse::<f64>().map_err(|e| e.to_string())?,
                     );
                 }
-                _ => return Err(format!("unknown WebSocket peer field {key}")),
+                _ => return Err(format!("unknown WebSocket peer field {key}").into()),
             }
         }
         Ok(())
@@ -135,8 +138,8 @@ pub fn timed(stream: TcpStream) -> std::io::Result<TimedSocket> {
 /// Prints the `p50` and the `p99` of `times` in microseconds.
 pub fn percentiles(name: &str, times: &mut [Duration]) {
     times.sort_unstable();
-    for (percent, key) in [(50, "p50"), (99, "p99")] {
-        if let Some(time) = crate::common::quantile(times, percent * 10) {
+    for (key, per_mille) in straumr_bench::stats::TAIL {
+        if let Some(time) = straumr_bench::stats::quantile(times, per_mille) {
             println!("{name}_{key}_us={:.3}", time.as_secs_f64() * 1e6);
         }
     }
@@ -168,13 +171,13 @@ pub fn run(args: &mut Args) -> Outcome {
 fn exact(socket: &mut TimedSocket, buf: &mut [u8]) -> Outcome {
     socket
         .read_exact(buf)
-        .map_err(|e| format!("the peer reads: {e}"))
+        .map_err(|e| format!("the peer reads: {e}").into())
 }
 
 fn write(socket: &mut TimedSocket, data: &[u8]) -> Outcome {
     socket
         .write_all(data)
-        .map_err(|e| format!("the peer writes: {e}"))
+        .map_err(|e| format!("the peer writes: {e}").into())
 }
 
 fn echo(plan: &Plan, socket: &mut TimedSocket, answers: &mut Answers) -> Result<u64, Failure> {

@@ -152,7 +152,12 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
     // One whose answer is still to come has lost that.
     let mut app = App::default();
     let endless = |_| std::future::pending::<Response>();
-    app.route(Method::GET, "/", BodyLimit(0), endless);
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(endless),
+    );
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = crate::streaming::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -284,7 +289,12 @@ fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
 fn h2_a_goodbye_that_nobody_takes_hides_no_failure() {
     let mut app = App::default();
     let endless = |_| std::future::pending::<Response>();
-    app.route(Method::GET, "/", BodyLimit(0), endless);
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(endless),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     for listener in [true, false] {
         let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
@@ -435,13 +445,21 @@ fn an_idle_socket_failure_is_excused_as_soon_as_its_place_is_taken() {
 #[test]
 fn end_reply_preserves_a_buffered_answer_beside_a_waiting_source() {
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::text(FinalStatus::OK, "ready")
-    });
-    app.route(Method::POST, "/", BodyLimit(0), |_| async {
-        let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
-        crate::streaming::Reply::chunks(FinalStatus::OK, None, quiet)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async { Response::text(FinalStatus::OK, "ready") }),
+    );
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
+            crate::streaming::Reply::chunks(FinalStatus::OK, None, quiet)
+        }),
+    );
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
     cfg.on_disconnect = OnDisconnect::EndReply;

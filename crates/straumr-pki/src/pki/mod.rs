@@ -114,6 +114,8 @@ impl CertChain {
     }
 }
 
+#[cfg(feature = "system-trust")]
+pub(crate) mod bounded;
 mod crls;
 mod distrust;
 mod error;
@@ -129,8 +131,7 @@ mod policy;
 mod presentation;
 pub(crate) use presentation::Presentation;
 mod revocation;
-#[cfg(test)]
-mod rule;
+
 pub(super) mod search;
 mod store;
 #[cfg(test)]
@@ -173,12 +174,12 @@ use verify::{verify_client, verify_server};
 /// prospective count before each entry. Within the count, check individual
 /// size and then running total in wire order, before any copy.
 #[derive(Default)]
-pub(crate) struct Collection {
+pub(crate) struct PoolMeter {
     count: usize,
     bytes: usize,
 }
 
-impl Collection {
+impl PoolMeter {
     /// For an already assembled pool, reject an excess count before
     /// looking at any entry. The position is in the peer presentation,
     /// even for paths built elsewhere.
@@ -229,7 +230,7 @@ fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
 }
 
 fn check_limits(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
-    Collection::check(chain.iter(), |i, _| Some(crate::ChainIndex(i)))
+    PoolMeter::check(chain.iter(), |i, _| Some(crate::ChainIndex(i)))
 }
 
 #[cfg(test)]
@@ -273,7 +274,7 @@ mod tests {
             Err(CertificateReason::Limit(PathLimit::CertificateCount).into())
         );
         let mut copied = 0;
-        let mut meter = Collection::default();
+        let mut meter = PoolMeter::default();
         for size in [1, VERIFY_LIMITS.certificate_bytes + 1] {
             if meter.charge(size, || None).is_err() {
                 break;

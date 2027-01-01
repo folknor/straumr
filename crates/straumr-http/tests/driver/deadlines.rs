@@ -117,13 +117,13 @@ fn late_h2_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
 }
 fn first_request(protocol: HttpProtocol, url: &str) -> Request {
     if protocol != HttpProtocol::Http1 {
-        return Request::get(url).unwrap();
+        return Request::get(url).build().unwrap();
     }
-    let mut request = Request::new(Method::POST, url)
+    Request::builder(Method::POST, url)
+        .body(Body::bytes("test"))
+        .expect_continue()
+        .build()
         .unwrap()
-        .body(Body::bytes("test"));
-    request.expect_continue = true;
-    request
 }
 #[test]
 fn driver_timeouts_can_be_off_or_huge() {
@@ -137,13 +137,16 @@ fn driver_timeouts_can_be_off_or_huge() {
                 _ => unreachable!("{protocol:?}"),
             };
             let client = BlockingClient::try_new(patient(protocol, timeout, &clock)).unwrap();
-            let mut request = first_request(protocol, &url);
-            request.timeout = Some(timeout);
-            request.head_timeout = Some(timeout);
+            let request = first_request(protocol, &url)
+                .into_builder()
+                .timeout(timeout)
+                .head_timeout(timeout)
+                .build()
+                .unwrap();
             let response = client.send(request).unwrap();
             assert_eq!(response.bytes().unwrap(), b"ok");
             clock.step();
-            let response = client.send(Request::get(&url).unwrap()).unwrap();
+            let response = client.send(Request::get(&url).build().unwrap()).unwrap();
             assert_eq!(response.bytes().unwrap(), b"again");
             drop(client);
             straumr_test_support::joined("the peer", patience(), peer);
@@ -172,7 +175,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
                 let response = client.send(first_request(protocol, &url)).await.unwrap();
                 assert_eq!(response.bytes().await.unwrap(), b"ok");
                 clock.step();
-                let again = Request::get(&url).unwrap();
+                let again = Request::get(&url).build().unwrap();
                 let response = client.send(again).await.unwrap();
                 assert_eq!(response.bytes().await.unwrap(), b"again");
                 drop(client);
@@ -219,7 +222,7 @@ fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
     thread::scope(|s| {
         let callers = [(); 4].map(|()| {
             s.spawn(|| {
-                let sent = c.send(Request::get(url).unwrap());
+                let sent = c.send(Request::get(url).build().unwrap());
                 let error = sent.err().unwrap();
                 assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
                 error.connect_stage().unwrap()
@@ -286,7 +289,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
         .unwrap();
         let send = || {
             let error = c
-                .send(Request::get("http://dummy/").unwrap())
+                .send(Request::get("http://dummy/").build().unwrap())
                 .err()
                 .unwrap();
             assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
@@ -360,8 +363,10 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
     })
     .unwrap();
     let send = |total| {
-        let mut request = Request::get("http://dummy/").unwrap();
-        request.timeout = Some(total);
+        let request = Request::get("http://dummy/")
+            .timeout(total)
+            .build()
+            .unwrap();
         let error = c.send(request).err().unwrap();
         assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
         error
@@ -412,8 +417,10 @@ fn driver_a_total_timeout_says_what_it_ended() {
     })
     .unwrap();
     let send = |total, stage| {
-        let mut request = Request::get("http://dummy/").unwrap();
-        request.timeout = Some(total);
+        let request = Request::get("http://dummy/")
+            .timeout(total)
+            .build()
+            .unwrap();
         let error = c.send(request).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::TotalTimeout);
         assert_eq!(error.connect_stage(), Some(stage));
@@ -493,8 +500,10 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
     .unwrap();
     let ask = |hold, total| {
         *route.hold.lock().unwrap() = hold;
-        let mut request = Request::get("http://a.test/").unwrap();
-        request.timeout = Some(total);
+        let request = Request::get("http://a.test/")
+            .timeout(total)
+            .build()
+            .unwrap();
         client.send(request).map(|response| response.status)
     };
     let late = |total| {
@@ -534,7 +543,7 @@ fn driver_total_deadline_holds_while_the_peer_goes_on() {
         ..setup()
     })
     .unwrap()
-    .send(Request::get(&url).unwrap())
+    .send(Request::get(&url).build().unwrap())
     .unwrap();
     let mut peer = straumr_test_support::joined("the peer", patience(), peer);
     for _ in 0..5 {
@@ -567,7 +576,7 @@ fn driver_deadlines() {
         ..setup()
     })
     .unwrap();
-    let mut response = client.send(Request::get(&url).unwrap()).unwrap();
+    let mut response = client.send(Request::get(&url).build().unwrap()).unwrap();
     let mut first = [0];
     response.read_exact(&mut first).unwrap();
     assert_eq!(first, [b'a']);
@@ -631,8 +640,10 @@ fn driver_head_and_idle_are_separate() {
         timer.advance(T);
         hold(&mut s);
     });
-    let mut req = Request::get(&url).unwrap();
-    req.head_timeout = Some(Timeout::After(T));
+    let req = Request::get(&url)
+        .head_timeout(Timeout::After(T))
+        .build()
+        .unwrap();
     let client = BlockingClient::try_new(Config {
         clock: Some(clock),
         ..setup()
@@ -670,9 +681,45 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     })
     .unwrap();
     assert_eq!(
-        c.send(Request::get("http://a/").unwrap())
+        c.send(Request::get("http://a/").build().unwrap())
             .err()
             .map(|e| e.kind()),
         Some(ErrorKind::ConnectTimeout)
     );
+}
+
+#[test]
+fn driver_trust_boundary_and_deadline_after_headers() {
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .unwrap();
+    });
+    let request = Request::get(&url)
+        .timeout(straumr_base::time::Timeout::After(T * 2))
+        .build()
+        .unwrap();
+    let clock = HandClock::new();
+    let response = BlockingClient::try_new(Config {
+        clock: Some(clock.handle()),
+        ..setup()
+    })
+    .unwrap()
+    .send(request)
+    .unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
+    clock.advance(T * 3);
+    assert_eq!(
+        response.bytes().unwrap_err().kind(),
+        ErrorKind::TotalTimeout
+    );
+    let secure = BlockingClient::try_new(Config {
+        scheme_policy: straumr_http::SchemePolicy::HttpsOnly,
+        ..setup()
+    })
+    .unwrap();
+    assert!(matches!(
+        secure.send(Request::get(&url).build().unwrap()),
+        Err(e) if e.kind() == ErrorKind::Invalid
+    ));
 }

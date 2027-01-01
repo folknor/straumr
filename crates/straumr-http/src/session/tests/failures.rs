@@ -12,7 +12,7 @@ fn refused_by_the_peer(error: &Error) {
 /// Submitted once the connection is gone.
 fn told_late(reservation: Reservation) -> Error {
     let url = Url::parse("http://example.test/").unwrap();
-    let request = Request::get(url.as_str()).unwrap();
+    let request = Request::get(url.as_str()).build().unwrap();
     let host = OriginHost::from_url(url).unwrap();
     let late = reservation.start(
         request,

@@ -375,7 +375,7 @@ impl Inlet {
             );
             match found {
                 Err(failed) => return Poll::Ready(failed),
-                Ok(Found::More) => straumr_base::time::repoll(cx.waker()),
+                Ok(Found::More | Found::Interrupted) => straumr_base::time::repoll(cx.waker()),
                 Ok(Found::Full | Found::Quiet) => {}
             }
             Poll::Pending
@@ -620,9 +620,14 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     }
 }
 /// The clock that everything of a driver goes by: that of its runtime, if there is no other.
-fn own_clock(cfg: &mut Config) -> Arc<dyn Clock> {
+fn own_clock(cfg: &mut Config) -> Result<Arc<dyn Clock>, straumr_host::TokioUnavailable> {
     let clock = &mut cfg.transport.clocks.monotonic;
-    Arc::clone(clock.get_or_insert_with(|| Arc::new(TokioClock::current())))
+    if let Some(clock) = clock {
+        return Ok(Arc::clone(clock));
+    }
+    Ok(Arc::clone(
+        clock.insert(Arc::new(TokioClock::try_current()?)),
+    ))
 }
 pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     opened: Opened<S>,
@@ -636,7 +641,7 @@ pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|elsewhere| Failed::application(elsewhere.into()).ended(Phase::Setup))?;
     let mut cfg = Arc::unwrap_or_clone(cfg);
     // Not before: the opening can have been made outside of the runtime that serves it.
-    own_clock(&mut cfg);
+    own_clock(&mut cfg).map_err(|error| Failed::internal(error.into()).ended(Phase::Setup))?;
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
@@ -722,7 +727,7 @@ impl Engine {
         let Listeners(listeners) = listeners;
         self.admission
             .validate_listeners(self.listener, listeners.len())?;
-        let clock = own_clock(&mut self.config);
+        let clock = own_clock(&mut self.config)?;
         let config = Arc::new(self.config.clone());
         let before = Before {
             counts: Arc::clone(&self.counts),
@@ -1059,7 +1064,8 @@ impl Local {
         let path = std::path::absolute(path.into());
         async move {
             let path = path?;
-            let runtime = tokio::runtime::Handle::current();
+            let runtime = tokio::runtime::Handle::try_current()
+                .map_err(straumr_host::TokioUnavailable::NoRuntime)?;
             let (ready, bound) = tokio::sync::oneshot::channel();
             let (done, retired) = async_channel::bounded::<()>(1);
             let (release, wait) = std::sync::mpsc::channel();
@@ -1071,7 +1077,8 @@ impl Local {
                         return Err(error);
                     }
                     let _entered = runtime.enter();
-                    let listener = tokio::net::UnixListener::from_std(listener)?;
+                    let listener =
+                        TokioClock::register(|| tokio::net::UnixListener::from_std(listener))??;
                     Ok((
                         Self {
                             listener,

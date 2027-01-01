@@ -84,7 +84,6 @@ mod tests {
     use super::super::Settings;
     use super::*;
     use crate::cpu::levels::LEVELS;
-    use std::ffi::OsString;
 
     fn read(set: &[(&str, &str)]) -> Result<Settings, String> {
         Settings::read(&|name| {
@@ -106,7 +105,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_value_that_is_not_unicode_is_refused() {
-        use std::os::unix::ffi::OsStringExt;
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
         for name in [
             MASK,

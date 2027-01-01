@@ -1,7 +1,7 @@
 //! `x509-parse`: reading certificates, CRLs and OCSP responses without any check
 //! of a signature.
 
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Report};
 use std::fmt::Debug;
 use std::hint::black_box;
 use straumr_bench::figure::field;
@@ -23,11 +23,20 @@ const CASES: &[(&str, Reader)] = &[
     ("ocsp-delegated", ocsp_delegated),
 ];
 
-pub fn parse(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let mut phases = Phases::start(markers);
+pub fn parse(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let names: Vec<_> = CASES.iter().map(|(name, _)| *name).collect();
     let case = args.choice("case", &names)?;
-    let input = read_fixture(&args.path("input")?)?;
+    use straumr_bench::fixture::Fixture;
+    let input = if case == "crl" {
+        Fixture::Revocations
+    } else {
+        Fixture::Object
+    }
+    .read(&args.path("input")?)?;
     let count = args.u64("count")?;
     args.finish()?;
     let reader = CASES
@@ -37,27 +46,27 @@ pub fn parse(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
         .ok_or("no such case")?;
     let items = reader(&input)?;
     if items == 0 {
-        return Err(format!("{case}: there is nothing in it"));
+        return Err(format!("{case}: there is nothing in it").into());
     }
 
-    phases.open_window();
+    let measuring = setup.open();
     for i in 0..count {
         let found = reader(black_box(&input))?;
         if found != items {
-            return Err(format!("call {i}: {found} items, and {items} before"));
+            return Err(format!("call {i}: {found} items, and {items} before").into());
         }
     }
-    phases.close_window();
-    phases.finish(report);
+    let measured = measuring.close();
+    let finished = measured.finish(report);
     report.measure(field::COUNT, count);
     report.describe(field::CASE, case);
     report.measure(field::INPUT_BYTES, input.len());
     report.measure(field::ITEMS, items);
-    Ok(())
+    Ok(finished)
 }
 
 fn failed(error: impl Debug) -> Failure {
-    format!("not read: {error:?}")
+    format!("not read: {error:?}").into()
 }
 
 /// The strict decode, of all that a path search needs, the key included. It

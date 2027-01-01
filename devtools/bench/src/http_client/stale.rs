@@ -10,10 +10,14 @@
 //! client does not. With `--replay yes` the client does it once by itself, which
 //! shows at the peer.
 
+use straumr_bench::wire::Transport;
+
+use straumr_bench::wire::Version;
+
 use super::content::Content;
 use super::stats::Latencies;
 use super::{Bench, Driver, Files, Wire, get};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Report};
 use std::time::Instant;
 use straumr_bench::figure::field;
 use straumr_dial::Dispatch;
@@ -30,18 +34,22 @@ struct Found {
     replays: u64,
 }
 
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let driver = Driver::parse(args)?;
     let wire = Wire {
-        h2: args.string("protocol")? == "h2",
-        tls: false,
+        version: Version::parse(args)?,
+        transport: Transport::Clear,
     };
     let close = args.choice("close", super::peer::Closes::CHOICES)?;
     let replay = args.string("replay")?;
     let after = args.u64("after")?;
     let requests = args.u64("requests")?;
     args.finish()?;
-    crate::common::sample_budget::<u64>(args, requests, 1)?;
+    straumr_bench::stats::sample_budget::<u64>(args, requests, 1)?;
     // Whole connections: the first request of the window finds one that is
     // used up, as every `after`-th one after it does.
     let warm = after
@@ -54,7 +62,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         key: "".into(),
     };
 
-    let mut phases = Phases::start(markers);
     let script = [("close", close.clone()), ("after", after.to_string())];
     let mut bench = Bench::start(driver, wire, &files, &script, false)?;
     let agent = bench.agent(Config {
@@ -82,7 +89,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                         found.not_sent += u64::from(e.dispatch() == Some(Dispatch::NotSent));
                         found.unprocessed += u64::from(e.unprocessed());
                     }
-                    Err(e) => return Err(format!("send: {e}")),
+                    Err(e) => return Err(format!("send: {e}").into()),
                 }
             };
             answer.check(wire)?;
@@ -98,9 +105,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let before = bench.edge(0)?;
 
     let latencies = Latencies::new(requests);
-    phases.open_window();
+    let measuring = setup.open();
     let found = bench.engine.run(work(requests, Some(&latencies)))?;
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let end = bench.edge(0)?;
     drop(agent);
@@ -117,9 +125,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let each = window.as_secs_f64() * 1e6 / requests as f64;
     report.measure(field::US_PER_REQUEST, each);
     latencies.put(report, "")?;
-    let span = bench.span(before, end, report)?;
-    span.put(report, &["accepted", "requests", "responses"]);
+    let span = bench.span(&before, end, report)?;
+    super::stats::put!(span, report, accepted, requests, responses);
     bench.finish()?;
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }

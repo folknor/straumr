@@ -2,7 +2,7 @@
 //!
 //! A connection has a thread while it has work: a request, its upload, its
 //! streamed reply, a session taken over. Synchronous handlers
-//! ([`App::blocking_route`]) may block as they like. Async ones work too, as
+//! ([`super::Handler::blocking`]) may block as they like. Async ones work too, as
 //! long as they need no particular runtime. One that waits, for a
 //! [`Concurrency`](super::Concurrency) limit, a channel or a timer of its own,
 //! has no thread meanwhile, and goes on with any thread of the server. It takes
@@ -49,10 +49,10 @@
 //! fn main() -> io::Result<()> {
 //!     let mut app = App::default();
 //!     app.permissive_cors();
-//!     app.blocking_route(straumr_server::Method::PUT, "/file", BodyLimit(1 << 30), store);
-//!     app.blocking_route(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), |req| {
+//!     app.routes.add(straumr_server::Method::PUT, "/file", BodyLimit(1 << 30), straumr_server::web::Handler::blocking(store));
+//!     app.routes.add(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), straumr_server::web::Handler::blocking(|req| {
 //!         Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str())
-//!     });
+//!     }));
 //!     let mut server = Server::new(app)
 //!         .tcp(TcpListener::bind("127.0.0.1:8080")?)
 //!         .tcp(TcpListener::bind("[::1]:8080")?);

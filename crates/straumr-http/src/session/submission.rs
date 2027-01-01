@@ -25,7 +25,7 @@ pub(crate) struct Prepared {
     pub never_index_target: bool,
 }
 impl Prepared {
-    pub(crate) async fn prepare(request: Request<OriginHost>) -> Result<(Arc<Self>, Content)> {
+    pub(crate) async fn prepare(request: HopRequest) -> Result<(Arc<Self>, Content)> {
         let content = request.body.prepare().await?;
         let upload = UploadPlan::new(content.length(), request.expect_continue);
         Ok((

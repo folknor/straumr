@@ -59,12 +59,14 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     .unwrap();
     let url = "http://local-tailscaled.sock/localapi/v0/status";
     let body = c
-        .send(Request::get(url).unwrap())
+        .send(Request::get(url).build().unwrap())
         .and_then(BlockingResponse::bytes)
         .unwrap();
     assert_eq!(body, b"ok");
-    let mut quiet = Request::get(url).unwrap();
-    quiet.head_timeout = Some(Timeout::After(T));
+    let quiet = Request::get(url)
+        .head_timeout(Timeout::After(T))
+        .build()
+        .unwrap();
     assert_eq!(
         c.send(quiet).err().map(|e| e.kind()),
         Some(ErrorKind::HeadTimeout)
@@ -88,7 +90,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         ..setup()
     })
     .unwrap();
-    let error = c.send(Request::get(url).unwrap()).err().unwrap();
+    let error = c.send(Request::get(url).build().unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect);
     assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
     assert!(matches!(
@@ -147,7 +149,7 @@ fn a_full_unix_listener_is_not_waited_for() {
         connector: Arc::new(Unix::new(&path).unwrap()),
         ..setup()
     };
-    let request = || Request::get("http://daemon/").unwrap();
+    let request = || Request::get("http://daemon/").build().unwrap();
     let full = |error: Error| {
         assert_eq!(error.kind(), ErrorKind::Connect);
         assert!(matches!(
@@ -196,7 +198,9 @@ fn unix_socket_on_tokio() {
             ..setup()
         })
         .unwrap();
-        let r = c.send(Request::get("http://daemon/v1").unwrap()).await?;
+        let r = c
+            .send(Request::get("http://daemon/v1").build().unwrap())
+            .await?;
         r.bytes().await
     });
     assert_eq!(body.unwrap(), b"hello");
@@ -258,9 +262,10 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
                 total_timeout: Timeout::Off,
                 ..Config::default()
             };
-            let request = Request::new(Method::POST, "http://daemon/")
-                .unwrap()
-                .body(Body::stream(Endless(asked), None));
+            let request = Request::builder(Method::POST, "http://daemon/")
+                .body(Body::stream(Endless(asked), None))
+                .build()
+                .unwrap();
             #[cfg(feature = "tokio")]
             if on_tokio {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -312,9 +317,10 @@ fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
                 clock: Some(HandClock::new()),
                 ..Config::default()
             };
-            let request = Request::new(Method::POST, "http://daemon/")
-                .unwrap()
-                .body(Body::bytes(vec![b'x'; 8 << 20]));
+            let request = Request::builder(Method::POST, "http://daemon/")
+                .body(Body::bytes(vec![b'x'; 8 << 20]))
+                .build()
+                .unwrap();
             #[cfg(feature = "tokio")]
             if on_tokio {
                 let runtime = tokio::runtime::Builder::new_current_thread()

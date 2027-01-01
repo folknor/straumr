@@ -20,7 +20,7 @@
 //! A key is written as [`SecretBytes`] or [`SecretPem`](crate::SecretPem), which wipe
 //! themselves, whatever its type.
 
-use crate::der::{AlgorithmIdentifier, Error, Reader, encode_integer, tag};
+use crate::der::{AlgorithmIdentifier, Error, Reader, tag};
 use crate::secret::SecretBytes;
 
 /// What is in the envelope. The octets of the private key stay in the caller's buffer until
@@ -32,6 +32,7 @@ use crate::secret::SecretBytes;
 pub(super) struct PrivateKeyInfo<'a> {
     algorithm: AlgorithmIdentifier<'a>,
     private_key: &'a [u8],
+    key_position: usize,
     public_key: Option<&'a [u8]>,
 }
 
@@ -63,6 +64,10 @@ impl<'a> PrivateKeyInfo<'a> {
     pub(super) const fn public_key(&self) -> Option<&'a [u8]> {
         self.public_key
     }
+    pub(super) fn inner(&self) -> Reader<'a> {
+        Reader::at(self.private_key, self.key_position, true)
+    }
+    #[cfg(test)]
     pub(super) const fn private_key(&self) -> &'a [u8] {
         self.private_key
     }
@@ -70,14 +75,22 @@ impl<'a> PrivateKeyInfo<'a> {
     pub(super) fn parse(der: &'a [u8]) -> Result<Self, Error> {
         #[cfg(test)]
         PARSES.set(PARSES.get() + 1);
-        let mut seq = Reader::only_sequence(der)?;
+        let mut seq = Reader::key(der).into_sequence()?;
+        let version = seq.position();
         let v2 = match seq.read_unsigned_integer()?.body() {
             [0] => false,
             [1] => true,
-            _ => return Err(Error::Malformed),
+            _ => {
+                return Err(Error::invalid(
+                    version,
+                    tag::INTEGER,
+                    crate::der::Fault::Pkcs8Version,
+                ));
+            }
         };
         let algorithm = AlgorithmIdentifier::read(&mut seq)?;
         let private_key = seq.read_octet_string()?;
+        let key_position = seq.position() - private_key.len();
         if seq.peek_tag() == Some(tag::context::<0>()) {
             // [0] IMPLICIT SET OF Attribute. Values have open types, but
             // their TLV framing and both SET orderings are still DER.
@@ -85,8 +98,13 @@ impl<'a> PrivateKeyInfo<'a> {
             while !attributes.is_empty() {
                 let mut attribute = attributes.read_sequence()?;
                 attribute.read_oid()?;
+                let position = attribute.position();
                 if attribute.read_set_of()?.is_empty() {
-                    return Err(Error::Malformed);
+                    return Err(Error::invalid(
+                        position,
+                        tag::SET,
+                        crate::der::Fault::Contents,
+                    ));
                 }
                 attribute.finish()?;
             }
@@ -102,6 +120,7 @@ impl<'a> PrivateKeyInfo<'a> {
         Ok(Self {
             algorithm,
             private_key,
+            key_position,
             public_key,
         })
     }
@@ -113,10 +132,18 @@ impl<'a> PrivateKeyInfo<'a> {
 /// `privateKey` OCTET STRING, in the format that this algorithm has for it.
 ///
 /// Every buffer with the key in it is allocated once, at its size, and wiped.
-pub(crate) fn encode(algorithm: &[u8], private_key: &[u8]) -> SecretBytes {
-    let key = crate::der::SecretWriter::tlv(tag::OCTET_STRING, private_key);
-    let body = crate::der::SecretWriter::concat(&[&encode_integer(&[0]), algorithm, &key]);
-    crate::der::SecretWriter::tlv(tag::SEQUENCE, &body)
+pub(crate) fn encode(
+    algorithm: &crate::der::Encoded,
+    private_key: &crate::der::SecretElement,
+) -> SecretBytes {
+    use crate::der::{Encoded, SecretWriter};
+    let key = SecretWriter::tlv(tag::Tag::OCTET_STRING, private_key.as_ref());
+    SecretWriter::sequence(&[
+        (&Encoded::integer(&[0])).into(),
+        algorithm.into(),
+        (&key).into(),
+    ])
+    .into_bytes()
 }
 
 /// Gives a type with a `to_pkcs8_der` the other forms of the same export.
@@ -195,8 +222,8 @@ mod tests {
             PrivateKeyInfo::parse(&encode_sequence(&body)).is_ok()
         };
         let attribute = |id: u8, values: &[u8]| {
-            let id = encode_tlv(tag::OID, &[0x2a, id]);
-            encode_sequence(&[id, encode_tlv(tag::SET, values)].concat())
+            let id = encode_tlv(tag::Tag::OID, &[0x2a, id]);
+            encode_sequence(&[id, encode_tlv(tag::Tag::SET, values)].concat())
         };
         let first = attribute(1, &encode_integer(&[1]));
         let second = attribute(2, &encode_integer(&[1]));
@@ -216,9 +243,9 @@ mod tests {
 
         // Nobody reads what an attribute is, so any identifier will do that is one.
         let typed = |id: &[u8]| {
-            let values = encode_tlv(tag::SET, &encode_integer(&[1]));
+            let values = encode_tlv(tag::Tag::SET, &encode_integer(&[1]));
             parse(&encode_sequence(
-                &[encode_tlv(tag::OID, id), values].concat(),
+                &[encode_tlv(tag::Tag::OID, id), values].concat(),
             ))
         };
         assert!(typed(crate::oid!(2, 25, u128::MAX).body()));

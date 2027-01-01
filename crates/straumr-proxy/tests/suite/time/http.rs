@@ -46,7 +46,7 @@ fn a_fresh_deadline_is_not_taken_for_a_late_one() {
     })
     .unwrap();
     let url = format!("http://localhost:{}/", origin.port());
-    let page = c.send(Request::get(&url).unwrap()).unwrap();
+    let page = c.send(Request::get(&url).build().unwrap()).unwrap();
     assert_eq!(page.text().unwrap(), "origin");
 }
 
@@ -70,7 +70,7 @@ fn a_silent_proxy_leaves_time_on_the_clients_clock() {
     })
     .unwrap();
     let url = format!("http://localhost:{}/", origin.port());
-    let page = c.send(Request::get(&url).unwrap()).unwrap();
+    let page = c.send(Request::get(&url).build().unwrap()).unwrap();
     assert_eq!(page.text().unwrap(), "origin");
     // It was asked, and had its share.
     assert_eq!((clock.time() - begun).unwrap(), second);
@@ -93,7 +93,10 @@ fn a_deadline_of_the_client_is_reported_with_its_cause() {
         ..config(Resolver::direct(), second)
     })
     .unwrap();
-    let error = c.send(Request::get("http://o.x/").unwrap()).err().unwrap();
+    let error = c
+        .send(Request::get("http://o.x/").build().unwrap())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), straumr_http::ErrorKind::ConnectTimeout);
     use straumr_proxy::{RouteStep, TimeLimit};
     assert!(matches!(
@@ -146,7 +149,7 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
         })
         .unwrap();
         let send = || {
-            let request = Request::get("http://o.test/").unwrap();
+            let request = Request::get("http://o.test/").build().unwrap();
             let error = c.send(request).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
             // It is the connector's in both, and not that of the wait.
@@ -188,7 +191,7 @@ async fn the_runtimes_clock_need_not_be_the_systems() {
     let c = straumr_http::Client::try_tokio(config(explicit(&format!("http://{addr}")), timeout))
         .unwrap();
     let url = format!("http://localhost:{}/", origin.port());
-    let page = c.send(Request::get(&url).unwrap()).await.unwrap();
+    let page = c.send(Request::get(&url).build().unwrap()).await.unwrap();
     assert_eq!(page.text().await.unwrap(), "origin");
     drop(held);
     assert!(blocker.await.unwrap().is_err());

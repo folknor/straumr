@@ -18,6 +18,52 @@ pub(crate) struct Extra {
     pub(super) validity: Validity,
 }
 
+/// Input order matters when consulting native trust settings. A digest
+/// narrows the candidates but never stands in for certificate equality.
+#[derive(Default)]
+pub(crate) struct Extras {
+    pub(super) roots: Vec<Extra>,
+    by_digest: alloc::collections::BTreeMap<crate::CertSha256, Vec<usize>>,
+}
+
+impl Extras {
+    #[cfg(test)]
+    pub(super) fn new(roots: Vec<Extra>) -> Self {
+        let mut result = Self {
+            roots,
+            by_digest: Default::default(),
+        };
+        for (index, extra) in result.roots.iter().enumerate() {
+            result
+                .by_digest
+                .entry(extra.anchor.cert_sha256)
+                .or_default()
+                .push(index);
+        }
+        result
+    }
+
+    pub(super) fn exact(&self, der: &[u8]) -> Option<&Extra> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        let indices = self.by_digest.get(&crate::CertSha256::of_der(der))?;
+        Self::ending(indices.iter().map(|&i| &self.roots[i]), der)
+    }
+
+    pub(super) fn ending<'a>(
+        mut offered: impl Iterator<Item = &'a Extra>,
+        last: &[u8],
+    ) -> Option<&'a Extra> {
+        offered.find(|extra| extra.matches(last))
+    }
+}
+impl Extra {
+    pub(super) fn matches(&self, der: &[u8]) -> bool {
+        self.der == der
+    }
+}
+
 /// A root handed to [`super::SystemTrust`] that it does not take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtraRootError {
@@ -108,12 +154,11 @@ impl From<StoreError> for ExtraRootFault {
 
 pub(super) fn collect_extras(
     roots: impl IntoIterator<Item = Vec<u8>>,
-) -> Result<Vec<Extra>, ExtraRootError> {
+) -> Result<Extras, ExtraRootError> {
     use crate::roots::limits::ROOT_BUNDLE_BYTES;
     use crate::system::limits::EXTRA_ROOTS;
     let mut left = ROOT_BUNDLE_BYTES;
-    let mut seen = alloc::collections::BTreeSet::new();
-    let mut extras = Vec::new();
+    let mut extras = Extras::default();
     for (index, der) in roots.into_iter().enumerate() {
         let index = crate::ExtraRootIndex(index);
         if index.0 >= EXTRA_ROOTS {
@@ -123,9 +168,11 @@ pub(super) fn collect_extras(
             .checked_sub(der.len() as u64)
             .ok_or_else(|| ExtraRootError::input(index, ExtraRootFault::Bytes))?;
         let input = RootInput::new(&der);
-        if seen.insert(input.digest()) {
+        let matches = extras.by_digest.entry(input.digest()).or_default();
+        if !matches.iter().any(|&i| extras.roots[i].matches(&der)) {
+            matches.push(extras.roots.len());
             let parsed = parse_extra(input).map_err(|error| ExtraRootError::input(index, error))?;
-            extras.push(Extra::from_input(index, der, parsed));
+            extras.roots.push(Extra::from_input(index, der, parsed));
         }
     }
     Ok(extras)

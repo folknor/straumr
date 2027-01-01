@@ -26,7 +26,7 @@ fn enumerated_status_range() {
     }
     assert!(SmallCode::new(128).is_none());
     for body in [&[][..], &[0, 1], &[128]] {
-        let der = encode_tlv(tag::ENUMERATED, body);
+        let der = encode_tlv(tag::Tag::ENUMERATED, body);
         assert!(Reader::new(&der).read_enumerated().is_err());
     }
 }
@@ -181,22 +181,25 @@ fn framed_views() {
     assert_eq!(n.magnitude(), &[128]);
     assert_eq!(n.bit_len(), 8);
     assert_eq!(unsigned_u32(&[1, 0, 0, 0, 0]), Ok(None));
-    assert_eq!(unsigned_u32(&[0, 0]), Err(Error::Malformed));
+    assert_eq!(
+        unsigned_u32(&[0, 0]),
+        Err(Error::invalid(0, tag::INTEGER, Fault::NonMinimalInteger))
+    );
 }
 #[test]
 fn rejects_non_canonical_primitive_values() {
     // INTEGER: empty, negative, and non-minimal leading zero all fail the
     // unsigned reader; a needed leading zero and plain zero pass.
-    for bad in [
-        &[0x02u8, 0x00][..],
-        &[0x02, 0x01, 0x80],
-        &[0x02, 0x02, 0x00, 0x7f],
+    for (bad, fault) in [
+        (&[0x02u8, 0x00][..], Fault::EmptyInteger),
+        (&[0x02, 0x01, 0x80], Fault::NegativeInteger),
+        (&[0x02, 0x02, 0x00, 0x7f], Fault::NonMinimalInteger),
     ] {
         assert_eq!(
             Reader::new(bad)
                 .read_unsigned_integer()
                 .map(crate::der::UnsignedInteger::body),
-            Err(Error::Malformed),
+            Err(Error::invalid(0, tag::INTEGER, fault)),
             "{bad:02x?}"
         );
     }
@@ -225,7 +228,7 @@ fn rejects_non_canonical_primitive_values() {
     ] {
         assert_eq!(
             Reader::new(bad).read_boolean(),
-            Err(Error::Malformed),
+            Err(Error::invalid(0, tag::BOOLEAN, Fault::Boolean)),
             "{bad:02x?}"
         );
     }
@@ -250,7 +253,7 @@ fn rejects_non_canonical_primitive_values() {
 #[test]
 fn an_identifier_is_checked_as_it_is_read() {
     let read = |body: &[u8]| {
-        Reader::new(&encode_tlv(tag::OID, body))
+        Reader::new(&encode_tlv(tag::Tag::OID, body))
             .read_oid()
             .map(drop)
     };
@@ -299,7 +302,11 @@ fn rejects_reserved_universal_tags() {
             Reader::new(&[tag, 0])
                 .read_element()
                 .map(crate::der::DerElement::encoded),
-            Err(Error::Malformed)
+            Err(Error::At {
+                position: 0,
+                expected: None,
+                fault: Fault::ReservedTag
+            })
         );
         assert!(Reader::new(&[tag | 0x80, 0]).read_element().is_ok());
     }
@@ -321,17 +328,29 @@ fn rejects_high_tag_number_form() {
         Reader::new(ambiguous)
             .read_element()
             .map(crate::der::DerElement::parts),
-        Err(Error::Malformed)
+        Err(Error::At {
+            position: 0,
+            expected: None,
+            fault: Fault::HighTag
+        })
     );
     assert_eq!(
         Reader::new(ambiguous)
             .read_element()
             .map(crate::der::DerElement::encoded),
-        Err(Error::Malformed)
+        Err(Error::At {
+            position: 0,
+            expected: None,
+            fault: Fault::HighTag
+        })
     );
     assert_eq!(
         Reader::new(ambiguous).read_tlv(tag::SEQUENCE),
-        Err(Error::Malformed)
+        Err(Error::At {
+            position: 0,
+            expected: Some(tag::SEQUENCE),
+            fault: Fault::HighTag
+        })
     );
 
     // Every class/constructedness combination of the form is rejected.
@@ -341,7 +360,11 @@ fn rejects_high_tag_number_form() {
             Reader::new(&buf)
                 .read_element()
                 .map(crate::der::DerElement::parts),
-            Err(Error::Malformed),
+            Err(Error::At {
+                position: 0,
+                expected: None,
+                fault: Fault::HighTag
+            }),
             "tag {tag:#04x}"
         );
     }
@@ -352,7 +375,11 @@ fn rejects_high_tag_number_form() {
     let mut r = Reader::new(&seq).read_sequence().unwrap();
     assert_eq!(
         r.read_element().map(crate::der::DerElement::encoded),
-        Err(Error::Malformed)
+        Err(Error::At {
+            position: 2,
+            expected: None,
+            fault: Fault::HighTag
+        })
     );
 
     // Low-tag-number tags are unaffected.
@@ -374,4 +401,30 @@ fn nested_sequence_positions_include_headers() {
     assert_eq!(inner.read_integer_body().unwrap(), [4]);
     assert_eq!(inner.position(), 7);
     assert_eq!(seq.position(), 7);
+}
+
+#[test]
+fn nested_set_order_points_to_the_first_out_of_order_element() {
+    let set = encode_tlv(
+        tag::Tag::SET,
+        &[encode_integer(&[2]), encode_integer(&[1])].concat(),
+    );
+    let der = encode_sequence(&set);
+    let mut fields = Reader::only_sequence(&der).unwrap();
+    assert_eq!(
+        fields.read_set_of().unwrap_err(),
+        Error::invalid(7, tag::SET, Fault::SetOrder)
+    );
+}
+
+#[test]
+fn short_tags_have_the_same_domain_in_both_directions() {
+    for byte in 0..=u8::MAX {
+        let expected = byte & 31 != 31 && !matches!(byte, 0 | 15 | 32 | 47);
+        assert_eq!(tag::Tag::new(byte).is_some(), expected);
+        assert_eq!(Reader::new(&[byte, 0]).read_element().is_ok(), expected);
+        if let Some(tag) = tag::Tag::new(byte) {
+            assert_eq!(encode_tlv(tag, &[]), [byte, 0]);
+        }
+    }
 }

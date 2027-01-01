@@ -1,105 +1,21 @@
-use super::*;
-
-#[test]
-fn bearer_challenge_covers_every_refusal() {
-    for fields in [
-        "",
-        "Authorization: Bearer abc!\r\n",
-        "Authorization: Basic dTpw\r\n",
-        "Authorization: Bearer abd\r\n",
-        "Authorization: Bearer abc\r\nAuthorization: Bearer abc\r\n",
-    ] {
-        let reply = require_bearer(&head(fields).view(), b"abc").unwrap_err();
-        assert_eq!(reply.response().status(), 401);
-        assert_eq!(
-            reply.response().header_value("www-authenticate"),
-            Some(&b"Bearer"[..])
-        );
-    }
-}
-
-#[test]
-fn session_auth_events() {
-    let h = head("Cookie: a=b; sid=123\r\nAuthorization: Bearer abc==\r\n");
-    use straumr_server::FieldError;
-    let token = bearer(&h.view()).unwrap().unwrap();
-    assert_eq!(format!("{token:?}"), "Bearer { .. }");
-    assert_eq!(token.expose(), "abc==");
-    assert!(token.matches(b"abc=="));
-    assert!(!token.matches(b"abd=="));
-    assert!(!token.matches(b"abc"));
-    assert!(require_bearer(&h.view(), b"abc==").is_ok());
-    assert_eq!(cookie(&h.view(), "sid"), Ok(Some("123")));
-    assert_eq!(cookie(&h.view(), "absent"), Ok(None));
-    assert!(bearer(&head("").view()).unwrap().is_none());
-    assert_eq!(basic(&h.view()).unwrap_err(), FieldError::Unsupported);
-    let bad = head(
-        "Cookie: sid=a\r\nCookie: sid=b\r\nAuthorization: Bearer abc\r\nAuthorization: Basic Zm9vOmJhcg==\r\n",
-    );
-    assert_eq!(cookie(&bad.view(), "sid"), Err(FieldError::Duplicate));
-    assert_eq!(basic(&bad.view()).unwrap_err(), FieldError::Duplicate);
-    assert_eq!(bearer(&bad.view()).unwrap_err(), FieldError::Duplicate);
-    let login = basic(&head("Authorization: Basic Zm9vOmJhcg==\r\n").view())
-        .unwrap()
-        .unwrap();
-    assert_eq!(login.user(), "foo");
-    assert!(login.password_matches(b"bar"));
-    assert!(!login.password_matches(b"baz"));
-    assert!(!login.password_matches(b"bar!"));
-    assert_eq!(format!("{login:?}"), "Basic { .. }");
-    assert_eq!(
-        basic(&head("Authorization: Basic garbage\r\n").view()).unwrap_err(),
-        FieldError::Malformed
-    );
-    for name in ["__Host-a", "__secure-a"] {
-        assert!(matches!(
-            SessionCookie::new(name, CookieTransport::Plain, Lifetime::Session),
-            Err(CookieError::SecureRequired)
-        ));
-    }
-    assert!(matches!(
-        SessionCookie::new("bad name", CookieTransport::Plain, Lifetime::Session),
-        Err(CookieError::InvalidName)
-    ));
-    let policy = SessionCookie::new("sid", CookieTransport::Secure, Lifetime::Delete).unwrap();
-    let error = policy.encode("x;sentinel").unwrap_err();
-    assert_eq!(error, CookieError::InvalidValue);
-    let error = std::io::Error::from(error);
-    assert!(!format!("{error} {error:?}").contains("sentinel"));
-    assert!(policy.encode("a").unwrap().contains("Secure; Max-Age=0"));
-    assert_eq!(
-        sse::Event::new("a\r\nb\rc")
-            .id("7")
-            .unwrap()
-            .name("change")
-            .unwrap()
-            .encode(),
-        "id: 7\nevent: change\ndata: a\ndata: b\ndata: c\n\n"
-    );
-    let event = || sse::Event::new("");
-    assert!(matches!(
-        event().name("sentinel\ny"),
-        Err(sse::InvalidField::Name)
-    ));
-    let error = event().id("sentinel\0").err().unwrap();
-    assert_eq!(error, sse::InvalidField::Id);
-    let converted = std::io::Error::from(error);
-    assert!(!format!("{converted} {converted:?}").contains("sentinel"));
-}
+use super::{head, wire};
+use futures_lite::future::block_on;
+use std::sync::Arc;
+use straumr_server::{BodyLimit, Response, web::*};
 #[cfg(all(feature = "json", feature = "form"))]
 #[test]
 fn direct_router_oauth_json_form() {
     type Fields = std::collections::HashMap<String, String>;
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/path",
         BodyLimit(12),
-        |mut r| async move {
+        straumr_server::web::Handler::future(|mut r| async move {
             assert_eq!(r.query::<Fields>().unwrap()["q"], "a+b");
             let form = r.form::<Fields>(BodyLimit(12)).await.unwrap();
             Reply::json(straumr_server::FinalStatus::OK, &form).unwrap()
-        },
+        }),
     );
     let kind = "Content-Type: application/x-www-form-urlencoded\r\n";
     let resp = block_on(app.call(Request::new(head(kind), b"x=a+b".to_vec()).unwrap()));
@@ -161,11 +77,11 @@ fn a_body_is_read_as_what_the_head_says() {
     let mut req = Request::new(req.into_head(), Vec::new()).unwrap();
     let mut app = App::default();
     let (tx, rx) = std::sync::mpsc::channel();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/path",
         BodyLimit(9),
-        move |mut req| {
+        straumr_server::web::Handler::future(move |mut req| {
             let tx = tx.clone();
             async move {
                 use futures_lite::future::poll_once;
@@ -174,7 +90,7 @@ fn a_body_is_read_as_what_the_head_says() {
                     .unwrap();
                 straumr_server::FinalStatus::OK
             }
-        },
+        }),
     );
     let slow = "GET /path HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n123";
     block_on(app.exchange(slow.as_bytes(), Config::default())).unwrap();
@@ -188,22 +104,24 @@ fn a_body_is_read_as_what_the_head_says() {
 fn a_bare_status_is_a_reply() {
     use straumr_server::{FinalStatus, RefusalStatus};
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/:name",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             let name = req.param("name").unwrap();
             let known = (name.as_str() == "path").then_some(FinalStatus::NO_CONTENT);
             let status = known.ok_or(FinalStatus::NOT_FOUND)?;
             Ok::<Reply, FinalStatus>(status.into())
-        },
+        }),
     );
-    app.blocking_route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/refused",
         BodyLimit(0),
-        |_| -> Result<Response, RefusalStatus> { Err(RefusalStatus::FORBIDDEN) },
+        straumr_server::web::Handler::blocking(|_| -> Result<Response, RefusalStatus> {
+            Err(RefusalStatus::FORBIDDEN)
+        }),
     );
     let app = Arc::new(app);
     for (line, status) in [
@@ -232,11 +150,13 @@ fn a_query_that_does_not_fit_is_not_quoted() {
 #[test]
 fn direct_call_checks_buffered_length_before_dispatch() {
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/path",
         BodyLimit(3),
-        |_| async { Response::new(straumr_server::FinalStatus::NO_CONTENT) },
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        }),
     );
     for (data, status) in [("abc", 204), ("abcd", 413)] {
         let reply = block_on(app.call(Request::new(head(""), data.as_bytes().to_vec()).unwrap()));

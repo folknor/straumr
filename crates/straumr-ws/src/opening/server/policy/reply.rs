@@ -155,13 +155,8 @@ impl<'a> Decision<'a> {
 
     /// The whole `101`, for `extra` fields that [`check_extra`] has let through.
     fn answer<T>(&self, extra: &[(&str, &[u8])], with: impl FnOnce(UpgradeAnswer<'_>) -> T) -> T {
-        let mut own = [("", &b""[..]); 2];
-        let mut count = 0;
-        for (place, field) in own.iter_mut().zip(self.end_to_end()) {
-            *place = field;
-            count += 1;
-        }
-        let answer = UpgradeAnswer::switching(fields::WEBSOCKET, &own[..count], extra)
+        let switch = self.switch();
+        let answer = UpgradeAnswer::switching(switch.product, switch.fields(), extra)
             .expect("a checked key, a token, and checked extra fields");
         with(answer)
     }
@@ -194,18 +189,37 @@ impl<'a> Decision<'a> {
     /// ```
     #[must_use]
     pub fn response_fields(&self) -> ResponseFields<'a> {
+        let switch = self.switch();
         ResponseFields {
-            accept: self.accept.as_bytes(),
-            protocol: self.protocol(),
-            next: 0,
+            hop: fields::switch(switch.product).into_iter(),
+            own: switch.own.into_iter().take(switch.len),
         }
     }
 
-    pub(crate) fn end_to_end(&self) -> ResponseFields<'a> {
-        ResponseFields {
-            next: 2,
-            ..self.response_fields()
+    fn switch(&self) -> Switch<'a> {
+        let protocol = self.protocol();
+        Switch {
+            product: fields::WEBSOCKET,
+            own: [
+                (fields::ACCEPT_FIELD, self.accept.as_bytes()),
+                (
+                    fields::PROTOCOL_FIELD,
+                    protocol.unwrap_or_default().as_bytes(),
+                ),
+            ],
+            len: if protocol.is_some() { 2 } else { 1 },
         }
+    }
+
+    pub(in crate::opening::server) fn response(
+        &self,
+    ) -> straumr_http_core::Response<straumr_http_core::Handoff> {
+        let switch = self.switch();
+        let mut response = straumr_http_core::Response::switching_protocols(switch.product);
+        for &(name, value) in switch.fields() {
+            response = response.header(name, value);
+        }
+        response
     }
 
     /// Writes the complete `101 Switching Protocols` response, using
@@ -246,39 +260,32 @@ fn append(out: &mut Vec<u8>, answer: &UpgradeAnswer<'_>) {
 /// See [`Decision::response_fields`].
 #[derive(Clone)]
 pub struct ResponseFields<'s> {
-    accept: &'s [u8],
-    protocol: Option<&'s str>,
-    next: u8,
+    hop: std::array::IntoIter<(&'static str, &'static str), 2>,
+    own: std::iter::Take<std::array::IntoIter<(&'static str, &'s [u8]), 2>>,
+}
+
+struct Switch<'s> {
+    product: &'static str,
+    own: [(&'static str, &'s [u8]); 2],
+    len: usize,
+}
+impl Switch<'_> {
+    fn fields(&self) -> &[(&'static str, &[u8])] {
+        &self.own[..self.len]
+    }
 }
 
 impl core::fmt::Debug for ResponseFields<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ResponseFields")
-            .field("protocol_bytes", &self.protocol.map(str::len))
-            .finish_non_exhaustive()
+        f.debug_struct("ResponseFields").finish_non_exhaustive()
     }
 }
-
 impl<'s> Iterator for ResponseFields<'s> {
     type Item = (&'static str, &'s [u8]);
-
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let item = match self.next {
-                0 | 1 => {
-                    let (name, value) = fields::SWITCH[usize::from(self.next)];
-                    Some((name, value.as_bytes()))
-                }
-                2 => Some((fields::ACCEPT_FIELD, self.accept)),
-                3 => self
-                    .protocol
-                    .map(|p| (fields::PROTOCOL_FIELD, p.as_bytes())),
-                _ => return None,
-            };
-            self.next += 1;
-            if item.is_some() {
-                return item;
-            }
-        }
+        self.hop
+            .next()
+            .map(|(name, value)| (name, value.as_bytes()))
+            .or_else(|| self.own.next())
     }
 }

@@ -22,23 +22,23 @@ async fn shared_receiver_on_two_listeners() {
     app.request_timeout(straumr_base::time::Timeout::After(
         std::time::Duration::from_secs(5),
     ));
-    app.layer(|req, next| async move {
+    app.routes.layer(|req, next| async move {
         assert!(matches!(req.info().connection.peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
         assert!(req.info().connection.id.is_some());
         assert!(headers::require_bearer(&req.head(), b"test").is_ok());
         next.run(req).await
     });
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/v1/events",
         BodyLimit(1 << 20),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             let event = req
                 .json::<serde_json::Value>(BodyLimit(1 << 20))
                 .await
                 .unwrap();
             Reply::json(straumr_server::FinalStatus::OK, &event).unwrap()
-        },
+        }),
     );
     let first = Server::new(app);
     let mut second = Server::new(App::default());
@@ -69,11 +69,11 @@ async fn shared_receiver_on_two_listeners() {
 #[tokio::test(flavor = "current_thread")]
 async fn portal_over_unix() {
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/api/login",
         BodyLimit(128),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             let fields = req
                 .form::<std::collections::HashMap<String, String>>(BodyLimit(128))
                 .await
@@ -90,17 +90,17 @@ async fn portal_over_unix() {
                 .encode("example")
                 .unwrap(),
             )
-        },
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/assets/*path",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             assert_eq!(headers::cookie(&req.head(), "sid"), Ok(Some("example")));
             assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
             files::Embedded::new(
-                "text/html",
+                straumr_server::web::MediaType::new("text/html").unwrap(),
                 [files::Asset {
                     data: b"<p>hello</p>",
                     encoding: straumr_http_core::ContentCoding::Identity,
@@ -108,14 +108,14 @@ async fn portal_over_unix() {
                 }],
             )
             .unwrap()
-            .serve(&req.head())
-        },
+            .serve(req.conditions())
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/api/events",
         BodyLimit(0),
-        |_| async {
+        straumr_server::web::Handler::future(|_| async {
             let (mut tx, reply) = runtime::sse();
             tx.write_all(
                 sse::Event::new("ready")
@@ -127,7 +127,7 @@ async fn portal_over_unix() {
             .await
             .unwrap();
             reply
-        },
+        }),
     );
     let scratch = straumr_test_support::Scratch::new("portal-flow");
     let path = scratch.path().join("s.sock");
@@ -159,11 +159,11 @@ async fn gateway_upload_sizes() {
         "--file\r\nContent-Disposition: form-data; name=doc; filename=invoice.pdf\r\n\r\n";
     const END: &str = "\r\n--file--\r\n";
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/documents",
         BodyLimit(52 << 20),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             let mut upload = req.multipart(multipart::Limits::default()).unwrap();
             let mut n = 0;
             let mut count = 0;
@@ -177,20 +177,20 @@ async fn gateway_upload_sizes() {
             }
             assert_eq!((n, count), (FILE, 1));
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
-        },
+        }),
     );
-    app.route(
+    app.routes.add(
         straumr_server::Method::POST,
         "/sync",
         BodyLimit(JSON as u64),
-        |mut req| async move {
+        straumr_server::web::Handler::future(|mut req| async move {
             let value = req
                 .json::<serde_json::Value>(BodyLimit(JSON as u64))
                 .await
                 .unwrap();
             assert_eq!(value["ok"], true);
             Response::new(straumr_server::FinalStatus::NO_CONTENT).close()
-        },
+        }),
     );
     let (mut peer, s) = tokio::io::duplex(64 << 10);
     let send = async {

@@ -21,7 +21,13 @@ impl RsaPublicKey {
         der: &[u8],
         sizes: ModulusSizes,
     ) -> Result<Self, super::Error> {
-        let mut reader = crate::der::Reader::new(der);
+        Self::read_pkcs1(crate::der::Reader::key(der), sizes)
+    }
+
+    pub(crate) fn read_pkcs1(
+        mut reader: crate::der::Reader<'_>,
+        sizes: ModulusSizes,
+    ) -> Result<Self, super::Error> {
         let mut seq = reader.read_sequence()?;
         let n = seq.read_unsigned_integer()?;
         let bits = n.bit_len();
@@ -79,15 +85,29 @@ impl RsaPrivateKey {
         der: &[u8],
         sizes: ModulusSizes,
     ) -> Result<Self, super::Error> {
-        let mut reader = crate::der::Reader::new(der);
+        Self::read_pkcs1(crate::der::Reader::key(der), sizes)
+    }
+
+    pub(crate) fn read_pkcs1(
+        mut reader: crate::der::Reader<'_>,
+        sizes: ModulusSizes,
+    ) -> Result<Self, super::Error> {
         let mut seq = reader.read_sequence()?;
         // RFC 8017 A.1.2: `version` is 0 for the two-prime structure, 1 for
         // the multi-prime form with `otherPrimeInfos`. Anything but a
         // canonical 0 or 1 is rejected.
-        let multi = match seq.read_integer_body()? {
+        let version = seq.position();
+        let multi = match seq.read_unsigned_integer()?.body() {
             [0] => false,
             [1] => true,
-            _ => return Err(crate::der::Error::Malformed.into()),
+            _ => {
+                return Err(crate::der::Error::invalid(
+                    version,
+                    crate::der::tag::INTEGER,
+                    crate::der::Fault::Contents,
+                )
+                .into());
+            }
         };
         let n_der = seq.read_unsigned_integer()?;
         let modulus_bits = n_der.bit_len();
@@ -130,6 +150,7 @@ impl RsaPrivateKey {
         // contain at least one instance of OtherPrimeInfo if version is 1".
         let mut other_primes = Vec::new();
         if multi {
+            let position = seq.position();
             let mut infos = seq.read_sequence()?;
             while !infos.is_empty() {
                 super::work::check_prime_count(other_primes.len() + 3)?;
@@ -143,7 +164,12 @@ impl RsaPrivateKey {
                 other_primes.push(r);
             }
             if other_primes.is_empty() {
-                return Err(crate::der::Error::Malformed.into());
+                return Err(crate::der::Error::invalid(
+                    position,
+                    crate::der::tag::SEQUENCE,
+                    crate::der::Fault::Contents,
+                )
+                .into());
             }
         }
         seq.finish()?;
@@ -168,7 +194,9 @@ impl RsaPrivateKey {
     /// `version = 1` with `otherPrimeInfos` (`prime`, `exponent`,
     /// `coefficient` per extra prime) for a multi-prime one.
     pub fn to_pkcs1_der(&self) -> SecretBytes {
-        use crate::der::tag;
+        self.pkcs1_element().into_bytes()
+    }
+    pub(crate) fn pkcs1_element(&self) -> crate::der::SecretElement {
         let crt = &self.crt;
         // Every intermediate holding secret bytes (the big-endian limbs, the
         // encoded INTEGERs, the concatenated body) is allocated at its final
@@ -181,7 +209,7 @@ impl RsaPrivateKey {
             crate::der::SecretWriter::integer(&octets)
         };
         let multi = !crt.others.is_empty();
-        let mut parts: Vec<SecretBytes> = alloc::vec![
+        let mut parts: Vec<crate::der::SecretElement> = alloc::vec![
             crate::der::SecretWriter::integer(&[u8::from(multi)]),
             int(self.public.modulus()),
             int(self.public.exponent()),
@@ -193,23 +221,21 @@ impl RsaPrivateKey {
             int(crt.qinv.integer()),
         ];
         if multi {
-            let mut infos: Vec<SecretBytes> = Vec::with_capacity(crt.others.len());
+            let mut infos: Vec<crate::der::SecretElement> = Vec::with_capacity(crt.others.len());
             for other in &crt.others {
                 let fields = [
                     int(other.factor.value.arithmetic()),
                     int(other.factor.power.exponent().arithmetic()),
                     int(other.t.integer()),
                 ];
-                let body = crate::der::SecretWriter::concat(&[&fields[0], &fields[1], &fields[2]]);
-                infos.push(crate::der::SecretWriter::tlv(tag::SEQUENCE, &body));
+                infos.push(crate::der::SecretWriter::sequence(
+                    &fields.each_ref().map(Into::into),
+                ));
             }
-            let refs: Vec<&[u8]> = infos.iter().map(AsRef::as_ref).collect();
-            parts.push(crate::der::SecretWriter::tlv(
-                tag::SEQUENCE,
-                &crate::der::SecretWriter::concat(&refs),
-            ));
+            let refs: Vec<_> = infos.iter().map(Into::into).collect();
+            parts.push(crate::der::SecretWriter::sequence(&refs));
         }
-        let refs: Vec<&[u8]> = parts.iter().map(AsRef::as_ref).collect();
-        crate::der::SecretWriter::tlv(tag::SEQUENCE, &crate::der::SecretWriter::concat(&refs))
+        let refs: Vec<_> = parts.iter().map(Into::into).collect();
+        crate::der::SecretWriter::sequence(&refs)
     }
 }

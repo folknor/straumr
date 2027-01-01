@@ -518,6 +518,8 @@ pub enum Error {
     Internal(InternalFault),
     /// The exporter is unavailable or its arguments were refused. No alert is queued.
     Exporter(ExporterFault),
+    /// Deterministic ECDSA exhausted its nonce attempts.
+    EcdsaSigning(straumr_crypto::rng::NonceExhausted),
     /// Our RSA signer failed before it could produce a signature.
     RsaSigning(straumr_crypto::rsa::SignError),
     /// ML-DSA signing failed after the random draw.
@@ -656,6 +658,7 @@ impl core::fmt::Display for Error {
             Error::Internal(fault) => fault.fmt(f),
             Error::Exporter(fault) => fault.fmt(f),
             Error::MlDsaSigning(_)=> f.write_str("could not sign the TLS handshake with our ML-DSA key"),
+            Error::EcdsaSigning(_) => f.write_str("could not sign the TLS handshake with our ECDSA key"),
             Error::RsaSigning(_) => f.write_str("could not sign the TLS handshake with our RSA key"),
             Error::Limit(limit) => limit.fmt(f), Error::WriteRefused(limit) => limit.bound().fmt(f),
             Error::Protocol(fault) => fault.fmt(f),
@@ -741,6 +744,7 @@ where
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
             Self::MlDsaSigning(cause) => Some(cause),
+            Self::EcdsaSigning(cause) => Some(cause),
             Self::RsaSigning(cause) => Some(cause),
             Self::Internal(InternalFault::RecordSeal(cause)) => Some(cause),
             Self::Entropy(cause) => Some(cause),
@@ -842,6 +846,7 @@ impl Error {
             | Self::NoVerificationTime
             | Self::ScalarExhausted
             | Self::Entropy(_)
+            | Self::EcdsaSigning(_)
             | Self::RsaSigning(_)
             | Self::MlDsaSigning(_)
             | Self::SignerFailed(_)
@@ -965,9 +970,10 @@ impl Error {
             Self::VerifierUnavailable(_) => internal_error(F::VerifierUnavailable),
             Self::NoVerificationTime => internal_error(F::NoTime),
             Self::Entropy(_) | Self::ScalarExhausted => internal_error(F::Entropy),
-            Self::RsaSigning(_) | Self::MlDsaSigning(_) | Self::SignerFailed(_) => {
-                internal_error(F::Signer)
-            }
+            Self::EcdsaSigning(_)
+            | Self::RsaSigning(_)
+            | Self::MlDsaSigning(_)
+            | Self::SignerFailed(_) => internal_error(F::Signer),
             Self::OwnSignatureInvalid => internal_error(F::OwnSignature),
             Self::MissingServerName
             | Self::UnsupportedKeyType

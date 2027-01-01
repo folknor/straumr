@@ -37,18 +37,14 @@
 //! A pump that waits does not hold the outbox. The connection does, and once
 //! that is gone neither the socket nor the bytes stay behind for a thread to
 //! come by.
-// Every parked session hangs on this, so it must not end in a panic: docs/lints.md. Tests are
-// left out, and so is the library as they are built with it.
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
+// Every parked session hangs on this, so it must not end in a panic: docs/lints.md.
+#![deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
 )]
 use super::{
     endpoint::{Endpoint, PACE, SAMPLE},
@@ -92,6 +88,13 @@ pub(crate) struct Outbox {
     settled: Signal,
 }
 
+/// Why a parked session still needs a read without a readiness event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Deferred {
+    Output,
+    Interrupted,
+}
+
 pub(crate) struct State {
     queue: VecDeque<u8>,
     pumping: bool,
@@ -100,7 +103,7 @@ pub(crate) struct State {
     /// It has read since the call began.
     admitted: bool,
     /// It was refused a read, and has had none since.
-    deferred: bool,
+    deferred: Option<Deferred>,
     /// The write side is to be shut behind the queue, and takes no more.
     fin: bool,
     /// It is shut.
@@ -169,7 +172,7 @@ impl Outbox {
                 pumping: false,
                 caller: None,
                 admitted: false,
-                deferred: false,
+                deferred: None,
                 fin: false,
                 shut: false,
                 over: false,
@@ -304,8 +307,11 @@ impl Outbox {
         crate::clock::look(self.limits.clock().as_ref())
     }
 
-    /// Whether a read is still owed since one was refused.
-    pub fn deferred(&self) -> bool {
+    /// The socket may already be ready. Try again on a timer.
+    pub fn interrupted(&self) {
+        self.lock().deferred = Some(Deferred::Interrupted);
+    }
+    pub fn deferred(&self) -> Option<Deferred> {
         self.lock().deferred
     }
 
@@ -332,11 +338,11 @@ impl Outbox {
         let mut state = self.lock();
         state.usable()?;
         if state.pumping && state.admitted {
-            state.deferred = true;
+            state.deferred = Some(Deferred::Output);
             return Ok(false);
         }
         state.admitted = true;
-        state.deferred = false;
+        state.deferred = None;
         Ok(true)
     }
 
@@ -352,6 +358,7 @@ impl Outbox {
     /// is what the timeout is now, per block drained.
     pub fn room(&self) -> Transfer<usize> {
         let mut vain = Vain::new(PACE);
+        let mut interruptions = straumr_host::stream::Budget::default();
         let mut stall = Stall::default();
         // It goes on for as long as the socket takes any.
         let mut helping = false;
@@ -418,7 +425,14 @@ impl Outbox {
             let start = Instant::now();
             let woke = match self.socket.wait_for_room(left) {
                 Ok(woke) => woke,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    if interruptions.retry().is_err() {
+                        interruptions = straumr_host::stream::Budget::default();
+                        // real-time: a full turn of interrupted waits must not spin.
+                        thread::sleep(PACE.min(left).saturating_sub(start.elapsed()));
+                    }
+                    continue;
+                }
                 Err(error) => {
                     let now = self.now();
                     return Err(self.fail_locked(self.lock(), error.into(), now));
@@ -426,6 +440,7 @@ impl Outbox {
             };
             // real-time: as above.
             vain.waited(woke, start.elapsed());
+            interruptions = straumr_host::stream::Budget::default();
         }
     }
 
@@ -479,7 +494,7 @@ impl Outbox {
             let wrote = state
                 .usable()
                 .and_then(|()| Ok(self.cutoff(now)?))
-                .and_then(|_| self.socket.try_write(&data[sent..]).map_err(Halt::Lost));
+                .and_then(|_| self.send_now(&data[sent..]).map_err(Halt::Lost));
             match wrote {
                 Ok(Some(n)) => {
                     state.pace.moved(n);
@@ -566,6 +581,15 @@ impl Outbox {
         )))
     }
 
+    /// A full turn of interrupted sends leaves the bytes on the queue.
+    /// Both the pump and its helper pace repeated reports of room.
+    fn send_now(&self, bytes: &[u8]) -> io::Result<Option<usize>> {
+        match self.socket.try_write(bytes) {
+            Err(error) if crate::time::interrupted(&error) => Ok(None),
+            result => result,
+        }
+    }
+
     /// Offer the socket the queue but for the last `keep` bytes, once. There are
     /// more than that. At expiry only completing the block or emptying
     /// the queue can save it.
@@ -578,7 +602,7 @@ impl Outbox {
         self.cutoff(now)?;
         let (front, _) = state.queue.as_slices();
         let front = &front[..front.len().min(state.queue.len() - keep)];
-        if let Some(n) = self.socket.try_write(front)? {
+        if let Some(n) = self.send_now(front)? {
             state.sent(n, now)?;
             return Ok(Offer::Moved);
         }

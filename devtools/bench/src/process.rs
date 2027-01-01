@@ -1,4 +1,8 @@
 //! Lifecycle and bounded control records for instrument subprocesses.
+//! Line exchanges share framing and failure classification. Calls that have
+//! to keep a runtime moving poll, and only a child with a progress guard
+//! may leave the parent waiting through a whole measurement. The WebSocket
+//! peer also uses individual bytes to release a phase without line buffering.
 use crate::common::{Failure, Outcome};
 use std::{
     io::{self, BufRead as _, BufReader, Read as _},
@@ -13,7 +17,7 @@ mod roles;
 pub use roles::{Role, is_peer};
 
 pub fn executable() -> Result<std::path::PathBuf, Failure> {
-    std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))
+    std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}").into())
 }
 
 impl Role {
@@ -78,14 +82,18 @@ impl SpawnPeer for Command {
                 .next()
                 .and_then(std::ffi::OsStr::to_str)
                 .filter(|name| is_peer(name))
-                .ok_or_else(|| invalid(String::from("unknown peer")))?;
+                .ok_or_else(|| invalid(Failure::from("unknown peer")))?;
             let args =
                 crate::common::Args::parse(&words.map(ToOwned::to_owned).collect::<Vec<_>>())
                     .map_err(invalid)?;
             crate::plan::validate(role, &args, &mut crate::common::Report::default())
                 .map_err(invalid)?;
         }
-        Running::spawn(self.env_remove("BROKKR_MARKER_FIFO")).map(Process)
+        Running::spawn(
+            self.env_remove("BROKKR_MARKER_FIFO")
+                .env_remove(crate::network::LEFT),
+        )
+        .map(Process)
     }
 }
 
@@ -101,52 +109,72 @@ impl std::ops::DerefMut for Process {
     }
 }
 
+// A failed control step is a peer failure. A data-plane error may
+// instead originate in the measured library, so a racing process exit
+// is only additional evidence and cannot override that error.
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Ok(Some(status)) = self.0.try_wait()
+            && !status.success()
+        {
+            eprintln!("note: peer {} exited with {status}", self.0.label());
+        }
+    }
+}
+
 impl Process {
     pub fn finish(mut self) -> Outcome {
-        drop(self.stdin.take());
-        let status = self
-            .wait(crate::process::Step::Drain.limit())
-            .map_err(|e| format!("waiting for peer {}: {e}", self.label()))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("peer {} ended with {status}", self.label()))
-        }
+        (|| {
+            drop(self.stdin.take());
+            let status = self
+                .wait(crate::process::Step::Drain.limit())
+                .map_err(|e| format!("waiting for peer {}: {e}", self.label()))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("peer {} ended with {status}", self.label()).into())
+            }
+        })()
+        .map_err(|e: Failure| e.at(crate::common::Class::Peer))
     }
 
     pub fn lines(
         &mut self,
         filter: impl Fn(&str) -> bool + Send + 'static,
     ) -> Result<Lines, Failure> {
-        let stdout = self.stdout.take().ok_or("missing peer output pipe")?;
-        let (tx, rx) = mpsc::sync_channel(16);
-        let pid = self.label();
-        std::thread::Builder::new()
-            .name("peer-lines".into())
-            .spawn(move || {
-                let mut input = BufReader::new(stdout);
-                loop {
-                    match record(&mut input) {
-                        Ok(None) => break,
-                        Ok(Some(line)) => {
-                            if filter(&line) && tx.send(Ok(line)).is_err() {
+        (|| {
+            let stdout = self.stdout.take().ok_or("missing peer output pipe")?;
+            let (tx, rx) = mpsc::sync_channel(16);
+            let pid = self.label();
+            std::thread::Builder::new()
+                .name("peer-lines".into())
+                .spawn(move || {
+                    let mut input = BufReader::new(stdout);
+                    loop {
+                        match record(&mut input) {
+                            Ok(None) => break,
+                            Ok(Some(line)) => {
+                                if filter(&line) && tx.send(Ok(line)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                let _sent =
+                                    tx.send(Err(format!("reading peer {pid}: {error}").into()));
                                 break;
                             }
                         }
-                        Err(error) => {
-                            let _sent = tx.send(Err(format!("reading peer {pid}: {error}")));
-                            break;
-                        }
                     }
-                }
-            })
-            .map_err(|e| format!("starting peer {} reader: {e}", self.label()))?;
-        Ok(Lines(rx))
+                })
+                .map_err(|e| format!("starting peer {} reader: {e}", self.label()))?;
+            Ok(Lines(rx))
+        })()
+        .map_err(|e: Failure| e.at(crate::common::Class::Peer))
     }
 }
 
 const LIMIT: usize = 16 * 1024;
-pub(crate) fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>> {
+pub fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>> {
     let mut line = String::new();
     let n = reader.take(LIMIT as u64 + 1).read_line(&mut line)?;
     if n == 0 {
@@ -165,36 +193,55 @@ pub(crate) fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>
     Ok(Some(line))
 }
 
-pub struct Lines(pub Receiver<Result<String, Failure>>);
+pub struct Lines(Receiver<Result<String, Failure>>);
 impl Lines {
+    pub fn poll(&self, what: &str) -> Result<Option<String>, Failure> {
+        match self.0.try_recv() {
+            Ok(line) => line.map(Some).map_err(|e| e.at(crate::common::Class::Peer)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(crate::common::Class::Peer.error(format!("peer closed before {what}")))
+            }
+        }
+    }
+
     /// For a peer that enforces its own progress deadline.
     #[cfg(any(test, target_os = "linux"))]
     pub fn unbounded_next(&self, what: &str) -> Result<String, Failure> {
-        self.0
-            .recv()
-            .map_err(|_| format!("peer closed before {what}"))?
+        (|| {
+            self.0
+                .recv()
+                .map_err(|_| format!("peer closed before {what}"))?
+        })()
+        .map_err(|e: Failure| e.at(crate::common::Class::Peer))
     }
 
     pub fn next(&self, what: &str, limit: Duration) -> Result<String, Failure> {
-        self.0.recv_timeout(limit).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => format!("timed out waiting for {what}"),
-            mpsc::RecvTimeoutError::Disconnected => format!("peer closed before {what}"),
-        })?
+        (|| {
+            self.0.recv_timeout(limit).map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => format!("timed out waiting for {what}"),
+                mpsc::RecvTimeoutError::Disconnected => format!("peer closed before {what}"),
+            })?
+        })()
+        .map_err(|e: Failure| e.at(crate::common::Class::Peer))
     }
     pub fn rest(&self) -> Result<Vec<String>, Failure> {
-        let mut lines = Vec::new();
-        let limit = crate::process::Step::Progress.limit();
-        let start = Instant::now();
-        loop {
-            match self.0.recv_timeout(limit.saturating_sub(start.elapsed())) {
-                Ok(line) if lines.len() < 256 => lines.push(line?),
-                Ok(_) => return Err("too many peer records".to_owned()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(lines),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err("peer output did not end".to_owned());
+        (|| {
+            let mut lines = Vec::new();
+            let limit = crate::process::Step::Progress.limit();
+            let start = Instant::now();
+            loop {
+                match self.0.recv_timeout(limit.saturating_sub(start.elapsed())) {
+                    Ok(line) if lines.len() < 256 => lines.push(line?),
+                    Ok(_) => return Err("too many peer records".to_owned().into()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(lines),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        return Err("peer output did not end".to_owned().into());
+                    }
                 }
             }
-        }
+        })()
+        .map_err(|e: Failure| e.at(crate::common::Class::Peer))
     }
 }
 
@@ -213,6 +260,7 @@ fn peer_control_records_are_complete_and_bounded() {
         lines
             .next("port", Duration::ZERO)
             .unwrap_err()
+            .to_string()
             .contains("timed out")
     );
     drop(tx);
@@ -220,6 +268,7 @@ fn peer_control_records_are_complete_and_bounded() {
         lines
             .next("port", Duration::ZERO)
             .unwrap_err()
+            .to_string()
             .contains("closed")
     );
 }
@@ -229,7 +278,8 @@ fn peer_control_records_are_complete_and_bounded() {
 fn peer_exit_status_and_abandonment() {
     use std::process::Stdio;
     fn start(script: &str) -> Process {
-        straumr_test_support::require_peer("sh")
+        straumr_test_support::HostTool::Sh
+            .command()
             .args(["-c", script])
             .env("BROKKR_MARKER_FIFO", "parent")
             .stdin(Stdio::piped())
@@ -245,7 +295,7 @@ fn peer_exit_status_and_abandonment() {
             .unwrap(),
         "ready"
     );
-    assert!(child.finish().unwrap_err().contains('7'));
+    assert!(child.finish().unwrap_err().to_string().contains('7'));
     let mut stalled = start("read line");
     assert!(stalled.wait(Duration::ZERO).unwrap_err().kind() == io::ErrorKind::TimedOut);
     drop(stalled);
@@ -263,9 +313,68 @@ fn progress_guarded_peer_still_reports_errors_and_eof() {
     let (tx, rx) = mpsc::channel();
     let lines = Lines(rx);
     tx.send(Ok("done".to_owned())).unwrap();
-    tx.send(Err("bad record".to_owned())).unwrap();
+    tx.send(Err("bad record".to_owned().into())).unwrap();
     drop(tx);
     assert_eq!(lines.unbounded_next("work").unwrap(), "done");
-    assert_eq!(lines.unbounded_next("work").unwrap_err(), "bad record");
+    assert_eq!(
+        lines.unbounded_next("work").unwrap_err().to_string(),
+        "bad record"
+    );
     assert!(lines.unbounded_next("work").is_err());
+}
+
+use std::collections::BTreeMap;
+/// A complete scalar record with optional sparse histogram bins.
+pub fn counters(
+    line: &str,
+    required: &[&str],
+    histograms: &[&str],
+) -> Result<BTreeMap<String, u64>, Failure> {
+    (|| {
+        let mut values = BTreeMap::new();
+        for word in line.split_whitespace() {
+            let (name, value) = word.split_once('=').ok_or("missing counter value")?;
+            let bucket = name.split_once("_bits_").is_some_and(|(prefix, bits)| {
+                histograms.contains(&prefix)
+                    && bits
+                        .parse::<u32>()
+                        .is_ok_and(|n| n <= 32 && n.to_string() == bits)
+            });
+            if !bucket && !required.contains(&name) {
+                return Err(format!("unknown counter {name}").into());
+            }
+            let n = value.parse().map_err(|e| format!("counter {name}: {e}"))?;
+            if values.insert(name.to_owned(), n).is_some() {
+                return Err(format!("duplicate counter {name}").into());
+            }
+        }
+        for &name in required {
+            if !values.contains_key(name) {
+                return Err(format!("missing counter {name}").into());
+            }
+        }
+        Ok(values)
+    })()
+    .map_err(|e: Failure| e.at(crate::common::Class::Peer))
+}
+
+/// The sender and receiver use the same vocabulary. Each family chooses
+/// which step may block and what progress has to occur before the next.
+#[macro_export]
+macro_rules! control_words {
+    ($kind:ident { $($word:ident = $spelling:literal),+ }) => {
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        enum $kind { $($word),+ }
+        impl $kind {
+            fn text(self) -> &'static str {
+                match self { $(Self::$word => $spelling),+ }
+            }
+            fn parse(line: &str) -> Result<Self, $crate::common::Failure> {
+                match line {
+                    $($spelling => Ok(Self::$word),)+
+                    _ => Err($crate::common::Class::Peer.error(format!("unexpected control record {line:?}"))),
+                }
+            }
+        }
+    }
 }

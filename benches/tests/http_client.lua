@@ -114,7 +114,7 @@ test("http-decode binds the coded and the plain file", function()
         return run {
             bench = "http-decode",
             params = { "--requests", "100" },
-            files = { [project_root .. "/benches/http-client/fixtures/roads.json.gz"] = "12345" },
+            files = { [project_root .. "/devtools/bench/fixtures/json/roads.json.gz"] = "12345" },
             calls = { { exit = 0, stderr = block(DECODE, changed) } },
         }
     end
@@ -350,5 +350,7 @@ test("http preflight rejects work before a child starts", function()
         refuses("http-burst", { "--pause-ms", ms }, "ambiguous")
     end
     refuses("http-burst", { "--callers", "1", "--bursts", "16777217" }, "256 MiB")
+    local invalid = run { bench = "http-connect", params = {"--tls","no","--identity","rsa2048"}, calls = {} }
+    assert(invalid.stage == "bind" and invalid.outcome == "refused")
     refuses("http-connect", { "--tls", "yes", "--identity", "mldsa65" }, "private policy")
 end)

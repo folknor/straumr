@@ -131,16 +131,16 @@ impl Report {
                 || key.len() > 128
                 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
-                return Err(format!("invalid report key {key:?}"));
+                return Err(format!("invalid report key {key:?}").into());
             }
             if !seen.insert(key.as_str()) {
-                return Err(format!("report key {key} given twice"));
+                return Err(format!("report key {key} given twice").into());
             }
             if value.contains(['\n', '\r', '\0']) {
-                return Err(format!("invalid value for {key}"));
+                return Err(format!("invalid value for {key}").into());
             }
             if unit.is_some() && !value.parse::<f64>().is_ok_and(f64::is_finite) {
-                return Err(format!("non-finite {key}"));
+                return Err(format!("non-finite {key}").into());
             }
             writeln!(
                 block,
@@ -155,7 +155,7 @@ impl Report {
         }
         for key in &self.required {
             if !seen.contains(key) {
-                return Err(format!("missing required field {key}"));
+                return Err(format!("missing required field {key}").into());
             }
         }
         writeln!(block, "@straumr-v2 end {}", seen.len()).map_err(|e| e.to_string())?;
@@ -170,12 +170,12 @@ impl Report {
         std::io::stderr()
             .lock()
             .write_all(frame.as_bytes())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string().into())
     }
 }
 
 #[test]
-fn peer_report_rejects_invalid_fields_before_printing() {
+fn report_rejects_invalid_fields_before_printing() {
     for (key, value) in [
         ("", "x"),
         ("a=b", "x"),

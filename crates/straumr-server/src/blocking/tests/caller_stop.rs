@@ -124,12 +124,17 @@ fn a_stop_of_the_callers_lets_a_request_finish() {
         let source = StopSource::new();
         let mut app = crate::web::App::default();
         let stops = source.clone();
-        app.route(crate::Method::GET, "/", crate::BodyLimit(0), move |_| {
-            if !in_goodbye {
-                stops.stop();
-            }
-            async { Reply::reader(crate::FinalStatus::OK, None, &b"whole"[..]) }
-        });
+        app.routes.add(
+            crate::Method::GET,
+            "/",
+            crate::BodyLimit(0),
+            crate::web::Handler::future(move |_| {
+                if !in_goodbye {
+                    stops.stop();
+                }
+                async { Reply::reader(crate::FinalStatus::OK, None, &b"whole"[..]) }
+            }),
+        );
         hand::reset();
         let (reads, output) = (Cell::new(0), Default::default());
         let stream = Own {

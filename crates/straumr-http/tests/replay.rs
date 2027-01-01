@@ -224,9 +224,7 @@ fn what_could_do_harm_or_was_not_asked_for_is_left_to_the_caller() {
     type Make = fn(&BlockingClient, &str) -> RequestBuilder<BlockingClient>;
     let cases: [(&str, &[u8], Make); 6] = [
         ("off for this request", b"", |client, url| {
-            client
-                .get(url)
-                .edit(|request| request.replay = Some(Replay::Never))
+            client.get(url).replay(Replay::Never)
         }),
         ("not idempotent", b"", |client, url| {
             client.post(url).body(Body::empty())
@@ -332,8 +330,7 @@ fn a_second_attempt_that_fails_is_the_last() {
             warm(&client, &origin.url);
             let mut request = client.get(&origin.url);
             if silent {
-                request = request
-                    .edit(|r| r.head_timeout = Some(straumr_base::time::Timeout::After(HEAD)));
+                request = request.head_timeout(straumr_base::time::Timeout::After(HEAD));
             }
             let error = request.send().err().unwrap();
             assert_eq!(error.kind() == ErrorKind::HeadTimeout, silent);
@@ -391,42 +388,24 @@ fn a_redirect_can_be_made_again_too() {
     })
     .unwrap();
     let request = client.get(&format!("{}a", origin.url));
-    let request = request.edit(|request| request.replay = Some(Replay::Never));
+    let request = request.replay(Replay::Never);
     let error = request.send().err().unwrap();
     assert!(error.redirected() && error.lost_attempts().is_empty());
     origin.done(client, 1);
 }
 
 #[cfg(feature = "h2")]
-fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
-    let mut data = u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..].to_vec();
-    data.extend_from_slice(&[kind, flags]);
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(bytes);
-    data
-}
-/// The kind and the stream of the next frame.
+mod peer;
 #[cfg(feature = "h2")]
-fn read_frame(s: &mut Peer) -> (u8, u32) {
-    let mut h = [0; 9];
-    s.read_exact(&mut h).unwrap();
-    let mut b = vec![0; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
-    s.read_exact(&mut b).unwrap();
-    (h[3], u32::from_be_bytes([h[5], h[6], h[7], h[8]]))
-}
+use peer::frame;
+#[cfg(feature = "h2")]
+use peer::request;
 #[cfg(feature = "h2")]
 fn preface(s: &mut Peer) {
-    s.read_exact(&mut [0; 24]).unwrap();
+    peer::preface(s);
     s.write_all(&frame(4, 0, 0, &[])).unwrap();
 }
-#[cfg(feature = "h2")]
-fn request(s: &mut Peer) -> u32 {
-    loop {
-        if let (1, stream) = read_frame(s) {
-            return stream;
-        }
-    }
-}
+
 #[cfg(feature = "h2")]
 fn no_content(stream: u32) -> Vec<u8> {
     frame(1, 5, stream, b"\x89")
@@ -643,11 +622,12 @@ fn a_probed_empty_reader_is_not_retried_on_a_stale_connection() {
         ..Config::default()
     })
     .unwrap();
-    let warm = client.send(Request::get(&url).unwrap()).unwrap();
+    let warm = client.send(Request::get(&url).build().unwrap()).unwrap();
     assert!(warm.bytes().unwrap().is_empty());
-    let request = Request::new(Method::PUT, &url)
-        .unwrap()
-        .body(Body::stream(futures_lite::io::empty(), Some(0)));
+    let request = Request::builder(Method::PUT, &url)
+        .body(Body::stream(futures_lite::io::empty(), Some(0)))
+        .build()
+        .unwrap();
     let error = client.send(request).err().unwrap();
     straumr_test_support::joined("the peer", patience(), peer);
     assert!(matches!(
@@ -670,9 +650,10 @@ fn a_probed_empty_reader_is_not_replayed_for_a_preserved_method() {
         ..origin.config()
     })
     .unwrap();
-    let request = Request::new(Method::PUT, &origin.url)
-        .unwrap()
-        .body(Body::stream(futures_lite::io::empty(), Some(0)));
+    let request = Request::builder(Method::PUT, &origin.url)
+        .body(Body::stream(futures_lite::io::empty(), Some(0)))
+        .build()
+        .unwrap();
     let response = client.send(request).unwrap();
     assert_eq!(response.status, 307);
     assert_eq!(

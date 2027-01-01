@@ -178,7 +178,7 @@ async fn no_request_begins_behind_a_goodbye_whose_answer_is_stuck() {
             })
             .unwrap();
             for dials in 1..=2 {
-                let request = Request::get("http://o.test/").unwrap();
+                let request = Request::get("http://o.test/").build().unwrap();
                 let response = client.send(request).await.unwrap();
                 assert_eq!(response.text().await.unwrap(), "ok");
                 assert_eq!(connector.dials.load(SeqCst), dials, "proxied: {proxied}");

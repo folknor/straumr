@@ -8,13 +8,13 @@ use super::curves::{CurveId, PointOn, SecretOn, SignatureOn, on_curve};
 use super::ecdsa;
 use super::values::{Affine, Sec1Point, SecretScalar, Signature};
 use crate::hash::Digest;
-use crate::rng::{CryptoRng, DrawError, ReseedRequired};
+use crate::rng::{CryptoRng, DrawError, NonceExhausted};
 use crate::secret::SecretBytes;
 use alloc::vec::Vec;
 
 /// A validated affine point for ECDSA verification. For ECDH it becomes an
 /// [`EcdhPublicKey`](super::EcdhPublicKey).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EcPublicKey(PointOn);
 
 /// An ECDSA private key, a number from 1 up to and without the order of its curve.
@@ -175,12 +175,12 @@ impl EcdsaPrivateKey {
     }
 
     /// Sign with the digest selected by this curve.
-    pub fn sign_natural(&self, msg: &[u8]) -> Result<EcdsaSignature, ReseedRequired> {
+    pub fn sign_natural(&self, msg: &[u8]) -> Result<EcdsaSignature, NonceExhausted> {
         crate::with_digest!(self.curve().natural_hash(), D => self.sign::<D>(msg))
     }
 
     /// Signs `msg`, hashing with `D` and deriving the nonce per RFC 6979.
-    pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<EcdsaSignature, ReseedRequired> {
+    pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<EcdsaSignature, NonceExhausted> {
         self.sign_prehash::<D>(&Prehash::<D>::digest(msg))
     }
 
@@ -207,10 +207,10 @@ impl EcdsaPrivateKey {
     pub fn sign_prehash<D: Digest>(
         &self,
         prehash: &Prehash<D>,
-    ) -> Result<EcdsaSignature, ReseedRequired> {
+    ) -> Result<EcdsaSignature, NonceExhausted> {
         self.sign_digest_bytes::<D>(prehash.0.as_ref())
     }
-    fn sign_digest_bytes<D: Digest>(&self, bytes: &[u8]) -> Result<EcdsaSignature, ReseedRequired> {
+    fn sign_digest_bytes<D: Digest>(&self, bytes: &[u8]) -> Result<EcdsaSignature, NonceExhausted> {
         // No check, unlike for RSA, and no added randomness, unlike for ML-DSA: a decision,
         // which `docs/security.md` states among the trade-offs. Randomness would be a
         // policy that the caller names, never a consequence of there being a source: the

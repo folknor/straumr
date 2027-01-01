@@ -139,6 +139,7 @@ impl SigningKey {
             .map_err(|cause| match cause {
                 SignError::Entropy(e) => Error::Entropy(e),
                 SignError::Rsa(e) => rsa_signing_error(e),
+                SignError::Ecdsa(e) => Error::EcdsaSigning(e),
                 SignError::MlDsa(e) => Error::MlDsaSigning(e),
                 SignError::Unsupported => InternalFault::SigningMode.into(),
             })

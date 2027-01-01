@@ -867,7 +867,10 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
     // A critical extension with something in it that nobody here can process refuses the
     // responder, whatever the CRLs say. One that is not critical is as good as none.
     use crate::x509::oid::{ID_PKIX_OCSP_NOCHECK, SUBJECT_ALT_NAME};
-    let registered_id = straumr_crypto::der::encode_tlv(0x88, &[0x2b, 6, 1]);
+    let registered_id = straumr_crypto::der::encode_tlv(
+        straumr_crypto::der::tag::Tag::fixed::<0x88>(),
+        &[0x2b, 6, 1],
+    );
     let registered_id = straumr_crypto::der::encode_sequence(&registered_id);
     for (id, value, understood) in [
         (ID_PKIX_OCSP_NOCHECK, vec![5, 0], true),

@@ -5,7 +5,7 @@ use super::machine::{PlatformPath, Server};
 use super::partial::Parts;
 use super::{PlatformError, staples};
 use crate::model::PkiSystemVerdict;
-use crate::pki::Collection;
+use crate::pki::bounded::{Chain, Paths};
 use crate::pki::{TrustAnchor, supplied_path};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
 use crate::system::VerifierError;
@@ -53,18 +53,9 @@ pub(super) fn judge(
     verdict
 }
 
-/// The selected path has its own pool, including the anchors and any issuers
-/// the system found elsewhere. All simple chains share the same allowance.
-fn check_path_size<'a>(
-    server: &Server<'_>,
-    certificates: impl Iterator<Item = &'a Vec<u8>> + Clone,
-) -> Result<(), CertificateError> {
-    Collection::check(certificates, |_, der| server.sent.first_sent(der)).map_err(Into::into)
-}
-
 fn judge_supplied(
     server: &Server<'_>,
-    path: &[Vec<u8>],
+    path: &Chain,
     anchor: &TrustAnchor,
     leaf: crate::pki::JudgedLeaf<'_>,
     rules: &crate::pki::ChainRules,
@@ -72,7 +63,6 @@ fn judge_supplied(
     let chosen = server
         .sent
         .supplied(path, anchor)
-        .map_err(CertificateError::from)?
         .ok_or_else(|| VerifierError::from(PlatformError::Answer(crate::PlatformAnswer::Path)))?;
     Ok(supplied_path(
         chosen,
@@ -87,10 +77,8 @@ fn judge_supplied(
 pub(super) struct MachinePath<'a>(&'a [Vec<Vec<u8>>]);
 
 impl<'a> MachinePath<'a> {
-    pub(super) fn new(
-        server: &Server<'_>,
-        path: &'a [Vec<Vec<u8>>],
-    ) -> Result<Self, VerifierError> {
+    pub(super) fn new(server: &Server<'_>, path: &'a Paths) -> Result<Self, VerifierError> {
+        let path = path.chains();
         let begins = path.first().and_then(|chain| chain.first());
         if begins.is_none_or(|leaf| leaf != server.chain().leaf()) || path.iter().any(Vec::is_empty)
         {
@@ -98,7 +86,7 @@ impl<'a> MachinePath<'a> {
                 crate::PlatformAnswer::Path,
             )));
         }
-        check_path_size(server, path.iter().flatten())?;
+
         Ok(Self(path))
     }
     pub(super) fn pairs(self) -> impl Iterator<Item = &'a [Vec<u8>]> {
@@ -117,7 +105,7 @@ impl<'a> MachinePath<'a> {
 /// since it says more, and the rule for issuers last.
 fn judge_machine(
     server: &Server<'_>,
-    path: &[Vec<Vec<u8>>],
+    path: &Paths,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
@@ -183,7 +171,7 @@ fn refused_signature(
 ) -> Option<SignatureRefusal> {
     match algorithm {
         None => Some(SignatureRefusal::UnsupportedAlgorithm),
-        Some(algorithm) => policy.check_verified_link(key, &algorithm).err(),
+        Some(algorithm) => policy.check_chain_signature(key, &algorithm).err(),
     }
 }
 
@@ -293,7 +281,7 @@ mod tests {
     /// A key for PSS alone needs parameters to compare with its own here, and the SHAKE
     /// identifiers have none. The verifier of this crate takes them under such a key.
     #[test]
-    fn shake_signatures_count_under_a_plain_rsa_key_alone() {
+    fn shake_identifiers_fix_the_parameters_for_unrestricted_keys() {
         use crate::signature_registry::AlgorithmId;
         use straumr_crypto::keys::PssRestriction;
         let policy = SignaturePolicy::modern()
@@ -312,10 +300,7 @@ mod tests {
                 Ok(())
             );
             assert_eq!(refused_signature(Some(algorithm), &plain, &policy), None);
-            assert_eq!(
-                refused_signature(Some(algorithm), &pss, &policy),
-                Some(SignatureRefusal::UnsupportedAlgorithm)
-            );
+            assert_eq!(refused_signature(Some(algorithm), &pss, &policy), None);
         }
     }
 

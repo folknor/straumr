@@ -25,7 +25,7 @@ use straumr_bench::figure::field;
 
 use straumr_sftp::proto::{Decoder, MAX_PACKET, Message, Reply, kinds};
 
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Outcome, Report};
 
 /// The length prefix.
 const PREFIX: usize = 4;
@@ -40,16 +40,19 @@ const MAX_PAYLOAD: usize = MAX_TOTAL - HEADER;
 const CYCLE: usize = 16 * 1024 * 1024;
 
 /// Runs the decoder arm.
-pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+pub fn run(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let feed = usize::try_from(args.u64("feed")?).map_err(|e| e.to_string())?;
     let packet = args.string("packet")?;
     let offset = args.string("offset")?;
     let bytes = args.u64("bytes")?;
     args.finish()?;
-    let payloads = payloads(&packet).map_err(|e| args.reject(e))?;
+    let payloads = payloads(&packet).map_err(|e| args.reject(e.to_string()))?;
     let straddle = offset == "straddle";
 
-    let mut phases = Phases::start(markers);
     let totals = layout(feed, &payloads, straddle)?;
     let stream = build(&totals)?;
     let cycle = stream.len();
@@ -59,7 +62,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let payload_per_cycle: u64 = totals.iter().map(|t| (t - HEADER) as u64).sum();
     let mut decoder = Decoder::default();
 
-    phases.open_window();
+    let measuring = setup.open();
     let mut messages = 0u64;
     let mut payload = 0u64;
     for _ in 0..cycles {
@@ -77,19 +80,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                         payload += data.len() as u64;
                         decoder.recycle(data);
                     }
-                    other => return Err(format!("the decoder returned {other:?}")),
+                    other => return Err(format!("the decoder returned {other:?}").into()),
                 }
             }
         }
     }
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
 
     let expected = totals.len() as u64 * cycles;
     if messages != expected || payload != payload_per_cycle * cycles {
         return Err(format!(
             "decoded {messages} messages of {payload} bytes, built {expected} of {}",
             payload_per_cycle * cycles
-        ));
+        )
+        .into());
     }
     let fed = cycle as u64 * cycles;
     report.measure(field::FEED, feed);
@@ -107,8 +112,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::PLANNED_BODIES_JOINED, plan.joined * cycles);
     report.measure(field::PLANNED_BYTES_JOINED, plan.bytes_joined * cycles);
     report.measure(field::GIB_PER_S, gib_per_s(fed, window));
-    phases.finish(report);
-    Ok(())
+    let finished = measured.finish(report);
+    Ok(finished)
 }
 
 /// The DATA payload sizes a packet mix cycles through.
@@ -130,9 +135,9 @@ fn payloads(name: &str) -> Result<Vec<usize>, Failure> {
             64 * 1024,
         ],
         _ => {
-            return Err(format!(
-                "--packet {name:?}: expected small, chunk, large, max or mix"
-            ));
+            return Err(
+                format!("--packet {name:?}: expected small, chunk, large, max or mix").into(),
+            );
         }
     };
     Ok(sizes)

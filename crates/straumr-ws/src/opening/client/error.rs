@@ -88,7 +88,7 @@ impl straumr_base::QuotesNobody for NotOpened {}
 pub enum ResponseRejected {
     /// The client could not retain the answer.
     AllocationFailed,
-    /// The response version is not exactly HTTP/1.1.
+    /// The response version lacks HTTP/1.1 semantics.
     UnsupportedHttpVersion,
     /// HTTP parsing failed before the WebSocket rules could be checked.
     HttpHead(HttpRule),
@@ -218,7 +218,11 @@ mod tests {
         );
         let mut scan = straumr_http_core::h1::UpgradeHeadScan::default();
         let many = [&b"GET / HTTP/1.1\r\n"[..], &b"a:\r\n".repeat(1 << 17)].concat();
-        let many = scan.request(&many, many.len() + 1).unwrap_err();
+        let straumr_http_core::h1::UpgradeScanError::Peer(many) =
+            scan.request(&many, many.len() + 1).unwrap_err()
+        else {
+            panic!("expected header limit")
+        };
         assert_eq!(many.limit(), Some(straumr_http_core::LimitKind::Headers));
         assert_eq!(
             ResponseRejected::HttpHead(many).kind(),

@@ -206,8 +206,9 @@ fn a_head_that_waits_goes_out_with_the_login_that_is_wanted_by_then() {
         let c = c.clone();
         std::thread::spawn(move || {
             let body = straumr_http::Body::bytes("body\r\n\r\n");
-            let request = Request::new(straumr_http::Method::POST, "http://o.test/a?b");
-            c.send(request.unwrap().body(body)).map(|r| r.status)
+            let request = Request::builder(straumr_http::Method::POST, "http://o.test/a?b").build();
+            c.send(request.unwrap().into_builder().body(body).build().unwrap())
+                .map(|r| r.status)
         })
     };
     let basic = waits.recv_timeout(straumr_test_support::patience());
@@ -545,10 +546,13 @@ fn a_request_that_never_left_does_not_slow_the_next() {
         .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
     let c = client(HttpConnector::new(routes).forward_http());
     for _ in 0..2 {
-        let mut request = get("http://o.test/");
-        request.head_timeout = Some(straumr_base::time::Timeout::After(Duration::from_millis(
-            20,
-        )));
+        let request = get("http://o.test/")
+            .into_builder()
+            .head_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
+                20,
+            )))
+            .build()
+            .unwrap();
         let error = c.send(request).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::HeadTimeout);
         assert_eq!(fake.dialled().len(), 1);

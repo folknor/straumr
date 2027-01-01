@@ -4,7 +4,7 @@ pub(super) fn read(
     name: &str,
     args: &Args,
     plan: &mut Plan<'_>,
-) -> Result<&'static [&'static str], String> {
+) -> Result<&'static [&'static str], crate::common::Failure> {
     Ok(match name {
         "cert-issue" => {
             plan.read("key", Domain::Path, false)?;
@@ -241,6 +241,9 @@ pub(super) fn read(
                 return Err("--read 0 hands over a body whose length is known".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -306,6 +309,9 @@ pub(super) fn read(
                 return Err("exact latency samples exceed 256 MiB".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -373,6 +379,9 @@ pub(super) fn read(
                 return Err("exact latency samples exceed 256 MiB".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -464,6 +473,9 @@ pub(super) fn read(
                 return Err("exact latency samples exceed 256 MiB".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -546,6 +558,7 @@ pub(super) fn read(
                 "reply_bytes",
                 "mb_per_s",
                 "us_per_request",
+                "knob_min_length",
             ]
         }
         "http-connect" => {
@@ -587,6 +600,9 @@ pub(super) fn read(
                 return Err("exact latency samples exceed 256 MiB".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -640,6 +656,9 @@ pub(super) fn read(
                 "requests", "encoded",
             ])?;
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -694,6 +713,9 @@ pub(super) fn read(
                 "requests",
             ])?;
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -921,7 +943,7 @@ pub(super) fn read(
             )?;
             plan.read("following", Domain::Integer(1, 100000, Unit::Count), false)?;
             plan.read("scratch", Domain::Path, false)?;
-            args.only(&["silence", "deadline-ms", "following", "scratch", "inside"])?;
+            args.only(&["silence", "deadline-ms", "following", "scratch"])?;
             &[
                 "setup_ms",
                 "window_ms",
@@ -958,9 +980,7 @@ pub(super) fn read(
                 false,
             )?;
             plan.read("scratch", Domain::Path, false)?;
-            args.only(&[
-                "route", "resolver", "paths", "reuse", "requests", "scratch", "inside",
-            ])?;
+            args.only(&["route", "resolver", "paths", "reuse", "requests", "scratch"])?;
             if plan.number("requests") < (2 * plan.number("paths")) {
                 return Err("--requests has to be at least twice --paths".into());
             }
@@ -992,7 +1012,7 @@ pub(super) fn read(
             )?;
             plan.read("rounds", Domain::Integer(1, 5000, Unit::Count), false)?;
             plan.read("scratch", Domain::Path, false)?;
-            args.only(&["setting", "connector", "rounds", "scratch", "inside"])?;
+            args.only(&["setting", "connector", "rounds", "scratch"])?;
             &[
                 "setup_ms",
                 "window_ms",
@@ -1021,7 +1041,7 @@ pub(super) fn read(
                 false,
             )?;
             plan.read("scratch", Domain::Path, false)?;
-            args.only(&["work", "script", "count", "scratch", "inside"])?;
+            args.only(&["work", "script", "count", "scratch"])?;
             &[
                 "setup_ms",
                 "window_ms",
@@ -1059,7 +1079,6 @@ pub(super) fn read(
                 "linger-ms",
                 "reads",
                 "scratch",
-                "inside",
                 "helper-shell",
                 "helper-sleep",
             ])?;
@@ -1106,15 +1125,7 @@ pub(super) fn read(
                 false,
             )?;
             plan.read("scratch", Domain::Path, false)?;
-            args.only(&[
-                "path",
-                "api",
-                "direction",
-                "chunk",
-                "chunks",
-                "scratch",
-                "inside",
-            ])?;
+            args.only(&["path", "api", "direction", "chunk", "chunks", "scratch"])?;
             if (plan.word("api") == "blocking")
                 && ((plan.word("path") == "memory") || (plan.word("path") == "memory-tunnel"))
             {
@@ -1214,6 +1225,9 @@ pub(super) fn read(
                 return Err("the server could come to hold more than 4096 MiB".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -1313,6 +1327,9 @@ pub(super) fn read(
                 return Err("--mode evict is where nobody closes".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -1400,6 +1417,7 @@ pub(super) fn read(
                 "voluntary_switches",
                 "voluntary_switches_per_connection_s",
                 "switches_over_ms",
+                "knob_tolerance_ms",
             ]
         }
         "server-reply" => {
@@ -1469,6 +1487,9 @@ pub(super) fn read(
                 return Err("synchronous bodies and layers take a worker each: keep --connections times --depth to 128".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -1563,6 +1584,9 @@ pub(super) fn read(
                 return Err("this route has no place to hold".into());
             }
             plan.identity("identity", "key")?;
+            if (plan.word("tls") == "no") && (plan.word("identity") != "ecdsa-p256") {
+                return Err("--identity needs --tls yes".into());
+            }
             if (plan.word("tls") == "yes") && (plan.word("identity") == "mldsa65") {
                 return Err(
                     "--identity mldsa65 needs the private policy of tls-negotiation".into(),
@@ -1767,6 +1791,9 @@ pub(super) fn read(
             ])?;
             if (plan.word("clock") == "tokio") && (plan.word("driver") == "tokio-current") {
                 return Err("--clock tokio is for the blocking driver".into());
+            }
+            if plan.word("transport") == "io" {
+                plan.extra.extend(["knob_page"]);
             }
             &["window_ms", "entries", "lists"]
         }
@@ -2542,6 +2569,8 @@ pub(super) fn read(
             ]
         }
         "web-verify" => {
+            plan.read("kind", Domain::Choice(&["p384", "rsa"]), false)?;
+            plan.read("names", Domain::Choice(&["few", "many"]), false)?;
             plan.read(
                 "staple",
                 Domain::Choice(&["delegated", "issuer", "none"]),
@@ -2560,6 +2589,8 @@ pub(super) fn read(
             )?;
             plan.read("ocsp", Domain::Path, true)?;
             args.only(&[
+                "kind",
+                "names",
                 "staple",
                 "root",
                 "intermediate",
@@ -3140,6 +3171,6 @@ pub(super) fn read(
             args.only(&["connections", "address"])?;
             &[]
         }
-        _ => return Err(format!("unknown instrument {name}")),
+        _ => return Err(format!("unknown instrument {name}").into()),
     })
 }

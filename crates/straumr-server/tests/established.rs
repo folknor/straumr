@@ -95,9 +95,12 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
     let (secure, on_secure) = support::loopback();
     let (plain, on_plain) = support::loopback();
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::NO_CONTENT)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { Response::new(FinalStatus::NO_CONTENT) }),
+    );
     let served = |server, plain, running| Served {
         server,
         plain,

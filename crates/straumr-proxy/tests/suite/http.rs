@@ -75,7 +75,7 @@ fn requests_through_every_proxy() {
         ] {
             // Twice, so that the tunnel is used again.
             for _ in 0..2 {
-                let request = Request::get(&url).unwrap().bearer("hunter2").unwrap();
+                let request = Request::get(&url).bearer("hunter2").build().unwrap();
                 assert_eq!(c.send(request).unwrap().text().unwrap(), "origin");
             }
         }
@@ -113,7 +113,7 @@ fn errors_hold_no_secrets() {
     seen.lock()
         .unwrap()
         .push(format!("{error:?} {error} {target:?}"));
-    let e = client(connector).send(Request::get("https://o.x/secret?token").unwrap());
+    let e = client(connector).send(Request::get("https://o.x/secret?token").build().unwrap());
     assert!(matches!(
         e.err(),
         Some(e) if e.kind() == straumr_http::ErrorKind::ProxyAuthenticationRejected
@@ -135,7 +135,7 @@ fn origin_certificates_and_address_overrides() {
     let url = format!("https://localhost:{}/", https.port());
     let refused = |trust| {
         let c = client(ProxyConnector::new(explicit(&route)).with_origin_tls(trust));
-        let Err(error) = c.send(Request::get(&url).unwrap()) else {
+        let Err(error) = c.send(Request::get(&url).build().unwrap()) else {
             panic!("untrusted origin accepted")
         };
         error
@@ -203,7 +203,7 @@ fn origin_certificates_and_address_overrides() {
         ..Config::default()
     })
     .unwrap();
-    let page = c.send(Request::get(&url).unwrap()).unwrap().text();
+    let page = c.send(Request::get(&url).build().unwrap()).unwrap().text();
     assert_eq!(page.unwrap(), "origin");
     assert!(contains(&proxy_log, &format!("CONNECT {https} ")));
 }
@@ -223,7 +223,7 @@ fn system_trust_refuses_a_private_origin() {
             ),
         );
         let url = format!("https://localhost:{}/", https.port());
-        let Err(e) = c.send(Request::get(&url).unwrap()) else {
+        let Err(e) = c.send(Request::get(&url).build().unwrap()) else {
             panic!("the private origin was accepted");
         };
         assert_eq!(e.kind(), straumr_http::ErrorKind::OriginCertificate);
@@ -246,7 +246,7 @@ fn http2_is_negotiated_with_the_origin() {
     })
     .unwrap();
     let url = format!("https://localhost:{}/", https.port());
-    match c.send(Request::get(&url).unwrap()) {
+    match c.send(Request::get(&url).build().unwrap()) {
         Ok(r) => assert_eq!(r.protocol, straumr_dial::HttpProtocol::Http1),
         Err(e) => panic!("{e}"),
     }
@@ -266,7 +266,7 @@ async fn the_tokio_client() {
     })
     .unwrap();
     let url = format!("https://localhost:{}/", https.port());
-    let page = c.send(Request::get(&url).unwrap()).await.unwrap();
+    let page = c.send(Request::get(&url).build().unwrap()).await.unwrap();
     assert_eq!(page.text().await.unwrap(), "origin");
 }
 
@@ -297,7 +297,11 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
     .unwrap();
     for path in ["direct", "tunnel"] {
         let r = c
-            .send(Request::get(&format!("http://{origin}/{path}")).unwrap())
+            .send(
+                Request::get(&format!("http://{origin}/{path}"))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(r.text().unwrap(), "origin");
     }
@@ -317,7 +321,9 @@ fn paths_with_the_same_answer_of_a_script_share_a_tunnel() {
     );
     let c = client(ProxyConnector::new(Resolver::pac_script(&script)));
     let send = |path: &str| {
-        let request = Request::get(&format!("http://{origin}/{path}")).unwrap();
+        let request = Request::get(&format!("http://{origin}/{path}"))
+            .build()
+            .unwrap();
         assert_eq!(c.send(request).unwrap().text().unwrap(), "origin");
     };
     for _ in 0..2 {
@@ -360,7 +366,11 @@ fn a_script_of_the_system_is_asked_for_each_path() {
         ("other", [1, 1]),
     ] {
         let r = c
-            .send(Request::get(&format!("http://{origin}/{path}")).unwrap())
+            .send(
+                Request::get(&format!("http://{origin}/{path}"))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(r.text().unwrap(), "origin");
         assert_eq!(tunnels(), expected, "{path}");
@@ -396,7 +406,9 @@ fn a_change_of_network_reaches_the_paths_that_clients_remember() {
     let clients = [resolver.clone(), other].map(|r| client(ProxyConnector::new(r)));
     let send = || {
         for client in &clients {
-            let request = Request::get(&format!("http://{origin}/page")).unwrap();
+            let request = Request::get(&format!("http://{origin}/page"))
+                .build()
+                .unwrap();
             assert_eq!(client.send(request).unwrap().text().unwrap(), "origin");
         }
     };
@@ -441,7 +453,7 @@ fn a_change_of_network_parts_the_dials_of_two_requests() {
         peer
     };
     let send = || {
-        let request = Request::get("https://far.test/").unwrap();
+        let request = Request::get("https://far.test/").build().unwrap();
         client.send(request).err().expect("no tunnel").kind()
     };
     thread::scope(|scope| {
@@ -508,8 +520,10 @@ fn one_connection_serves_every_path_without_a_script() {
         let origin = origin.address();
         let c = client(ProxyConnector::new(resolver));
         for path in ["a", "b", "moved"] {
-            let mut request = Request::get(&format!("http://{origin}/{path}")).unwrap();
-            request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::MIN));
+            let request = Request::get(&format!("http://{origin}/{path}"))
+                .redirects(Redirect::Follow(std::num::NonZeroUsize::MIN))
+                .build()
+                .unwrap();
             let response = c.send(request).unwrap();
             assert_eq!(response.status, 200);
             assert_eq!(response.text().unwrap(), "");
@@ -547,7 +561,7 @@ fn public_https_through_local_tunnels() {
                 ..Config::default()
             })
             .unwrap();
-            let r = c.send(Request::get(url).unwrap()).unwrap();
+            let r = c.send(Request::get(url).build().unwrap()).unwrap();
             eprintln!("{scheme} {url} {:?} {}", r.protocol, r.status);
             assert_eq!(r.protocol, protocol);
             assert!(!r.bytes().unwrap().is_empty());
@@ -613,7 +627,7 @@ process.stdin.on('end',()=>process.exit(0))
         } else {
             forward(routes)
         };
-        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        let r = c.send(Request::get(&url).build().unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "/test?q=1");
         let Some(curl) = &curl else {
             continue;
@@ -663,7 +677,7 @@ fn a_dial_that_fails_is_named_as_without_a_proxy() {
             ..Config::default()
         })
         .unwrap();
-        let error = c.send(Request::get(&url).unwrap()).err().unwrap();
+        let error = c.send(Request::get(&url).build().unwrap()).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Connect, "{error:?}");
         assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
     }
@@ -687,7 +701,7 @@ fn plain_http_never_runs_out_of_time_in_tls() {
         ("http://o.test/", ConnectStep::Routes),
         ("https://o.test/", ConnectStep::OriginTls),
     ] {
-        let error = c.send(Request::get(url).unwrap()).err().unwrap();
+        let error = c.send(Request::get(url).build().unwrap()).err().unwrap();
         let failure = connection(&error).unwrap().error();
         let named = matches!(
             failure,
@@ -724,7 +738,7 @@ fn a_response_has_the_handshake_of_its_origin() {
             ..Config::default()
         })
         .unwrap();
-        let get = |url: String| c.send(Request::get(&url).unwrap()).unwrap();
+        let get = |url: String| c.send(Request::get(&url).build().unwrap()).unwrap();
         let response = get(format!("http://localhost:{}/", plain.port()));
         assert_eq!(response.handshake, None);
         assert_eq!(response.text().unwrap(), "origin");
@@ -759,7 +773,7 @@ fn a_script_picks_the_proxy() {
     let resolver = Resolver::pac_url(&url);
     let c = client(ProxyConnector::new(resolver).with_origin_tls(policy));
     let url = format!("https://localhost:{}/secret", https.port());
-    let page = c.send(Request::get(&url).unwrap()).unwrap();
+    let page = c.send(Request::get(&url).build().unwrap()).unwrap();
     assert_eq!(page.text().unwrap(), "origin");
     assert_eq!(log.lock().unwrap().len(), 1);
 }

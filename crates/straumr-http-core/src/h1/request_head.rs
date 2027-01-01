@@ -111,6 +111,33 @@ impl<'a> RequestHead<'a> {
         self.info.wire.persistence
     }
 
+    /// Strict membership of upgrade in Connection across all field lines.
+    #[must_use]
+    pub fn connection_upgrade(&self) -> super::Membership {
+        self.info.wire.connection_upgrade
+    }
+
+    /// Exact product membership, ignoring ASCII case. One malformed member
+    /// spoils the list. A versioned offer does not match a bare name.
+    #[must_use]
+    pub fn upgrade_product(&self, product: &str) -> super::Membership {
+        super::Membership::of(
+            self.info.wire.malformed_upgrade,
+            self.header_list("upgrade")
+                .any(|p| p.eq_ignore_ascii_case(product.as_bytes())),
+        )
+    }
+
+    /// Whether Expect includes the continue token, even on an empty request.
+    #[must_use]
+    pub fn continue_requested(&self) -> bool {
+        self.info.wire.continue_requested
+    }
+
+    /// Recognizes even an offer beside malformed members so forwarding
+    /// cannot overlook a switch. Strict opening protocols can inspect
+    /// [Self::connection_upgrade] and [Self::upgrade_product] separately.
+    ///
     /// Whether this is an HTTP/1.1 request to switch protocols: `Connection`
     /// lists `upgrade` and an `Upgrade` field offers at least one protocol
     /// other than `h2c` (read the offers with

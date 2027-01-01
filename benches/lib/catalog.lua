@@ -161,6 +161,7 @@ plans["http-body"] = {
     numeric = { ["size"] = "bytes", ["total"] = "bytes", ["read"] = "bytes", ["pause-us"] = "us", ["peer-window"] = "bytes" }, labels = "driver protocol tls direction length",
     echo = "",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if ((tonumber(p["total"]) or 0) % (tonumber(p["size"]) or 0)) ~= 0 then fail("--total is no multiple of --size") end
         if ((tonumber(p["read"]) or 0) == 0) and ((tonumber(p["pause-us"]) or 0) ~= 0) then fail("--read 0 leaves nothing to pause between") end
@@ -202,6 +203,7 @@ plans["http-burst"] = {
     numeric = { ["callers"] = "count", ["streams"] = "count", ["idle"] = "count", ["bursts"] = "count", ["pause-ms"] = "ms" }, labels = "driver protocol tls",
     echo = "",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if ((tonumber(p["pause-ms"]) or 0) >= 800) and ((tonumber(p["pause-ms"]) or 0) <= 1200) then fail("--pause-ms from 800 through 1200 has ambiguous dial counts") end
         if ((tonumber(p["bursts"]) or 0) * ((tonumber(p["callers"]) or 0) + 1)) > 33554432 then fail("exact latency samples exceed 256 MiB") end
@@ -238,6 +240,7 @@ plans["http-callers"] = {
     numeric = { ["callers"] = "count", ["streams"] = "count", ["idle"] = "count", ["size"] = "bytes", ["requests"] = "count" }, labels = "driver protocol tls dial",
     echo = "",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if (tonumber(p["requests"]) or 0) < (20 * (tonumber(p["callers"]) or 0)) then fail("--requests has to be at least 20 for each of --callers") end
         if (p["dial"] == "stalled") and (p["protocol"] ~= "h2") then fail("--dial stalled needs --protocol h2") end
@@ -278,6 +281,7 @@ plans["http-cancel"] = {
     numeric = { ["callers"] = "count", ["complete"] = "count", ["size"] = "bytes", ["late"] = "count", ["lag"] = "count", ["requests"] = "count" }, labels = "driver protocol tls end",
     echo = "",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if (p["protocol"] == "h1") and ((tonumber(p["requests"]) or 0) > 25000) then fail("at most 25000 over HTTP/1.1, a connection each") end
         if (p["protocol"] == "h1") and ((p["end"] ~= "head") or ((tonumber(p["late"]) or 0) > 0)) then fail("HTTP/1.1 has no streams to reset") end
@@ -361,6 +365,7 @@ plans["http-connect"] = {
     numeric = { ["callers"] = "count", ["connections"] = "count" }, labels = "driver protocol tls lookup client",
     echo = "",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if (tonumber(p["connections"]) or 0) > 33554432 then fail("exact latency samples exceed 256 MiB") end
     end,
@@ -394,6 +399,7 @@ plans["http-decode"] = {
     numeric = { ["read"] = "bytes", ["requests"] = "count" }, labels = "driver protocol tls coding",
     echo = "requests",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
     end,
     args = function(p, keys, a)
@@ -427,6 +433,7 @@ plans["http-fields"] = {
     numeric = { ["fields"] = "count", ["value-bytes"] = "bytes", ["requests"] = "count" }, labels = "driver protocol tls huffman index",
     echo = "requests",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
     end,
     args = function(p, keys, a)
@@ -767,6 +774,7 @@ plans["server-bodies"] = {
     numeric = { ["cores"] = "cores", ["connections"] = "count", ["depth"] = "count", ["size"] = "bytes", ["places"] = "count", ["queue"] = "bytes", ["settle-ms"] = "ms" }, labels = "driver protocol tls route",
     echo = "",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if (p["protocol"] == "h1") and ((tonumber(p["depth"]) or 0) ~= 1) then fail("an upload on HTTP/1.1 has its connection for itself") end
         if (((tonumber(p["connections"]) or 0) * (tonumber(p["depth"]) or 0)) * (tonumber(p["size"]) or 0)) > 4294967296 then fail("the server could come to hold more than 4096 MiB") end
@@ -822,6 +830,7 @@ plans["server-connect"] = {
     numeric = { ["cores"] = "cores", ["clients"] = "count", ["places"] = "count", ["wait-us"] = "us", ["connections"] = "count" }, labels = "driver protocol tls mode closer",
     echo = "",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if (tonumber(p["connections"]) or 0) < (tonumber(p["clients"]) or 0) then fail("--connections at least one for each of --clients") end
         if (p["mode"] == "queue") and ((tonumber(p["places"]) or 0) >= (tonumber(p["clients"]) or 0)) then fail("--places leaves none of --clients waiting") end
@@ -890,6 +899,7 @@ plans["server-reply"] = {
     numeric = { ["cores"] = "cores", ["wait-us"] = "us", ["places"] = "count", ["size"] = "bytes", ["layers"] = "count", ["connections"] = "count", ["depth"] = "count", ["requests"] = "count" }, labels = "driver protocol tls handler reply layer-kind",
     echo = "requests",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if (((tonumber(p["requests"]) or 0) % (tonumber(p["connections"]) or 0)) ~= 0) or ((tonumber(p["requests"]) or 0) < ((tonumber(p["connections"]) or 0) * (tonumber(p["depth"]) or 0))) then fail("--requests is no multiple of --connections with at least --depth for each") end
         if ((p["reply"] == "reader") or (p["reply"] == "writer") or ((p["layer-kind"] == "sync") and ((tonumber(p["layers"]) or 0) ~= 0))) and (((tonumber(p["connections"]) or 0) * (tonumber(p["depth"]) or 0)) > 128) then fail("synchronous bodies and layers take a worker each: keep --connections times --depth to 128") end
@@ -938,6 +948,7 @@ plans["server-upload"] = {
     numeric = { ["cores"] = "cores", ["size"] = "bytes", ["places"] = "count", ["hold-us"] = "us", ["connections"] = "count", ["depth"] = "count", ["requests"] = "count" }, labels = "driver protocol tls route framing",
     echo = "requests",
     check = function(p, given)
+        if (p["tls"] == "no") and (p["identity"] ~= "ecdsa-p256") then fail("--identity needs --tls yes") end
         if (p["tls"] == "yes") and (p["identity"] == "mldsa65") then fail("--identity mldsa65 needs the private policy of tls-negotiation") end
         if (p["protocol"] == "h1") and ((tonumber(p["depth"]) or 0) ~= 1) then fail("an upload on HTTP/1.1 has its connection for itself") end
         if (((tonumber(p["requests"]) or 0) % (tonumber(p["connections"]) or 0)) ~= 0) or ((tonumber(p["requests"]) or 0) < ((tonumber(p["connections"]) or 0) * (tonumber(p["depth"]) or 0))) then fail("--requests is no multiple of --connections with at least --depth for each") end
@@ -1489,11 +1500,13 @@ plans["tls-stream"] = {
 }
 plans["web-verify"] = {
     required = { "window_ms", "count", "outcome", "staple", "staple_bytes", "dns_names", "issuer_key" },
-    numeric = { ["count"] = "count" }, labels = "staple",
+    numeric = { ["count"] = "count" }, labels = "kind names staple",
     echo = "count",
     check = function(p, given)
     end,
     args = function(p, keys, a)
+        a["kind"] = a["kind"] or keys["kind"]
+        a["names"] = a["names"] or keys["names"]
         a["staple"] = a["staple"] or keys["staple"]
         a["root"] = a["root"] or p["root"].file
         a["intermediate"] = a["intermediate"] or p["intermediate"].file
@@ -1502,8 +1515,10 @@ plans["web-verify"] = {
         a["leaf"] = a["leaf"] or p["leaf"].file
         a["revoked"] = a["revoked"] or p["revoked"].file
         a["count"] = a["count"] or p["count"]
-        local allowed = { ["staple"] = true, ["root"] = true, ["intermediate"] = true, ["key"] = true, ["manifest"] = true, ["leaf"] = true, ["revoked"] = true, ["count"] = true, ["ocsp"] = true }
+        local allowed = { ["kind"] = true, ["names"] = true, ["staple"] = true, ["root"] = true, ["intermediate"] = true, ["key"] = true, ["manifest"] = true, ["leaf"] = true, ["revoked"] = true, ["count"] = true, ["ocsp"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
+        if a["kind"] == nil then fail("unresolved --kind") end
+        if a["names"] == nil then fail("unresolved --names") end
         if a["staple"] == nil then fail("unresolved --staple") end
         if a["root"] == nil then fail("unresolved --root") end
         if a["intermediate"] == nil then fail("unresolved --intermediate") end
@@ -1703,7 +1718,21 @@ return function(name)
         args = args or {}
         plan.args(params, keys, args)
         asked, identities = args, keys
-        return binary_with(options, name, args)
+        local r = binary_with(options, name, args)
+        local codes = { usage = 2, unavailable = 3, fixture = 4, peer = 5,
+                        void = 6, workload = 7, defect = 8 }
+        if type(r.exit) == "number" and r.exit ~= 0 then
+            local bootstrap, reason = false, nil
+            for line in string.gmatch(r.stderr_tail or r.stderr or "", "[^\r\n]+") do
+                if line == "bench-bootstrap begin" then bootstrap = true end
+                if line == "bench-bootstrap end" then bootstrap = false end
+                local class = string.match(line, "^error%[([a-z]+)%]: ")
+                if codes[class] == r.exit then reason = line end
+            end
+            if reason then fail(reason) end
+            if bootstrap then fail("error[unavailable]: isolation failed before re-entry " .. (r.stderr_tail or r.stderr or "")) end
+        end
+        return r
     end
     local function parse(r, keys)
         local child, version = result.parse(r, plan.required, keys)

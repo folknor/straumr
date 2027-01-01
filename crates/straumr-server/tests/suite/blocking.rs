@@ -455,8 +455,9 @@ fn monitoring_and_persistence_are_incompatible() {
 async fn a_setting_that_cannot_be_used_is_found_in_the_error() {
     let handler = |_: &RequestHead<'_>| -> Answer { panic!("nothing is served") };
     let mut config = Config::default();
-    config.transport.clocks.monotonic =
-        Some(std::sync::Arc::new(straumr_host::TokioClock::current()));
+    config.transport.clocks.monotonic = Some(std::sync::Arc::new(
+        straumr_host::TokioClock::try_current().unwrap(),
+    ));
     let served = Server::bind("127.0.0.1:0", config.clone()).err().unwrap();
     let standalone = config.clone();
     let driven = serve_connection(

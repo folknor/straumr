@@ -256,7 +256,7 @@ impl Conn {
     pub(crate) fn note(&self, read: &io::Result<usize>) {
         let last = match read {
             Ok(n) => *n == 0,
-            Err(error) => crate::time::retryable(error.kind()).is_none(),
+            Err(error) => crate::time::retryable(error).is_none(),
         };
         if last {
             self.ended.set(true);
@@ -662,9 +662,7 @@ impl Conn {
                     Ok(Some(n)) => Ok(Attempt::Done(n)),
                     Ok(None) if *reads == 0 => Ok(Attempt::Blocked),
                     Ok(None) => match stream.offer() {
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                            Ok(Attempt::Interrupted)
-                        }
+                        Err(e) if crate::time::interrupted(&e) => Ok(Attempt::Interrupted),
                         Err(e) => Err(Halt::Lost(e)),
                         Ok(more) => {
                             if more {
@@ -673,12 +671,12 @@ impl Conn {
                             Ok(Attempt::Blocked)
                         }
                     },
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Attempt::Interrupted),
+                    Err(e) if crate::time::interrupted(&e) => Ok(Attempt::Interrupted),
                     Err(e) => Err(Halt::Lost(e)),
                 }
             },
             |(), _| self.discarded.set(true),
         )
-        .map(|found| found == Found::More)
+        .map(|found| matches!(found, Found::More | Found::Interrupted))
     }
 }

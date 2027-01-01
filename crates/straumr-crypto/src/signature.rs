@@ -141,8 +141,8 @@ impl SignatureAlgorithm {
     pub fn algorithm_identifier(self) -> Vec<u8> {
         let encoded;
         let params = if let Pss(p) = self {
-            encoded = p.encode();
-            Parameters::element(&encoded).expect("one encoded parameter")
+            encoded = p.element();
+            Parameters::Encoded(&encoded)
         } else if self.takes_null() {
             Parameters::Null
         } else {
@@ -313,6 +313,8 @@ pub enum SignError {
     Unsupported,
     /// Random generator failed.
     Entropy(RngError),
+    /// No deterministic ECDSA nonce yielded a signature.
+    Ecdsa(crate::rng::NonceExhausted),
     /// RSA signing failed.
     Rsa(rsa::SignError),
     /// ML-DSA signing failed.
@@ -379,7 +381,7 @@ impl Signer<'_> {
             (Ecdsa(hash), K::Ecdsa(k)) => {
                 return with_digest!(hash, D => k.sign::<D>(message))
                     .map(|s| s.to_der())
-                    .map_err(|e| SignError::Entropy(e.into()));
+                    .map_err(SignError::Ecdsa);
             }
             (MlDsa(_), K::MlDsa(k)) => {
                 return k
@@ -532,6 +534,7 @@ impl core::fmt::Display for SignError {
         f.write_str(match self {
             Self::Unsupported => "signing mode does not support this algorithm",
             Self::Entropy(_) => "signing could not obtain randomness",
+            Self::Ecdsa(_) => "ECDSA signing failed",
             Self::Rsa(_) => "RSA signing failed",
             Self::MlDsa(_) => "ML-DSA signing failed",
         })
@@ -546,6 +549,7 @@ where
         match self {
             Self::Unsupported => None,
             Self::Entropy(e) => Some(e),
+            Self::Ecdsa(e) => Some(e),
             Self::Rsa(e) => Some(e),
             Self::MlDsa(e) => Some(e),
         }

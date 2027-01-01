@@ -40,10 +40,18 @@ pub(crate) fn unsigned_magnitude(bytes: &[u8]) -> (&[u8], usize) {
 /// Checks the body of an INTEGER as [`super::Reader::read_unsigned_integer`] does, for whoever
 /// has read it already. Its sign octet stays.
 pub fn unsigned_integer(body: &[u8]) -> Result<UnsignedInteger<'_>, Error> {
-    match body {
-        [] | [0, 0..=127, ..] | [128..=255, ..] => Err(Error::Malformed),
-        _ => Ok(UnsignedInteger(body)),
-    }
+    unsigned_at(body, 0)
+}
+
+pub(crate) fn unsigned_at(body: &[u8], position: usize) -> Result<UnsignedInteger<'_>, Error> {
+    use super::Fault;
+    let fault = match body {
+        [] => Fault::EmptyInteger,
+        [0, 0..=127, ..] => Fault::NonMinimalInteger,
+        [128..=255, ..] => Fault::NegativeInteger,
+        _ => return Ok(UnsignedInteger(body)),
+    };
+    Err(Error::invalid(position, super::tag::INTEGER, fault))
 }
 
 /// The value of `body`, the contents of a nonnegative INTEGER, or `None` if it does not

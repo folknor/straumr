@@ -1,5 +1,7 @@
-use super::{Params, Reply, Request, Route, Routes, Threads, cors, sync};
-use crate::{BodyLimit, Response, UsageError, router::is_path};
+use super::{Params, Reply, Request, Route, Routes, Threads, sync};
+#[cfg(test)]
+use crate::BodyLimit;
+use crate::{Response, UsageError, router::is_path};
 #[cfg(feature = "tokio")]
 use std::sync::Arc;
 use std::{borrow::Cow, future::Future};
@@ -41,6 +43,7 @@ impl Miss {
 }
 mod dispatch;
 mod exchange;
+mod outer;
 #[cfg(feature = "tokio")]
 mod timeout;
 use dispatch::Matched;
@@ -51,13 +54,9 @@ pub use dispatch::Next;
 #[derive(Default)]
 pub struct App {
     /// Its layers are those of the app, which see the misses as well.
-    pub(super) routes: Routes,
+    pub routes: Routes,
     rewrites: Vec<Rewrite>,
-    cors: bool,
-    #[cfg(feature = "tokio")]
-    pub(super) has_deadline: bool,
-    #[cfg(feature = "compression")]
-    pub(super) compression: Option<super::Compression>,
+    pub(super) outer: outer::Outer,
     pub(super) workers: sync::Permits,
 }
 impl App {
@@ -72,60 +71,7 @@ impl App {
     ///
     /// No layer sees a preflight that is answered here, not even one of the app.
     pub fn permissive_cors(&mut self) {
-        self.cors = true;
-    }
-    /// Add a layer around everything that this app answers, except for a preflight of
-    /// [`permissive_cors`](Self::permissive_cors), whatever was registered
-    /// before it. It passes the request on with [`Next::run`], or answers itself. The
-    /// first one registered runs first, which is the outermost.
-    ///
-    /// The layers of the app also see the requests that no route gets: those with an
-    /// unknown path (404), without a route for their method (405) or with an unknown
-    /// expectation (417). So this is the place for a log, for metrics, or for a check that is
-    /// to come before all of these answers. For some of the routes alone there are
-    /// [`Routes::layer`] and [`Route::layer`], which see none of them.
-    ///
-    /// Two answers stand in for the handler of a route, so the layers of that see them as
-    /// well: the 413 to a body over its [limit](Self::route), and the 415 to content in a
-    /// coding, see [`Route::any_content_coding`].
-    ///
-    /// What the server answers without the app meets no layer. If a log or a metric is to
-    /// be complete, take these from the [`ListenerEvent`](crate::ListenerEvent)s:
-    ///
-    /// - The answer to a head that is malformed, too large or too late, or declares more
-    ///   content than [`Limits::max_body`](crate::Limits::max_body): a `Failure` in
-    ///   [`Phase::Head`](crate::Phase::Head).
-    /// - The 500 in place of a reply that cannot be sent, as with an invalid header: a
-    ///   `Failure` in [`Phase::Response`](crate::Phase::Response). The layers have seen the
-    ///   reply that it replaces.
-    /// - The 503 in place of a reply whose synchronous body finds no worker: `Refused`. The
-    ///   same goes for that one.
-    /// - An HTTP/2 stream that is refused since work goes on for too many others: `Refused`
-    ///   with [`Refusal::Streams`](super::Refusal::Streams). No event tells of one that is
-    ///   refused since the server stops or the connection has lost its place, unless its
-    ///   head is too large: that is told as if it had been answered.
-    /// - The preflight has no event.
-    ///
-    /// A driver of a single connection returns what ends that, and tells its
-    /// [`EventSink`](crate::EventSink) the rest. A [`sync_layer`](Self::sync_layer) that
-    /// finds no worker does not run, and only the layers outside it see the 503.
-    ///
-    /// ```
-    /// use straumr_server::web::App;
-    ///
-    /// let mut app = App::default();
-    /// app.layer(|req, next| async move {
-    ///     let method = req.head().method_str().to_owned();
-    ///     let reply = next.run(req).await;
-    ///     println!("{method} {}", reply.response().status());
-    ///     reply
-    /// });
-    /// ```
-    pub fn layer<F>(&mut self, layer: impl Fn(Request, Next) -> F + Send + Sync + 'static)
-    where
-        F: Future<Output: Into<Reply>> + Send + 'static,
-    {
-        self.routes.layer(layer);
+        self.outer.cors = Some(super::cors::Cors::PERMISSIVE);
     }
     /// Have requests go by another path than the one that was sent, which this gives to
     /// `rewrite`: up to the query, and with its percent-encoding. The usual case is a
@@ -137,8 +83,8 @@ impl App {
     ///
     /// let mut app = App::default();
     /// app.rewrite_path(|path| path.trim_end_matches('/').into());
-    /// app.blocking_route(Method::GET, "/", BodyLimit(0), |_| FinalStatus::NO_CONTENT);
-    /// app.blocking_route(Method::POST, "/news", BodyLimit(9), |_| FinalStatus::CREATED);
+    /// app.routes.add(Method::GET, "/", BodyLimit(0), straumr_server::web::Handler::blocking(|_| FinalStatus::NO_CONTENT));
+    /// app.routes.add(Method::POST, "/news", BodyLimit(9), straumr_server::web::Handler::blocking(|_| FinalStatus::CREATED));
     /// for (method, path, status) in [
     ///     (Method::POST, "/news", 201),
     ///     (Method::POST, "/news/?draft=1", 201),
@@ -205,86 +151,6 @@ impl App {
             cause,
         })
     }
-    /// Register a method and raw path with optional :param and final *rest.
-    /// Capture shared state in the closure. A duplicate route shape is a
-    /// configuration error. [`Router`](crate::router::Router) says which route
-    /// a request gets. The one that this returns takes layers of its own.
-    ///
-    /// Neither the handler nor a layer on the way to it gets more than `limit`
-    /// bytes of a body, not counting its chunked framing. That holds for one that a
-    /// layer has put in the place of the client's as well. It counts from the first byte, so what a
-    /// layer or another app has read counts too. One that is known to be longer is
-    /// taken away before the next layer runs, and a 413 stands in for the handler.
-    /// The layers see that, and may answer otherwise.
-    ///
-    /// An upload that is passed on to another app with [`call`](Self::call), also
-    /// in a request made for that, takes its limits along, so the narrowest of
-    /// all its routes applies. Bytes that were read and put into a new
-    /// [`Body`](super::Body) are a new one.
-    ///
-    /// Content in a coding, such as gzip, is answered with 415 in place of the handler,
-    /// unless the route has [`Route::any_content_coding`].
-    ///
-    /// [`Request::content`] carries its total length, codings and media type.
-    /// [`Request::replace_content`] changes the bytes and their declaration together.
-    ///
-    /// The handler returns whatever turns into a [`Reply`]: that itself, a
-    /// [`Response`], a bare [`FinalStatus`](crate::FinalStatus), or a [`Result`] of one
-    /// with one of these, an [`io::Error`](std::io::Error), a
-    /// [`BodyError`](crate::BodyError) or a `ContentError` as its
-    /// error, so `?` works.
-    ///
-    /// # Panics
-    /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
-    #[track_caller]
-    pub fn route<F>(
-        &mut self,
-        method: crate::Method,
-        path: &str,
-        limit: BodyLimit,
-        handler: impl Fn(Request) -> F + Send + Sync + 'static,
-    ) -> &mut Route
-    where
-        F: Future<Output: Into<Reply>> + Send + 'static,
-    {
-        self.routes.route(method, path, limit, handler)
-    }
-
-    /// Like [`route`](Self::route), returning the registration error on failure.
-    pub fn try_route<F>(
-        &mut self,
-        method: crate::Method,
-        path: &str,
-        limit: BodyLimit,
-        handler: impl Fn(Request) -> F + Send + Sync + 'static,
-    ) -> Result<&mut Route, crate::router::RouteError>
-    where
-        F: Future<Output: Into<Reply>> + Send + 'static,
-    {
-        self.routes.try_route(method, path, limit, handler)
-    }
-    /// Add a set of routes below `prefix`, a path that can have `:name` captures, which
-    /// the handlers and layers of the set read as their own. The route `/` of the set
-    /// is then the prefix itself, without a slash at the end, and any other has its path
-    /// behind the prefix. The prefix `/` adds the routes as they are.
-    ///
-    /// # Panics
-    /// Panics where [`try_mount`](Self::try_mount) fails.
-    #[track_caller]
-    pub fn mount(&mut self, prefix: &str, routes: Routes) {
-        self.routes.mount(prefix, routes);
-    }
-    /// Like [`mount`](Self::mount), returning the error on failure: for a prefix that
-    /// is no path, ends with a slash or has a `*rest`, and for a route that is
-    /// here already or has a capture of the same name as the prefix. Nothing
-    /// was added then.
-    pub fn try_mount(
-        &mut self,
-        prefix: &str,
-        routes: Routes,
-    ) -> Result<(), crate::router::MountError> {
-        self.routes.try_mount(prefix, routes)
-    }
     /// Invoke the same application stack without HTTP serialization.
     ///
     /// With the `tokio` feature, synchronous work that moves to a worker
@@ -328,26 +194,17 @@ impl App {
                 crate::exchange::expectation_refusal(&head, req.unknown_expectations)
                     .map(|response| Miss::Answer(Box::new(response)))
             };
-            // The head goes to the layers.
-            #[cfg(feature = "compression")]
-            let compression = self
-                .compression
-                .as_ref()
-                .map(|options| (super::coding::Preferences::of(&head), options));
             let upload = req.content().answer();
-            if refusal.is_none()
-                && self.cors
-                && let Some(reply) = cors::preflight(&head)
-            {
-                return match upload.finish(reply) {
-                    Ok(reply) => reply,
-                    Err(task) => task.await,
-                };
-            }
+            let pass = match self.outer.begin(&req, refusal.is_none()) {
+                Ok(pass) => pass,
+                Err(reply) => {
+                    return match upload.finish(reply) {
+                        Ok(reply) => reply,
+                        Err(task) => task.await,
+                    };
+                }
+            };
             let matched = refusal.map_or_else(|| self.dispatch(&req), Err);
-            #[cfg(feature = "compression")]
-            let reporter = compression.as_ref().map(|_| req.whose());
-            let method = head.method();
             let next = Next::new(
                 self.routes.layers.clone(),
                 matched,
@@ -371,25 +228,11 @@ impl App {
                 Ok(reply) => reply,
                 Err(task) => task.await,
             };
-            #[cfg(feature = "compression")]
-            let reply = match compression {
-                Some((accepts, options)) => reply.compress_for(accepts, options),
-                None => reply,
-            };
-            #[cfg(feature = "compression")]
-            if let Some(whose) = reporter {
-                reply.report_refusal(&whose);
-            }
-            let mut reply = reply;
-            reply.for_method(&method);
-            self.decorate(reply)
+            pass.finish(reply)
         }
     }
     pub(super) fn decorate(&self, reply: Reply) -> Reply {
-        if self.cors {
-            return reply.cors();
-        }
-        reply
+        self.outer.decorate(reply)
     }
     fn dispatch(&self, req: &Request) -> Result<Matched, Miss> {
         let head = req.head();
@@ -411,9 +254,12 @@ fn a_promise_alone_cannot_supply_get() {
     use futures_lite::future::block_on;
 
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::promised(FinalStatus::OK, 37)
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async { Reply::promised(FinalStatus::OK, 37) }),
+    );
     for (method, status) in [(Method::HEAD, 200), (Method::GET, 500)] {
         let request = Request::build(method, "/")
             .header("host", "localhost")
@@ -480,9 +326,12 @@ fn a_promised_length_ends_at_the_head() {
         ("HEAD", FinalStatus::OK),
     ] {
         let mut app = App::default();
-        app.route(Method::GET, "/", BodyLimit(0), move |_| async move {
-            Reply::promised(status, 37)
-        });
+        app.routes.add(
+            Method::GET,
+            "/",
+            BodyLimit(0),
+            crate::web::Handler::future(move |_| async move { Reply::promised(status, 37) }),
+        );
         let request = format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
         let wire = block_on(app.exchange(request.as_bytes(), Config::default())).unwrap();
         let wire = std::str::from_utf8(&wire).unwrap();

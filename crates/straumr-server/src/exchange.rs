@@ -13,6 +13,9 @@ use straumr_http_core::h1::{CloseReason, Persistence};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Found {
     Quiet,
+    /// No bytes in a full turn of interrupted attempts. Retry even
+    /// without readiness, but give other work a chance first.
+    Interrupted,
     More,
     Full,
 }
@@ -28,6 +31,7 @@ pub(crate) fn probe<S, E: From<Halt>>(
         tuning::{DISCARD_BLOCK, PROBE_READS},
     };
     let mut block = [0; DISCARD_BLOCK];
+    let mut found = Found::Interrupted;
     let mut reads = PROBE_READS;
     for _ in 0..PROBE_READS {
         let n = room(state).min(block.len());
@@ -44,10 +48,11 @@ pub(crate) fn probe<S, E: From<Halt>>(
                     .check(n, received)
                     .map_err(|error| Halt::Lost(error.into()))?;
                 keep(state, &block[..count]);
+                found = Found::More;
             }
         }
     }
-    Ok(Found::More)
+    Ok(found)
 }
 
 /// Why the driver refused a connection handoff and answered with a 500.
@@ -589,7 +594,10 @@ impl Exchange {
 
     pub fn before_reply(conn: &mut ServerConn, upload: UploadDisposition, life: &Life) -> bool {
         let unread = upload != UploadDisposition::Complete || conn.progress() == Progress::Body;
-        if unread || life.woken() {
+        if unread {
+            conn.abandon_body();
+        }
+        if life.woken() {
             conn.set_keep_alive(false);
         }
         unread
@@ -687,4 +695,22 @@ pub(crate) fn invalid_response() -> Response {
         "Invalid response",
     )
     .close()
+}
+
+#[test]
+fn a_deferred_probe_needs_a_later_look_even_without_readiness() {
+    let mut calls = 0;
+    let result: Result<Found, Halt> = probe(
+        &mut (),
+        |_| usize::MAX,
+        |(), _, _| {
+            calls += 1;
+            crate::time::attempt(straumr_host::socket::at_once(|| {
+                Err(io::ErrorKind::Interrupted.into())
+            }))
+        },
+        |(), _| panic!("no bytes arrived"),
+    );
+    assert_eq!(result.unwrap(), Found::Interrupted);
+    assert_eq!(calls, crate::tuning::PROBE_READS);
 }

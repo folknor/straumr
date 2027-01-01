@@ -543,6 +543,28 @@ fn upgrade_request(conn: &mut ServerConn, offer: &str) {
 }
 
 #[test]
+fn abandoned_input_blocks_handoff_after_the_parser_finished() {
+    let mut conn = ServerConn::new();
+    upgrade_request(&mut conn, "x");
+    conn.abandon_body();
+    let mut out = Vec::new();
+    assert!(matches!(
+        conn.respond(&Response::switching_protocols("x"), &mut out),
+        Err(UsageError::InvalidState(
+            crate::InvalidState::IncompleteUpgrade
+        ))
+    ));
+    assert!(out.is_empty());
+    let _plan = conn
+        .respond(&Response::new(crate::FinalStatus::OK), &mut out)
+        .unwrap();
+    assert_eq!(
+        conn.persistence(),
+        Persistence::CloseAfter(CloseReason::UnreadBody)
+    );
+}
+
+#[test]
 fn test_rewritten_upgrade_requires_both_fields_and_can_be_retried() {
     let mut conn = ServerConn::new();
     upgrade_request(&mut conn, "x");

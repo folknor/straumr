@@ -668,7 +668,11 @@ impl CrlInspection {
     /// The unsigned list number, including values wider than this crate issues.
     /// An absent extension gives `None` and a malformed number gives an error.
     pub fn crl_number(&self) -> Result<Option<&CrlNumber>, Error> {
-        self.0.number.as_ref().map(Option::as_ref).map_err(|e| *e)
+        self.0
+            .number
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
     }
 
     pub fn entries(&self) -> &[RevokedCertificate] {

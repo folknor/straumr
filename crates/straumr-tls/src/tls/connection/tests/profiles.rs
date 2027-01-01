@@ -928,7 +928,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
                 Rsa | MlDsa(_) => Err(OcspCheckError::SignaturePolicy),
                 // Its certificate has no key that can be read.
                 Ed25519 => Err(OcspCheckError::X509(
-                    crate::x509::Error::UnsupportedAlgorithm,
+                    crate::x509::Error::UnknownKeyAlgorithm(algorithm_oid::ID_ED25519.into()),
                 )),
             };
             cases.push((format!("{kind:?}"), response, expected));

@@ -70,6 +70,7 @@ pub use encoded::{EncodedName, EncodedSpki, NameRef, SpkiRef};
 pub use signed::Unverified;
 pub(crate) use signed::{AdmissionFailure, Admitted};
 mod names;
+pub(crate) mod presented;
 pub(crate) mod signer;
 pub use names::{DnsBase, DnsPattern, EmailBase, Mailbox, Uri, UriBase};
 pub use prepared::Prepared;
@@ -82,7 +83,9 @@ pub use crl::{
     CertificateRevocationList, CrlError, CrlInspection, RevocationReason, RevokedCertificate,
 };
 pub use csr::{AuthorizedRequest, CertificationRequest, RequestReview, VerifiedRequest};
-pub use error::{DocumentLimit, Error, ParseLimit, UnsupportedExtension};
+pub use error::{
+    DocumentError, DocumentLimit, Error, ParseLimit, Redacted, ReportedError, UnsupportedExtension,
+};
 pub use extension::{
     CertificateCount, ConstraintSet, DeclaredRole, DnsSubtree, EmailSubtree, ExtendedKeyUsage,
     Extension, HostSubtree, IpSubtree, KeyIdentifier, KeyPurpose, KeyUsage, KeyUsageBit,

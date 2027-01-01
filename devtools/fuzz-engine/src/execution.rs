@@ -151,6 +151,7 @@ pub(crate) fn replay_input(
 #[derive(Debug)]
 pub(crate) enum RunError {
     Seeds(String),
+    Finding(String),
     Harness(io::Error),
 }
 
@@ -163,7 +164,7 @@ impl From<io::Error> for RunError {
 impl From<RunError> for io::Error {
     fn from(error: RunError) -> Self {
         match error {
-            RunError::Seeds(message) => Self::other(message),
+            RunError::Seeds(message) | RunError::Finding(message) => Self::other(message),
             RunError::Harness(error) => error,
         }
     }

@@ -149,7 +149,7 @@ pub struct CtLog {
 
 /// Why a key is not that of a [`CtLog`]. This is about the list of logs that the
 /// application trusts, and never about a certificate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CtLogError {
     /// The key cannot be read, or is an RSA key with fewer than 2048 bits.

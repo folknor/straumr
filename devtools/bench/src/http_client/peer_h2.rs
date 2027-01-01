@@ -5,6 +5,10 @@ use super::peer::{Closes, Ends, Machine, Script, Shared};
 use super::stats::Counts;
 use crate::common::{Failure, Outcome};
 use std::collections::{BTreeMap, VecDeque};
+use straumr_bench::wire::h2::{
+    ACK, CONTINUATION, DATA, END_HEADERS, END_STREAM, GOAWAY, HEADERS, PADDED, PING, PRIORITY,
+    RST_STREAM, SETTINGS, WINDOW_UPDATE, header,
+};
 
 /// Credit that both connection windows keep apart from the streams' own.
 const CONNECTION_WINDOW: u32 = 16 << 20;
@@ -12,26 +16,11 @@ const CONNECTION_WINDOW: u32 = 16 << 20;
 const INITIAL_WINDOW: u32 = 65_535;
 /// Bytes in a frame sent on a stream that the client has reset.
 pub const LATE_BYTES: u32 = 1024;
-/// The records of its own resets that the client keeps with the streams this
-/// family allows it.
+/// The workload's boundary for old resets. Keep this independent of the
+/// private tracker to compare the same traffic when its policy changes.
 const RECORDS: u64 = 256;
 /// The first byte of the field block of a `GET`, the index of `:method: GET`.
 const METHOD_GET: u8 = 0x82;
-
-const DATA: u8 = 0;
-const HEADERS: u8 = 1;
-const RST_STREAM: u8 = 3;
-const SETTINGS: u8 = 4;
-const PING: u8 = 6;
-const GOAWAY: u8 = 7;
-const WINDOW_UPDATE: u8 = 8;
-const CONTINUATION: u8 = 9;
-
-const ACK: u8 = 1;
-const END_STREAM: u8 = 1;
-const END_HEADERS: u8 = 4;
-const PADDED: u8 = 8;
-const PRIORITY: u8 = 0x20;
 
 struct Answer {
     /// In which gathering it goes out.
@@ -86,18 +75,11 @@ pub struct H2 {
     fenced: u64,
 }
 
-fn header(out: &mut Vec<u8>, len: usize, kind: u8, flags: u8, stream: u32) {
-    let len = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
-    out.extend_from_slice(len.get(1..).unwrap_or_default());
-    out.extend_from_slice(&[kind, flags]);
-    out.extend_from_slice(&stream.to_be_bytes());
-}
-
 fn number(bytes: &[u8]) -> Result<u32, Failure> {
     let bytes = bytes.get(..4).and_then(|b| b.try_into().ok());
     bytes
         .map(u32::from_be_bytes)
-        .ok_or_else(|| "a frame is too short".to_owned())
+        .ok_or_else(|| "a frame is too short".to_owned().into())
 }
 
 impl H2 {
@@ -171,7 +153,7 @@ impl H2 {
     fn head(&mut self, id: u32, end: bool, shared: &Shared, counts: &mut Counts) -> Outcome {
         if end {
             if shared.script.upload.len() > 0 {
-                return Err("upload ended at the request head".to_owned());
+                return Err("upload ended at the request head".to_owned().into());
             }
             self.complete(id, shared, counts);
         } else if shared.script.send_continue {
@@ -303,7 +285,7 @@ impl H2 {
         counts: &mut Counts,
     ) -> Outcome {
         if flags & PADDED != 0 {
-            return Err("the client pads its DATA".to_owned());
+            return Err("the client pads its DATA".to_owned().into());
         }
         let n = u32::try_from(payload.len()).map_err(|e| e.to_string())?;
         counts.data_in += u64::from(n > 0);
@@ -326,7 +308,7 @@ impl H2 {
         stream.consumed += n;
         if end {
             if stream.received != shared.script.upload.len() {
-                return Err(format!("an upload ended after {} bytes", stream.received));
+                return Err(format!("an upload ended after {} bytes", stream.received).into());
             }
             self.complete(id, shared, counts);
         } else if stream.consumed > 0 && stream.consumed >= shared.script.window / 2 {

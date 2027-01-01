@@ -79,7 +79,7 @@ fn fails(route: &Route, forward: bool, origin: TlsPolicy, url: &str) -> straumr_
     })
     .unwrap();
     client
-        .send(Request::get(url).unwrap())
+        .send(Request::get(url).build().unwrap())
         .and_then(straumr_http::BlockingResponse::bytes)
         .unwrap_err()
 }
@@ -152,7 +152,7 @@ fn an_origin_policy_that_cannot_be_used_reaches_no_proxy() {
     let unusable = TlsPolicy::custom(|_, _| Err(io::Error::other("hunter2")));
     let c =
         client(ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(unusable));
-    let request = Request::get("https://localhost/").unwrap();
+    let request = Request::get("https://localhost/").build().unwrap();
     let error = c.send(request).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::TlsSetup);
     assert_eq!(error.tls(), None);
@@ -199,7 +199,7 @@ fn what_a_login_provider_meets_elsewhere_is_not_about_this_proxy() {
         // Nor is it remembered as a refusal of this login.
         for _ in 0..2 {
             let error = c
-                .send(Request::get("http://o.test/").unwrap())
+                .send(Request::get("http://o.test/").build().unwrap())
                 .err()
                 .unwrap();
             let ours = ErrorKind::Local(straumr_http::LocalKind::LoginProvider);

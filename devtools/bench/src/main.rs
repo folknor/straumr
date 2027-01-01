@@ -6,91 +6,67 @@
 //! block on stderr (`common::Report`): the phase times, the work done, what
 //! proves the intended path ran. CPU, context switches, faults and I/O over
 //! the window come from `brokkr sidecar` on the WINDOW phase, and allocations
-//! from a build of their own (`alloc`). Exit status 0 done, 1 failed, 2 usage.
-//!
-//! The workloads live in one module per family, each owning its own
-//! subcommands through `run`, which answers `None` for a name it does not
-//! own.
+//! from a build of their own (`alloc`).
+//! Public dispatch consumes setup and succeeds only with a finished sample.
+//! Private peer commands never publish a measurement.
 
 // Under its own name, see Cargo.toml.
 extern crate straumr_test_support_unobserved as straumr_test_support;
 
-use straumr_bench::{common, manifest};
+use straumr_bench::{common, manifest, plan, process, runtime};
+mod codec;
 mod crypto;
 #[path = "generated/dispatch.rs"]
 mod dispatch;
 mod hpack;
 mod http;
 mod http_client;
-mod network;
 mod pki;
-mod plan;
-mod process;
 mod proxy;
-mod runtime;
 mod server;
 mod sftp;
 mod tls_stream;
 mod ws;
 
-use common::{Args, Markers, Report};
+use common::{Args, Report};
 use std::process::ExitCode;
+use straumr_bench::window::{Markers, Setup};
 
 fn main() -> ExitCode {
     let words: Vec<_> = std::env::args_os().skip(1).collect();
     let peer = words.first().is_some_and(|s| s == "--peer");
-    let Some((name, rest)) = words[usize::from(peer)..].split_first() else {
-        eprintln!("usage: straumr-bench SUBCOMMAND --NAME VALUE ...");
-        return ExitCode::from(2);
-    };
-    let Some(name) = name.to_str() else {
-        eprintln!("error: subcommand must be Unicode");
-        return ExitCode::from(2);
-    };
-    if process::is_peer(name) != peer {
-        eprintln!("error: unknown workload or peer {name:?}");
-        return ExitCode::from(2);
+    if !peer && straumr_bench::network::outside().is_some() {
+        eprintln!("bench-bootstrap end");
     }
-    let mut args = match Args::parse(rest) {
-        Ok(args) => args,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    if let Err(e) = common::check_observer() {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
-    // Some instruments never query the CPU during their measured work.
-    #[cfg(straumr_bench)]
-    if let Err(e) = straumr_crypto::bench::check_environment() {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
-    // For as long as the process: an instrument may hand them to what outlives it.
-    let markers: &'static Markers = Box::leak(Box::new(Markers::open()));
-    let mut report = Report::default();
-    if let Err(e) = plan::preflight(name, &mut args, &mut report) {
-        eprintln!("error: {e}");
-        return ExitCode::from(2);
-    }
-    if let Err(e) = runtime::prepare(name, &args, &mut report) {
-        eprintln!("error: {e}");
-        return ExitCode::from(3);
-    }
-    let Some(outcome) = dispatch::run(name, &mut args, &mut report, markers) else {
-        eprintln!("error: no subcommand {name:?}");
-        return ExitCode::from(2);
-    };
-    match outcome
-        .and_then(|()| args.finish())
-        .and_then(|()| report.emit())
-    {
+    match run(&words, peer) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            args.failure_code()
-        }
+        Err(error) => error.exit(peer),
     }
+}
+fn run(words: &[std::ffi::OsString], peer: bool) -> common::Outcome {
+    use common::Class;
+    let (name, rest) = words[usize::from(peer)..]
+        .split_first()
+        .ok_or_else(|| Class::Usage.error("expected SUBCOMMAND --NAME VALUE ..."))?;
+    let name = name
+        .to_str()
+        .ok_or_else(|| Class::Usage.error("subcommand must be Unicode"))?;
+    if process::is_peer(name) != peer {
+        return Err(Class::Usage.error(format!("unknown workload or peer {name:?}")));
+    }
+    let mut args = Args::parse(rest).map_err(|e| e.at(Class::Usage))?;
+    common::check_observer().map_err(|e| e.at(Class::Unavailable))?;
+    #[cfg(straumr_bench)]
+    straumr_crypto::bench::check_environment().map_err(|e| Class::Unavailable.error(e))?;
+    let mut report = Report::default();
+    plan::preflight(name, &mut args, &mut report)?;
+    runtime::prepare(name, &mut args, &mut report).map_err(|e| e.at(Class::Unavailable))?;
+    if peer {
+        dispatch::peer(name, &mut args).map_err(|e| e.at(Class::Peer))?;
+    } else {
+        let markers = Box::leak(Box::new(Markers::open()));
+        dispatch::run(name, &mut args, &mut report, Setup::start(markers))?;
+    }
+    args.finish()?;
+    report.emit().map_err(|e| Class::Defect.error(e))
 }

@@ -60,9 +60,10 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
     let mut readers = Vec::new();
     let reservations = std::iter::once(first).chain((1..40).map(|_| entry.reserve(now).unwrap()));
     for r in reservations {
-        let request = Request::new(Method::POST, "http://example.test/")
-            .unwrap()
-            .body(Body::bytes("x"));
+        let request = Request::builder(Method::POST, "http://example.test/")
+            .body(Body::bytes("x"))
+            .build()
+            .unwrap();
         let mut receive = Box::pin(r.start(
             request,
             OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),

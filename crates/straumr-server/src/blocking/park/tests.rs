@@ -9,7 +9,7 @@ fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
         Endpoint::Tcp(socket) => socket,
         #[cfg(unix)]
-        Endpoint::Unix(_) => unreachable!("there are only TCP sockets here"),
+        Endpoint::Unix(_) => panic!("there are only TCP sockets here"),
     }
 }
 fn until(end: straumr_base::time::Reading) -> Times {
@@ -169,6 +169,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
     peer.write_all(b"x").unwrap();
     for interest in [
         Interest::Later,
+        Interest::Retry,
         Interest::Called,
         Interest::Duplex {
             input: false,
@@ -451,7 +452,7 @@ fn a_waker_gives_a_connection_an_idle_thread() {
     poller.run_due(Now::by(&*system()));
     assert!(rx.recv_timeout(patience()).is_ok());
 
-    for interest in [Interest::Called, neither] {
+    for interest in [Interest::Called, Interest::Retry, neither] {
         eventually("an idle thread", || threads.idle() == 1);
         park(interest);
         poller.rouse(crate::test_id(1));

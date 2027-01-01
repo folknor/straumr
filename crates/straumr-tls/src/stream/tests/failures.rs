@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn a_panicking_log_cannot_take_the_openings_alert() {
+    use crate::tls::AlertOutcome;
+    let (cert, key) = Certificate::loopback_server(&validity(), &[]).unwrap();
+    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+    for malformed in [false, true] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let config = ServerConfig::builder(ServerPolicy::public(), identity.clone())
+            .key_log(Arc::new(Brittle(Arc::clone(&drops))))
+            .build()
+            .unwrap();
+        let mut server = Connection::server(&config);
+        drop(config);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if malformed {
+                // An empty ClientHello reaches selection and fails to decode.
+                server.feed(&[22, 3, 3, 0, 4, 1, 0, 0, 0]).unwrap_err();
+            } else {
+                server.abort_with_alert(AlertDescription::InternalError);
+            }
+        }));
+        assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"the key log"));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let AlertOutcome::Queued(alert) = server.fatal_alert_outcome() else {
+            panic!("lost the fatal alert");
+        };
+        if !malformed {
+            assert_eq!(alert, AlertDescription::InternalError);
+        }
+        let wire = server.pop();
+        assert_eq!(wire.len(), 7);
+        assert_eq!((wire[0], wire[5]), (21, 2));
+        assert!(server.pop().is_empty());
+        assert_eq!(server.feed(&[]), Err(Error::InappropriateState));
+    }
+}
+
+#[test]
 fn local_closure_and_transport_broken_pipe_are_distinct() {
     use crate::{StreamDirection, StreamFailure};
     let mut stream = open(TLS13);

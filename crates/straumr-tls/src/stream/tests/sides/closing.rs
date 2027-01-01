@@ -1,4 +1,18 @@
 use super::*;
+
+#[test]
+fn the_last_poll_drops_the_read_error_apart() {
+    let mut stream = open(TLS13);
+    hang_up(&mut stream);
+    assert_eq!(stream.write(b"x").unwrap(), 1);
+    let seen = Arc::new(apart::Seen::default());
+    stream.get_mut().silence = ErrorKind::ConnectionReset;
+    stream.get_mut().intruder = Some(Arc::clone(&seen));
+    let (result, deferred) = straumr_base::ambient::poll(|| Tasks::new().read(&mut stream));
+    assert_eq!(failed(result), ErrorKind::BrokenPipe);
+    assert!(!deferred);
+    seen.saw_nothing(&["read error"]);
+}
 /// Every flush of this transport takes two polls. The reader is always
 /// first, and finishes the flush of what was written.
 #[test]

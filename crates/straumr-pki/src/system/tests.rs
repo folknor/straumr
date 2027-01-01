@@ -69,7 +69,7 @@ fn root_with(name: &str, key: &EcdsaPrivateKey, extensions: &[Extension]) -> Cer
 
 /// The trust of a machine whose verifier is `verifier`, with these extra roots.
 fn trusting(verifier: impl PathVerifier + 'static, extras: Vec<Extra>) -> SystemTrust {
-    let machine = Machine::new(verifier, extras);
+    let machine = Machine::new(verifier, super::Extras::new(extras));
     SystemTrust(super::SystemVerifier::Platform(alloc::sync::Arc::new(
         machine,
     )))
@@ -82,7 +82,7 @@ fn platform_backend_reports_blocking_and_reads_no_files() {
         fn accepted_path<'a>(
             &self,
             _: &Server<'_>,
-            _: &'a [Extra],
+            _: &'a super::Extras,
         ) -> Result<PlatformPath<'a>, VerifierError> {
             Err(Reason::UnknownIssuer.into())
         }
@@ -461,6 +461,16 @@ fn server<'a>(peer: &crate::system::ServerInput<'a>) -> Server<'a> {
     Server::of(peer, CheckedTime::new(peer.time).unwrap()).unwrap()
 }
 
+fn machine_path(
+    sent: &crate::CertChain,
+    chains: Vec<Vec<Vec<u8>>>,
+) -> Result<PlatformPath<'static>, VerifierError> {
+    let peer = crate::pki::Presentation::peer(sent).map_err(CertificateError::from)?;
+    Ok(PlatformPath::Machine(crate::pki::bounded::Paths::check(
+        chains, &peer,
+    )?))
+}
+
 fn judge(
     server: &Server<'_>,
     path: &PlatformPath<'_>,
@@ -496,9 +506,12 @@ fn platform(
         .map(|c| Extra::parse(c.to_der().to_vec()).unwrap())
         .collect();
     #[cfg(windows)]
-    let machine = Machine::new(super::windows::binding::Verifier, extras);
+    let machine = Machine::new(
+        super::windows::binding::Verifier,
+        super::Extras::new(extras),
+    );
     #[cfg(target_os = "macos")]
-    let machine = Machine::new(super::macos::binding::Verifier, extras);
+    let machine = Machine::new(super::macos::binding::Verifier, super::Extras::new(extras));
     let server = Server::of(peer, CheckedTime::new(peer.time)?)?;
     let leaf = crate::pki::platform_leaf(
         peer.chain.leaf(),
@@ -925,8 +938,14 @@ fn extra_roots_charge_duplicates_before_deduplication() {
     let der = root("extra", &key(), true, Ku::KEY_CERT_SIGN)
         .to_der()
         .to_vec();
-    assert_eq!(collect_extras([der.clone(), der.clone()]).unwrap().len(), 1);
-    let failure = |result: Result<Vec<Extra>, ExtraRootError>| result.err().unwrap();
+    assert_eq!(
+        collect_extras([der.clone(), der.clone()])
+            .unwrap()
+            .roots
+            .len(),
+        1
+    );
+    let failure = |result: Result<super::Extras, ExtraRootError>| result.err().unwrap();
     let error = failure(collect_extras(core::iter::repeat(der)));
     assert_eq!(error.index(), crate::ExtraRootIndex(EXTRA_ROOTS));
     assert_eq!(error.fault(), &ExtraRootFault::Count);
@@ -979,7 +998,7 @@ fn skipped_total_survives_sampling() {
     let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     std::fs::write(&file, good + &bad.repeat(65)).unwrap();
     let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[]));
-    let trust = SystemTrust::built_in(Vec::new(), &plan).unwrap();
+    let trust = SystemTrust::built_in(super::Extras::default(), &plan).unwrap();
     assert!(!trust.blocks());
     assert!(matches!(
         trust.verifier(),
@@ -1016,4 +1035,12 @@ fn extra_roots_need_usable_installed_ones_beside_them() {
     let error = std::io::Error::from(error);
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.get_ref().unwrap().is::<crate::RootsError>());
+}
+
+#[test]
+fn a_digest_bucket_does_not_identify_a_root() {
+    let mut other = stand_in(2, true);
+    other.anchor.cert_sha256 = crate::CertSha256::of_der(&[1]);
+    let extras = super::extra::Extras::new(vec![other]);
+    assert!(extras.exact(&[1]).is_none());
 }

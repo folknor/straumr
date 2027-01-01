@@ -154,12 +154,17 @@ fn a_built_request_is_refused_for_what_a_server_refuses() {
 #[test]
 fn the_length_of_a_built_request_is_up_to_the_route() {
     let mut app = App::default();
-    app.blocking_route(Method::POST, "/", BodyLimit(3 << 20), |req| {
-        req.body()
-            .blocking()
-            .collect(BodyLimit(3 << 20))
-            .map(|_| ok())
-    });
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(3 << 20),
+        straumr_server::web::Handler::blocking(|req| {
+            req.body()
+                .blocking()
+                .collect(BodyLimit(3 << 20))
+                .map(|_| ok())
+        }),
+    );
     for (size, status) in [(3 << 20, 200), ((3 << 20) + 1, 413)] {
         let request = Request::build(Method::POST, "/").header("host", "a");
         let reply = app.call_blocking(request.body(vec![0; size]).unwrap());
@@ -197,21 +202,26 @@ fn a_synchronous_body_is_written_on_the_thread_that_asks() {
             let (tx, seen) = mpsc::channel();
             let mut app = App::default();
             app.max_workers(0);
-            app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-                let mut here = Here(tx.clone(), false);
-                let reply = if reads {
-                    Reply::reader(FinalStatus::OK, Some(1), here)
-                } else {
-                    Reply::writer(FinalStatus::OK, Some(1), move |out| {
-                        io::copy(&mut here, out).map(drop)
-                    })
-                };
-                if filtered {
-                    reply.filter_body(Same)
-                } else {
-                    reply
-                }
-            });
+            app.routes.add(
+                Method::GET,
+                "/",
+                BodyLimit(0),
+                straumr_server::web::Handler::blocking(move |_| {
+                    let mut here = Here(tx.clone(), false);
+                    let reply = if reads {
+                        Reply::reader(FinalStatus::OK, Some(1), here)
+                    } else {
+                        Reply::writer(FinalStatus::OK, Some(1), move |out| {
+                            io::copy(&mut here, out).map(drop)
+                        })
+                    };
+                    if filtered {
+                        reply.filter_body(Same)
+                    } else {
+                        reply
+                    }
+                }),
+            );
             assert_eq!(write(app.call_blocking(get())).unwrap(), b"x");
             assert!(seen.try_iter().all(|id| id == thread::current().id()));
             // Whoever pulls needs somebody else to push.

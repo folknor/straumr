@@ -15,7 +15,9 @@ use crate::{
 pub enum LocalKind {
     /// No worker was free for TLS or the driver could not get its result.
     TlsWorker(straumr_tls::TlsWorkerFault),
-    /// The system gave no random numbers.
+    /// This host could not prepare or run TLS.
+    Tls,
+    /// The system gave no random numbers outside TLS.
     Random,
     /// A socket or a name lookup, as the [`DialError`] has it that is the source, or that of the
     /// proxy's error.
@@ -111,6 +113,7 @@ impl fmt::Display for ErrorKind {
         f.write_str(match self {
             Self::Invalid => "the route or connection settings cannot be used",
             Self::Local(LocalKind::TlsWorker(why)) => return why.fmt(f),
+            Self::Local(LocalKind::Tls) => "this host could not run TLS",
             Self::Local(LocalKind::Random) => "the system gave no random numbers",
             Self::Local(LocalKind::Socket) => "this host could not set up a connection",
             Self::Local(LocalKind::LoginProvider) => "what makes the logins for the proxy failed",
@@ -157,6 +160,8 @@ pub enum TlsFault {
     Certificate,
     /// This host could not supply a worker or its result.
     Worker(straumr_tls::TlsWorkerFault),
+    /// This side could not run TLS.
+    Local,
     /// Any other handshake or record failure, including an unmarked error.
     Handshake,
 }
@@ -172,10 +177,18 @@ impl TlsFault {
         if failure.transport_loss() {
             return Self::Transport;
         }
-        match failure.tls() {
-            Some(e) if e.certificate().is_some() => Self::Certificate,
-            Some(e) => straumr_tls::TlsWorkerFault::of(e).map_or(Self::Handshake, Self::Worker),
-            None => Self::Handshake,
+        if let Some(e) = failure.tls() {
+            if e.certificate().is_some() {
+                return Self::Certificate;
+            }
+            if let Some(why) = straumr_tls::TlsWorkerFault::of(e) {
+                return Self::Worker(why);
+            }
+        }
+        if failure.local() {
+            Self::Local
+        } else {
+            Self::Handshake
         }
     }
 }
@@ -191,6 +204,7 @@ impl TlsFailure {
     pub fn new(peer: TlsPeer, error: &io::Error) -> Self {
         let failure = straumr_tls::StreamFailure::of(error);
         let kind = match (peer, TlsFault::classify(&failure)) {
+            (_, TlsFault::Local) => ErrorKind::Local(LocalKind::Tls),
             (_, TlsFault::Worker(why)) => ErrorKind::Local(LocalKind::TlsWorker(why)),
             (TlsPeer::Origin, TlsFault::Certificate) => ErrorKind::OriginCertificate,
             (TlsPeer::Proxy, TlsFault::Certificate) => ErrorKind::ProxyCertificate,
@@ -351,7 +365,7 @@ pub enum ConnectReason {
     UnsupportedScheme,
     InvalidSettings,
     Dial(DialFailure),
-    Setup(Arc<TlsSetupError>),
+    Setup(TlsPeer, Arc<TlsSetupError>),
     Tls(TlsFailure),
     Timeout {
         limit: ConnectLimit,
@@ -404,7 +418,11 @@ impl ConnectReason {
             })
             | Self::Socket => K::Local(LocalKind::Socket),
             Self::Dial(_) | Self::Other => K::Connect,
-            Self::Setup(_) => K::TlsSetup,
+            Self::Setup(_, error) => match error.fault() {
+                crate::tls::TlsSetupFault::Policy => K::TlsSetup,
+                crate::tls::TlsSetupFault::Local => K::Local(LocalKind::Tls),
+                crate::tls::TlsSetupFault::Worker(why) => K::Local(LocalKind::TlsWorker(why)),
+            },
             Self::Tls(tls) => tls.kind,
             Self::Timeout { .. } => K::ConnectTimeout,
             Self::Random => K::Local(LocalKind::Random),
@@ -435,11 +453,19 @@ pub struct ConnectError {
 }
 impl ConnectError {
     pub fn new(reason: ConnectReason) -> Self {
+        let detail = match &reason {
+            ConnectReason::Setup(peer, error) => match (error.tls(), error.fault()) {
+                (Some(e), _) => Some(Known::Tls(*peer, e.clone())),
+                (None, crate::tls::TlsSetupFault::Policy) => None,
+                (None, fault) => Some(Known::Told(ConnectFailure::Local(Some(fault.io_kind())))),
+            },
+            _ => None,
+        };
         Self {
             stage: ConnectorStage::Connector,
             reason: Contained::new(Arc::new(reason)),
             source: None,
-            detail: None,
+            detail: detail.map(|known| Contained::new(Arc::new(known))),
         }
     }
     pub fn reason(&self) -> &ConnectReason {
@@ -468,7 +494,8 @@ impl ConnectError {
         .at_stage(stage)
     }
     pub fn setup(error: TlsSetupError) -> Self {
-        Self::new(ConnectReason::Setup(Arc::new(error))).at_stage(ConnectorStage::Tls)
+        Self::new(ConnectReason::Setup(TlsPeer::Origin, Arc::new(error)))
+            .at_stage(ConnectorStage::Tls)
     }
     pub fn from_tls(peer: TlsPeer, error: io::Error) -> Self {
         Self::new(ConnectReason::Tls(TlsFailure::new(peer, &error))).with_source(error)
@@ -535,7 +562,7 @@ impl ConnectError {
         if let Some(c) = &self.source {
             return Some(c.error.clone());
         }
-        if let ConnectReason::Setup(t) = self.reason() {
+        if let ConnectReason::Setup(_, t) = self.reason() {
             let source: Arc<dyn StdError + Send + Sync> = Arc::<TlsSetupError>::clone(t);
             return Some(Contained::new(source));
         }
@@ -543,9 +570,6 @@ impl ConnectError {
     }
     pub fn diagnostic(&self) -> ConnectFailure {
         use ConnectFailure as F;
-        if let ConnectReason::Setup(_) = self.reason() {
-            return F::TlsSetup;
-        }
         if let Some(detail) = self.known() {
             return detail.diagnostic();
         }
@@ -600,7 +624,7 @@ where
         if let Some(c) = &self.source {
             return Some(c.error());
         }
-        if let ConnectReason::Setup(e) = self.reason() {
+        if let ConnectReason::Setup(_, e) = self.reason() {
             return Some(&**e);
         }
         None

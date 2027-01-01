@@ -253,7 +253,7 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
     };
     for &curve in CurveId::ALL {
         let params = curve.to_ec_parameters_der();
-        let alg = crate::keys::Codec::ec(curve);
+        let alg = crate::keys::Codec::ec(curve).into_bytes();
         let width = curve.order_len();
         let public = |scalar: u8| {
             EcdsaPrivateKey::from_bytes(curve, &[scalar])
@@ -345,7 +345,7 @@ fn ec_private_key_optional_fields_are_validated() {
         encode_sequence(&body)
     };
     let pkcs8 = |inner: Vec<u8>| {
-        let algid = crate::keys::Codec::ec(CurveId::P256);
+        let algid = crate::keys::Codec::ec(CurveId::P256).into_bytes();
         encode_sequence(&[encode_integer(&[0]), algid, encode_octet_string(&inner)].concat())
     };
 
@@ -394,24 +394,24 @@ fn ec_private_key_optional_fields_are_validated() {
     // Trailing data after either structure.
     let mut trailing = sec1(Some(CurveId::P256), Some(&sk));
     trailing.push(0x00);
-    let more = Error::Der(crate::der::Error::TrailingData);
+    let more = |position| Error::Der(crate::der::Error::trailing(position));
     refused(
         EcdsaPrivateKey::from_sec1_der(&trailing).map_err(crate::keys::PrivateKeyError::from),
-        more,
+        more(trailing.len() - 1),
     );
     let mut trailing8 = pkcs8(sec1(None, None));
     trailing8.extend_from_slice(&[0x00, 0x00]);
     refused(
         crate::keys::PrivateKeyReadOptions::new().read_der_as::<EcdsaPrivateKey>(&trailing8),
-        more,
+        more(trailing8.len() - 2),
     );
     // ... and inside the SEC1 structure wrapped by PKCS#8.
     let mut inner_trailing = sec1(None, None);
     inner_trailing.push(0x05);
+    let wrapped = pkcs8(inner_trailing);
     refused(
-        crate::keys::PrivateKeyReadOptions::new()
-            .read_der_as::<EcdsaPrivateKey>(&pkcs8(inner_trailing)),
-        more,
+        crate::keys::PrivateKeyReadOptions::new().read_der_as::<EcdsaPrivateKey>(&wrapped),
+        more(wrapped.len() - 1),
     );
 
     // The keys this crate emits still load.
@@ -474,10 +474,11 @@ fn a_refused_key_says_why() {
         .is_ok()
     );
 
-    let tag_of_the_scalar = DerError::UnexpectedTag {
-        expected: tag::OCTET_STRING,
-        found: tag::INTEGER,
-    };
+    let tag_of_the_scalar = DerError::invalid(
+        5,
+        tag::OCTET_STRING,
+        crate::der::Fault::UnexpectedTag(tag::INTEGER),
+    );
     let refused = key(encode_integer(&[7]), &[curve()]);
     assert_eq!(refused.err(), Some(Error::Der(tag_of_the_scalar)));
     // Sound DER that does not say which curve it is.
@@ -706,22 +707,36 @@ fn private_scalar_matches_sec1_octets() {
 
 #[test]
 fn sec1_version_encoding_errors_keep_the_der_cause() {
-    use crate::der::{encode_context, encode_octet_string, encode_sequence, encode_tlv, tag};
+    use crate::der::{encode_context, encode_octet_string, encode_tlv, tag};
 
     let curve = CurveId::P256;
     let parameters = encode_context::<0>(&curve.to_ec_parameters_der());
     let scalar = encode_octet_string(&[7; 32]);
     for body in [&[][..], &[0, 1]] {
-        let version = encode_tlv(tag::INTEGER, body);
-        let sec1 = encode_sequence(&[&version[..], &scalar, &parameters].concat());
+        let version = encode_tlv(tag::Tag::INTEGER, body);
+        let sec1 = crate::der::SecretWriter::tlv(
+            tag::Tag::SEQUENCE,
+            &[&version[..], &scalar, &parameters].concat(),
+        );
         let pkcs8 = crate::keys::pkcs8::encode(&crate::keys::Codec::ec(curve), &sec1);
-        let cause = Some(Error::Der(crate::der::Error::Malformed));
-        assert_eq!(EcdsaPrivateKey::from_sec1_der(&sec1).err(), cause);
+        let sec1 = sec1.into_bytes();
+        let cause = |at| {
+            Some(Error::Der(crate::der::Error::invalid(
+                at,
+                tag::INTEGER,
+                if body.is_empty() {
+                    crate::der::Fault::EmptyInteger
+                } else {
+                    crate::der::Fault::NonMinimalInteger
+                },
+            )))
+        };
+        assert_eq!(EcdsaPrivateKey::from_sec1_der(&sec1).err(), cause(2));
         assert_eq!(
             crate::keys::PrivateKeyReadOptions::new()
                 .read_der_as::<EcdsaPrivateKey>(&pkcs8)
                 .err(),
-            cause.map(Into::into)
+            cause(pkcs8.len() - sec1.len() + 2).map(Into::into)
         );
     }
 }
@@ -761,7 +776,10 @@ fn private_key_parsers_check_the_version() {
     let with_public = |version, point: &[u8]| {
         let mut body = p8[3..].to_vec();
         body[2] = version;
-        body.extend(crate::der::encode_tlv(0x81, &[&[0][..], point].concat()));
+        body.extend(crate::der::encode_tlv(
+            crate::der::tag::Tag::fixed::<0x81>(),
+            &[&[0][..], point].concat(),
+        ));
         crate::der::encode_sequence(&body)
     };
     let wrong = EcdsaPrivateKey::from_bytes(CurveId::P256, &[1])
@@ -792,7 +810,11 @@ fn private_key_parsers_check_the_version() {
                 .read_der_as::<EcdsaPrivateKey>(&bad)
                 .err(),
             Some(crate::keys::PrivateKeyError::Der(
-                crate::der::Error::Malformed
+                crate::der::Error::invalid(
+                    3,
+                    crate::der::tag::INTEGER,
+                    crate::der::Fault::Pkcs8Version
+                )
             )),
             "PKCS#8 version {v}"
         );

@@ -55,39 +55,44 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
     let (go, gate) = mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
     let mut app = App::default();
-    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        let tx = tx.clone();
-        let mut gate = Some(std::sync::Arc::clone(&gate));
-        let head = Response::switching_protocols("demo");
-        Reply::session(head, move |up, _| {
-            let mut stream = up.stream;
-            Ok(move |_: Event| {
-                // The peer has sent by then. The first read is let through and
-                // has a key update to answer, with no room for that.
-                let first = gate.take();
-                if let Some(gate) = &first {
-                    gate.lock().unwrap().recv().unwrap();
-                    stream.write_all(&vec![7; FLOOD])?;
-                }
-                let next = loop {
-                    let mut buf = [0; 1];
-                    match stream.read(&mut buf) {
-                        Ok(0) => {
-                            stream.close()?;
-                            break Next::Close;
-                        }
-                        Ok(_) => stream.write_all(&buf)?,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break Next::Wait,
-                        Err(e) => return Err(e),
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            let tx = tx.clone();
+            let mut gate = Some(std::sync::Arc::clone(&gate));
+            let head = Response::switching_protocols("demo");
+            Reply::session(head, move |up, _| {
+                let mut stream = up.stream;
+                Ok(move |_: Event| {
+                    // The peer has sent by then. The first read is let through and
+                    // has a key update to answer, with no room for that.
+                    let first = gate.take();
+                    if let Some(gate) = &first {
+                        gate.lock().unwrap().recv().unwrap();
+                        stream.write_all(&vec![7; FLOOD])?;
                     }
-                };
-                if first.is_some() {
-                    tx.send(()).unwrap();
-                }
-                Ok(next)
+                    let next = loop {
+                        let mut buf = [0; 1];
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                stream.close()?;
+                                break Next::Close;
+                            }
+                            Ok(_) => stream.write_all(&buf)?,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break Next::Wait,
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    if first.is_some() {
+                        tx.send(()).unwrap();
+                    }
+                    Ok(next)
+                })
             })
-        })
-    });
+        }),
+    );
     // Bound the inherited send buffer as well as the client's receive
     // window so the records cannot all leave the session at once.
     let (listener, addr) = support::loopback();
@@ -145,13 +150,18 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     let id = identity();
     let (lend, lent) = mpsc::channel();
     let mut app = App::default();
-    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        let lend = lend.clone();
-        Reply::session(Response::switching_protocols("demo"), move |up, _| {
-            lend.send(up.stream).unwrap();
-            Ok(|_: Event| Ok(Next::Wait))
-        })
-    });
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            let lend = lend.clone();
+            Reply::session(Response::switching_protocols("demo"), move |up, _| {
+                lend.send(up.stream).unwrap();
+                Ok(|_: Event| Ok(Next::Wait))
+            })
+        }),
+    );
     let (tx, events) = mpsc::sync_channel(4);
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
@@ -208,32 +218,37 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     use straumr_server::web::blocking::{Event, Next};
     let id = identity();
     let mut app = App::default();
-    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
-        Reply::session(Response::switching_protocols("demo"), |up, _| {
-            let mut stream = up.stream;
-            stream
-                .try_set_write_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
-                    100,
-                )))
-                .unwrap();
-            Ok(move |_: Event| -> io::Result<Next> {
-                // It is no more than the server keeps for the peer. It fails here, before TLS is
-                // asked, or later.
-                let block = vec![7; 1 << 16];
-                while stream.write_all(&block).is_ok() {}
-                let mut failed = None;
-                eventually("the end of the time that the peer has", || {
-                    failed = stream.flush().err();
-                    failed.is_some()
-                });
-                let error = failed.unwrap();
-                assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-                let said = straumr_tls::transport_error(&error);
-                assert_eq!(said.unwrap().kind(), ErrorKind::TimedOut);
-                Err(io::Error::other(error))
+    app.routes.add(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(move |_| {
+            Reply::session(Response::switching_protocols("demo"), |up, _| {
+                let mut stream = up.stream;
+                stream
+                    .try_set_write_timeout(straumr_base::time::Timeout::After(
+                        Duration::from_millis(100),
+                    ))
+                    .unwrap();
+                Ok(move |_: Event| -> io::Result<Next> {
+                    // It is no more than the server keeps for the peer. It fails here, before TLS is
+                    // asked, or later.
+                    let block = vec![7; 1 << 16];
+                    while stream.write_all(&block).is_ok() {}
+                    let mut failed = None;
+                    eventually("the end of the time that the peer has", || {
+                        failed = stream.flush().err();
+                        failed.is_some()
+                    });
+                    let error = failed.unwrap();
+                    assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+                    let said = straumr_tls::transport_error(&error);
+                    assert_eq!(said.unwrap().kind(), ErrorKind::TimedOut);
+                    Err(io::Error::other(error))
+                })
             })
-        })
-    });
+        }),
+    );
     let (tx, events) = mpsc::sync_channel(4);
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();

@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         protocol,
         ..Config::default()
     })?;
-    let mut response = client.send(Request::get(&url)?)?;
+    let mut response = client.send(Request::get(&url).build()?)?;
     eprintln!("{:?} {}", response.protocol, response.status);
     std::io::copy(&mut response, &mut std::io::stdout().lock())?;
     Ok(())

@@ -101,29 +101,57 @@ fn app() -> App {
     let none = Concurrency::new(0);
     let mut app = App::default();
     app.max_workers(0);
-    app.sync_route(Method::GET, "/place", BodyLimit(0), &none, |_| ok());
-    app.blocking_route(Method::GET, "/worker", BodyLimit(0), |_| ok());
-    app.route(Method::GET, "/writer", BodyLimit(0), |_| async {
-        written()
-    });
+    app.routes.add(
+        Method::GET,
+        "/place",
+        BodyLimit(0),
+        straumr_server::web::Handler::limited(&none, |_| ok()),
+    );
+    app.routes.add(
+        Method::GET,
+        "/worker",
+        BodyLimit(0),
+        straumr_server::web::Handler::blocking(|_| ok()),
+    );
+    app.routes.add(
+        Method::GET,
+        "/writer",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async { written() }),
+    );
     let limit = none.clone();
-    app.route(Method::GET, "/passed-on", BodyLimit(0), move |_| {
-        let limit = limit.clone();
-        async move {
-            drop(limit.acquire().await?);
-            std::io::Result::Ok(ok())
-        }
-    });
-    app.route(Method::GET, "/dealt-with", BodyLimit(0), move |_| {
-        let limit = none.clone();
-        async move {
-            assert!(matches!(limit.acquire().await, Err(NoPlace::Full)));
-            ok()
-        }
-    });
-    app.route(Method::GET, "/own", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::SERVICE_UNAVAILABLE)
-    });
+    app.routes.add(
+        Method::GET,
+        "/passed-on",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let limit = limit.clone();
+            async move {
+                drop(limit.acquire().await?);
+                std::io::Result::Ok(ok())
+            }
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/dealt-with",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let limit = none.clone();
+            async move {
+                assert!(matches!(limit.acquire().await, Err(NoPlace::Full)));
+                ok()
+            }
+        }),
+    );
+    app.routes.add(
+        Method::GET,
+        "/own",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(|_| async {
+            Response::new(FinalStatus::SERVICE_UNAVAILABLE)
+        }),
+    );
     app
 }
 
@@ -163,7 +191,7 @@ fn whatever_finds_no_room_is_told_with_the_reason() {
 fn an_application_that_copes_is_not_told_on() {
     for kind in BOTH {
         let mut app = app();
-        app.layer(|req, next| async move {
+        app.routes.layer(|req, next| async move {
             let reply = next.run(req).await;
             assert!(reply.refusal().is_none());
             reply
@@ -182,7 +210,7 @@ fn an_application_that_copes_is_not_told_on() {
 fn a_layer_that_answers_for_the_server_does_not_hide_a_refusal() {
     for kind in BOTH {
         let mut app = app();
-        app.layer(|req, next| async move {
+        app.routes.layer(|req, next| async move {
             let reply = next.run(req).await;
             match reply.refusal() {
                 Some(Refusal::Place(NoPlace::Full)) => {
@@ -207,7 +235,7 @@ fn a_layer_that_answers_for_the_server_does_not_hide_a_refusal() {
 fn a_request_that_is_refused_twice_is_told_once() {
     for kind in BOTH {
         let mut app = app();
-        app.layer(|req, next| async move {
+        app.routes.layer(|req, next| async move {
             let reply = next.run(req).await;
             if reply.refusal().is_some() {
                 return written();
@@ -232,14 +260,19 @@ fn a_nested_call_counts_only_if_its_reply_is_used() {
         let mut app = App::default();
         for (path, used) in [("/thrown-away", false), ("/used", true)] {
             let inner = Arc::clone(&inner);
-            app.route(Method::GET, path, BodyLimit(0), move |_| {
-                let inner = Arc::clone(&inner);
-                async move {
-                    let reply = inner.call(nested()).await;
-                    assert!(reply.refusal().is_some());
-                    if used { reply } else { ok().into() }
-                }
-            });
+            app.routes.add(
+                Method::GET,
+                path,
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let inner = Arc::clone(&inner);
+                    async move {
+                        let reply = inner.call(nested()).await;
+                        assert!(reply.refusal().is_some());
+                        if used { reply } else { ok().into() }
+                    }
+                }),
+            );
         }
         let (events, counts) = serve(kind, app, Some(8), |addr| {
             assert_eq!(ask(addr, &["/thrown-away", "/used"]), [200, 503]);

@@ -177,9 +177,14 @@ fn memory_exchange_bounds_all_wire_output() {
     );
     assert!(block_on(app.exchange_bounded(&request, Config::default(), limit - 1)).is_err());
     let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::stream(FinalStatus::OK, None, futures_lite::io::repeat(1))
-    });
+    app.routes.add(
+        Method::GET,
+        "/",
+        BodyLimit(0),
+        crate::web::Handler::future(|_| async {
+            Reply::stream(FinalStatus::OK, None, futures_lite::io::repeat(1))
+        }),
+    );
     assert!(block_on(app.exchange_bounded(&request, Config::default(), 4096)).is_err());
 }
 

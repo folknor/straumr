@@ -271,6 +271,20 @@ class Checks(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(len(list(workspace.example_errors({Path(name): text}, root))), wrong)
 
+    def test_core_foundation_owner(self):
+        with tempfile.TemporaryDirectory(dir=scratch()) as directory:
+            crates = Path(directory)
+            owner = crates / "straumr-base/src/cf.rs"
+            other = crates / "client/src/system/mac.rs"
+            for path in (owner, other):
+                path.parent.mkdir(parents=True)
+            owner.write_text("fn CFRelease(value: Ref);", encoding="utf-8")
+            other.write_text("pub fn CFNewBinding();", encoding="utf-8")
+            self.assertEqual(list(workspace.core_foundation_errors(crates)), [])
+            owner.write_text("fn CFRelease(value: Ref);\npub fn CFNewBinding(\n);", encoding="utf-8")
+            self.assertEqual(list(workspace.core_foundation_errors(crates)),
+                             [f"{other}: use straumr_base::cf for CFNewBinding"])
+
     def test_patience_of_the_environment(self):
         for value in (None, "1", "+5", "007", "4294967295", "0" * 9999 + "1"):
             with self.subTest(value=value):
@@ -641,6 +655,15 @@ class Checks(unittest.TestCase):
             self.assertFalse(report.exists())
             self.assertIs(spawn.call_args.kwargs["stdout"], subprocess.DEVNULL)
 
+    def test_exact_workflow_filters(self):
+        source = "cargo nextest run -E 'binary_id(=some-crate::suite) & test(=module::check)'"
+        self.assertEqual(list(required.workflow_filters(source)), ["some-crate::suite module::check"])
+
+    def test_required_test_in_an_inline_module(self):
+        source = "mod tests {\n    fn check() {}\n}\nfn other() {}"
+        names = required.source_names(Path("src/lib.rs"), Path("src/system/decision.rs"), source)
+        self.assertEqual(list(names), ["system::decision::tests::check", "system::decision::other"])
+
     def test_probe_names(self):
         self.assertEqual(list(required.check_probe(release.ROOT)), [])
         source = (release.ROOT / "crates/straumr-tls/tests/probe.rs").read_text(encoding="utf-8")
@@ -804,6 +827,14 @@ class Checks(unittest.TestCase):
             (["tls-tests-keep-errors"], drops),
             (["tls-peer-share-owner"], shares),
             (["tls-no-test-switches", "pki-no-test-switches"], switches),
+            (["keep-lints-in-test-builds"], [
+                ("#![cfg_attr(\n    not(test),\n    deny(clippy::panic)\n)]", 1),
+                ("#[cfg_attr(test, allow(clippy::unwrap_used))]", 1),
+                ("#[cfg_attr(all(test, unix), expect(clippy::unreachable))]", 1),
+                ("#![deny(clippy::panic)]\n#[cfg(test)]\nmod tests;", 0),
+                ("#![cfg_attr(test, deny(clippy::print_stdout))]", 0),
+                ("#[cfg_attr(test, derive(Debug))]", 0),
+            ]),
             (["tls-no-test-trait-impls"], impls),
             (["docs-cite-no-line-numbers"], [("See src/lib.rs:42.", 1)]),
             (["durable-text-never-cites-notes"], [("See notes/" "design.md.", 1)]),
@@ -871,8 +902,6 @@ class Checks(unittest.TestCase):
             (["server-test-harness-owner"], [("struct Running {", 1)]),
             (["no-included-code"], [('include!("generated.rs");', 1)]),
             (["base64-owner"], [('b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"', 1)]),
-            (["core-foundation-owner"], [("fn CFRelease(value: Ref);", 1),
-                                          ("fn CFStringGetTypeID() -> usize;", 1)]),
             (["calendar-owner"], [("let days = days + 719_468;", 1)]),
             (["proxy-login-status-name"], [("if status == 407 {", 1)]),
             (["proxy-login-field-names"], [('headers.get("Proxy-Authenticate")', 1)]),
@@ -1275,42 +1304,54 @@ class Checks(unittest.TestCase):
             child.wait.assert_called_with(timeout=runner.CLEANUP)
 
     def test_fuzz_short_validates_before_launch(self):
-        with patch.object(subprocess, "run") as launch, patch.object(fuzz, "fuzz", return_value=("passed", "ok")) as timed, \
+        with patch.object(fuzz, "targets", return_value=(["x"], 120)) as listing, \
+                patch.object(subprocess, "run") as launch, patch.object(fuzz, "fuzz", return_value=("passed", "ok")) as timed, \
                 redirect_stderr(StringIO()), redirect_stdout(StringIO()):
             for args in [["replay"], ["replay", "x"], ["replay", "x", "file", "extra"],
                          ["short", "x", "--seconds", "0"], ["short", "x", "--seed", "-1"],
                          ["short", "x", "extra"], ["run"], ["status"], ["run", "--all", "x"], ["short", "--all"]]:
                 with self.assertRaises(SystemExit):
                     fuzz.main(["ws", *args])
+            listing.assert_not_called()
+            with self.assertRaises(SystemExit):
+                fuzz.main(["ws", "short", "x", "--seconds", "121"])
+            with self.assertRaises(SystemExit):
+                fuzz.main(["ws", "short", "missing"])
             launch.assert_not_called()
             timed.assert_not_called()
             self.assertEqual(fuzz.main(["ws", "short", "x", "--seconds", "120", "--seed", "0"]), 0)
             folder = fuzz.ROOT / "devtools/fuzz-ws"
-            timed.assert_called_once_with(["brokkr", "run", "--debug", "straumr-ws-fuzz", "--", "x", "20", "0"], "x", folder)
+            timed.assert_called_once_with(["brokkr", "run", "--debug", "straumr-ws-fuzz", "--", "run", "x", "20", "0"], "x", folder, "run")
             fuzz.main(["general", "replay", "x", "file"])
-            launch.assert_called_once_with(["brokkr", "run", "--debug", "straumr-fuzz", "--", "replay", "x", str(Path("file").resolve())],
-                                           cwd=fuzz.ROOT / "devtools/fuzz")
+            timed.assert_called_with(["brokkr", "run", "--debug", "straumr-fuzz", "--", "replay", "x", str(Path("file").resolve())],
+                                     "x", fuzz.ROOT / "devtools/fuzz", "replay")
             fuzz.main(["ws", "minimise", "x"])
-            self.assertEqual(launch.call_args.args[0], ["brokkr", "run", "straumr-ws-fuzz", "--", "minimise", "x"])
+            timed.assert_called_with(["brokkr", "run", "straumr-ws-fuzz", "--", "minimise", "x"], "x", folder, "minimise")
+            timed.return_value = fuzz.Result.NONE, "missing record"
+            self.assertEqual(fuzz.main(["ws", "replay", "x", "file"]), 1)
+            self.assertEqual(fuzz.main(["ws", "minimise", "x"]), 1)
+            launch.assert_not_called()
 
     def test_fuzz_uncertain_failure_blocks_reuse(self):
-        passed = dict(ended="now", package="p", target="x", seconds="60", commit="a", uncommitted="no", result="passed")
+        from dataclasses import replace
+        passed = fuzz.Row("now", "p", "x", 60, "a", fuzz.Uncommitted.NO, fuzz.Result.PASSED, "")
         for result in ("failed", "no result"):
-            failed = dict(passed, uncommitted="unknown", result=result, seconds="1")
+            failed = replace(passed, uncommitted=fuzz.Uncommitted.UNKNOWN, result=fuzz.Result(result), seconds=1)
             with patch.object(fuzz, "same", return_value=True):
                 def eligible(history):
                     return fuzz.reuse(10, [], ("a", False), history)[0]
                 self.assertFalse(eligible([failed, passed]))
                 self.assertTrue(eligible([passed, failed, passed]))
-                self.assertFalse(eligible([dict(passed, seconds="1"), failed, passed]))
+                self.assertFalse(eligible([replace(passed, seconds=1), failed, passed]))
 
             with patch.object(fuzz, "same", side_effect=[None, True]):
-                skip, reason = fuzz.reuse(10, [], ("a", False), [dict(failed, uncommitted="no"), passed])
+                skip, reason = fuzz.reuse(10, [], ("a", False), [replace(failed, uncommitted=fuzz.Uncommitted.NO), passed])
                 self.assertFalse(skip)
                 self.assertIn("uncertain sources", reason)
 
     def test_fuzz_inventory_rejects_drift(self):
-        for output in ["target:x", "max-seconds:119\ntarget:x", "max-seconds:120\nmax-seconds:119\ntarget:x",
+        self.assertEqual(fuzz.inventory("app", "max-seconds:119\ntarget:replay\ntarget:run"), (["replay", "run"], 119))
+        for output in ["target:x", "max-seconds:0\ntarget:x", "max-seconds:120\nmax-seconds:119\ntarget:x",
                        "max-seconds:120\ntarget:x\ntarget:x", "max-seconds:120\ntarget:../x", "max-seconds:120"]:
             with self.assertRaises(SystemExit):
                 fuzz.inventory("app", output)
@@ -1358,6 +1399,20 @@ class Checks(unittest.TestCase):
         # The encoder of the server, and test data of straumr-crypto, straumr-pki and straumr-tls.
         self.assertGreaterEqual(outside, 3)
 
+    def test_historical_seconds_are_independent_of_the_engine(self):
+        with tempfile.TemporaryDirectory(dir=scratch()) as folder, patch.object(fuzz, "ROOT", Path(folder)):
+            log = fuzz.ROOT / fuzz.LOG
+            log.parent.mkdir()
+            log.write_text("| Ended | Package | Target | Seconds | Commit | Uncommitted | Result | Notes |\n"
+                           "|---|---|---|---|---|---|---|---|\n", encoding="utf-8")
+            row = fuzz.Row("2026-01-01 00:00:00", "app", "x", 3600, "abcdef123456",
+                           fuzz.Uncommitted.NO, fuzz.Result.PASSED, "ok")
+            fuzz.record(row)
+            self.assertEqual(list(fuzz.entries()), [row])
+            log.write_text(log.read_text(encoding="utf-8").replace("3600", "0"), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                list(fuzz.entries())
+
     def test_fuzz_log_reads_back(self):
         text = (fuzz.ROOT / fuzz.LOG).read_text(encoding="utf-8")
         # The script appends, so the table has to be last and end with a line of its own.
@@ -1367,10 +1422,10 @@ class Checks(unittest.TestCase):
         self.assertEqual(len(entries), len(table.splitlines()) - 1)
         for entry in entries:
             with self.subTest(entry=entry):
-                self.assertIn(entry["uncommitted"], ("yes", "no", "unknown"))
-                self.assertIn(entry["result"], ("passed", "failed", "no result"))
-                self.assertRegex(entry["ended"], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
-                self.assertRegex(entry["commit"], r"^[0-9a-f]{12,}$")
+                self.assertIn(entry.uncommitted, ("yes", "no", "unknown"))
+                self.assertIn(entry.result, ("passed", "failed", "no result"))
+                self.assertRegex(entry.ended, r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
+                self.assertRegex(entry.commit, r"^[0-9a-f]{12,}$")
 
     def test_fuzz_runs_are_logged_and_skipped(self):
         """With a repository of its own, and with a program in the place of brokkr."""
@@ -1394,46 +1449,46 @@ class Checks(unittest.TestCase):
                 fuzz.git("-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "--quiet",
                          "--allow-empty", "--message=test")
 
-            def run(*args, says="@fuzz-v1\tx\t7\tpassed\t5 runs", status=0, meanwhile=lambda: None):
+            def run(*args, says="@fuzz-v2\trun\tx\t7\tpassed\t5 runs", status=0, meanwhile=lambda: None):
                 """The last entry if there is a new one."""
                 before = len(list(fuzz.entries()))
 
                 def spawn(command, **_):
-                    self.assertEqual(command[:5], ["brokkr", "run", "app", "--", "x"])
+                    self.assertEqual(command[:6], ["brokkr", "run", "app", "--", "run", "x"])
                     meanwhile()
                     return Mock(stdout=StringIO(says + "\n"), wait=Mock(return_value=status))
                 popen = subprocess.Popen
                 # git is started by the same class.
-                with patch.object(fuzz, "targets", return_value=["x"]), patch.object(subprocess, "Popen", side_effect=lambda command, **options:
+                with patch.object(fuzz, "targets", return_value=(["x"], 120)), patch.object(subprocess, "Popen", side_effect=lambda command, **options:
                                   (spawn if command[0] == "brokkr" else popen)(command, **options)):
                     code = fuzz.main(["general", "run", *args])
                 new = list(fuzz.entries())
                 if len(new) == before:
                     self.assertEqual(code, 0)
                     return None
-                self.assertEqual((len(new), code), (before + 1, int(new[0]["result"] != "passed")))
-                return new[0]["uncommitted"], new[0]["result"], new[0]["notes"]
+                self.assertEqual((len(new), code), (before + 1, int(new[0].result != "passed")))
+                return new[0].uncommitted, new[0].result, new[0].notes
 
             fuzz.git("init", "--quiet")
             commit()
-            crash = f"@fuzz-v1\tx\t7\tfailed\tafter 3 runs, the last a | b, input in {root}{fuzz.os.sep}artifacts"
+            crash = f"@fuzz-v2\trun\tx\t7\tfailed\tafter 3 runs, the last a | b, input in {root}{fuzz.os.sep}artifacts"
             self.assertEqual(run("x", "--seconds", "10", says=crash, status=1),
                              ("no", "failed", "seed=7 failed after 3 runs, the last a / b, input in artifacts"))
             self.assertEqual(run("x", "--seconds", "10", says="error", status=101), ("no", "no result", "missing record, exit status 101"))
             # A pass that nothing says is none either.
             self.assertEqual(run("x", "--seconds", "10", says="x: passed", status=0), ("no", "no result", "missing record, exit status 0"))
-            self.assertEqual(run("x", "--seconds", "10", says="@fuzz-v1\tx\t7\tpassed\t5 runs", status=1),
+            self.assertEqual(run("x", "--seconds", "10", says="@fuzz-v2\trun\tx\t7\tpassed\t5 runs", status=1),
                              ("no", "no result", "inconsistent passed record, exit status 1"))
             self.assertEqual(run("x", "--seconds", "10"), ("no", "passed", "seed=7 passed 5 runs"))
             self.assertIsNone(run("x", "--seconds", "10"))
             self.assertIsNone(run("x", "--seconds", "9", "--seed", "4"))
-            with patch.object(fuzz, "targets", return_value=["x"]), patch.object(fuzz, "logged") as logged:
+            with patch.object(fuzz, "targets", return_value=(["x"], 120)), patch.object(fuzz, "logged") as logged:
                 self.assertEqual(fuzz.main(["general", "status", "--all"]), 0)
                 self.assertEqual(fuzz.main(["general", "history", "x"]), 0)
                 logged.assert_not_called()
                 self.assertIn("latest: passed", printed.getvalue())
                 self.assertIn("seed=7 failed", printed.getvalue())
-            with patch.object(fuzz, "targets", return_value=["x", "y", "z", "w"]), \
+            with patch.object(fuzz, "targets", return_value=(["x", "y", "z", "w"], 120)), \
                     patch.object(fuzz, "logged", side_effect=[("passed", ""), ("failed", ""), ("no result", "")]):
                 self.assertEqual(fuzz.main(["general", "run", "--all"]), 1)
                 self.assertIn("1 passed, 1 skipped, 1 failed, 1 no result", printed.getvalue())
@@ -1442,7 +1497,7 @@ class Checks(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     run(*args)
             for record, reason in [(crash, "failed"), ("", "missing record"),
-                                   ("@fuzz-v1\tx\t7\texpired\t0 left", "expired"),
+                                   ("@fuzz-v2\trun\tx\t7\texpired\t0 left", "expired"),
                                    (crash + "\n" + crash, "repeated record")]:
                 self.assertIn(reason, run("x", "--seconds", "1", "--again", says=record, status=1)[2])
                 self.assertEqual(run("x", "--seconds", "10")[1], "passed")
@@ -1523,7 +1578,7 @@ class Checks(unittest.TestCase):
 
             with self.assertRaises(KeyboardInterrupt):
                 run("x", "--seconds", "20", "--again", meanwhile=Mock(side_effect=KeyboardInterrupt))
-            self.assertEqual(next(fuzz.entries())["notes"], "stopped")
+            self.assertEqual(next(fuzz.entries()).notes, "stopped")
             with log.open("a", encoding="utf-8") as file:
                 file.write("| incomplete |\n")
             with self.assertRaisesRegex(SystemExit, "malformed row"):

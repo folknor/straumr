@@ -130,7 +130,19 @@ fn check(input: &[u8], messages: &[Message], end: End, output: &[u8], marks: &mu
 
 /// A message, with all the kinds of answers before it.
 fn seeds() -> Vec<Seed> {
-    let input = b"\x03\x10\x80\x30\xff\x81\x81\0\0\0\0a";
+    use straumr_fuzz_engine::wire::{Cue, code};
+    const ANSWERS: &[u8] = &[
+        code(16, Cue::Yielded),
+        code(128, Cue::Take(1)),
+        code(48, Cue::Interrupted),
+        code(255, Cue::Take(usize::MAX)),
+    ];
+    let input = [
+        &[u8::try_from(ANSWERS.len() - 1).unwrap()][..],
+        ANSWERS,
+        b"\x81\x81\0\0\0\0a",
+    ]
+    .concat();
     vec![Seed::new("text", input, &["message"])]
 }
 

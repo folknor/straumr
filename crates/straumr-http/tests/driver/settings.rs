@@ -194,7 +194,7 @@ fn driver_accepts_immediate_request_timeouts() {
     })
     .unwrap();
     let error = client
-        .send(Request::get("http://a/").unwrap())
+        .send(Request::get("http://a/").build().unwrap())
         .err()
         .unwrap();
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);
@@ -215,7 +215,7 @@ fn driver_checks_combined_field_limits_before_dialing() {
     cfg.limits.request_fields = RequestFields(0);
     let client = BlockingClient::try_new(cfg).unwrap();
     let error = client
-        .send(Request::get("http://a/").unwrap())
+        .send(Request::get("http://a/").build().unwrap())
         .err()
         .unwrap();
     assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::RequestFields));
@@ -273,7 +273,7 @@ fn driver_smallest_response_heads_fit() {
             .h2_response_header_list_size(straumr_http::H2ResponseHeaderListSize(42))
             .unwrap();
         let client = BlockingClient::try_new(cfg).unwrap();
-        let result = client.send(Request::get(&url).unwrap());
+        let result = client.send(Request::get(&url).build().unwrap());
         if fits {
             assert_eq!(result.unwrap().status, 204);
         } else {
@@ -407,7 +407,7 @@ fn documented_defaults_reach_the_peer_directly() {
         assert!(head(&mut s).starts_with("get /here http/1.1\r\n"));
         s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
     });
-    let request = Request::get("http://example.test/here").unwrap();
+    let request = Request::get("http://example.test/here").build().unwrap();
     assert_eq!(client.send(request).unwrap().status, 204);
     straumr_test_support::joined("the peer", patience(), peer);
 }

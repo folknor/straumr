@@ -1,4 +1,6 @@
 //! Accept-Encoding preferences in thousandths. Explicit exclusions win.
+//! The server ranks available representations. Clients that advertise what
+//! they can decode need the coding vocabulary but do no such ranking.
 use crate::RequestMessage;
 fn quality(s: &str) -> Option<u16> {
     let (whole, f) = s.split_once('.').unwrap_or((s, ""));
@@ -81,10 +83,8 @@ impl Preferences {
 /// ```
 /// use straumr_http_core::ContentCoding;
 /// use straumr_server::web::coding::ranked;
-/// # use straumr_http_core::h1::{ServerConn, ServerEvent};
-/// # let mut conn = ServerConn::new();
-/// # conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-/// # let Ok(ServerEvent::Request(head)) = conn.poll() else { panic!("a request") };
+/// # let req=straumr_server::web::Request::build(straumr_server::Method::GET,"/").header("host","a").body("").unwrap();
+/// # let head=req.head();
 /// // The request has no such field, and this is there as gzip and br only.
 /// let stored = [ContentCoding::Br, ContentCoding::Gzip];
 /// let sent = ranked(&head).find(|coding| stored.contains(coding));

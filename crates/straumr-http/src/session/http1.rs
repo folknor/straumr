@@ -53,7 +53,7 @@ impl Output {
         &mut self,
         conn: &mut h1::ClientConn,
         request: &Prepared,
-        target: &str,
+        forward: bool,
         login: Option<&HeaderValue>,
     ) -> Result<Option<h1::BodyToken>> {
         let fields: Vec<_> = request
@@ -61,8 +61,17 @@ impl Output {
             .iter()
             .map(straumr_http_core::HeaderField::from)
             .collect();
-        let mut head = h1::Request::new(request.method.clone(), target)
-            .generated_header("host", request.host.authority().as_str());
+        let host = &request.host;
+        let method = request.method.clone();
+        let mut head = if forward {
+            let head =
+                h1::Request::absolute(method, host.scheme(), host.authority(), host.target());
+            // Proxy authentication signed the sanitized URL of this same hop.
+            debug_assert_eq!(head.target(), host.url().as_str());
+            head
+        } else {
+            h1::Request::origin(method, host.authority(), host.target())
+        };
         if let Some(plan) = request.upload {
             // HTTP/1 can omit framing for an empty request body.
             head = match plan.length {
@@ -206,31 +215,6 @@ fn not_begun(e: straumr_http_core::UsageError) -> Error {
     Error::wire(WireFailure::Request1(e))
 }
 
-/// The limits are those that `Config::derive` gives the core. What it does not
-/// set is a default that no setting changes.
-#[test]
-fn fixed_framing_limits_retain_the_bound() {
-    for (over, kind) in [
-        (
-            straumr_http_core::OverLimit::CHUNK_DIGITS,
-            LimitKind::ResponseLine,
-        ),
-        (
-            straumr_http_core::OverLimit::EMPTY_CODINGS,
-            LimitKind::ResponseHeadBytes,
-        ),
-    ] {
-        assert_eq!(over.max(), 16);
-        assert_eq!(
-            Error::wire(WireFailure::Http1(straumr_http_core::HttpRule::OverLimit(
-                over
-            )))
-            .kind(),
-            ErrorKind::Limit(kind)
-        );
-    }
-}
-
 impl H1Engine {
     pub(super) fn let_go(&mut self) -> bool {
         // Bytes that the transport took of the head can still go out.
@@ -274,7 +258,7 @@ impl H1Engine {
         // a core of its own, whose token for the body is of no use.
         let mut out = Output::default();
         let mut scratch = h1::ClientConn::with_limits(*self.conn.limits());
-        out.begin(&mut scratch, request, uri, Some(&login))?;
+        out.begin(&mut scratch, request, true, Some(&login))?;
         let new = out.bytes.len();
         let body = &self.output()[old..];
         if body.len() > straumr_http_core::Output::remaining_capacity(&out) {
@@ -413,20 +397,15 @@ impl Engine for H1Engine {
     fn begin_prepared(&mut self, job: JobId, r: &Prepared) -> Result<((), Option<h1::BodyToken>)> {
         let host = &r.host;
         let forward = !matches!(self.forward, Forward::Direct);
-        let target = if forward {
-            host.url().as_str()
-        } else {
-            host.target().as_str()
-        };
         // Whatever fails from here on lets go of what the proxy had for this request, and the
         // connection is there for the next.
         let prepared = match &mut self.forward {
             Forward::Direct => None,
-            Forward::To(through) => Some(through.authorize(job, &r.method, target)?),
+            Forward::To(through) => Some(through.authorize(job, &r.method, host.url().as_str())?),
             Forward::Over => return Err(Error::invariant()),
         };
         let login = prepared.as_ref().and_then(|p| p.header.as_ref());
-        let token = self.out.begin(&mut self.conn, r, target, login)?;
+        let token = self.out.begin(&mut self.conn, r, forward, login)?;
         if let (Forward::To(through), Some(prepared)) = (&mut self.forward, prepared) {
             through.exchange = Some(prepared.exchange);
         }
@@ -513,6 +492,10 @@ impl Engine for H1Engine {
                 ExchangeEvent::Head {
                     status,
                     headers,
+                    drain: match (r.persistence(), r.framing()) {
+                        (h1::Persistence::KeepAlive, h1::BodyFraming::Length(n)) => Some(n),
+                        _ => None,
+                    },
                     end: r.framing() == h1::BodyFraming::None
                         && !matches!(r.persistence(), h1::Persistence::HandOff(_)),
                 }
@@ -529,8 +512,67 @@ impl Engine for H1Engine {
 }
 #[cfg(test)]
 mod tests {
+    /// The limits are those that `Config::derive` gives the core. What it does not
+    /// set is a default that no setting changes.
+    #[test]
+    fn fixed_framing_limits_retain_the_bound() {
+        for (over, kind) in [
+            (
+                straumr_http_core::OverLimit::CHUNK_DIGITS,
+                LimitKind::ResponseLine,
+            ),
+            (
+                straumr_http_core::OverLimit::EMPTY_CODINGS,
+                LimitKind::ResponseHeadBytes,
+            ),
+        ] {
+            assert_eq!(over.max(), 16);
+            assert_eq!(
+                Error::wire(WireFailure::Http1(straumr_http_core::HttpRule::OverLimit(
+                    over
+                )))
+                .kind(),
+                ErrorKind::Limit(kind)
+            );
+        }
+    }
     use super::*;
     use crate::testing::{forwards, forwards_one};
+
+    #[test]
+    fn both_proxy_logins_write_the_authorized_target() {
+        let request = Request::get("https://[::1]:444//path?q=%23#fragment")
+            .build()
+            .unwrap();
+        let host = OriginHost::from_url(request.url.clone()).unwrap();
+        let prepared = Prepared::for_engine(&request, &host);
+        for (forward, login) in [
+            (false, None),
+            (true, None),
+            (true, Some(HeaderValue::from_static("Basic YTpi"))),
+        ] {
+            let mut out = Output::default();
+            let _token = out
+                .begin(
+                    &mut h1::ClientConn::new(),
+                    &prepared,
+                    forward,
+                    login.as_ref(),
+                )
+                .unwrap();
+            let target = if forward {
+                host.url().as_str()
+            } else {
+                host.target().as_str()
+            };
+            assert!(
+                out.bytes.starts_with(
+                    format!("GET {target} HTTP/1.1\r\nhost: [::1]:444\r\n").as_bytes()
+                )
+            );
+            assert!(target.ends_with("//path?q=%23"));
+        }
+    }
 
     /// With what the proxy has to make ready first.
     fn begin(wire: &mut H1Engine, request: &Request, host: &OriginHost) -> Result<()> {
@@ -549,10 +591,11 @@ mod tests {
     #[test]
     fn what_send_refuses_is_never_the_readers_fault() {
         let mut wire = H1Engine::new(&SessionConfig::from(&Config::default()), None);
-        let mut request = Request::new(Method::POST, "http://example.com/")
-            .unwrap()
-            .body(Body::bytes("abc"));
-        request.expect_continue = true;
+        let request = Request::builder(Method::POST, "http://example.com/")
+            .body(Body::bytes("abc"))
+            .expect_continue()
+            .build()
+            .unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         let token = wire.begin(&request, &host).unwrap().1.unwrap();
         let refused = |wire: &mut H1Engine, bytes| {
@@ -660,7 +703,7 @@ mod tests {
             let hook = forwards_one(Box::new(Hook(Arc::clone(&asked))));
             let settings = SessionConfig::from(&Config::default());
             let mut wire = H1Engine::new(&settings, Some(hook));
-            let request = Request::get("http://example.com/").unwrap();
+            let request = Request::get("http://example.com/").build().unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             begin(&mut wire, &request, &host).unwrap();
             let now = Reading::system();
@@ -772,7 +815,7 @@ mod tests {
             });
             let settings = SessionConfig::from(&Config::default());
             let mut wire = H1Engine::new(&settings, Some(hook));
-            let mut request = Request::get("http://example.com/").unwrap();
+            let mut request = Request::get("http://example.com/").build().unwrap();
             request.method = method;
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             let begun = begin(&mut wire, &request, &host).err();
@@ -836,7 +879,7 @@ mod tests {
     fn nothing_answers_an_unsent_request_on_a_reused_connection() {
         const ANSWER: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
         let now = Reading::system();
-        let request = Request::get("http://example.com/").unwrap();
+        let request = Request::get("http://example.com/").build().unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         for sent in [0, 1] {
             let mut wire = H1Engine::new(&SessionConfig::from(&Config::default()), None);
@@ -868,7 +911,7 @@ mod tests {
     #[test]
     fn reusable_responses_release_the_input_storage() {
         let now = Reading::system();
-        let request = Request::get("http://example.com/").unwrap();
+        let request = Request::get("http://example.com/").build().unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         for size in [0, 8192] {
             let mut wire = H1Engine::new(&SessionConfig::from(&Config::default()), None);

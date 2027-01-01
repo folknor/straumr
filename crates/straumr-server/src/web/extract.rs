@@ -1,10 +1,9 @@
 //! Handlers whose arguments say what they need of the request.
 //!
-//! [`typed`] turns such an async function into one for [`App::route`](super::App::route),
+//! [`typed`] turns such an async function into one for [`Handler::future`](super::Handler::future),
 //! and [`typed_blocking`] a plain one into one for
-//! [`App::blocking_route`](super::App::blocking_route) and
-//! [`App::sync_route`](super::App::sync_route). Those of [`Routes`](super::Routes) take
-//! them as well.
+//! [`Handler::blocking`](super::Handler::blocking) and
+//! [`Handler::limited`](super::Handler::limited). Register the result with [super::Routes::add].
 //!
 //! ```
 //! # #[cfg(feature = "json")] {
@@ -47,7 +46,7 @@
 //!
 //! let shop = Arc::new(Shop { names: vec!["tea".into()] });
 //! let mut app = App::default();
-//! app.route(Method::PUT, "/goods/:id", BodyLimit(1 << 16), typed(&shop, rename))
+//! app.routes.add(Method::PUT, "/goods/:id", BodyLimit(1 << 16), straumr_server::web::Handler::future(typed(&shop, rename)))
 //!     .layer(|mut req, next| async move {
 //!         if let Err(reply) = headers::require_bearer(&req.head(), b"secret") {
 //!             return reply;
@@ -106,12 +105,11 @@
 //! With [`typed_blocking`] the arguments are made where the handler runs, on a thread that may
 //! block. So the code behind them may block there too, and what awaits holds the
 //! thread up for as long. In an async route it must not block. The place of a
-//! [`sync_route`](super::App::sync_route) is taken before. Nobody can interrupt that thread:
+//! [`Handler::limited`](super::Handler::limited) is taken before. Nobody can interrupt that thread:
 //! if the time of the request is up, or its client has left, while an argument is made, the
 //! handler runs all the same once it is there.
 //!
-//! [`App::collected_route`](super::App::collected_route) has received the body by the time
-//! it calls. Give it back to the request for a handler that wants it as an argument:
+//! [super::Handler::collected] receives the remaining body before invoking a typed handler.
 //!
 //! ```
 //! # #[cfg(feature = "json")] {
@@ -122,10 +120,7 @@
 //! let sum = typed_blocking(&(), |Json(numbers): Json<Vec<u32>>| Json(numbers.iter().sum::<u32>()));
 //! let few = Concurrency::new(4).queue(64, straumr_server::Timeout::After(Duration::from_secs(10)));
 //! let mut app = App::default();
-//! app.collected_route(Method::POST, "/sum", BodyLimit(1 << 20), &few, move |mut req, body| {
-//!     req.replace_content(body,None).unwrap();
-//!     sum(req)
-//! });
+//! app.routes.add(Method::POST, "/sum", BodyLimit(1 << 20), straumr_server::web::Handler::collected(&few,sum));
 //! # }
 //! ```
 use super::{Body, ContextInfo, NoValue, Params, Reply, Request, Task, Values};
@@ -234,13 +229,13 @@ pub trait FromRequest<S>: Sized {
     }
 }
 
-/// An async handler for [`route`](super::App::route), from a function of [typed
+/// An async handler for [super::Handler::future], from a function of [typed
 /// arguments](self). It is given a clone of `state`, which is most often an [`Arc`]. A handler
 /// that needs none has `&()`.
 ///
 /// Each handler can have another state. In a closure the types of the arguments have to be
 /// written out.
-pub fn typed<S, A, H: Handler<S, A>>(
+pub fn typed<S, A, H: TypedHandler<S, A>>(
     state: &S,
     handler: H,
 ) -> impl Fn(Request) -> Task<Reply> + Send + Sync + 'static + use<S, A, H>
@@ -250,8 +245,8 @@ where
     let shared = Arc::new((state.clone(), handler));
     move |req| H::call(Arc::clone(&shared), req)
 }
-/// [`typed`] for a synchronous handler, in a [`blocking_route`](super::App::blocking_route) or
-/// a [`sync_route`](super::App::sync_route).
+/// [`typed`] for a synchronous handler, in a [`Handler::blocking`](super::Handler::blocking) or
+/// a [`Handler::limited`](super::Handler::limited).
 pub fn typed_blocking<S, A, H: BlockingHandler<S, A>>(
     state: &S,
     handler: H,
@@ -271,7 +266,7 @@ where
     note = "every argument has to be a `FromRequestParts<{S}>` and `Send`, but for the last, which can be a `FromRequest<{S}>`",
     note = "it has to be async and `Send`, and return what turns into a `Reply`, or a `Result` of two such types"
 )]
-pub trait Handler<S, A>: Send + Sync + 'static {
+pub trait TypedHandler<S, A>: Send + Sync + 'static {
     #[doc(hidden)]
     fn call(shared: Arc<(S, Self)>, req: Request) -> Task<Reply>
     where
@@ -311,7 +306,7 @@ macro_rules! handlers {
     (@one $kind:ident ($($arg:ident)*) ($($last:ident)?)) => {
         // An argument is named after its type, and not every handler has one.
         #[allow(non_snake_case, unused_mut, unused_variables)]
-        impl<S, H, F, $($arg,)* $($last)?> Handler<S, $kind<($($arg,)* $($last,)?)>> for H
+        impl<S, H, F, $($arg,)* $($last)?> TypedHandler<S, $kind<($($arg,)* $($last,)?)>> for H
         where
             S: Send + Sync + 'static,
             H: Fn($($arg,)* $($last)?) -> F + Send + Sync + 'static,

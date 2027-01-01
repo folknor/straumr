@@ -453,7 +453,7 @@ fn a_timeout_can_be_off_or_huge() {
                 ..Config::default()
             })
             .unwrap();
-            let request = Request::get("http://example.invalid/").unwrap();
+            let request = Request::get("http://example.invalid/").build().unwrap();
             assert_eq!(client.send(request).unwrap().text().unwrap(), "ok");
         }
     }

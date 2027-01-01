@@ -42,7 +42,7 @@ proxy_challenge | accepted | bad token | digest | exchange | exhausted | last to
 proxy_reply | open
 proxy_url | proxy
 reference_diff | body | request | trailers | upgrade
-resume | acknowledged | gap | tag
+resume | acknowledged | content range | gap | tag
 sct | duplicate | known | unsupported | valid
 server_connection | HTTP/1.1 | HTTP/1.1 conversation | HTTP/2 | HTTP/2 conversation | answers behind the end | failed upload | handoff | joined pieces | late credit | out of time | read before write | refused
 sftp | authentication | host key | packet | payload | refusal | reply | version

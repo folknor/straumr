@@ -156,6 +156,7 @@ struct Exchange {
     info: RequestInfo,
     persistence: Persistence,
     body: BodyRead,
+    abandoned: bool,
 }
 
 enum BodyRead {
@@ -181,6 +182,7 @@ impl Exchange {
             info,
             response: ReplyPhase::Idle,
             persistence: info.wire.persistence,
+            abandoned: false,
             body: BodyRead::Reading {
                 decoder,
                 interim: ContinuePermission::Available,
@@ -836,7 +838,7 @@ impl ServerConn {
             (RequestPhase::Active(exchange), ReplyPhase::Idle) => (
                 exchange.info.method,
                 exchange.info.wire.version,
-                exchange.read(),
+                exchange.read() && !exchange.abandoned,
             ),
             (RequestPhase::Failed { method, version }, _) => (
                 method.unwrap_or(Kind::Get),
@@ -983,6 +985,17 @@ impl ServerConn {
             && let RequestPhase::Active(exchange) = &mut self.state
         {
             exchange.persistence = exchange.persistence.restrict(CloseReason::Disabled);
+        }
+    }
+
+    /// The application gave up reading the current request, even if the
+    /// decoder already reached its end. This prevents reuse and handoff
+    /// without changing parser progress or the connection configuration.
+    pub fn abandon_body(&mut self) {
+        if let RequestPhase::Active(exchange) = &mut self.state
+            && exchange.response == ReplyPhase::Idle
+        {
+            exchange.abandoned = true;
         }
     }
 

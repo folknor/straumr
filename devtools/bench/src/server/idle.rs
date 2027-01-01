@@ -27,32 +27,26 @@
 //! or another one, on the connection it had all along.
 
 mod peer;
+straumr_bench::control_words!(Order{Warm="warm",Open="open",First="round-1",Last="round-2",Finish="finish",Close="close"});
+use straumr_bench::wire::Version;
+
 use peer::peer;
 use straumr_bench::figure::field;
 
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Args, Failure, Outcome, Report, millis};
 use crate::process::{Process as Child, SpawnPeer as _};
-use futures_lite::AsyncRead;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpListener;
-use std::os::linux::net::SocketAddrExt as _;
-use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
-use std::pin::Pin;
+use std::io::Write;
 use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use straumr_bench::alloc;
 use straumr_bench::procfs::{cpu_ticks, resident_kib};
-use straumr_server::blocking::{self as callback, Decision, ReplySender, Wait};
-use straumr_server::web::blocking::{Event, Next};
-use straumr_server::web::{App, Config, Http2, Reply, blocking, runtime};
-use straumr_server::{
-    Admission, BodyLimit, ExchangeConfig, FinalStatus, HeadTimeouts, Method, Response,
-};
+use straumr_server::{Admission, blocking::ReplySender};
+mod running;
+use running::Running;
+use straumr_server::web::Config;
 
 /// Beyond every run, so that no time of the server's own ends a wait.
 const DAY: Duration = crate::common::DISTANT;
@@ -135,7 +129,7 @@ fn name_of<T: PartialEq>(table: &[(&'static str, T)], value: &T) -> &'static str
 struct Plan {
     server: Kind,
     state: State,
-    h2: bool,
+    version: Version,
     connections: usize,
 }
 impl Plan {
@@ -143,7 +137,7 @@ impl Plan {
         Ok(Self {
             server: named(args, "server", KINDS)?,
             state: named(args, "state", STATES)?,
-            h2: args.string("protocol")? == "h2",
+            version: Version::parse(args)?,
             connections: usize::try_from(args.u64("connections")?).map_err(|e| e.to_string())?,
         })
     }
@@ -160,17 +154,12 @@ impl Plan {
         }
     }
     fn protocol(self) -> &'static str {
-        if self.h2 { "h2" } else { "h1" }
+        self.version.name()
     }
 }
 
 #[path = "../generated/server_idle.rs"]
-mod commands;
-
-/// This bench's subcommands.
-pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    commands::run(name, args, report, markers)
-}
+pub(crate) mod commands;
 
 /// Byte `at` of every long body. The period is no power of two, so a block that is
 /// lost or sent twice shows.
@@ -180,6 +169,11 @@ fn pattern(at: usize) -> u8 {
 
 // The server's side.
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    entered: usize,
+    left: usize,
+}
 /// What the handlers know together.
 #[derive(Default)]
 struct Shared {
@@ -206,343 +200,16 @@ impl Shared {
         let _new = lock(&self.ids).insert(id);
         let _before = self.requests.fetch_add(1, SeqCst);
     }
-    fn counts(&self) -> (usize, usize) {
-        (self.entered.load(SeqCst), self.left.load(SeqCst))
+    fn counts(&self) -> Counts {
+        Counts {
+            entered: self.entered.load(SeqCst),
+            left: self.left.load(SeqCst),
+        }
     }
     fn progress(&self) -> Vec<usize> {
         let given = lock(&self.given);
         given.iter().map(|given| given.load(SeqCst)).collect()
     }
-}
-
-/// Counts a wait from here until this is dropped, however that comes about.
-struct Inside {
-    shared: Arc<Shared>,
-    good: bool,
-}
-impl Inside {
-    fn enter(shared: &Arc<Shared>) -> Self {
-        let _before = shared.entered.fetch_add(1, SeqCst);
-        Self {
-            shared: Arc::clone(shared),
-            good: false,
-        }
-    }
-    /// It ends as it should. A closure that calls this has all of it, where one that
-    /// set the field would take a copy of that alone.
-    fn well(&mut self) {
-        self.good = true;
-    }
-}
-impl Drop for Inside {
-    fn drop(&mut self) {
-        if self.good {
-            let _before = self.shared.good.fetch_add(1, SeqCst);
-        }
-        let _before = self.shared.left.fetch_add(1, SeqCst);
-    }
-}
-
-/// A body that is there at once, and knows how much of it was taken.
-struct Source {
-    given: Arc<AtomicUsize>,
-    len: usize,
-    /// None for an ordinary reply, and until the first read.
-    inside: Option<Inside>,
-    shared: Option<Arc<Shared>>,
-}
-impl Source {
-    fn ordinary() -> Self {
-        Self {
-            given: Arc::default(),
-            len: ORDINARY,
-            inside: None,
-            shared: None,
-        }
-    }
-    fn counted(shared: &Arc<Shared>) -> Self {
-        let given = Arc::default();
-        lock(&shared.given).push(Arc::clone(&given));
-        Self {
-            given,
-            len: STALLED,
-            inside: None,
-            shared: Some(Arc::clone(shared)),
-        }
-    }
-    fn reply(self) -> Reply {
-        let len = self.len as u64;
-        Reply::stream(FinalStatus::OK, Some(len), self)
-    }
-}
-impl AsyncRead for Source {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        if let Some(shared) = self.shared.take() {
-            self.inside = Some(Inside::enter(&shared));
-        }
-        let at = self.given.load(SeqCst);
-        let n = buf.len().min(self.len - at);
-        for (offset, byte) in buf.iter_mut().take(n).enumerate() {
-            *byte = pattern(at + offset);
-        }
-        self.given.store(at + n, SeqCst);
-        if at + n == self.len
-            && let Some(inside) = &mut self.inside
-        {
-            inside.well();
-        }
-        Poll::Ready(Ok(n))
-    }
-}
-
-fn done() -> Response {
-    Response::new(FinalStatus::OK).body(DONE)
-}
-
-fn app(plan: Plan, shared: &Arc<Shared>) -> App {
-    let mut app = App::default();
-    app.max_workers(plan.places());
-    let all = Arc::clone(shared);
-    app.route(Method::GET, "/", BodyLimit(0), move |req| {
-        all.request(req.info().connection.id);
-        async { Source::ordinary().reply() }
-    });
-    let all = Arc::clone(shared);
-    match plan.state {
-        State::Async => {
-            app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info().connection.id);
-                let all = Arc::clone(&all);
-                async move {
-                    // Before it counts as waiting, so that no release is missed.
-                    let mut release = all.release.subscribe();
-                    let mut inside = Inside::enter(&all);
-                    inside.good = release.wait_for(|released| *released).await.is_ok();
-                    done()
-                }
-            });
-        }
-        State::Sync => {
-            app.blocking_route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info().connection.id);
-                let mut inside = Inside::enter(&all);
-                inside.good = req.info().wait_stop(DAY);
-                done()
-            });
-        }
-        State::Stalled => {
-            app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info().connection.id);
-                let reply = Source::counted(&all).reply();
-                async { reply }
-            });
-        }
-        State::Session => {
-            app.blocking_route(Method::GET, "/session", BodyLimit(0), move |req| {
-                all.request(req.info().connection.id);
-                session(&all)
-            });
-        }
-        State::Idle | State::Watched => {}
-    }
-    app
-}
-
-/// Echoes what comes, as a WebSocket without its frames would.
-fn session(shared: &Arc<Shared>) -> Reply {
-    let shared = Arc::clone(shared);
-    Reply::session(Response::switching_protocols(PROTOCOL), move |up, _| {
-        let mut stream = up.stream;
-        stream.write_all(&up.leftover)?;
-        let mut inside = Inside::enter(&shared);
-        Ok(move |event: Event| {
-            if event == Event::Stopping {
-                return Ok(Next::Close);
-            }
-            let mut buf = [0; 256];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => {
-                        inside.well();
-                        return Ok(Next::Close);
-                    }
-                    Ok(n) => stream.write_all(buf.get(..n).unwrap_or_default())?,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Next::Wait),
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        })
-    })
-}
-
-fn web_config(plan: Plan) -> Config {
-    let mut config = Config::default();
-    config.exchange.head_timeouts = patient();
-    config.transport.write_timeout = straumr_base::time::Timeout::After(DAY);
-    config.http2 = Some(Http2::default().with_prior_knowledge(plan.h2));
-    config
-}
-fn patient() -> HeadTimeouts {
-    HeadTimeouts {
-        head: straumr_base::time::Timeout::After(DAY),
-        idle: Some(straumr_base::time::Timeout::After(DAY)),
-    }
-}
-
-/// The server, on a thread of its own.
-struct Running {
-    /// How a client finds it: an address, or `@` and an abstract name.
-    address: String,
-    stop: Option<Box<dyn FnOnce()>>,
-    thread: JoinHandle<io::Result<()>>,
-}
-
-enum Door {
-    Tcp(TcpListener),
-    Unix(UnixListener),
-}
-impl Door {
-    fn open(plan: Plan) -> io::Result<(Self, String)> {
-        if plan.state == State::Stalled {
-            // No file is left behind, and no path is too long.
-            let name = format!("straumr-bench-idle-{}", std::process::id());
-            let listener = UnixListener::bind_addr(&UnixAddr::from_abstract_name(&name)?)?;
-            return Ok((Self::Unix(listener), format!("@{name}")));
-        }
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let address = listener.local_addr()?.to_string();
-        Ok((Self::Tcp(listener), address))
-    }
-}
-
-impl Running {
-    fn start(plan: Plan, shared: &Arc<Shared>) -> io::Result<Self> {
-        let (door, address) = Door::open(plan)?;
-        let (stop, thread) = match plan.server {
-            Kind::Blocking => Self::blocking(plan, shared, door)?,
-            Kind::Tokio => Self::tokio(plan, shared, door)?,
-            Kind::Callback => Self::callback(plan, shared, door)?,
-        };
-        Ok(Self {
-            address,
-            stop: Some(stop),
-            thread,
-        })
-    }
-
-    fn blocking(plan: Plan, shared: &Arc<Shared>, door: Door) -> io::Result<Started> {
-        let mut server = blocking::Server::new(app(plan, shared));
-        server.config = web_config(plan);
-        server.admission = plan.admission();
-        server.worker_idle_timeout = straumr_base::time::Timeout::After(WORKER_IDLE);
-        let server = match door {
-            Door::Tcp(listener) => server.tcp(listener),
-            Door::Unix(listener) => server.unix(listener),
-        };
-        let handle = server.shutdown_handle();
-        let thread = thread().spawn(move || server.serve().map(drop))?;
-        Ok((Box::new(move || handle.shutdown()), thread))
-    }
-
-    fn tokio(plan: Plan, shared: &Arc<Shared>, door: Door) -> io::Result<Started> {
-        let mut server = runtime::Server::new(app(plan, shared));
-        server.config = web_config(plan);
-        server.admission = plan.admission();
-        server.worker_idle_timeout = straumr_base::time::Timeout::After(WORKER_IDLE);
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let runtime = crate::runtime::current().enable_all().build()?;
-        let serve = async move {
-            let stopped = async { drop(rx.await) };
-            match door {
-                Door::Tcp(listener) => {
-                    listener.set_nonblocking(true)?;
-                    let listener = tokio::net::TcpListener::from_std(listener)?;
-                    server.tcp(listener, stopped).await
-                }
-                Door::Unix(listener) => {
-                    listener.set_nonblocking(true)?;
-                    let listener = tokio::net::UnixListener::from_std(listener)?;
-                    server.unix(listener, stopped).await
-                }
-            }
-        };
-        let thread = thread().spawn(move || runtime.block_on(serve).map(drop))?;
-        Ok((Box::new(|| drop(tx)), thread))
-    }
-
-    fn callback(plan: Plan, shared: &Arc<Shared>, door: Door) -> io::Result<Started> {
-        let Door::Tcp(listener) = door else {
-            return Err(io::Error::other("the callback server has TCP alone"));
-        };
-        let watched = plan.state == State::Watched;
-        let mut config = callback::Config {
-            // Whoever watches for clients that leave has one exchange with each.
-            exchange: if watched {
-                ExchangeConfig::default()
-            } else {
-                ExchangeConfig::streaming()
-            },
-            admission: plan.admission(),
-            ..callback::Config::default()
-        };
-        config.exchange.head_timeouts = patient();
-        config.transport.write_timeout = straumr_base::time::Timeout::After(DAY);
-        let server = callback::Server::from_listener(listener, config)?;
-        let handle = server.shutdown_handle();
-        let shared = Arc::clone(shared);
-        let ordinary: Arc<[u8]> = (0..ORDINARY).map(pattern).collect();
-        let serve = move || {
-            server.serve_with_context(
-                if watched {
-                    straumr_server::blocking::Monitoring::Disconnect(Default::default())
-                } else {
-                    straumr_server::blocking::Monitoring::Off
-                },
-                move |head, ctx| {
-                    shared.request(ctx.id());
-                    let waits = head.path() == "/wait";
-                    let (shared, ordinary) = (Arc::clone(&shared), Arc::clone(&ordinary));
-                    Decision::ReadBody(move |_: Result<_, _>, ctx: &callback::Context<'_>| {
-                        if !waits {
-                            return Ok(Response::new(FinalStatus::OK).body(ordinary.to_vec()));
-                        }
-                        let (reply, replied) = callback::reply_channel();
-                        lock(&shared.replies).push(reply);
-                        let mut inside = Inside::enter(&shared);
-                        let waited = ctx.wait(&replied, ctx.now() + DAY)?;
-                        inside.good = matches!(waited, Wait::Ready(()));
-                        Ok(done())
-                    })
-                },
-            )
-        };
-        let thread = thread().spawn(move || serve().map(drop))?;
-        Ok((Box::new(move || handle.shutdown()), thread))
-    }
-
-    /// Have it stop, once.
-    fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop();
-        }
-    }
-
-    fn finish(mut self) -> Outcome {
-        self.stop();
-        self.thread
-            .join()
-            .map_err(|_| "the server panicked".to_owned())?
-            .map_err(|e| format!("the server: {e}"))
-    }
-}
-type Started = (Box<dyn FnOnce()>, JoinHandle<io::Result<()>>);
-fn thread() -> std::thread::Builder {
-    std::thread::Builder::new().name("idle-server".into())
 }
 
 // The observation.
@@ -561,7 +228,9 @@ impl Clients {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn_peer()
-            .map_err(|e| format!("cannot start the clients: {e}"))?;
+            .map_err(|e| {
+                crate::common::Class::Peer.error(format!("cannot start the clients: {e}"))
+            })?;
         let orders = child.stdin.take();
         let answers = child.lines(|_| true)?;
         Ok(Self {
@@ -570,21 +239,25 @@ impl Clients {
             answers,
         })
     }
-    fn order(&mut self, order: &str) -> Outcome {
+    fn order(&mut self, signal: Order) -> Outcome {
+        let order = signal.text();
         let orders = self.orders.as_mut().ok_or("the clients are gone")?;
         writeln!(orders, "{order}").map_err(|e| format!("{order}: {e}"))?;
         let line = self.answers.next(order, step_limit())?;
-        if line == order {
+        if Order::parse(&line)? == signal {
             Ok(())
         } else {
-            Err(format!("the clients answered {order} with {line:?}"))
+            Err(crate::common::Class::Peer
+                .error(format!("the clients answered {order} with {line:?}")))
         }
     }
     fn alive(&mut self) -> Outcome {
         match self.child.try_wait() {
             Ok(None) => Ok(()),
-            Ok(Some(status)) => Err(format!("the clients ended with {status}")),
-            Err(e) => Err(format!("the clients: {e}")),
+            Ok(Some(status)) => {
+                Err(crate::common::Class::Peer.error(format!("the clients ended with {status}")))
+            }
+            Err(e) => Err(crate::common::Class::Peer.error(format!("the clients: {e}"))),
         }
     }
     fn finish(mut self) -> Outcome {
@@ -599,7 +272,7 @@ fn until(
     clients: &mut Clients,
     server: &Running,
     what: &str,
-    counts: (usize, usize),
+    counts: Counts,
 ) -> Outcome {
     let start = Instant::now();
     loop {
@@ -610,52 +283,21 @@ fn until(
         }
         clients.alive()?;
         if ended {
-            return Err(format!("the server ended before {what}"));
+            return Err(format!("the server ended before {what}").into());
         }
         if start.elapsed() > step_limit() {
-            let (entered, left) = shared.counts();
-            return Err(format!("{what}: {entered} have begun and {left} are over"));
+            let Counts { entered, left } = shared.counts();
+            return Err(format!("{what}: {entered} have begun and {left} are over").into());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// A thread by its number and start time, since a number can be used again.
-type Task = (u32, u64);
-
-/// The voluntary context switches of each thread.
-fn switches() -> Result<BTreeMap<Task, u64>, Failure> {
-    let mut all = BTreeMap::new();
-    let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?;
-    for task in tasks {
-        let task = task.map_err(|e| e.to_string())?;
-        let read = |file| std::fs::read_to_string(task.path().join(file));
-        let (Ok(status), Ok(stat)) = (read("status"), read("stat")) else {
-            continue; // the thread ended while we looked
-        };
-        let count = status
-            .lines()
-            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
-            .and_then(|count| count.trim().parse().ok())
-            .ok_or("a thread without a count of its context switches")?;
-        // Field 22. The name before it may have spaces, and ends with the last `)`.
-        let started = stat
-            .rsplit(')')
-            .next()
-            .and_then(|rest| rest.split_whitespace().nth(19))
-            .and_then(|ticks| ticks.parse().ok())
-            .ok_or("a thread without a start time")?;
-        let id = task.file_name().to_string_lossy().parse();
-        let id = id.map_err(|e| format!("a thread's number: {e}"))?;
-        let _new = all.insert((id, started), count);
-    }
-    Ok(all)
-}
-
+use straumr_bench::procfs::{Task, switches};
 /// Everything that is read on both sides of the window.
 struct Sample {
     at: Instant,
-    counts: (usize, usize),
+    counts: Counts,
     progress: Vec<usize>,
     switches: BTreeMap<Task, u64>,
     resident: usize,
@@ -714,7 +356,11 @@ fn each(kib: usize, baseline: usize, connections: usize) -> Result<i64, Failure>
     Ok((signed(kib)? - signed(baseline)?) * 1024 / signed(connections)?)
 }
 
-fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+fn observe(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
     let command = crate::process::Role::ServerIdlePeer.with_plan(args)?;
     let plan = Plan::parse(args)?;
     let seconds = args.u64("seconds")?;
@@ -722,13 +368,12 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let observation = Duration::from_secs(seconds);
     let n = plan.connections;
 
-    let mut phases = Phases::start(markers);
     let shared = Arc::new(Shared::default());
     let mut server = Running::start(plan, &shared).map_err(|e| format!("starting: {e}"))?;
     let mut clients = Clients::start(command, &server.address)?;
     std::thread::sleep(RETIRE);
     let fresh = switches()?.len();
-    clients.order("warm")?;
+    clients.order(Order::Warm)?;
     std::thread::sleep(RETIRE);
     // A thread that it has started for good is in the baseline.
     let start = Instant::now();
@@ -739,12 +384,21 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let baseline = resident_kib()?;
     let allocation = alloc::COUNTING.then(alloc::Window::open);
 
-    clients.order("open")?;
+    clients.order(Order::Open)?;
     let inside = if plan.state == State::Idle { 0 } else { n };
-    until(&shared, &mut clients, &server, "all wait", (inside, 0))?;
+    until(
+        &shared,
+        &mut clients,
+        &server,
+        "all wait",
+        Counts {
+            entered: inside,
+            left: 0,
+        },
+    )?;
     let warm = if plan.state.rests() {
         let start = Instant::now();
-        clients.order("round-1")?;
+        clients.order(Order::First)?;
         let took = start.elapsed();
         std::thread::sleep(HELD);
         let warm = (resident_kib()?, live(allocation.as_ref()));
@@ -757,36 +411,45 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
     let before = Sample::before(&shared, allocation.as_ref())?;
     drop(allocation);
-    phases.open_window();
+    let measuring = setup.open();
     std::thread::sleep(observation);
-    let window = phases.close_window();
+    let measured = measuring.close();
+    let window = measured.duration();
     let after = Sample::after(&shared)?;
     // What the allocator had kept for itself is gone after that.
     let trimmed = alloc::trim().then(resident_kib).transpose()?;
 
     for (sample, end) in [(&before, "start"), (&after, "end")] {
-        if sample.counts != (inside, 0) {
-            let (entered, left) = sample.counts;
+        if sample.counts
+            != (Counts {
+                entered: inside,
+                left: 0,
+            })
+        {
+            let Counts { entered, left } = sample.counts;
             return Err(format!(
                 "{entered} had begun and {left} were over at the {end} of the window"
-            ));
+            )
+            .into());
         }
         let stuck = |given: &usize| (1..STALLED).contains(given);
         if plan.state == State::Stalled
             && !(sample.progress.len() == n && sample.progress.iter().all(stuck))
         {
-            return Err(format!("a reply was not stuck at the {end} of the window"));
+            return Err(crate::common::Class::Void
+                .error(format!("a reply was not stuck at the {end} of the window")));
         }
     }
     if before.progress != after.progress {
-        return Err("a stalled reply went on".to_owned());
+        return Err("a stalled reply went on".to_owned().into());
     }
+    report.measure(field::KNOB_TOLERANCE, millis(TOLERANCE));
     if window > observation + TOLERANCE {
-        return Err(format!("the observation took {window:?}"));
+        return Err(crate::common::Class::Void.error(format!("the observation took {window:?}")));
     }
 
     match plan.state {
-        State::Idle | State::Session => clients.order("round-2")?,
+        State::Idle | State::Session => clients.order(Order::Last)?,
         State::Async => {
             let _before = shared.release.send_replace(true);
         }
@@ -800,29 +463,32 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         State::Stalled => {}
     }
     if !plan.state.rests() {
-        clients.order("finish")?;
+        clients.order(Order::Finish)?;
     }
     // They say so once they have closed, and a session hears of that.
-    clients.order("close")?;
+    clients.order(Order::Close)?;
     until(
         &shared,
         &mut clients,
         &server,
         "all are over",
-        (inside, inside),
+        Counts {
+            entered: inside,
+            left: inside,
+        },
     )?;
     if shared.good.load(SeqCst) != inside {
-        return Err("a wait did not end as it should".to_owned());
+        return Err("a wait did not end as it should".to_owned().into());
     }
     let ids = lock(&shared.ids).len();
     let requests = shared.requests.load(SeqCst);
     let expected = 1 + if plan.state == State::Idle { 3 * n } else { n };
     if (ids, requests) != (n + 1, expected) {
-        return Err(format!("{requests} requests on {ids} connections"));
+        return Err(format!("{requests} requests on {ids} connections").into());
     }
     clients.finish()?;
     server.finish()?;
-    phases.finish(report);
+    let finished = measured.finish(report);
 
     report.describe(field::SERVER, name_of(KINDS, &plan.server));
     report.describe(field::STATE, name_of(STATES, &plan.state));
@@ -887,5 +553,5 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         field::VOLUNTARY_SWITCHES_PER_CONNECTION_S,
         switched as f64 / n as f64 / scanned.as_secs_f64(),
     );
-    Ok(())
+    Ok(finished)
 }

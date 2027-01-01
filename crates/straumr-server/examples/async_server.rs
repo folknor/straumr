@@ -15,11 +15,11 @@ const ADDRESS: &str = "127.0.0.1:8081";
 async fn main() -> io::Result<()> {
     let listener = TcpListener::bind(ADDRESS).await?;
     let mut app = App::default();
-    app.route(
+    app.routes.add(
         straumr_server::Method::GET,
         "/ws",
         BodyLimit(0),
-        |req| async move {
+        straumr_server::web::Handler::future(|req| async move {
             let Some(wire) = req.http1() else {
                 return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST)
                     .into();
@@ -34,7 +34,7 @@ async fn main() -> io::Result<()> {
                 }
                 Err(refused) => refused.response().into(),
             }
-        },
+        }),
     );
     Server::new(app).tcp(listener, pending()).await.map(drop)
 }

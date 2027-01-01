@@ -1,6 +1,6 @@
 //! Read the complete invocation before any setup. Keep paths as OS strings.
 //! The executable checks identities against the actual private key material.
-use crate::common::{Args, Outcome, Report, read_fixture};
+use crate::common::{Args, Outcome, Report};
 use crate::common::{Origin, Unit};
 use std::collections::BTreeMap;
 use straumr_crypto::ec::CurveId;
@@ -30,7 +30,7 @@ impl Plan<'_> {
             return if optional {
                 Ok(())
             } else {
-                Err(format!("--{key} is required"))
+                Err(format!("--{key} is required").into())
             };
         };
         if matches!(domain, Domain::Path) {
@@ -43,15 +43,15 @@ impl Plan<'_> {
             Domain::Integer(min, max, unit) => {
                 let n = text.parse::<u64>().map_err(|e| format!("--{key}: {e}"))?;
                 if !(min..=max).contains(&n) || n.to_string() != text {
-                    return Err(format!(
-                        "--{key}: expected {min} to {max}, no leading zeros"
-                    ));
+                    return Err(
+                        format!("--{key}: expected {min} to {max}, no leading zeros").into(),
+                    );
                 }
                 self.numbers.insert(key, (n, unit));
             }
             Domain::Choice(values) => {
                 if !values.contains(&text.as_str()) {
-                    return Err(format!("--{key} {text:?}: expected one of {values:?}"));
+                    return Err(format!("--{key} {text:?}: expected one of {values:?}").into());
                 }
                 self.words.insert(key, text);
             }
@@ -66,8 +66,8 @@ impl Plan<'_> {
             .forwarded(key)
             .ok_or_else(|| format!("missing --{key}"))?;
         let loaded = PrivateKeyReadOptions::new()
-            .read_der(&read_fixture(path.as_ref())?)
-            .map_err(|e| format!("--{key}: {e:?}"))?;
+            .read_der(&crate::fixture::Fixture::Object.read(path.as_ref())?)
+            .map_err(|e| crate::common::Class::Fixture.error(format!("--{key}: {e:?}")))?;
         self.words.insert(name, key_name(&loaded.key.public_key()));
         Ok(())
     }
@@ -82,7 +82,13 @@ impl Plan<'_> {
 }
 
 pub fn preflight(name: &str, args: &mut Args, report: &mut Report) -> Outcome {
-    validate(name, args, report).map_err(|reason| args.reject(reason))
+    validate(name, args, report).map_err(|reason| {
+        if reason.class == crate::common::Class::Workload {
+            args.reject(reason.to_string())
+        } else {
+            reason
+        }
+    })
 }
 
 pub fn validate(name: &str, args: &Args, report: &mut Report) -> Outcome {
@@ -157,9 +163,9 @@ mod tests {
             )
         };
         for ms in [800, 1000, 1200] {
-            assert!(run(ms).unwrap_err().contains("ambiguous"));
+            assert!(run(ms).unwrap_err().to_string().contains("ambiguous"));
         }
-        assert!(run(50001).unwrap_err().contains("50000"));
+        assert!(run(50001).unwrap_err().to_string().contains("50000"));
     }
 
     #[test]
@@ -180,7 +186,7 @@ mod tests {
             )
         };
         run("p256").unwrap();
-        assert!(run("p384").unwrap_err().contains("ecdsa-p256"));
+        assert!(run("p384").unwrap_err().to_string().contains("ecdsa-p256"));
     }
 
     #[test]
@@ -203,7 +209,7 @@ mod tests {
 }
 
 #[test]
-fn peer_observation_bounds_are_usage_errors() {
+fn observation_bounds_are_usage_errors() {
     for value in [0, 1, 600, 601, u64::MAX] {
         let text = format!("--seconds {value} --connections 1 --protocol h1 --deadline no");
         let mut args =

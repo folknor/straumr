@@ -39,14 +39,16 @@ impl Name {
                 .iter()
                 .map(|attribute| {
                     let value = match &attribute.value {
-                        Some(NameValue::Text(text)) => encode_string(tag::UTF8_STRING, text),
+                        Some(NameValue::Text(text)) => {
+                            encode_string(tag::TextTag::UTF8_STRING, text)
+                        }
                         Some(NameValue::Bits(_)) | None => attribute.der.to_vec(),
                     };
                     encode_sequence(&[encode_oid(attribute.oid), value].concat())
                 })
                 .collect();
             attributes.sort_unstable();
-            key.extend_from_slice(&encode_tlv(tag::SET, &attributes.concat()));
+            key.extend_from_slice(&encode_tlv(tag::Tag::SET, &attributes.concat()));
         }
         encode_sequence(&key)
     }

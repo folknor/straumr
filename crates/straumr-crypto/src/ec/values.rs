@@ -308,6 +308,13 @@ impl<C: CurveParams<L>, const L: usize> Affine<C, L> {
     }
 }
 
+impl<C, const L: usize> PartialEq for Affine<C, L> {
+    fn eq(&self, other: &Self) -> bool {
+        self.x == other.x && self.y == other.y
+    }
+}
+impl<C, const L: usize> Eq for Affine<C, L> {}
+
 impl<C, const L: usize> Clone for Affine<C, L> {
     fn clone(&self) -> Self {
         Self {

@@ -129,13 +129,13 @@ impl Link<Transport> {
     }
     /// Read without waiting, including any input held by the driver.
     #[cfg(feature = "h2")]
-    pub fn read_at_once(&mut self, buf: &mut [u8]) -> Transfer<crate::time::Step<ReadNow>> {
+    pub fn read_at_once(&mut self, buf: &mut [u8]) -> Transfer<ReadNow> {
         if !self.ahead.rest().is_empty() && !buf.is_empty() {
             self.remaining()?;
             let held = ReadNow::plain(Some(self.ahead.take(buf)));
-            return Ok(crate::time::Step::Done(held));
+            return Ok(held);
         }
-        crate::time::step(self.arrived_at_once(buf))
+        self.arrived_at_once(buf)
     }
     /// The same past what a look has found before.
     pub fn arrived_at_once(&self, buf: &mut [u8]) -> Transfer<ReadNow> {
@@ -210,7 +210,7 @@ fn a_standalone_connection_has_one_deadline() {
             Ok(1)
         }
         fn write_within(&mut self, _: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
-            unreachable!("it only reads")
+            panic!("it only reads")
         }
         fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())

@@ -22,8 +22,7 @@ pub(super) fn parse_kdf<'a>(
     let mut p = parameter_sequence(algorithm)?;
     let salt = p.read_octet_string()?;
     limits.validate_salt_len(salt.len())?;
-    let iter_bytes = p.read_integer_body()?;
-    let iterations = iteration_count_to_u32(iter_bytes)?;
+    let iterations = iteration_count_to_u32(&mut p)?;
     let iterations = limits.validate_iterations(iterations)?;
 
     // Optional keyLength: skip if present (we always derive 32 bytes for
@@ -31,8 +30,7 @@ pub(super) fn parse_kdf<'a>(
     if let Some(tag) = p.peek_tag()
         && tag == crate::der::tag::INTEGER
     {
-        let kl_bytes = p.read_integer_body()?;
-        let kl = integer_to_u32(kl_bytes)?;
+        let kl = integer_to_u32(&mut p)?;
         if kl as usize != KEY_LEN {
             return Err(Error::KeyLength);
         }
@@ -87,7 +85,7 @@ impl CipherParams {
         }
     }
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(super) fn encode(&self) -> Encoded {
         match self {
             Self::Aes256Gcm { nonce } => encode_aes256_gcm_algid(&nonce.0),
             Self::Aes256Cbc { iv } => encode_aes256_cbc_algid(iv),
@@ -114,7 +112,7 @@ impl CipherParams {
             let icv = if let Some(tag) = gcm.peek_tag()
                 && tag == crate::der::tag::INTEGER
             {
-                integer_to_u32(gcm.read_integer_body()?)?
+                integer_to_u32(&mut gcm)?
             } else {
                 12
             };
@@ -142,54 +140,52 @@ impl CipherParams {
 /// envelope (keyLength, GCM ICV length); the iteration count goes through
 /// [`iteration_count_to_u32`] so that an absurd count is reported as a KDF
 /// parameter problem instead.
-pub(super) fn integer_to_u32(bytes: &[u8]) -> Result<u32, Error> {
-    integer_to_u32_or(bytes, Error::BadEncoding)
+pub(super) fn integer_to_u32(reader: &mut Reader<'_>) -> Result<u32, Error> {
+    integer_to_u32_or(reader, Error::BadEncoding)
 }
 
 /// [`integer_to_u32`] for the PBKDF2 iteration count: a value wider than 32
 /// bits is above any sane ceiling, so it is classified as
 /// [`Error::IterationOverflow`] rather than a bare encoding error.
-pub(super) fn iteration_count_to_u32(bytes: &[u8]) -> Result<u32, Error> {
-    integer_to_u32_or(bytes, Error::IterationOverflow)
+pub(super) fn iteration_count_to_u32(reader: &mut Reader<'_>) -> Result<u32, Error> {
+    integer_to_u32_or(reader, Error::IterationOverflow)
 }
 
-pub(super) fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {
-    crate::der::unsigned_u32(bytes)?.ok_or(too_big)
+fn integer_to_u32_or(reader: &mut Reader<'_>, too_big: Error) -> Result<u32, Error> {
+    reader.read_unsigned_integer()?.as_u32().ok_or(too_big)
 }
 
 /// Encodes PBKDF2 parameters with explicit PRF.
-pub(super) fn encode_pbkdf2_algid(salt: &[u8], kdf: &ValidatedKdf) -> Vec<u8> {
+pub(super) fn encode_pbkdf2_algid(salt: &[u8], kdf: &ValidatedKdf) -> Encoded {
     let iterations = kdf.iterations.get();
     let prf_oid = kdf.prf.oid();
     // PRF: SEQUENCE { OID hmacWithSHAxxx, NULL parameters }.
-    let prf = algorithm_identifier(prf_oid, crate::der::Parameters::Null);
+    let prf = Encoded::algorithm(prf_oid, crate::der::Parameters::Null);
     let iter_be = iterations.to_be_bytes();
-    let params =
-        encode_sequence(&[encode_octet_string(salt), encode_integer(&iter_be), prf].concat());
-    algorithm_identifier(
+    let params = Encoded::sequence([Encoded::octets(salt), Encoded::integer(&iter_be), prf]);
+    Encoded::algorithm(
         algorithm_oid::PBKDF2,
-        crate::der::Parameters::element(&params).expect("one encoded parameter"),
+        crate::der::Parameters::Encoded(&params),
     )
 }
 
 /// Encodes the AES-256-CBC-PAD cipher AlgorithmIdentifier.
-pub(super) fn encode_aes256_cbc_algid(iv: &[u8; CBC_BLOCK_LEN]) -> Vec<u8> {
-    algorithm_identifier(
+pub(super) fn encode_aes256_cbc_algid(iv: &[u8; CBC_BLOCK_LEN]) -> Encoded {
+    Encoded::algorithm(
         CipherChoice::Aes256Cbc.oid(),
-        crate::der::Parameters::element(&encode_octet_string(iv)).expect("one encoded parameter"),
+        crate::der::Parameters::Encoded(&crate::der::Encoded::octets(iv)),
     )
 }
 
 /// Encodes the AES-256-GCM cipher AlgorithmIdentifier (RFC 5084).
-pub(super) fn encode_aes256_gcm_algid(nonce: &[u8; Nonce96::LEN]) -> Vec<u8> {
+pub(super) fn encode_aes256_gcm_algid(nonce: &[u8; Nonce96::LEN]) -> Encoded {
     // GCMParameters SEQUENCE { nonce OCTET STRING, icvlen INTEGER }.
     // We always emit icvlen = 16 (omitting the field would mean DEFAULT
     // 12; explicit 16 is unambiguous and within our supported set).
     let icvlen_be = AeadTag::LEN.to_be_bytes();
-    let params =
-        encode_sequence(&[encode_octet_string(nonce), encode_integer(&icvlen_be)].concat());
-    algorithm_identifier(
+    let params = Encoded::sequence([Encoded::octets(nonce), Encoded::integer(&icvlen_be)]);
+    Encoded::algorithm(
         CipherChoice::Aes256Gcm.oid(),
-        crate::der::Parameters::element(&params).expect("one encoded parameter"),
+        crate::der::Parameters::Encoded(&params),
     )
 }

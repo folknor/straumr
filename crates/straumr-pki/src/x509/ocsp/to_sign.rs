@@ -61,7 +61,7 @@ impl Answer {
         // CertStatus.
         let cert_status = match &self.status {
             // good [0] IMPLICIT NULL - primitive, empty body.
-            OcspCertStatus::Good => encode_tlv(tag::context_primitive::<0>(), &[]),
+            OcspCertStatus::Good => encode_tlv(tag::Tag::primitive::<0>(), &[]),
             // revoked [1] IMPLICIT RevokedInfo - constructed SEQUENCE body.
             OcspCertStatus::Revoked {
                 revocation_time,
@@ -74,10 +74,10 @@ impl Answer {
                 if let Some(reason) = reason {
                     ri.extend_from_slice(&encode_context::<0>(&reason.to_der()));
                 }
-                encode_tlv(tag::context::<1>(), &ri)
+                encode_tlv(tag::Tag::context::<1>(), &ri)
             }
             // unknown [2] IMPLICIT NULL - primitive, empty body.
-            OcspCertStatus::Unknown => encode_tlv(tag::context_primitive::<2>(), &[]),
+            OcspCertStatus::Unknown => encode_tlv(tag::Tag::primitive::<2>(), &[]),
         };
 
         // SingleResponse body.

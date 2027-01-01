@@ -461,7 +461,8 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     use straumr_sftp::{SessionOptions, SettingFault, Sftp};
     use straumr_ws::{ClientHandshake, DialError, Dialer, blocking};
 
-    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(straumr_host::TokioClock::current());
+    let clock: Arc<dyn straumr_base::time::Clock> =
+        Arc::new(straumr_host::TokioClock::try_current().unwrap());
     let config = straumr_http::Config {
         clock: Some(Arc::clone(&clock)),
         ..Default::default()

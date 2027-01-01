@@ -22,6 +22,13 @@ compiler comes first. After that each crate has what replaces what, and what els
   HTTP/2. Without it the policies that ask for HTTP/2, its settings and the errors of its streams do not compile.
 - **straumr-http-core**: The module `h2` needs the feature `h2`.
 
+**Waiting for capacity**
+
+- **straumr-dial**, **straumr-http**, **straumr-server**: A parked future can no longer keep a free place
+  for a name lookup, root load, blocking body reader or `web::Concurrency` call. A release wakes the waiters
+  and the next caller to find room takes it, even if others have waited longer. A server queue timeout
+  now runs until the caller takes its place, including the time between a wake and the next poll.
+
 **Timeouts**
 
 - `Duration::MAX` no longer turns a time limit off: every `Timeout::After` is finite. `Timeout::Off` is the one way to
@@ -78,6 +85,22 @@ compiler comes first. After that each crate has what replaces what, and what els
   behind a quote: `"x, x-secret` could pass a field on that it named.
 - **straumr-server**: `files::Directory` refuses a hidden name also if it is written with characters that some file systems ignore, or with one that
   they take for a dot. `%E2%80%8C.git` opened `.git` on HFS+, and in directories of Linux that fold case.
+
+**HTTP upgrades and representations**
+
+- **straumr-http-core** and **straumr-ws** use HTTP/1.1 semantics for later HTTP/1 minor versions
+  in both directions. A malformed Connection list fails a switch. UpgradeHeadScan now returns
+  `UpgradeScanError`, distinguishing a peer error from failure to allocate the field index.
+  WebSocket servers report the latter as 503. A CR inside an incomplete line waits for its LF
+  or the head limit just as it does on an ordinary connection.
+- **straumr-http-core** adds `h1::Request::origin` and `absolute` to build the target and Host
+  together. Use `ServerConn::abandon_body` when answering before consuming the upload.
+- **straumr-server** uses `straumr_http_core::range::ByteRange` for partial responses.
+  QUERY now follows GET for conditional requests and ranges. Select validators for the query
+  result. The client announces a known empty QUERY body as it does for POST.
+- **straumr-http** removes digest fields when decoding a response. Validators still refer to
+  the coded representation. A server changing a streaming body can use
+  `without_representation_fields` to discard stale fields and pending trailers.
 
 **Redirects, retries and limits of the HTTP client**
 
@@ -147,6 +170,9 @@ compiler comes first. After that each crate has what replaces what, and what els
   Match `LocalKind::TlsWorker` in dial and HTTP, and `DialError::Connect` in WebSocket.
   For `RouteError::ProxyTls(source)`, use `straumr_dial::TlsFault::of(&source)` in place of the
   `ProxyTlsFault` field. Worker limits give `QuotaExceeded` in HTTP and proxy I/O errors.
+  This includes workers that load roots. Other failures of this host during TLS setup or a
+  handshake give `LocalKind::Tls` and `TlsFault::Local`. `ConnectReason::Setup` now takes the
+  intended `TlsPeer` first. PAC lookups retry after a verifier could not check.
 - **straumr-server** paces repeated interruptions during a blocking HTTP exchange, even with timeouts off.
 
 - The crates no longer give work to the pool of the `blocking` crate. Name lookups and loads of roots run on threads named `straumr-offload`, proxy lookups on
@@ -227,7 +253,7 @@ compiler comes first. After that each crate has what replaces what, and what els
 - `OperatorError` is what to log an error with: one escaped line of bounded length, which quotes nobody. Every crate with errors has it at its root, beside
   `WithCauses`, which prints all that the errors say and is for whoever may read that. Both are in **straumr-pki**, **straumr-host** and **straumr-diagnostics** too.
 - `time::UnixSecond` and `time::UnixTime` are points in time by the calendar. All that took or gave seconds since 1970 as a number or a `Duration` has them now:
-  `HttpDate` and `RetryAfter` of **straumr-http-core**, `x509::Time::from_unix` of **straumr-pki**, `Clocks::time` and `conditional::plan` of **straumr-server**, and
+  `HttpDate` and `RetryAfter` of **straumr-http-core**, `x509::Time::from_unix` of **straumr-pki**, `Clocks::time` of **straumr-server**, and
   the login with NTLM of **straumr-proxy**. `HttpDate::clamped` and `HttpDate::parse` are the new names.
 - `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
 - `QuotesNobody` with `quotes_nobody!()` lets an error type say that its `Debug` quotes nobody, and `Shown` is the `Debug` of an error that may be anybody's. `Shown::new` and
@@ -278,11 +304,20 @@ These have changed as well:
 - `TimedSocket` and `exchange` return `deferred()` after a full turn of interruptions, also with time left. They could hold a thread at full load.
 - A blocking read that is stopped by a timer, or by output that TLS still owes, keeps what is left of its own timeout.
 - `dns` is a new feature of **straumr-host**, with the system resolver that HTTP and PAC share. `Punctual` moved to `straumr_host::stream` from **straumr-ws**.
+- Use `TokioClock::try_current()` for the current runtime and `TokioClock::try_new(handle)` for a specific
+  runtime. They replace `TokioClock::current()` and `TokioClock::from(handle)`. The Tokio server reports
+  a missing timer driver at setup when it needs the default clock.
 - `SystemClock::register` fails with a `TimerUnavailable`, and `TokioClock::register`, `try_new` and `try_current` with a `TokioUnavailable`. They had an `io::Error`
   with a text.
 - The thread that keeps the timers of `SystemClock` reports with `TimerKeeperExited`, `TimerFallback` and `TimerRecovered` of `straumr_host::telemetry::Event`.
 
 ### straumr-crypto
+
+- ECDSA signing returns `rng::NonceExhausted` if it rejects all 128 deterministic candidates.
+  RSA, EC and algorithm-independent public keys have value equality, including PSS restrictions.
+- DER writers take checked tags. `Encoded` holds a whole element and `Fields` a run of them.
+  Key decoding reports DER positions and distinguishes unknown algorithms from unknown curves.
+  Both expose their identifier through `UnknownOid::oid`.
 
 | Before | Now |
 |---|---|
@@ -332,6 +367,13 @@ These have changed as well:
 - `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
 
 ### straumr-pki
+
+- `x509::Error` retains unknown key and curve identifiers. Clone it when keeping a second copy.
+  `ReportedError` omits the identifiers in diagnostics.
+- CRL bundles count unsupported CRL labels and ambiguous damage. A broken key block that
+  clearly belongs to a key takes no CRL index.
+- Platform and built-in path checks apply the same signature policy to SHAKE signatures.
+  They still require explicit opt-in.
 
 **New: everything that reads, judges or finds certificates.** It was part of **straumr-tls**, which exports it whole as
 `straumr_tls::straumr_pki`, as **straumr-http** does with `straumr_http::straumr_dial::straumr_pki` and **straumr-server** with
@@ -394,6 +436,12 @@ These have changed as well:
 - The package `straumr-pki` has the data of the Public Suffix List and is under `(MIT OR Apache-2.0) AND MPL-2.0`. `straumr-tls` is under `MIT OR Apache-2.0` alone now.
 
 ### straumr-tls
+
+- Replace `HandshakeSigner::public_key_spki` with `public_key`, returning
+  `Result<Option<AnyPublicKey>, SignerFailure>`. A device without key readback can use the
+  default `Ok(None)`. A failed read or parse reaches `IdentityError::SignerKey` with its cause.
+- A panic dropping the opening configuration leaves the queued fatal alert available.
+  Dropping a superseded transport error can no longer defer a read or report another loss to it.
 
 - `Offer::groups()` gives the advertised groups. A stream with an unsigned manual key now refuses
   the handshake before sending a ClientHello. `TlsStream::is_quiescent()` checks TLS buffers and both directions.
@@ -542,8 +590,10 @@ These have changed as well:
 | `Config::addresses` as a map | `AddressPins`, whose `insert` checks host and address |
 | `InvalidSetting` as a struct | An enum of the settings |
 | `Unix::new(path)` | It returns a `Result` |
-| `resume::download` and its kin returning a `Request`, with `u64` | A `ResumeRequest` for `send`, with `ByteOffset` and `CompleteLength` |
-| `resume::acknowledged(&headers, ..)` | `acknowledged(&response, ..)`, a `Prefix` |
+| `Request::new(method, url)?`, `Request::get(url)?` and edits on public fields | `Request::builder(method, url)` or `Request::get(url)`, then builder steps and `.build()?`. Inspect a finished request with accessors and continue with `.into_builder()` |
+| `resume::download` and its kin returning a `Request`, with `u64` | Use `ByteOffset` and `CompleteLength`, then `.build()?` for a `ResumeRequest` to send |
+| `resume::acknowledged(&headers, ..)` | `resume::drive::acknowledged(&response, ..)`, a `drive::Prefix`. The probe and acknowledgement parser live in `drive` too |
+| `resume::next_expected` | `resume::graph::next_expected` and `graph::EarliestGap` |
 | `Error::new` with a kind, and the causes behind `source()` | `error.reason()` is a `Reason`, and `error.connector()` the `ConnectReason` of the connector |
 | `TlsPolicy::custom(\|&str, &[&[u8]]\| ..)` | The closure gets a `ReferenceName` and an `AlpnOffer` |
 | Errors of `TlsPolicy` as an `io::Error` | `TlsSetupError` |
@@ -599,13 +649,17 @@ These have changed as well:
 | `Config::idle_buffer_timeout` | Gone. Buffers above `idle_buffer_bytes`, now 1 KiB, go as soon as the connection waits |
 | `headers::bearer` as text, `Basic` with public fields | `Bearer` and `Basic`, with `matches`, `password_matches` and `expose`. `headers::require_bearer` does the whole check |
 | `headers::session(..)`, `sse::event(..)`, `files::embedded(..)` | `SessionCookie::new(..)?.encode(..)`, `sse::Event::new(..)`, `files::Embedded::new(..)?.serve(..)` |
-| `Directory::serve` with the media type as text | `files::ContentType::new(..)?` |
+| Media types as text in file serving and compression | `web::MediaType::new(..)?` for `Embedded::new` and `Directory::serve`. The compression predicate receives a reference to one, with original case and parameters. Use `is(kind, subtype)` to compare. Invalid or repeated types skip compression if identity is acceptable |
+| Head and time for `conditional::plan` and serving files | Pass `req.conditions()` to all three, including `Embedded::serve`. For a standalone head use `conditional::Conditions::new(head, &clocks)` |
+| `Directory::open` and `open_at` failing with an `io::Error` | `files::RootError`, convertible to `io::Error` |
+| `route`, `blocking_route`, `sync_route`, `collected_route` | `app.routes.add(method, path, limit, handler)` with `web::Handler::future(f)`, `blocking(f)`, `limited(&limit, f)` or `collected_bytes(&limit, f)`. Use `try_add` for fallible registration. Layers and mounts also go on `app.routes` |
+| A collected route with a typed blocking handler | `Handler::collected(&limit, typed_blocking(&state, f))` restores the remaining bytes as a new body with the same coding and collection caps. The async extractor trait is now `extract::TypedHandler` |
 | `files::Asset::etag` as text | A `StrongTag` of straumr-http-core, as in `StrongTag::parse(b"\"v1\"")`, also in a constant. An `Asset` is no longer `Copy` |
 | `conditional::Selected::tag` as an `EntityTag` | A reference to one |
 | `Part::data()` as a `Vec` | A `&[u8]` |
 | `FailureCause::Malformed`, `OverLimit`, and the same of `BodyError` | `Peer`, with the `HttpRule` |
 | `ContentError` as a struct | An enum by format, with the `position()` in JSON |
-| `forwarded::client_ip(..)` | A `Policy` of `forwarded`, and `resolve` |
+| `forwarded::client_ip(..)` | `forwarded::Policy::new(field, max_hops, trust_peer, trust_ip)` and `resolve(&req.head(), req.info().connection.peer)`. Match `ClientAddress::Transport` or `Header` |
 | `RouteError` with a text | `RouteProblem` |
 | `Reply` in the rules of `stub` | `stub::Script`, and `finish` with a `Verification` |
 | `tls::Protocol::{Http2, Http11}`, and `tls::Info::alpn` as bytes | `HttpProtocol::{Http2, Http1}`, with `alpn()` for the name |
@@ -627,7 +681,7 @@ These have changed as well:
 - An idle connection of the web servers takes up 6 to 10 KB, where it took 46 to 73 KB. The Tokio server no longer keeps a second descriptor for each connection.
 - Large uploads are read in larger pieces, forms are searched many times faster, and pieces of a body that are ready go out together.
 - `web::Reply::write_timeout` sets the time for one reply. `App::exchange_into`, `Request::replace_content`, `BodyFilter::flush`, `Reply::promised`, `Request::http2_scheme` and
-  `EncoderPool` are new, and so are `try_blocking_route`, `try_sync_route` and `try_collected_route`, which return an error and do not panic.
+  `EncoderPool` are new.
 - `blocking::serve_connection` can be stopped by a `StopToken` in `blocking::Config::stop`, as a listener is.
 - The path of a Unix socket goes with its server also if the program is just then starting another one, which has a copy of the listener for a moment. It could stay behind.
 - With `OnDisconnect::EndReply` the end of a client's input on HTTP/2 ends only the streams whose reply waits for its source.

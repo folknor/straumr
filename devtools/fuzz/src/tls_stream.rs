@@ -38,10 +38,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, Wake, Waker},
 };
 
@@ -671,13 +668,13 @@ fn run(data: &[u8], marks: &mut Marks) {
     let client = || Connection::client(&peers.client).unwrap();
     let server = || Connection::server(&peers.server);
     let own = || {
-        if script.endpoint == script::Endpoint::Server {
+        if script.endpoint == crate::tls_peers::Endpoint::Server {
             server()
         } else {
             client()
         }
     };
-    let peer = if script.endpoint == script::Endpoint::Server {
+    let peer = if script.endpoint == crate::tls_peers::Endpoint::Server {
         client()
     } else {
         server()

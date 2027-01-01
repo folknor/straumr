@@ -8,6 +8,8 @@
 //! asks a blocking verifier on threads, and neither can be steered by an input. The tests of the
 //! driver have them.
 
+use crate::tls_peers::Endpoint;
+
 use std::{
     cell::RefCell,
     io::{self, ErrorKind, Read, Write},
@@ -95,7 +97,10 @@ impl HandshakeSigner for Device {
     ) -> Result<Box<dyn SignOp>, SignerFailure> {
         let scheme = scheme.codepoint().to_be_bytes();
         Ok(Box::new(Work {
-            signature: self.party.key.sign(scheme, message),
+            signature: self
+                .party
+                .key
+                .sign(crate::tls_wire::Scheme(scheme), message),
             vain: self.vain,
             refuses: self.refuses,
             watch: Arc::clone(&self.watch),
@@ -204,14 +209,14 @@ fn run(data: &[u8], marks: &mut Marks) {
     let Some((&[how, vain], waits)) = data.split_first_chunk::<2>() else {
         return;
     };
-    let (serves, refuses) = (how & 1 != 0, how & 2 != 0);
+    let (role, refuses) = (Endpoint::from_server_bit(how & 1 != 0), how & 2 != 0);
     let setup = Setup {
         client_auth: Some(true),
         client_shows: true,
         ..Setup::of(&[ProtocolVersion::TLSv1_3])
     };
     let peers = setup.build();
-    let party = Keys::P256.parties().of(!serves);
+    let party = Keys::P256.parties().of(role);
     let watch = Arc::<Watch>::default();
     let device = Device {
         party,
@@ -220,7 +225,7 @@ fn run(data: &[u8], marks: &mut Marks) {
         watch: Arc::clone(&watch),
     };
     let own = Identity::with_signer(vec![party.certificate.clone()], Arc::new(device)).unwrap();
-    let (conn, peer) = if serves {
+    let (conn, peer) = if role == Endpoint::Server {
         let config = peers.server.to_builder().identity(own).build().unwrap();
         (
             Connection::server(&config),
@@ -295,7 +300,7 @@ fn run(data: &[u8], marks: &mut Marks) {
     }
     let signed = reason.is_none();
     // A client is done with its own flight. A server still waits for that of its peer.
-    if signed && serves {
+    if signed && role == Endpoint::Server {
         reason = left;
     }
     match (&opened, reason) {

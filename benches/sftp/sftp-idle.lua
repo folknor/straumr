@@ -36,14 +36,7 @@ local contract = require("catalog")("sftp-idle")
 local plan = require("sftp")
 
 function preflight(params)
-    -- Unset, the instrument finds sftp-server where the repository's tests
-    -- do, and fails with a clear message when it is missing.
-    if params.sftp_server ~= nil then
-        local r = binary_with({ program = params.sftp_server, deadline = 10 }, "-h")
-        if r.start_error then
-            fail("sftp-server cannot run at " .. params.sftp_server .. ": " .. r.start_error)
-        end
-    end
+    plan.preflight(params)
     if params.case == "stop-to-join" then
         local p = binary_with({ program = "sh", deadline = 10 }, "-c", "exit 0")
         if p.start_error then

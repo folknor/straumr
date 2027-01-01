@@ -56,7 +56,7 @@ fn critical_values_survive_assembly_and_inspection() {
             crate::x509::CertificateInspection::from_der(assembled.to_der().to_vec()).unwrap()
         } else {
             let error = local.unwrap_err();
-            assert_eq!(prepared.err(), Some(error));
+            assert_eq!(prepared.err(), Some(error.clone()));
             // Keep testing inspection of malformed input independently of issuance.
             let cert = Certificate::fixture_with_extensions(
                 &signer,

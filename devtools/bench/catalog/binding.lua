@@ -16,7 +16,21 @@ return function(name)
         args = args or {}
         plan.args(params, keys, args)
         asked, identities = args, keys
-        return binary_with(options, name, args)
+        local r = binary_with(options, name, args)
+        local codes = { usage = 2, unavailable = 3, fixture = 4, peer = 5,
+                        void = 6, workload = 7, defect = 8 }
+        if type(r.exit) == "number" and r.exit ~= 0 then
+            local bootstrap, reason = false, nil
+            for line in string.gmatch(r.stderr_tail or r.stderr or "", "[^\r\n]+") do
+                if line == "bench-bootstrap begin" then bootstrap = true end
+                if line == "bench-bootstrap end" then bootstrap = false end
+                local class = string.match(line, "^error%[([a-z]+)%]: ")
+                if codes[class] == r.exit then reason = line end
+            end
+            if reason then fail(reason) end
+            if bootstrap then fail("error[unavailable]: isolation failed before re-entry " .. (r.stderr_tail or r.stderr or "")) end
+        end
+        return r
     end
     local function parse(r, keys)
         local child, version = result.parse(r, plan.required, keys)

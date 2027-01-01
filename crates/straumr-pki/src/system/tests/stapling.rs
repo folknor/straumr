@@ -19,7 +19,7 @@ fn system_staples_veto_a_revoked_path() {
         let with_status = sent.with_responses(ocsp);
         let peer = peer(&with_status, &name, false, &now);
         let server = server(&peer);
-        let paths = [path.to_vec()];
+        let paths = crate::pki::bounded::Paths::check(vec![path.to_vec()], &server.sent).unwrap();
         let path = super::super::path::MachinePath::new(&server, &paths).unwrap();
         let refusal = super::super::staples::refusal(&server, path, &policy)?;
         assert_eq!(refusal.reason(), &Reason::Revoked);
@@ -130,7 +130,8 @@ fn vet_under(
             policy,
         )
         .unwrap();
-        let path = super::super::path::MachinePath::new(&server, &path).unwrap();
+        let paths = crate::pki::bounded::Paths::check(path, &server.sent).unwrap();
+        let path = super::super::path::MachinePath::new(&server, &paths).unwrap();
         let verdict = super::super::staples::judge(&mut checks, &server.sent, path, policy);
         (verdict, checks.spent())
     });
@@ -239,7 +240,7 @@ fn the_staples_of_a_path_share_one_allowance() {
     let name = crate::ReferenceName::parse("server.example").unwrap();
     let said = super::judge(
         &server(&peer(&sent.with_responses(&ocsp), &name, false, &now)),
-        &PlatformPath::Machine(vec![first.to_vec(), second.to_vec()]),
+        &machine_path(&sent, vec![first.to_vec(), second.to_vec()]).unwrap(),
         &crate::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::modern(),
             Some(IssuerPolicy::accept_p256()),
@@ -437,7 +438,7 @@ fn a_staple_that_is_passed_over_is_told() {
         super::judge(
             &server(&peer(&sent.with_responses(&ocsp), &name, false, &now)),
             // The second time around there is nothing new to tell.
-            &PlatformPath::Machine(vec![path.to_vec(), path.to_vec()]),
+            &machine_path(&sent, vec![path.to_vec(), path.to_vec()]).unwrap(),
             &crate::pki::ChainRules::new(
                 crate::signature_registry::SignaturePolicy::modern(),
                 Some(IssuerPolicy::accept_p256()),

@@ -40,8 +40,14 @@ impl CurveId {
     /// of another form, a missing seed, a coefficient wider than the field, or
     /// one of these curves with another cofactor.
     pub fn from_ec_parameters_der(format: EcParameterFormat, der: &[u8]) -> Result<Self, Error> {
-        use crate::der::{Reader, tag};
-        let mut r = Reader::new(der);
+        Self::read_parameters(format, crate::der::Reader::key(der))
+    }
+
+    pub(crate) fn read_parameters(
+        format: EcParameterFormat,
+        mut r: crate::der::Reader<'_>,
+    ) -> Result<Self, Error> {
+        use crate::der::tag;
         if format == EcParameterFormat::NamedOnly && r.peek_tag() == Some(tag::SEQUENCE) {
             return Err(Error::UnsupportedCurve);
         }
@@ -348,11 +354,16 @@ mod tests {
                 Some(PrivateKeyError::UnsupportedAlgorithm),
                 "{parameters:02x?}"
             );
-            assert_eq!(
-                public(parameters).err(),
-                Some(PublicKeyError::UnsupportedAlgorithm),
-                "{parameters:02x?}"
-            );
+            if parameters.first() == Some(&crate::der::tag::OID) {
+                assert!(
+                    matches!(public(parameters),Err(PublicKeyError::UnknownCurve(id)) if crate::der::encode_oid(id.oid())==parameters)
+                );
+            } else {
+                assert_eq!(
+                    public(parameters).err(),
+                    Some(PublicKeyError::UnsupportedAlgorithm)
+                );
+            }
         }
         let implicit = crate::der::encode_null();
         assert_eq!(
@@ -368,17 +379,23 @@ mod tests {
             Some(PublicKeyError::UnsupportedAlgorithm)
         );
 
+        use crate::der::Fault;
         use crate::der::{Error as DerError, tag};
-        let integer = DerError::UnexpectedTag {
-            expected: tag::SEQUENCE,
-            found: tag::INTEGER,
-        };
         for (damaged, cause) in [
-            (&[][..], DerError::Truncated),
-            (&[5, 1, 0], DerError::Malformed),
-            (&[5, 0, 5, 0], DerError::TrailingData),
-            (&[6, 1, 0x80], DerError::Malformed),
-            (&[2, 1, 1], integer),
+            (
+                &[][..],
+                DerError::invalid(0, tag::SEQUENCE, Fault::Truncated),
+            ),
+            (&[5, 1, 0], DerError::invalid(0, tag::NULL, Fault::Contents)),
+            (&[5, 0, 5, 0], DerError::trailing(2)),
+            (
+                &[6, 1, 0x80],
+                DerError::invalid(0, tag::OID, Fault::Contents),
+            ),
+            (
+                &[2, 1, 1],
+                DerError::invalid(0, tag::SEQUENCE, Fault::UnexpectedTag(tag::INTEGER)),
+            ),
         ] {
             assert_eq!(
                 CurveId::from_ec_parameters_der(
@@ -407,7 +424,7 @@ mod tests {
         let mut curve = encode_octet_string(&hex(c.a));
         curve.extend(encode_octet_string(b));
         if let Some(bits) = seed {
-            curve.extend(encode_tlv(tag::BIT_STRING, bits));
+            curve.extend(encode_tlv(tag::Tag::BIT_STRING, bits));
         }
         let base = [alloc::vec![4], hex(c.gx), hex(c.gy)].concat();
         encode_sequence(

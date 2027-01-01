@@ -242,7 +242,7 @@ pub struct PemCrls {
     pub accepted: usize,
     /// Distinct new CRLs.
     pub loaded: usize,
-    /// Zero-based positions among CRL candidates, including all damaged boundaries.
+    /// Zero-based positions among CRL candidates, including boundaries whose damage could hide a list.
     pub skipped: Vec<crate::SkippedPem<CrlError>>,
 }
 
@@ -458,7 +458,7 @@ impl CrlStore {
     }
 
     /// Adds each admissible `X509 CRL` block with [`ParseBudget::STANDARD`].
-    /// Other identified labels are ignored.
+    /// Other CRL formats and uncertain damage are reported. Unrelated blocks are ignored.
     /// Damaged boundaries are reported even if the label cannot be determined.
     /// Returns [`PemCrlsError`] if no CRL was admitted, leaving the store unchanged.
     pub fn add_all_pem(&mut self, pem: &str) -> Result<PemCrls, PemCrlsError> {
@@ -763,9 +763,9 @@ mod tests {
         ] {
             let attribute = [
                 encode_oid(crate::x509::oid::COMMON_NAME),
-                encode_string(string, cn),
+                encode_string(straumr_crypto::der::tag::TextTag::new(string).unwrap(), cn),
             ];
-            let rdn = encode_tlv(tag::SET, &encode_sequence(&attribute.concat()));
+            let rdn = encode_tlv(tag::Tag::SET, &encode_sequence(&attribute.concat()));
             let name = encode_sequence(&rdn);
             let found = Lists::of(&store)
                 .coverage(

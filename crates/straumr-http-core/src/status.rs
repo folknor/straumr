@@ -342,6 +342,8 @@ pub(crate) const fn response_kind(method: Kind, status: Status) -> ResponseKind 
     match (method, status.as_u16()) {
         (_, 100) => ResponseKind::Continue,
         (_, 102..=199) => ResponseKind::Interim,
+        // QUERY can also return 304, but the permission to send framing
+        // metadata here is specific to GET and HEAD (RFC 9110 section 8.6 and RFC 9112 section 6.1).
         (Kind::Get | Kind::Head, 304) => ResponseKind::NotModified,
         (_, 204 | 304) => ResponseKind::NoBody,
         (Kind::Head, _) => ResponseKind::Head,

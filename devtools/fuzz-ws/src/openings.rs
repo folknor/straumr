@@ -10,6 +10,7 @@
 //! fill in the defaults.
 
 use std::{future::poll_fn, io, pin::Pin, sync::Arc};
+use straumr_fuzz_engine::wire::{Cue, code};
 
 use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
 use straumr_ws::{
@@ -20,13 +21,11 @@ use straumr_ws::{
 use crate::{
     drivers, heads,
     line::{
-        Blocking, Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual,
-        drive, loss_of, ms, read_by, read_of, told,
+        ANSWER, Blocking, ByteCount, Call, Came, Faults, Header, Input, Last, Line, Parts, Said,
+        Story, Virtual, drive, loss_of, ms, read_by, read_of, told,
     },
 };
 
-/// `straumr_host::stream::LAST_ANSWER_TIME`, and the longest goodbye behind a refusal.
-const SECOND: u64 = 1_000;
 const HOST: &str = "peer.invalid";
 /// The budget of one poll, for the request, the answer and the last answer.
 const TURNS: usize = 3 * 64 + 1;
@@ -299,7 +298,7 @@ impl Case {
             assert!(behind.starts_with(&got), "{got:?} of {behind:?}");
             // What was read together with the head is there, whatever fails later.
             let calls = &self.done.calls;
-            let there = read_by(calls, read_of(calls, n).unwrap());
+            let there = read_by(calls, read_of(calls, ByteCount(n)).unwrap()).0;
             let mut with = reference(self.mode.accepts(), &bytes[..n]);
             let with = messages(with.connection.as_mut().unwrap(), &bytes[n..there]);
             assert!(got.len() >= with.len(), "{with:?} came with the head");
@@ -408,16 +407,16 @@ impl Case {
         let step = u64::try_from(self.faults.step().as_millis()).unwrap();
         let until = match (loss, self.mode) {
             (_, Mode::Over) => u64::MAX,
-            // The second counts from the end of the call that told of the loss.
+            // The wait counts from the end of the call that told of the loss.
             (Some(at), _) => {
                 let took = if calls[at].came == Came::Off { step } else { 0 };
-                self.deadline.min(calls[at].at + took + SECOND)
+                self.deadline.min(calls[at].at + took + ANSWER)
             }
             _ => self.deadline,
         };
         let settled = found
             .settled
-            .and_then(|(n, out)| Some((read_of(calls, n)?, out)));
+            .and_then(|(n, out)| Some((read_of(calls, ByteCount(n))?.0, out)));
         let settled = settled.or_else(|| {
             let (at, out) = self.end()?;
             let more = calls[at + 1..].iter().any(|call| call.way == Way::Read);
@@ -500,7 +499,7 @@ impl Case {
         let calls = &self.done.calls;
         let settled = found
             .settled
-            .and_then(|(n, out)| Some((read_of(calls, n)?, out)));
+            .and_then(|(n, out)| Some((read_of(calls, ByteCount(n))?.0, out)));
         if self.faults.timed() {
             let expected = self.arrives(found).is_some_and(|at| at < self.deadline);
             let ended = settled.is_some() || self.end().is_some();
@@ -555,7 +554,10 @@ impl Case {
             }
             return marks.reached("refusal lost");
         };
-        let until = self.deadline.min(calls[sent].at + SECOND);
+        let until = self.deadline.min(
+            calls[sent].at
+                + crate::line::millis_exact(straumr_host::socket::DrainBudget::DEFAULT.timeout),
+        );
         assert!(self.done.at <= until + self.faults.cost(calls, until));
         if self.faults.timed() {
             assert_eq!(closes, 1, "the output ends once");
@@ -736,38 +738,52 @@ const REQUEST: &[u8] =
     \x81\x81\0\0\0\0a";
 const BAD_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 
-fn seed(mode: u8, short: u8, faults: [u8; FAULTS], parts: &[(u8, &[u8])]) -> Vec<u8> {
-    answered(mode, short, faults, &[0x10, 0x20, 0x30, 0xFF, 0x70], parts)
+fn seed(mode: u8, short: u8, faults: Header, parts: &[(u8, &[u8])]) -> Vec<u8> {
+    answered(
+        mode,
+        short,
+        faults,
+        &[
+            code(0x10, Cue::Yielded),
+            code(0x20, Cue::PutOff),
+            code(0x30, Cue::Interrupted),
+            code(0xFF, Cue::Take(usize::MAX)),
+            code(0x70, Cue::Take(1)),
+        ],
+        parts,
+    )
 }
 
 /// `answers`: how the calls go. With none, each takes or gives all that it can.
-fn answered(
-    mode: u8,
-    short: u8,
-    faults: [u8; FAULTS],
-    answers: &[u8],
-    parts: &[(u8, &[u8])],
-) -> Vec<u8> {
-    let mut seed = vec![mode, short];
-    seed.extend(faults);
-    seed.push(u8::try_from(answers.len()).unwrap());
-    seed.extend(answers);
-    seed.push(u8::try_from(parts.len()).unwrap());
-    for (after, bytes) in parts {
-        seed.extend([*after, u8::try_from(bytes.len()).unwrap()]);
-    }
-    seed.extend(parts.iter().flat_map(|(_, bytes)| *bytes));
-    seed
+fn answered(mode: u8, short: u8, faults: Header, answers: &[u8], parts: &[(u8, &[u8])]) -> Vec<u8> {
+    faults.parts(vec![mode, short], answers, parts)
 }
 
 fn seeds() -> Vec<Seed> {
     let mut seeds = Vec::new();
     let mut add = |name: &str, input, marks| seeds.push(Seed::new(name, input, marks));
-    let eof = [0, 0, 0, 0, 1, 9, 0, 0, 0, 0];
-    let silent = [0; FAULTS];
-    let cut = [2, 0, 0, 0, 1, 90, 0, 0, 0, 0];
-    let says = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let alert = [2, 0, 0, 0, 5, 20, 0, 0, 0, 0];
+    let eof = Header {
+        last: 1,
+        delay: 9,
+        ..Header::default()
+    };
+    let silent = Header::default();
+    let cut = Header {
+        broken: 2,
+        last: 1,
+        delay: 90,
+        ..Header::default()
+    };
+    let says = Header {
+        broken: 3,
+        ..Header::default()
+    };
+    let alert = Header {
+        broken: 2,
+        last: 5,
+        delay: 20,
+        ..Header::default()
+    };
     add(
         "connect",
         seed(0, 0, eof, &[(9, EARLY), (9, SWITCH)]),
@@ -821,7 +837,12 @@ fn seeds() -> Vec<Seed> {
         );
         // The end of the stream, though it calls that a timeout or says that it would block.
         for (kind, description) in [(2, "loss called timeout"), (5, "loss called would block")] {
-            let named = [2 + 4 * kind, 0, 0, 0, 1, 90, 0, 0, 0, 0];
+            let named = Header {
+                broken: 2 + 4 * kind,
+                last: 1,
+                delay: 90,
+                ..Header::default()
+            };
             add(
                 description,
                 seed(mode, 0, named, &[(20, SWITCH)]),
@@ -867,17 +888,49 @@ fn seeds() -> Vec<Seed> {
     );
     add(
         "over, interrupted",
-        seed(3, 0, [0, 0, 0, 0, 0, 0, 0, 0, 9, 9], &[(0, REFUSAL)]),
+        seed(
+            3,
+            0,
+            Header {
+                repeats: 9,
+                cost: 9,
+                ..Header::default()
+            },
+            &[(0, REFUSAL)],
+        ),
         &["deferred"],
     );
     add(
         "no room",
-        seed(1, 0, [3, 9, 9, 200, 0, 0, 0, 0, 0, 0], &[(0, REFUSAL)]),
+        seed(
+            1,
+            0,
+            Header {
+                broken: 3,
+                after: 9,
+                full_after: 9,
+                until: 200,
+                ..Header::default()
+            },
+            &[(0, REFUSAL)],
+        ),
         &["explained"],
     );
     add(
         "held off",
-        seed(1, 0, [3, 9, 0, 0, 0, 0, 1, 0, 9, 9], &[(0, REFUSAL)]),
+        seed(
+            1,
+            0,
+            Header {
+                broken: 3,
+                after: 9,
+                hold: 1,
+                repeats: 9,
+                cost: 9,
+                ..Header::default()
+            },
+            &[(0, REFUSAL)],
+        ),
         &["explained"],
     );
     add(

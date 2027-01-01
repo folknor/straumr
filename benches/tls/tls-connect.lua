@@ -73,7 +73,7 @@ local WINDOW_US = 15e6
 -- Microseconds of work in a handshake in calibration, without and with the
 -- certificate of the client. They only choose how many handshakes the window has.
 local WORK_US = { no = 300, yes = 500 }
-local MOST_WORKERS = 4
+local MOST_WORKERS = require("workers")
 
 local function count_for(params)
     if params.count ~= nil then

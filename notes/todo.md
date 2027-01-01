@@ -47,59 +47,56 @@ The guide explicitly acknowledges Boa has no heap limit. Worker and loop caps do
 
 ### All unsafe code, for review
 
-Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where
-it looks unavoidable. The remarks on what could replace it are ideas from reading.
-None has been tried or measured. straumr-http, straumr-http-core, straumr-ws,
-and straumr-diagnostics forbid it in their sources. The other published
-crates deny it, with exceptions for the places below. Places found since are added.
+Everything that uses `unsafe`, listed at the owner's request, also where it looks
+unavoidable. The remarks on what could replace it are ideas from reading.
+None has been tried or measured. Some published crates forbid it in their sources,
+the others deny it, with exceptions for the places below. Places found since are added.
 
 straumr-crypto, CPU instructions and constant time:
 
 - [ ] `src/cpu.rs`: entry into functions for CPU features found at run time, some
-  intrinsics, unaligned vector loads and stores, zeroed vectors, wiping. The base of
+  intrinsics, zeroed vectors, wiping. The base of
   the kernels below. Look for intrinsics and loads that current Rust has as safe ones.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls13-chacha20 --mask none,haswell,sandybridge`, `brokkr bench digest --algo sha256,sha512 --mask none,sandybridge` and `brokkr bench mlkem --mask none,sandybridge`, the wall and the kernel_NAME lines. Kernels for AVX-512 need a host that has it.
-- [ ] `src/cipher/wide_x86.rs`: loads and stores of 1, 2 or 4 blocks for each vector.
+- [ ] `src/cpu/memory.rs`: the unsafe trait `Vector`, its implementations for the vector
+  types of each architecture, and the unaligned loads and stores of the kernels.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
-- [ ] `src/cipher/gcm/fused/x86.rs`: AES-CTR and GHASH in one pass, on raw pointers.
-  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
-- [ ] `src/cipher/gcm/ghash/clmul_x86.rs`: GHASH with carryless multiplication, on raw
-  pointers. For these three: slices or fixed arrays instead of pointers, if the speed
-  holds in the benches.
-  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384` (wall), where it runs inside the GCM kernel; by itself it has no bench.
 - [ ] `src/ct/barrier.rs`: an empty assembly block, so that the compiler makes no
   branch out of a secret mask. Without it only `black_box` is left, which promises
   nothing.
   Bench: PARTLY - `brokkr bench ct-eq --len 16,48,47` and `brokkr bench signature --key ecdsa-p256` (wall) for the time it costs. Whether a branch comes out of a mask is not a matter of time.
 
-straumr-base, wiping secrets:
+straumr-base:
 
-- [ ] `straumr-base/src/wipe.rs`: volatile writes, a fill with a barrier of assembly behind it, spare capacity of vectors, strings as bytes.
+- [ ] `src/cf.rs`: the declarations of Core Foundation and the typed references to its objects, on macOS.
+  Bench: NONE - needs macOS.
+- [ ] `src/wipe.rs` and `src/wipe/zeroize.rs`: volatile writes, a fill with a barrier of assembly behind it, spare capacity of vectors, strings as bytes.
   The `zeroize` crate would move it into a dependency.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall) for small ranges, and `brokkr bench ws-messages --transport memory --size 1048576 --flow send,recv` for large ones. The wipes of strings are not told apart in any bench.
 
-straumr-tls, calls into the operating system:
+straumr-pki, calls into the operating system:
 
-- [ ] `src/system/windows.rs`: CryptoAPI, for certificates and the stores of Windows.
+- [ ] `src/system/windows/binding.rs`: CryptoAPI, for certificates and the stores of Windows.
   Bench: NONE - needs Windows, and a bench of `SystemTrust`. Related: straumr#195.
-- [ ] `src/system/macos.rs`: Security.framework and CoreFoundation, for the same on
+- [ ] `src/system/macos/binding.rs`: Security.framework and CoreFoundation, for the same on
   macOS. Without these two there is no `SystemTrust` there.
   Bench: NONE - needs macOS, and a bench of `SystemTrust`. Related: straumr#195.
+
+straumr-tls:
+
 - [ ] `src/tls/keylog/windows.rs`: the owner and the permissions of a key log file on Windows.
   Bench: N/A
 
 straumr-proxy:
 
-- [ ] `src/pac/script/names/system.rs`: `getaddrinfo` on Unix, for the code that the standard library drops.
-  Bench: N/A
 - [ ] `src/pac/wpad.rs`: `gethostname` on FreeBSD, OpenBSD, NetBSD and DragonFly BSD, for the name
   that WPAD searches with.
   Bench: N/A
-- [ ] `src/system/winhttp.rs`: Internet Options and PAC scripts through WinHTTP, with
-  a callback and `Send` and `Sync` for its handle.
+- [ ] `src/pac/engine/winhttp.rs`, `src/system/windows.rs` and `src/windows_text.rs`: Internet
+  Options and PAC scripts through WinHTTP, and its strings.
   Bench: NONE - needs Windows.
-- [ ] `src/system/cfnetwork.rs`: proxy settings and PAC scripts of macOS, with a
-  callback on a run loop.
+- [ ] `src/pac/engine/cfnetwork.rs`, `src/system/core_foundation.rs` and
+  `src/system/macos/store.rs`: proxy settings and PAC scripts of macOS, with a callback on a run loop.
   Bench: NONE - needs macOS.
 - [ ] `src/auth/sspi.rs`: Negotiate and NTLM through SSPI on Windows, with `Send` for
   its state. For NTLM there is `Ntlm`, in safe Rust.
@@ -107,6 +104,8 @@ straumr-proxy:
 
 straumr-server:
 
+- [ ] `src/blocking/endpoint.rs`: one `ioctl`, to ask how much of the output of a socket has not been sent.
+  Bench: N/A
 - [ ] `src/blocking/park/kqueue.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
   unsafe because of the lifetime of descriptors. `poll` is the safe alternative, and
   costs more with many idle connections.
@@ -117,10 +116,12 @@ straumr-server:
 
 straumr-host:
 
-- [ ] `src/process/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
+- [ ] `src/dns.rs`: `getaddrinfo`, for lookups that the standard library cannot express.
+  Bench: N/A
+- [ ] `src/process/supervision/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
   Overlapped I/O (straumr#33) may replace it, with unsafe code of its own.
   Bench: NONE - needs Windows, where sftp-idle and sftp-transfer over a process would do.
-- [ ] `src/process/watch.rs`: registers the descriptor of a process with Tokio on Linux. `AsyncFd::register_with_interest`
+- [ ] `src/process/supervision/watch.rs`: registers the descriptor of a process with Tokio on Linux. `AsyncFd::register_with_interest`
   is unsafe because of the lifetime of descriptors. The safe functions that it replaced are deprecated as unsound.
   Bench: COVERED - `brokkr bench sftp-session --driver tokio --beside 256 --beside_as idle,closing`, window_ms, for what it saves over the signal.
 
@@ -129,18 +130,20 @@ Tests and tools, which are not in the published packages except for the first:
 - [ ] `straumr-crypto/src/memcheck.rs`: requests to Valgrind in assembly, for a test.
   Bench: N/A
 - [ ] Allocators that count or inspect allocations: `straumr-test-support/src/counting.rs`
-  for `tests/alloc.rs` in straumr-tls,
-  straumr-http-core and straumr-sftp, `tests/web_alloc.rs` in straumr-server, and
-  `tests/{connections,memory,read_into,soak}.rs` in straumr-ws. `src/freed.rs` looks at what is freed, for `tests/wipe.rs` in straumr-ws and straumr-proxy, and reads it with assembly. The trait
-  `GlobalAlloc` is unsafe, so there is no other way to write one.
+  and `src/freed.rs`, which looks at what is freed and reads it with assembly, for the allocation
+  and wipe tests of several crates, and `devtools/bench/src/alloc.rs`. The trait `GlobalAlloc` is
+  unsafe, so there is no other way to write one.
   Bench: N/A
-- [ ] `tests/keepalive.rs` in straumr-http and straumr-server: a call into Windows, to
+- [ ] `tests/keepalive.rs` in straumr-dial and straumr-server: a call into Windows, to
   read a socket option.
   Bench: N/A
 - [ ] `straumr-family-tests/tests/signals.rs`: `signal` and `pthread_kill`.
   Bench: N/A
-- [ ] `devtools/fuzz-engine/src/coverage.rs`: the coverage counters that the compiler puts
-  into the binary.
+- [ ] `straumr-proxy/tests/diagnostics.rs`: `signal`, and `straumr-tls/src/stream/tests/sides/wakers.rs`:
+  a waker whose clone panics.
+  Bench: N/A
+- [ ] `devtools/fuzz-engine/src/coverage.rs` and `watchdog.rs`: the coverage counters that the compiler
+  puts into the binary, and `prctl` with `getppid`.
   Bench: N/A
 
 Dependencies such as `rustix`, `socket2`, `tokio`, `windows-sys` and Boa have unsafe
@@ -171,7 +174,7 @@ documented contract, so that it is not hunted again. Never cite the IDs in code 
 `SystemTrust::with_extra_roots` reads a root with this crate's parser only. On Windows, `check` in
 `straumr-pki/src/system/windows/binding.rs` adds every extra root to a store on each handshake, and one that CryptoAPI calls
 malformed is a `PlatformError`, so no server can be reached, those that Windows trusts by itself included. On macOS
-`extra_certificate` (`macos.rs`) does the same for the roots that can matter to the server. It fails closed. It takes a
+`extra_certificate` (`straumr-pki/src/system/macos/binding.rs`) does the same for the roots that can matter to the server. It fails closed. It takes a
 certificate on which the two parsers disagree, and none is known. Move: have the system read each root once in the
 constructor, and report it as an `ExtraRootError`. From reading, not run.
 

@@ -19,7 +19,7 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
 - `history` reads the [log](../../reference/fuzzes.md), newest first. `status` checks the
   current inventory and explains reuse for one or more names or `--all`. Neither runs targets.
 - Only `run` writes the log. Follow the log's rules on when to run. Give one or more
-  targets or explicitly select `--all`. Each gets its own Brokkr turn and 1-120 seconds
+  targets or explicitly select `--all`. Each gets its own Brokkr turn and a positive duration up to the limit advertised by the engine
   (default 10). A failure or missing result makes the batch exit nonzero. A pass
   requires at least one mutation after replaying the local corpus, seeds and empty input.
 - `short` uses a debug build and caps the request at 20 seconds. It shares the local
@@ -45,6 +45,19 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
   releases the corpus lock. There is then no supervisor to save the input.
   An artifact has no recorded state and once resolved is either copied to
   `regressions/TARGET` or deleted.
+
+## Results
+
+The engine lists its limit and names with `--list` and accepts `run TARGET SECONDS [SEED]`,
+`replay TARGET FILE` and `minimise TARGET`. All three report a single tab-separated
+`@fuzz-v2` record with command, target, random seed (a dash for replay or minimisation),
+outcome and detail. The runner requires the matching record and successful exit for a pass.
+An input failure, a seed failure and a harness error are distinct even for an existing file.
+
+Edge totals cover the entire instrumented build, including the reference readings.
+Generic code from the crate under test can be instantiated in those same modules.
+The corpus keeps inputs on the strength of any such edge. Selection favours the
+newer half without weighing rarity, size or time.
 
 ## Add a target
 

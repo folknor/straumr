@@ -9,7 +9,7 @@
 //! next. The built-in one has judged the same certificates just before.
 
 use super::{Manifest, key_name, load_key, refuse_p256};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Report};
 use std::hint::black_box;
 use std::sync::{Arc, Mutex, PoisonError};
 use straumr_bench::figure::field;
@@ -22,39 +22,59 @@ use straumr_tls::tls::{
     VerifierError,
 };
 
-pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -> Outcome {
-    let phases = Phases::start(markers);
-    let root = read_fixture(&args.path("root")?)?;
-    let intermediate = read_fixture(&args.path("intermediate")?)?;
-    let leaf = read_fixture(&args.path("leaf")?)?;
+pub fn verify(
+    args: &mut Args,
+    report: &mut Report,
+    setup: straumr_bench::window::Setup,
+) -> straumr_bench::window::Completed {
+    let root = straumr_bench::fixture::Fixture::Object.read(&args.path("root")?)?;
+    let intermediate = straumr_bench::fixture::Fixture::Object.read(&args.path("intermediate")?)?;
+    let leaf = straumr_bench::fixture::Fixture::Object.read(&args.path("leaf")?)?;
     let key = load_key(&args.path("key")?)?;
     let Manifest::Web {
+        kind,
+        issuer_key: expected_issuer,
+        subject_key,
         verification_time,
         hostname,
         names_few,
         names_many,
     } = Manifest::read(&args.path("manifest")?)?
     else {
-        return Err("expected web-v1".into());
+        return Err(crate::common::Class::Fixture.error("expected web-v2"));
+    };
+    if kind != args.string("kind")? {
+        return Err(crate::common::Class::Fixture.error("wrong web fixture"));
+    }
+    let expected_names = match args.string("names")?.as_str() {
+        "few" => names_few,
+        "many" => names_many,
+        _ => return Err("unknown names".into()),
     };
     let staple_name = args.string("staple")?;
     let staple = match staple_name.as_str() {
         "none" => None,
-        _ => Some(read_fixture(&args.path("ocsp")?)?),
+        "issuer" | "delegated" => {
+            Some(straumr_bench::fixture::Fixture::Object.read(&args.path("ocsp")?)?)
+        }
+        _ => return Err("unknown staple".into()),
     };
-    let revoked = read_fixture(&args.path("revoked")?)?;
+    let revoked = straumr_bench::fixture::Fixture::Object.read(&args.path("revoked")?)?;
     let count = args.u64("count")?;
     args.finish()?;
 
     let issuer =
         Certificate::from_der(intermediate.clone()).map_err(|e| format!("issuer: {e:?}"))?;
     let issuer_key = issuer.decoded_key().clone();
-    let names = Certificate::from_der(leaf.clone())
-        .map(|leaf| leaf.subject_alt_names())
-        .map_err(|e| format!("leaf: {e:?}"))?
-        .len();
-    if names != names_few && names != names_many {
-        return Err(format!("unexpected name count {names}"));
+    let certificate = Certificate::from_der(leaf.clone()).map_err(|e| format!("leaf: {e:?}"))?;
+    if key_name(&issuer_key) != expected_issuer
+        || key_name(certificate.decoded_key()) != subject_key
+    {
+        return Err(crate::common::Class::Fixture.error("web key mismatch"));
+    }
+    let names = certificate.subject_alt_names().len();
+    if names != expected_names {
+        return Err(crate::common::Class::Fixture.error(format!("unexpected name count {names}")));
     }
     let staple_bytes = staple.as_ref().map_or(0, Vec::len);
     let chain_bytes = leaf.len() + intermediate.len();
@@ -65,7 +85,7 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
         AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
         AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
         AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_) => {
-            return Err("the leaf's key is neither RSA nor ECDSA".to_owned());
+            return Err("the leaf's key is neither RSA nor ECDSA".to_owned().into());
         }
     };
     let server = Server {
@@ -79,23 +99,23 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
     // The other verdict first: a staple is judged, and says what it should.
     match server.handshake(Some(revoked), None)? {
         Err(e) if reason(&e) == Some(&CertificateReason::Revoked) => {}
-        other => return Err(format!("a revoked leaf ended {other:?}")),
+        other => return Err(format!("a revoked leaf ended {other:?}").into()),
     }
 
     let window = Arc::new(Window {
         policy: refuse_p256(CertificatePolicy::new(server.roots.clone())),
         staple: staple.clone(),
         count,
-        state: Mutex::new(State::Ready(phases)),
+        state: Mutex::new(State::Ready(setup)),
     });
     let verifier: Arc<dyn CertificateVerifier> = Arc::<Window>::clone(&window);
     server
         .handshake(staple, Some(verifier))?
         .map_err(|e| format!("expected verified, got {e:?}"))?;
-    match window.replace(State::Running) {
+    let finished = match window.replace(State::Running) {
         State::Closed(phases) => phases.finish(report),
-        _ => return Err("the handshake never asked the verifier".to_owned()),
-    }
+        _ => return Err("the handshake never asked the verifier".to_owned().into()),
+    };
     report.measure(field::COUNT, count);
     report.describe(field::OUTCOME, "verified");
     report.describe(field::STAPLE, staple_name);
@@ -103,7 +123,7 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
     report.measure(field::DNS_NAMES, names);
     report.measure(field::CHAIN_BYTES, chain_bytes);
     report.describe(field::ISSUER_KEY, key_name(&issuer_key));
-    Ok(())
+    Ok(finished)
 }
 
 fn reason(error: &Error) -> Option<&CertificateReason> {
@@ -112,9 +132,9 @@ fn reason(error: &Error) -> Option<&CertificateReason> {
 
 /// Where the phases are. The verifier may use them once.
 enum State {
-    Ready(Phases<'static>),
+    Ready(straumr_bench::window::Setup),
     Running,
-    Closed(Phases<'static>),
+    Closed(straumr_bench::window::Closed),
 }
 
 struct Window {
@@ -141,15 +161,15 @@ impl CertificateVerifier for Window {
                 "the handshake has other staples than the server sent",
             ));
         }
-        let State::Ready(mut phases) = self.replace(State::Running) else {
+        let State::Ready(setup) = self.replace(State::Running) else {
             return Err(wrong("the verifier was asked twice"));
         };
-        phases.open_window();
+        let measuring = setup.open();
         for _ in 0..self.count {
             black_box(peer).verify_with(&self.policy)?;
         }
-        phases.close_window();
-        self.replace(State::Closed(phases));
+        let measured = measuring.close();
+        self.replace(State::Closed(measured));
         Ok(())
     }
 }
@@ -200,7 +220,7 @@ impl Server {
                 return Ok(Err(e));
             }
             if sent == 0 && received == 0 {
-                return Err("the handshake stalled".to_owned());
+                return Err("the handshake stalled".to_owned().into());
             }
         }
         Ok(Ok(()))

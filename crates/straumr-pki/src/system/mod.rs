@@ -12,7 +12,9 @@ use std::io;
 mod extra;
 mod failure;
 mod limits;
+#[cfg(any(test, windows, target_os = "macos"))]
 use extra::Extra;
+use extra::Extras;
 use extra::collect_extras;
 pub use extra::{ExtraRootError, ExtraRootFault};
 pub use failure::{PlatformAnswer, PlatformCall, PlatformError, PlatformInput};
@@ -92,7 +94,7 @@ impl SystemTrust {
     /// Trust what the machine trusts. With the built-in verifier, this fails if the
     /// installed roots cannot be loaded or none of them is usable.
     pub fn new() -> Result<Self, InstalledRootsError> {
-        Self::from_extras(Vec::new())
+        Self::from_extras(Extras::default())
     }
 
     /// Also trust these DER certificates, for a private CA or a self-signed
@@ -115,7 +117,7 @@ impl SystemTrust {
         Ok(Self::from_extras(collect_extras(roots)?)?)
     }
 
-    fn from_extras(extras: Vec<extra::Extra>) -> Result<Self, InstalledRootsError> {
+    fn from_extras(extras: Extras) -> Result<Self, InstalledRootsError> {
         #[cfg(windows)]
         {
             let machine = Machine::new(windows::binding::Verifier, extras);
@@ -132,12 +134,9 @@ impl SystemTrust {
 
     /// The built-in verifier over the roots of a plan.
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn built_in(
-        extras: Vec<extra::Extra>,
-        plan: &crate::RootPlan,
-    ) -> Result<Self, InstalledRootsError> {
+    fn built_in(extras: Extras, plan: &crate::RootPlan) -> Result<Self, InstalledRootsError> {
         let mut roots = RootCertStore::new();
-        for extra in extras {
+        for extra in extras.roots {
             roots.add_anchor(extra.anchor);
         }
         let report = Arc::new(plan.load(&mut roots)?.into_report());
@@ -251,28 +250,30 @@ impl machine::PathVerifier for Fixture {
     fn accepted_path<'a>(
         &self,
         server: &machine::Server<'_>,
-        extras: &'a [Extra],
+        extras: &'a Extras,
     ) -> Result<machine::PlatformPath<'a>, VerifierError> {
+        use crate::pki::bounded::{Chain, Paths};
         use machine::PlatformPath as Path;
         let leaf = server.chain().leaf().to_vec();
         Ok(match self {
-            Self::Pin => match extras.first() {
-                None => Path::Machine(alloc::vec![alloc::vec![leaf]]),
+            Self::Pin => match extras.roots.first() {
+                None => Path::Machine(Chain::check(alloc::vec![leaf], &server.sent)?.alone()),
                 Some(extra) => Path::Supplied {
-                    path: alloc::vec![leaf],
+                    path: Chain::check(alloc::vec![leaf], &server.sent)?,
                     anchor: &extra.anchor,
                 },
             },
             Self::Unrelated => {
                 let extra = extras
+                    .roots
                     .first()
                     .ok_or(crate::CertificateReason::UnknownIssuer)?;
                 Path::Supplied {
-                    path: alloc::vec![leaf, extra.der.clone()],
+                    path: Chain::check(alloc::vec![leaf, extra.der.clone()], &server.sent)?,
                     anchor: &extra.anchor,
                 }
             }
-            Self::Path(path) => Path::Machine(path.clone()),
+            Self::Path(path) => Path::Machine(Paths::check(path.clone(), &server.sent)?),
         })
     }
 }
@@ -289,7 +290,7 @@ impl SystemTrust {
     pub fn fixture_installed(file: &std::path::Path) -> Self {
         #[cfg(not(any(windows, target_os = "macos")))]
         return Self::built_in(
-            Vec::new(),
+            Extras::default(),
             &crate::RootPlan::with_overrides(Some(file), Some(&[])),
         )
         .unwrap();

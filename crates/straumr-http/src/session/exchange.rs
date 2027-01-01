@@ -362,6 +362,7 @@ impl<Upload: Copy> Exchange<Upload> {
             self.wait_until = None;
         }
         Ok(Head {
+            drain: None,
             status,
             headers,
             protocol,

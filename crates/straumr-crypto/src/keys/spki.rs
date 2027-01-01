@@ -10,6 +10,7 @@ pub struct SubjectPublicKeyInfo<'a> {
     /// which is zero. The `issuerKeyHash` of OCSP (RFC 6960 §4.1.1) and a key identifier by
     /// method 1 (RFC 5280 §4.2.1.2) hash these bytes.
     key: &'a [u8],
+    key_position: usize,
 }
 
 impl core::fmt::Debug for SubjectPublicKeyInfo<'_> {
@@ -31,14 +32,23 @@ impl<'a> SubjectPublicKeyInfo<'a> {
         self.key
     }
 
+    pub(super) fn bits(&self) -> Reader<'a> {
+        Reader::at(self.key, self.key_position, true)
+    }
+
     /// Reads one that is all there is in `der`. Nothing may follow the outer SEQUENCE: a
     /// trailing byte after a well-formed one is not DER (Wycheproof `InvalidAsn`).
     pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
-        let mut spki = Reader::only_sequence(der)?;
+        let mut spki = Reader::key(der).into_sequence()?;
         let algorithm = AlgorithmIdentifier::read(&mut spki)?;
         let key = spki.read_bit_string()?;
+        let key_position = spki.position() - key.len();
         spki.finish()?;
-        Ok(Self { algorithm, key })
+        Ok(Self {
+            algorithm,
+            key,
+            key_position,
+        })
     }
 }
 
@@ -49,6 +59,7 @@ fn debug_omits_payloads() {
     let info = SubjectPublicKeyInfo {
         algorithm: AlgorithmIdentifier::new(oid),
         key: &bytes,
+        key_position: 0,
     };
     let text = alloc::format!("{info:?} {info:#?}");
     assert!(text.len() < 512 && !text.contains("219"));

@@ -39,7 +39,11 @@ fn der_walk(data: &[u8], marks: &mut Marks) {
                     let expected = match body {
                         [0] => Ok(false),
                         [0xff] => Ok(true),
-                        _ => Err(der::Error::Malformed),
+                        _ => Err(der::Error::At {
+                            position: typed.position(),
+                            expected: Some(der::tag::BOOLEAN),
+                            fault: der::Fault::Boolean,
+                        }),
                     };
                     assert_eq!(typed.read_boolean(), expected);
                     if let Ok(value) = expected {

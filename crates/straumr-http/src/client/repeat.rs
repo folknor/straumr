@@ -99,11 +99,10 @@ impl Transition {
                     CONTENT_RANGE,
                     CONTENT_LANGUAGE,
                     CONTENT_LOCATION,
-                    HeaderName::from_static("content-digest"),
-                    HeaderName::from_static("repr-digest"),
-                    HeaderName::from_static("content-md5"),
-                    HeaderName::from_static("digest"),
                 ] {
+                    headers.remove(name);
+                }
+                for name in straumr_http_core::fields::DIGESTS {
                     headers.remove(name);
                 }
                 (Method::GET, Body::empty(), false)

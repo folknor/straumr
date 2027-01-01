@@ -7,13 +7,13 @@
 use crate::model::PkiSystemVerdict;
 use crate::system::VerifierError;
 use crate::system::{
-    Extra, PlatformCall, PlatformError,
+    Extras, PlatformCall, PlatformError,
     machine::{PathVerifier, PlatformPath, Server},
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
 use crate::{CertificateError, CertificateReason};
 use alloc::string::ToString;
-use alloc::vec::Vec;
+
 use core::{
     ffi::c_void,
     mem::size_of,
@@ -82,7 +82,7 @@ impl PathVerifier for Verifier {
     fn accepted_path<'a>(
         &self,
         server: &Server<'_>,
-        extras: &'a [Extra],
+        extras: &'a Extras,
     ) -> Result<PlatformPath<'a>, VerifierError> {
         check(server, extras)
     }
@@ -90,7 +90,7 @@ impl PathVerifier for Verifier {
 
 /// Ask Windows about the chain a server sent, for its name and time. An
 /// exemption drops the comparison with the name, which Windows is still told.
-fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a>, VerifierError> {
+fn check<'a>(server: &Server<'_>, extras: &'a Extras) -> Result<PlatformPath<'a>, VerifierError> {
     let chain = server.chain().as_slice();
     let time = decide::filetime(server.time());
     let at = windows_sys::Win32::Foundation::FILETIME {
@@ -118,7 +118,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
             cert.staple(response)?;
         }
     }
-    for extra in extras {
+    for extra in &extras.roots {
         // Lets the path reach this root. It does not make it trusted.
         store
             .add(&extra.der)?
@@ -126,7 +126,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
     }
     let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, Allowed::default())?)?;
-    let verdict = decide::verdict(&report, extras, server.name_exempt(), |allowed| {
+    let verdict = decide::verdict(&report, &extras.roots, server.name_exempt(), |allowed| {
         path.policy(&mut name, allowed)
     })?;
     let supplied = match verdict {
@@ -151,7 +151,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
         return Ok(PlatformPath::Machine(chains));
     };
     // The verdict takes a supplied root for a single chain only.
-    let [path] = <[_; 1]>::try_from(chains).map_err(|_| unread())?;
+    let path = chains.single().ok_or_else(unread)?;
     Ok(PlatformPath::Supplied {
         path,
         anchor: &extra.anchor,
@@ -367,34 +367,31 @@ impl Path {
     /// The certificates of each simple chain, from the end entity up. Within
     /// one, each is followed by its issuer. Across two there is no such
     /// relation.
-    fn certificates(&self, server: &Server<'_>) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+    fn certificates(
+        &self,
+        server: &Server<'_>,
+    ) -> Result<crate::pki::bounded::Paths, VerifierError> {
         // SAFETY: Windows filled in the context, which lives as long as `self`
         // and is not written to. The counts belong to the arrays beside them.
         unsafe {
             let context = self.0.as_ref();
-            let mut meter = crate::pki::Collection::default();
-            let room = |n| meter.room(n).map_err(CertificateError::from);
-            room(context.cChain as usize)?;
+            let mut paths = crate::pki::bounded::Builder::default();
+            paths.room(context.cChain as usize)?;
             let mut count: usize = 0;
             for chain in 0..context.cChain {
                 let simple = nth(context.rgpChain, context.cChain, chain)?;
                 count = count.saturating_add(simple.cElement as usize);
-                room(count)?;
+                paths.room(count)?;
             }
-            let mut paths = Vec::new();
             for chain in 0..context.cChain {
                 let simple = nth(context.rgpChain, context.cChain, chain)?;
-                let mut path = Vec::new();
+                let mut next = paths.begin()?;
                 for element in 0..simple.cElement {
                     let der = encoded(nth(simple.rgpElement, simple.cElement, element)?)?;
-                    meter
-                        .charge(der.len(), || server.sent.first_sent(der))
-                        .map_err(CertificateError::from)?;
-                    path.push(der.to_vec());
+                    next.push(der, &server.sent)?;
                 }
-                paths.push(path);
             }
-            Ok(paths)
+            Ok(paths.finish())
         }
     }
 

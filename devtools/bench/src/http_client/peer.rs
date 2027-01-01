@@ -21,6 +21,8 @@
 //! that point already, and the second comes after a whole one. So everything
 //! that the finished exchanges cause is counted. It ends with its stdin.
 
+use straumr_bench::wire::Version;
+
 use super::content::{Content, PIECE};
 use super::heads::{Fields, Heads};
 use super::peer_h1::H1;
@@ -76,7 +78,7 @@ impl Ends {
             "reset" => Self::Reset,
             "fault" => Self::Fault,
             "never" => Self::Never,
-            _ => return Err(format!("--ends {name:?}")),
+            _ => return Err(format!("--ends {name:?}").into()),
         })
     }
 }
@@ -97,7 +99,7 @@ impl Closes {
 
 /// What the peer does.
 pub struct Script {
-    pub h2: bool,
+    pub version: Version,
     /// Send the interim response before reading the upload.
     pub send_continue: bool,
     /// These workloads never deliberately break an exchange.
@@ -137,7 +139,7 @@ impl Script {
             args.optional_u64(name)
                 .map(|value| value.unwrap_or(default))
         };
-        let h2 = args.choice("protocol", &["h1", "h2"])? == "h2";
+        let version = Version::parse(args)?;
         let send = args.optional_choice("send", crate::http::SEND_BODIES)?;
         let idle = if send.is_none() {
             args.optional_u64("idle")?
@@ -153,7 +155,8 @@ impl Script {
             args.finish()?;
             let bytes = match send.as_deref() {
                 Some("sized" | "expect") => &crate::http::PAYLOAD[..],
-                _ => &[],
+                None | Some("none") => &[],
+                Some(_) => return Err(args.reject("unknown send preset")),
             };
             (
                 Content::File(crate::http::ANSWER.into()),
@@ -192,7 +195,7 @@ impl Script {
             Some(_) => Closes::Unanswered(number(args, "after", 1)?),
         };
         Ok(Self {
-            h2,
+            version,
             content,
             upload,
             strict,
@@ -202,7 +205,7 @@ impl Script {
             unsized_body: args.optional_choice("unsized", &["yes", "no"])?.as_deref()
                 == Some("yes"),
             ends: Ends::parse(&args.optional("ends")?.unwrap_or_else(|| "whole".to_owned()))
-                .map_err(|e| args.reject(e))?,
+                .map_err(|e| args.reject(e.to_string()))?,
             window,
             unit: small(args, "unit", 0)?,
             late: small(args, "late", 0)?,
@@ -411,7 +414,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Outcome {
     let begun = Instant::now();
     while !done() {
         if begun.elapsed() > peer_limit() {
-            return Err(format!("the peer waited too long for {what}"));
+            return Err(format!("the peer waited too long for {what}").into());
         }
         std::thread::sleep(Duration::from_micros(200));
     }
@@ -423,13 +426,12 @@ fn say(line: &str) {
     let mut out = std::io::stdout().lock();
     if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
         // The instrument is gone, and with it the reason to go on.
-        std::process::exit(1);
+        give_up("lost the instrument output pipe");
     }
 }
 
-pub(super) fn give_up(why: &str) -> ! {
-    eprintln!("error: {why}");
-    std::process::exit(1);
+fn give_up(why: &str) -> ! {
+    crate::common::Class::Peer.error(why).terminate(true)
 }
 
 /// Serves until stdin closes.
@@ -449,13 +451,7 @@ pub fn run(args: &mut Args) -> Outcome {
     args.finish()?;
     let tls = tls
         .map(|own| {
-            use straumr_http_core::HttpProtocol;
-            let protocol = if script.h2 {
-                HttpProtocol::Http2
-            } else {
-                HttpProtocol::Http1
-            };
-            let alpn = protocol.alpn();
+            let alpn = script.version.protocol().alpn();
             ServerConfig::builder(ServerPolicy::public(), own)
                 .alpn(vec![alpn.to_vec()])
                 .build()
@@ -524,7 +520,9 @@ async fn listen() -> Result<(TcpListener, Option<TcpListener>), Failure> {
             Err(_) => return Ok((v4, None)),
         }
     }
-    Err("no port is free on both loopback addresses".to_owned())
+    Err("no port is free on both loopback addresses"
+        .to_owned()
+        .into())
 }
 
 async fn serve(listener: TcpListener, shared: Arc<Shared>, tls: Option<ServerConfig>) {
@@ -567,7 +565,7 @@ async fn connection(
             let session = Connection::server(&config);
             match straumr_tls::TlsStream::new_async(stream, session).await {
                 Ok(stream) => drive(stream, shared, &slot).await,
-                Err(e) => Err(format!("handshake: {e}")),
+                Err(e) => Err(format!("handshake: {e}").into()),
             }
         }
     };
@@ -582,7 +580,7 @@ fn disconnected(error: &std::io::Error) -> bool {
 }
 
 #[test]
-fn peer_disconnects_do_not_hide_protocol_errors() {
+fn disconnects_do_not_hide_protocol_errors() {
     use std::io;
     assert!(disconnected(&io::ErrorKind::ConnectionReset.into()));
     assert!(!disconnected(&io::Error::other("connection reset")));
@@ -598,7 +596,7 @@ async fn drive(
 ) -> Result<(), Failure> {
     let mut link = Link {
         io,
-        machine: if shared.script.h2 {
+        machine: if shared.script.version == Version::H2 {
             Box::new(H2::new(&shared.script))
         } else {
             Box::new(H1::new())
@@ -700,7 +698,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
                 && shared.script.strict
                 && !disconnected(error)
             {
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
             self.broken = written.is_err();
             progress = written.unwrap_or(false);
@@ -718,7 +716,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
                 progress = true;
             }
             Poll::Ready(Err(error)) if shared.script.strict && !disconnected(&error) => {
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
             Poll::Ready(_) => return Ok(Turn::Over),
             Poll::Pending => {}
@@ -728,7 +726,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
 }
 
 #[test]
-fn peer_waker_can_register_again() {
+fn waker_can_register_again() {
     struct Register(Arc<Slot>);
     impl std::task::Wake for Register {
         fn wake(self: Arc<Self>) {
@@ -792,7 +790,7 @@ mod tests {
             let mut out = Vec::new();
             let mut machines: Vec<Box<dyn Machine>> = Vec::new();
             for _ in 0..2 {
-                let mut machine: Box<dyn Machine> = if shared.script.h2 {
+                let mut machine: Box<dyn Machine> = if shared.script.version == Version::H2 {
                     let mut h2 = H2::new(&shared.script);
                     h2.feed(straumr_http_core::H2_PREFACE, &shared, &mut counts)
                         .unwrap();
@@ -801,7 +799,7 @@ mod tests {
                 } else {
                     Box::new(H1::new())
                 };
-                let request: &[u8] = if shared.script.h2 {
+                let request: &[u8] = if shared.script.version == Version::H2 {
                     &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x82]
                 } else {
                     b"GET / HTTP/1.1\r\n\r\n"
@@ -818,7 +816,7 @@ mod tests {
                 machine.fill(&mut out, OUTPUT, &shared, &mut counts);
                 assert!(out.ends_with(b"ok"));
             }
-            let hold: &[u8] = if shared.script.h2 {
+            let hold: &[u8] = if shared.script.version == Version::H2 {
                 &[0, 0, 1, 1, 5, 0, 0, 0, 3, 0x82]
             } else {
                 b"GET /hold HTTP/1.1\r\n\r\n"
@@ -839,7 +837,7 @@ mod tests {
                 Shared::new(script(&["--protocol", protocol, "--send", "expect"]).unwrap());
             let mut counts = Counts::default();
             let mut out = Vec::new();
-            let mut machine: Box<dyn Machine> = if shared.script.h2 {
+            let mut machine: Box<dyn Machine> = if shared.script.version == Version::H2 {
                 let mut h2 = H2::new(&shared.script);
                 h2.feed(straumr_http_core::H2_PREFACE, &shared, &mut counts)
                     .unwrap();

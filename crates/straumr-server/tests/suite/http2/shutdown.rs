@@ -698,14 +698,19 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
     let (begun, dropped): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
     let mut app = app();
     let counts = (Arc::clone(&begun), Arc::clone(&dropped));
-    app.route(Method::GET, "/slow", BodyLimit(0), move |_| {
-        let slow = Slow(Arc::clone(&counts.1));
-        counts.0.fetch_add(1, Ordering::SeqCst);
-        async move {
-            let _slow = slow;
-            std::future::pending::<Response>().await
-        }
-    });
+    app.routes.add(
+        Method::GET,
+        "/slow",
+        BodyLimit(0),
+        straumr_server::web::Handler::future(move |_| {
+            let slow = Slow(Arc::clone(&counts.1));
+            counts.0.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let _slow = slow;
+                std::future::pending::<Response>().await
+            }
+        }),
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
@@ -744,19 +749,24 @@ fn a_half_close_under_end_reply_leaves_each_handler_its_answer() {
         let mut app = App::default();
         for path in ["/early", "/late", "/answer"] {
             let gate = gate.clone();
-            app.route(Method::GET, path, BodyLimit(0), move |_| {
-                let mut gate = gate.clone();
-                async move {
-                    if path != "/early" {
-                        gate.wait_for(|open| *open).await.unwrap();
+            app.routes.add(
+                Method::GET,
+                path,
+                BodyLimit(0),
+                straumr_server::web::Handler::future(move |_| {
+                    let mut gate = gate.clone();
+                    async move {
+                        if path != "/early" {
+                            gate.wait_for(|open| *open).await.unwrap();
+                        }
+                        if path == "/answer" {
+                            return Reply::from(Response::text(FinalStatus::OK, "done"));
+                        }
+                        let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
+                        Reply::chunks(FinalStatus::OK, None, quiet)
                     }
-                    if path == "/answer" {
-                        return Reply::from(Response::text(FinalStatus::OK, "done"));
-                    }
-                    let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
-                    Reply::chunks(FinalStatus::OK, None, quiet)
-                }
-            });
+                }),
+            );
         }
         let server = start_with((kind, false), app, |setup| {
             setup.config.on_disconnect = OnDisconnect::EndReply;

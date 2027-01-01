@@ -13,7 +13,7 @@ The default client speaks HTTP/1.1 over plain TCP or authenticated TLS. Set
 `https` servers via ALPN, with HTTP/1.1 fallback. It speaks
 HTTP/1.1 to `http` servers, so one client can talk to both.
 Neither driver consults proxy settings (pair with `straumr-proxy` for that), and
-neither makes a request again unless `Config::replay` or `Request::replay` asks for it.
+neither makes a request again unless `Config::replay` or `RequestBuilder::replay` asks for it.
 
 ## Moving away from elliptic curves
 
@@ -47,7 +47,7 @@ Blocking request with default features:
 fn download() -> straumr_http::Result<()> {
     use straumr_http::{BlockingClient, Request};
     let client = BlockingClient::default();
-    let mut response = client.send(Request::get("https://example.com/archive")?)?;
+    let mut response = client.send(Request::get("https://example.com/archive").build()?)?;
     if response.status.is_success() {
         std::io::copy(&mut response, &mut std::io::stdout())?;
     }
@@ -55,10 +55,11 @@ fn download() -> straumr_http::Result<()> {
 }
 ```
 
-Each step of making a request can fail, and has its error there. A client's own
-`get`, `post`, `request` and so on start a `RequestBuilder` instead, whose steps do
-not fail. The first mistake comes out of `send` or `build`, as an error of a request
-that was never sent:
+Start a `RequestBuilder` with `Request::builder` or `Request::get`, or on a client
+with `get`, `post` or `request`. Inspect the request with `so_far`. The first
+mistake stops further changes and comes out of `build` or the client's builder
+method `send`. Use `into_builder` to change a finished request, for example to
+add a signature.
 
 ```rust,no_run
 #[cfg(feature = "blocking")]
@@ -87,8 +88,8 @@ async fn fetch() -> straumr_http::Result<()> {
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         ..Config::default()
     })?;
-    let request = Request::new(Method::POST, "https://example.com/events")?
-        .json(&["one", "two"])?;
+    let request = Request::builder(Method::POST, "https://example.com/events")
+        .json(&["one", "two"]).build()?;
     let mut response = client.send(request).await?;
     while let Some(chunk) = response.chunk().await? {
         println!("{} bytes", chunk.len());
@@ -214,7 +215,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   many permits in front of the client, and hold a permit until the body has been read. With several origins,
   redirects or HTTP/2 the number of permits is an estimate, so be ready for `PoolFull` all the same.
 - **Connections that are gone**: A server can close an idle connection just as a
-  request starts on it. With `Config::replay` (or `Request::replay`) set to
+  request starts on it. With `Config::replay` (or `RequestBuilder::replay`) set to
   `Replay::StaleConnection` the client makes such a request again, once and on a newer
   connection, if the body is replayable and no part of an answer has arrived.
   The method must be idempotent or the client must know the request was unprocessed.
@@ -224,8 +225,12 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   decoder errors and return its slot to the pool. Dropping an unfinished
   HTTP/1.1 response retires its connection; HTTP/2 cancels the stream. Use
   `chunk_into` to reuse a buffer when streaming.
+  When following a same-origin redirect with pooling enabled, the client can
+  spend up to 10 ms of the total timeout per hop finishing a persistent HTTP/1
+  body of known length up to 8 KiB and within the wire limit. A stall or body
+  error gives up the connection and the redirect still proceeds if time remains.
 - **Limits**: `Config::wire_limit` caps encoded input, `Config::decoded_limit`
-  (overridable per request with `Request::decoded_limit`) caps decoded bytes,
+  (overridable per request with `RequestBuilder::decoded_limit`) caps decoded bytes,
   and `ClientLimits::buffered_body` (default 32 MiB) caps the buffering helpers
   (`bytes`, `text`, `json`). `Config::limits` configures request, response,
   pool, and HTTP/2 limits. `Config::dial.dns` limits the lookups.
@@ -251,14 +256,15 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   `Expect`, and `Proxy-Authorization`; supplying them fails with
   `ErrorKind::Invalid` (`ReservedHeader`).
 - **Resumable transfers**: The `resume` module provides `download`,
-  `download_sized`, `upload`, `probe`, `acknowledged`, and `next_expected` for
+  `download_sized`, `upload`, `drive::probe`, `drive::acknowledged`, and `graph::next_expected` for
   range-based downloads and Drive/Graph-style resumable uploads. Supply
   a `resume::ByteOffset` and, when known, a `resume::CompleteLength`.
-  Pass the returned `ResumeRequest` directly to `send`. Its URL, method,
-  body and manual redirect policy are fixed. It has methods of its own for
-  other settings, such as `bearer`, `timeout`, `replay` and `header`. Replacing
-  a pinned header fails immediately. A resumed download also checks the
-  response status, validator, range and body length.
+  Use `bearer`, `timeout`, `replay` or `header` on the builder, then pass the
+  `ResumeRequest` from `build()?` to `send`. The URL, method, body and manual
+  redirect policy are fixed. Adding or replacing a pinned header fails at
+  build time. A resumed download checks the status, validator, range, coding
+  and body length. Empty list elements and any number of identity codings
+  leave the bytes unchanged.
 - **Lookups and dials**: `Config::dial.resolver`, `DialOptions::dns`,
   `DialOptions::attempt_delay` and `Config::dial.keepalive` reach every connector
   in `Target::context`, with the number that the connection has in the diagnostics. The

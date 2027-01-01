@@ -267,12 +267,13 @@ impl LocalChain {
                             | AnyPublicKey::Ecdsa(_)
                             | AnyPublicKey::X25519(_) => true,
                         };
-                    (Ok(eligible), cert.fields.broken_hash)
+                    (Ok(eligible), cert.fields.broken_hash.clone())
                 }
                 Err(error) => {
                     let certificate = crate::x509::CertificateInspection::from_der(der.clone())
                         .map_err(unreadable(index))?;
                     error
+                        .clone()
                         .check_identity(&certificate)
                         .map_err(unreadable(index))?;
                     (

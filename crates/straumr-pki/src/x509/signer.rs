@@ -175,6 +175,7 @@ impl CertSigner<'_> {
             .issue(tbs, rng, SelfCheck::PrivateOperation)
             .map_err(|e| match e {
                 SignError::Entropy(e) => Error::Entropy(e),
+                SignError::Ecdsa(e) => Error::EcdsaSigning(e),
                 SignError::Rsa(e) => Error::RsaSigning(e),
                 SignError::MlDsa(e) => Error::MlDsaSigning(e),
                 SignError::Unsupported => Error::UnsupportedAlgorithm,
@@ -293,14 +294,14 @@ mod tests {
             let mut dry = Source(None, 0);
             assert_eq!(
                 certificate().sign_with_rng(key, &mut dry).err(),
-                Some(expected)
+                Some(expected.clone())
             );
             assert_eq!(
                 CertificationRequest::prepare(algorithm, &name, &public, &[])
                     .unwrap()
                     .sign_with_rng(key, &mut dry)
                     .err(),
-                Some(expected)
+                Some(expected.clone())
             );
             assert_eq!(
                 ResponseData::good(&issuer, &issuer, validity.not_before(), None)
@@ -309,7 +310,7 @@ mod tests {
                     .unwrap()
                     .sign_with_rng(key, &mut dry)
                     .err(),
-                Some(expected)
+                Some(expected.clone())
             );
             assert_eq!(
                 CrlFixture::new(&name, 1.into(), validity.not_before(), validity.not_after())

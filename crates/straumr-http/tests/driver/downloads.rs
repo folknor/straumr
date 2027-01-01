@@ -10,10 +10,9 @@ fn manual_if_range_allows_a_full_response() {
             .unwrap();
     });
     let request = Request::get(&url)
-        .unwrap()
         .range(3, None)
-        .unwrap()
         .header("if-range", "\"one\"")
+        .build()
         .unwrap();
     let response = BlockingClient::try_new(setup())
         .unwrap()
@@ -42,7 +41,11 @@ fn driver_resume_rejects_unverified_responses() {
         });
         let result = BlockingClient::try_new(setup())
             .unwrap()
-            .send(resume::download(&url, resume::ByteOffset(3), "\"one\"").unwrap())
+            .send(
+                resume::download(&url, resume::ByteOffset(3), "\"one\"")
+                    .build()
+                    .unwrap(),
+            )
             .and_then(BlockingResponse::bytes);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Resume);
         straumr_test_support::joined("the peer", patience(), t);
@@ -65,6 +68,7 @@ fn driver_resume_pins_size_and_representation() {
             "\"a\"",
             resume::CompleteLength(size),
         )
+        .build()
         .unwrap();
         assert_eq!(
             BlockingClient::try_new(setup())
@@ -86,17 +90,23 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
         ..setup()
     })
     .unwrap();
-    let request = Request::new(Method::POST, "http://a/")
-        .unwrap()
-        .body(Body::reader(io::Cursor::new(b"extra"), Some(0)));
+    let request = Request::builder(Method::POST, "http://a/")
+        .body(Body::reader(io::Cursor::new(b"extra"), Some(0)))
+        .build()
+        .unwrap();
     assert_eq!(
         c.send(request).err().map(|e| e.kind()),
         Some(ErrorKind::RequestBody)
     );
     for field in ["Range", "IF-RANGE", "accept-Encoding"] {
-        let request =
-            resume::download("http://a/a#fragment", resume::ByteOffset(123), "\"tag\"").unwrap();
-        let error = request.header(field, "changed").unwrap_err();
+        let request = resume::download("http://a/a#fragment", resume::ByteOffset(123), "\"tag\"")
+            .build()
+            .unwrap();
+        let error = request
+            .into_builder()
+            .header(field, "changed")
+            .build()
+            .unwrap_err();
         assert!(error.unprocessed());
         assert_eq!(error.kind(), ErrorKind::Invalid);
     }
@@ -124,7 +134,9 @@ fn driver_a_range_that_goes_on_is_no_limit() {
             ..setup()
         })
         .unwrap();
-        let request = resume::download(&url, resume::ByteOffset(3), "\"one\"").unwrap();
+        let request = resume::download(&url, resume::ByteOffset(3), "\"one\"")
+            .build()
+            .unwrap();
         let error = client.send(request).unwrap().bytes().unwrap_err();
         assert_eq!(error.kind(), kind);
         let source = std::error::Error::source(&error);

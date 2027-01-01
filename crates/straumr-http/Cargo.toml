@@ -62,20 +62,12 @@ straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 
 [[test]]
-name = "diagnostics"
-required-features = ["blocking"]
-
-[[test]]
 name = "dials"
 required-features = ["tokio"]
 
 [[test]]
 name = "driver"
 required-features = ["blocking"]
-
-[[test]]
-name = "established"
-required-features = ["h2", "blocking"]
 
 [[test]]
 name = "goodbye"
@@ -92,10 +84,6 @@ required-features = ["blocking"]
 [[test]]
 name = "replay"
 required-features = ["blocking"]
-
-[[test]]
-name = "retired"
-required-features = ["h2", "blocking"]
 
 [[test]]
 name = "send_depth"

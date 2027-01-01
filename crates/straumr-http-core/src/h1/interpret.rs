@@ -86,8 +86,35 @@ impl std::ops::Deref for RequestInfo {
     }
 }
 
+/// Strict lookup across a list of fields. A malformed member spoils the entire list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    Found,
+    Missing,
+    Malformed,
+}
+impl Membership {
+    pub(super) fn of(malformed: bool, found: bool) -> Self {
+        if malformed {
+            Self::Malformed
+        } else if found {
+            Self::Found
+        } else {
+            Self::Missing
+        }
+    }
+}
+impl FieldFacts {
+    fn connection_upgrade(&self) -> Membership {
+        Membership::of(self.malformed_connection, self.upgrade_token)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RequestWire {
+    pub(super) connection_upgrade: Membership,
+    pub(super) malformed_upgrade: bool,
+    pub(super) continue_requested: bool,
     pub(crate) start_line: u32,
     pub(crate) head_end: u32,
     pub(crate) version: Version,
@@ -133,6 +160,9 @@ pub(crate) fn interpret_request(
     }
     Ok(RequestInfo {
         wire: RequestWire {
+            connection_upgrade: facts.connection_upgrade(),
+            malformed_upgrade: facts.malformed_upgrade,
+            continue_requested: facts.expectations.continue_requested,
             start_line: whole.end,
             head_end: u32::try_from(head.len()).map_err(|_| limits.over_head())?,
             version,
@@ -158,6 +188,7 @@ pub(crate) fn interpret_request(
 /// Everything learned from a response head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResponseInfo {
+    pub(super) connection_upgrade: Membership,
     pub(crate) kind: ResponseKind,
     pub(crate) status: Status,
     /// The length of the status line, which the head starts with, without its
@@ -221,6 +252,7 @@ pub(crate) fn interpret_response(
         _ => persistence(&facts, version, framing),
     };
     Ok(ResponseInfo {
+        connection_upgrade: facts.connection_upgrade(),
         kind,
         status,
         start_line: whole.end,

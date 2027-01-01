@@ -256,7 +256,7 @@ impl ServerOpening {
         let Parsed::Complete { head, len } = self
             .scan
             .request(&self.head.0, self.limit.bytes())
-            .map_err(head::request_error)?
+            .map_err(head::request_scan)?
         else {
             return Ok(Fed::More(self));
         };

@@ -155,14 +155,12 @@ impl AsRef<[u8]> for CertificateInspection {
 pub(crate) fn certifies(certified: &AnyPublicKey, key: &AnyPublicKey) -> bool {
     match (certified, key) {
         (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
-        | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => {
-            a.to_pkcs1_der() == b.to_pkcs1_der()
-        }
+        | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => a == b,
         // Two restrictions are compared as well, and so is everything else.
         (AnyPublicKey::RsaPss(..), AnyPublicKey::RsaPss(..))
         | (AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_), _)
         | (_, AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_)) => {
-            certified.to_spki_der() == key.to_spki_der()
+            certified == key
         }
     }
 }
