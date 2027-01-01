@@ -42,17 +42,8 @@ fn closes(out: &[u8]) -> bool {
     out.windows(17).any(|w| w == b"connection: close")
 }
 
-#[path = "body/mod.rs"]
 mod body;
-
-#[path = "expect/mod.rs"]
 mod expect;
-
-#[path = "head/mod.rs"]
 mod head;
-
-#[path = "persistence/mod.rs"]
 mod persistence;
-
-#[path = "upgrade/mod.rs"]
 mod upgrade;

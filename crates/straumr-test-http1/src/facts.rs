@@ -1,3 +1,5 @@
+//! Owned request observations for comparing heads across parser calls and buffer lifetimes.
+
 use straumr_http_core::{
     FieldSpan, Span, TargetForm,
     h1::{BodyFraming, Persistence, RequestHead, Version},

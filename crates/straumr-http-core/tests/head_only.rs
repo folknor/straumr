@@ -7,6 +7,7 @@ use straumr_http_core::{
     Response, UsageError,
     h1::{BodyPlan, ServerConn, ServerEvent},
 };
+use straumr_test_http1::facts::{RequestFacts, request_facts};
 
 /// A connection that has read `request` to its end.
 fn ready(request: &[u8]) -> ServerConn {
@@ -20,10 +21,6 @@ fn ready(request: &[u8]) -> ServerConn {
         }
     }
 }
-
-#[path = "support/request_facts.rs"]
-mod facts;
-use facts::{RequestFacts, request_facts};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Next {

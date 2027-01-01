@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use straumr_test_wire::http1 as reference;
+pub mod facts;
 pub mod sections;
 
 use reference::{Framing, NameValue, Seen, Stop};

@@ -13,6 +13,7 @@ use straumr_http_core::{
         ResponseHead, ServerConn, ServerEvent, Version, parse_request_head, parse_response_head,
     },
 };
+use straumr_test_http1::facts::{RequestFacts, request_facts};
 
 /// Pieces that make near-HTTP requests: valid parts, and the bytes and
 /// shapes the parser refuses.
@@ -127,10 +128,6 @@ fn small_limits() -> impl Strategy<Value = Limits> {
         }),
     ]
 }
-
-#[path = "support/request_facts.rs"]
-mod facts;
-use facts::{RequestFacts, request_facts};
 
 #[derive(Debug, PartialEq, Eq)]
 struct ResponseFacts {
