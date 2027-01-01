@@ -3,11 +3,12 @@ use crate::limits::HeadBudget;
 use core::fmt;
 use std::sync::Arc;
 use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_http_core::{HeaderField, UsageError, h1::UpgradeRequest};
 
 use crate::{
     AcceptKey, ConfigError, Connection, Destination, InvalidLimit, Keepalive, Limits, accept_key,
     conn::settings::ConnectionSettings,
-    grammar::{self, Subprotocol, check_extra},
+    grammar::{self, SubprotocolOffer, check_extra},
     keys::{EncodedNonce, Nonce, opening_nonce},
     memory::WipedVec,
 };
@@ -65,7 +66,7 @@ pub type ClientHandshake = ClientRequest<Challenge>;
 pub struct ClientRequest<K> {
     pub(super) opening: K,
     source: Option<Source>,
-    pub(super) protocols: Vec<Subprotocol>,
+    pub(super) protocols: SubprotocolOffer,
     origin: Option<ClientOrigin>,
     headers: Vec<ExtraHeader>,
     max_request_head: usize,
@@ -124,7 +125,7 @@ impl ClientHandshake {
         ClientOptions {
             opening: (),
             source: None,
-            protocols: Vec::new(),
+            protocols: SubprotocolOffer::none(),
             origin: None,
             headers: Vec::new(),
             max_request_head: Self::DEFAULT_MAX_REQUEST_HEAD,
@@ -317,7 +318,7 @@ impl<K> ClientRequest<K> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_protocols(mut self, protocols: &[&str]) -> Result<Self, ConfigError> {
-        self.protocols = Subprotocol::offer(protocols)?;
+        self.protocols = SubprotocolOffer::new(protocols)?;
         self.minimum_size()?;
         Ok(self)
     }
@@ -427,30 +428,23 @@ impl ClientHandshake {
         to: Destination<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConfigError> {
-        let key = self.opening.0.bytes();
-        let size = self.request_size(to)?;
+        let fields = self.fields(self.opening.0.bytes());
+        let request = self.request(to, &fields)?;
         // budget: caller: size checked before copying any credentials
-        out.reserve_exact(size);
-        self.emit_request(to.authority(), to.target(), key, out)
+        out.reserve_exact(request.size());
+        request.write(out);
+        Ok(())
     }
 }
 impl<K> ClientRequest<K> {
     fn minimum_size(&self) -> Result<usize, ConfigError> {
-        self.size("a", "/")
+        self.request_size(Destination::new("a", "/")?)
     }
     pub(crate) fn request_size(&self, to: Destination<'_>) -> Result<usize, ConfigError> {
-        self.size(to.authority(), to.target())
-    }
-    fn size(&self, host: &str, path: &str) -> Result<usize, ConfigError> {
-        // The nonce always encodes to exactly 24 visible bytes.
-        let key = b"AAAAAAAAAAAAAAAAAAAAAA==";
-        // The same code counts and writes, so the two cannot differ, and the second pass fails for
-        // nothing that the first let through. That checks each field twice, which is a small part
-        // of an opening. One pass would have to undo what it wrote when it fails, and could let the
-        // destination grow with the credentials of this request in it.
-        let mut size = fields::Size(0);
-        self.emit_request(host, path, key, &mut size)?;
-        self.check_size(size.0)
+        // The nonce always encodes to exactly 24 visible bytes, so this is known
+        // before one is drawn.
+        let fields = self.fields(b"AAAAAAAAAAAAAAAAAAAAAA==");
+        Ok(self.request(to, &fields)?.size())
     }
     fn check_size(&self, bytes: usize) -> Result<usize, ConfigError> {
         if bytes > self.max_request_head {
@@ -461,42 +455,52 @@ impl<K> ClientRequest<K> {
         }
         Ok(bytes)
     }
-    fn emit_request(
-        &self,
-        host: &str,
-        path: &str,
-        key: &[u8],
-        out: &mut impl straumr_http_core::Output,
-    ) -> Result<(), ConfigError> {
-        use straumr_http_core::wire::{upgrade_field, upgrade_get, upgrade_tokens};
+    /// The fields of a request with this key, by reference: they hold credentials.
+    fn fields<'a>(&'a self, key: &'a [u8]) -> Vec<HeaderField<'a>> {
+        let own = [
+            (fields::KEY_FIELD, Some(key)),
+            (fields::VERSION_FIELD, Some(fields::VERSION.as_bytes())),
+            (
+                fields::ORIGIN,
+                self.origin.as_ref().map(|origin| origin.0.as_bytes()),
+            ),
+            (
+                fields::PROTOCOL_FIELD,
+                self.protocols.value().map(str::as_bytes),
+            ),
+        ];
+        // budget: caller: one reference for each field
+        let mut all = Vec::with_capacity(own.len() + self.headers.len());
+        let own = own
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)));
+        let extra = self.headers.iter().map(|h| (h.name.as_str(), &h.value[..]));
+        // budget: capacity
+        all.extend(
+            own.chain(extra)
+                .map(|(name, value)| HeaderField::new(name.as_bytes(), value)),
+        );
+        all
+    }
 
-        upgrade_get(out, path).map_err(|_| ConfigError::InvalidTarget)?;
-        for (name, value) in [
-            ("host", host.as_bytes()),
-            fields::SWITCH[0],
-            fields::SWITCH[1],
-            (fields::KEY_FIELD, key),
-            (fields::VERSION_FIELD, fields::VERSION.as_bytes()),
-        ] {
-            upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;
-        }
-        if let Some(origin) = &self.origin {
-            upgrade_field(out, fields::ORIGIN, origin.0.as_bytes())
-                .map_err(|_| ConfigError::InvalidExtraHeader)?;
-        }
-        if !self.protocols.is_empty() {
-            let mut tokens = [""; crate::ServerHandshake::MAX_PROTOCOLS];
-            for (index, protocol) in self.protocols.iter().enumerate() {
-                tokens[index] = protocol.as_str();
-            }
-            upgrade_tokens(out, fields::PROTOCOL_FIELD, &tokens[..self.protocols.len()])
-                .map_err(|_| ConfigError::InvalidExtraHeader)?;
-        }
-        for ExtraHeader { name, value } in &self.headers {
-            upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;
-        }
-        out.put(b"\r\n");
-        Ok(())
+    /// The whole request, checked, and not larger than it may be.
+    fn request<'a>(
+        &self,
+        to: Destination<'a>,
+        all: &'a [HeaderField<'a>],
+    ) -> Result<UpgradeRequest<'a>, ConfigError> {
+        let (host, target) = to.parts();
+        let request = UpgradeRequest::new(host, target, fields::WEBSOCKET, all).map_err(
+            |error| match error {
+                UsageError::OutputTooLarge => ConfigError::RequestTooLarge {
+                    bytes: usize::MAX,
+                    limit: self.max_request_head,
+                },
+                _ => ConfigError::InvalidExtraHeader,
+            },
+        )?;
+        self.check_size(request.size())?;
+        Ok(request)
     }
 
     /// The client [`Connection`] for a verified response, with this
@@ -545,7 +549,7 @@ impl<K> fmt::Debug for ClientRequest<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientHandshake")
             // Their number: some servers take a token that way.
-            .field("protocols", &self.protocols.len())
+            .field("protocols", &self.protocols.iter().count())
             .field("origin_bytes", &self.origin.as_ref().map(|o| o.0.len()))
             .field("headers", &self.headers.len())
             .field(

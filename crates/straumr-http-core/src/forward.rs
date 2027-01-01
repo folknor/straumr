@@ -1,6 +1,6 @@
 //! A proxy must remove hop-by-hop fields before forwarding a message
-//! (RFC 9110 section 7.6.1). With the `client` feature,
-//! `Request::forward_from` applies this rule.
+//! (RFC 9110 section 7.6.1). [`Request::forward_from`](crate::h1::Request::forward_from) and
+//! the forwarding of HTTP/2 apply this rule.
 //!
 //! A head's `Connection` options are read once into a sorted list, and each
 //! field is then looked up in it. Reading the options again for every field
@@ -13,14 +13,14 @@ use crate::{Headers, ListElements, RequestMessage};
 
 use crate::fields::is_standard_hop_by_hop;
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(test)]
 std::thread_local! {
     static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// ASCII case-insensitive order, for a sorted list of names.
 pub(crate) fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
-    #[cfg(all(test, feature = "client"))]
+    #[cfg(test)]
     COMPARISONS.with(|count| count.set(count.get() + 1));
     a.iter()
         .map(u8::to_ascii_lowercase)
@@ -44,7 +44,7 @@ pub(crate) fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::{ServerConn, ServerEvent};
+/// use straumr_http_core::h1::{ServerConn, ServerEvent};
 ///
 /// let mut conn = ServerConn::new();
 /// conn.set_report_trailers(true);
@@ -95,7 +95,6 @@ impl<'a> HopByHop<'a> {
 
     /// The proxy regenerates Host from the authority and Content-Length
     /// from the body. Proxy-Authorization belongs to the incoming hop.
-    #[cfg(feature = "client")]
     pub(crate) fn forward_request_field(&self, name: &str) -> bool {
         !self.contains(name)
             && crate::fields::goes_onward(name.as_bytes())
@@ -137,13 +136,13 @@ impl<'a> RequestMessage<'a> {
     ///
     /// Framing (`content-length`), `host`, and `proxy-authorization` are
     /// end-to-end by this rule and are kept unless `Connection` lists them.
-    /// A proxy rebuilds or drops them before forwarding the request. With the
-    /// `client` feature, `Request::forward_from` does that.
+    /// A proxy rebuilds or drops them before forwarding the request, as
+    /// [`Request::forward_from`](crate::h1::Request::forward_from) does.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ServerConn, ServerEvent};
+    /// use straumr_http_core::h1::{ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: X-Trace\r\nX-Trace: 1\r\nKeep-Alive: 5\r\nAccept: */*\r\n\r\n");
@@ -159,15 +158,14 @@ impl<'a> RequestMessage<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{ServerConn, ServerEvent};
+    use crate::h1::{ServerConn, ServerEvent};
 
-    #[cfg(feature = "client")]
     #[test]
     fn test_forward_from_bounds_connection_option_comparisons() {
         use std::fmt::Write;
 
         use super::COMPARISONS;
-        use crate::{Limits, Request};
+        use crate::{Limits, h1::Request};
 
         let sizes = [(1_000, 0usize), (8_000, 0), (250, 500), (2_000, 4_000)];
         for (fields, options) in sizes {

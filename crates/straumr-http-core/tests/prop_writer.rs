@@ -9,8 +9,10 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyPlan, ChunkStep, ChunkedDecoder, HttpDate, HttpRule, Limits, OutgoingBody, ParseError,
-    Response, ResponseHeadRef, ServerConn, ServerEvent,
+    HttpDate, HttpRule, Limits, OutgoingBody, Response,
+    h1::{
+        BodyPlan, ChunkStep, ChunkedDecoder, ParseError, ResponseHeadRef, ServerConn, ServerEvent,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -95,7 +97,7 @@ fn after(conn: &mut ServerConn) -> String {
             break;
         }
     }
-    format!("{log}{:?}{}", conn.progress(), conn.requests_served())
+    format!("{log}{:?}", conn.progress())
 }
 
 proptest! {
@@ -149,7 +151,7 @@ proptest! {
         let (mut a, mut b) = (ready(request), ready(request));
         let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
         let ra = a.prepare_response(&response).map(|prepared| prepared.commit(date, &mut out_a));
-        let rb = b.prepare_response(&head).map(|prepared| prepared.commit(date, &mut out_b));
+        let rb = b.prepare_response(head).map(|prepared| prepared.commit(date, &mut out_b));
         prop_assert_eq!(ra.is_ok(), rb.is_ok(), "{:?} vs {:?}", ra, rb);
         if let (Err(ea), Err(eb)) = (&ra, &rb) {
             prop_assert_eq!(ea, eb);
@@ -208,7 +210,7 @@ proptest! {
         let (mut a, mut b) = (ready(request), ready(request));
         let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
         let ra = a.respond(&response,&mut out_a);
-        let rb = b.prepare_response(&head).map(|prepared|prepared.commit(None,&mut out_b));
+        let rb = b.prepare_response(head).map(|prepared|prepared.commit(None,&mut out_b));
         prop_assert_eq!(ra.err(), rb.err());
         prop_assert_eq!(&out_a, &out_b);
         prop_assert_eq!(a.is_upgraded(), b.is_upgraded());

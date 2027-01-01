@@ -23,7 +23,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_http_core::{ServerConn, ServerEvent};
+use straumr_http_core::h1::{ServerConn, ServerEvent};
 use straumr_server::{
     BodyError, BodyLimit, Cancelled, ConnectionError, EventSink, FailureCause, FinalStatus, Format,
     ListenerEvent, Method, OwnedRequestHead, Phase, Response, UploadLimit,

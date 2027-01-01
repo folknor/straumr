@@ -6,13 +6,12 @@ Apache-2.0: Copyright 2025 James Gober.
 src/: the sans-IO server and client engines, the head scanner and
 interpretation, body decoding and encoding, the response writer, limits,
 errors, methods, status codes, dates, redaction, and their unit tests.
-Changed module paths, formatting, punctuation and crate references; the
-client side sits behind the `client` feature. Changed buffer compaction,
+Most of it is in src/h1. Changed module paths, formatting, punctuation and crate references.
+Changed buffer compaction,
 polling during an early streamed response, the IP-literal and
 Transfer-Encoding grammars, combined request head limits, and the tests that
-cover them. Removed the wiping of buffers and heads. The HTTP/1 protocol
-integration suites under tests/ were moved from straumr-http, updated to import this crate directly, and gated on the
-client feature. The moved suites retain the proptest replay inputs. Their drivers and their
+cover them. Removed the wiping of buffers and heads, pipelining and the folding of lines in the client. The HTTP/1 protocol
+integration suites under tests/ were moved from straumr-http and updated to import this crate directly. The moved suites retain the proptest replay inputs. Their drivers and their
 reference parser are in crates/straumr-test-http1. All of that is
 in the repository and not in the published package.
 The unit tests in src/grammar/corpus.rs state the rules by themselves and hold

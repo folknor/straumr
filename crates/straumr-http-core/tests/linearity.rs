@@ -1,7 +1,10 @@
 //! This checks equivalence at the connection boundary. The scanner's
 //! test_scanner_resumes_without_rescanning counts the actual LF searches.
 
-use straumr_http_core::{Limits, ServerConn, ServerEvent};
+use straumr_http_core::{
+    Limits,
+    h1::{ServerConn, ServerEvent},
+};
 
 fn head(size: usize) -> Vec<u8> {
     let mut head = b"GET /linear HTTP/1.1\r\nHost: a\r\n".to_vec();

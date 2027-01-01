@@ -91,7 +91,7 @@ time source for the cutoff too.
 The engines have limits and no timeouts: whoever drives them keeps the time. The client and the
 servers make these settings from their own. So the first table holds for a connection that you
 drive yourself with `straumr_http_core::Limits`, and for the servers, where it is
-`ExchangeConfig::limits`. A server has no use for the settings about interim responses and pipelining. A
+`ExchangeConfig::limits`. A server has no use for the settings about interim responses. A
 setter whose name begins with `try_` returns an `InvalidLimit` for a value outside of the range
 that `Setting::bounds` gives.
 
@@ -109,7 +109,6 @@ that `Setting::bounds` gives.
 | `Limits::try_with_max_interim_bytes` | 16 KiB | For one request, on HTTP/1.1. Until it is set, no more than the header bytes. |
 | `Limits::with_max_interim` | 16 | The setting, for one request. |
 | `Limits::with_max_body` | 1 MiB | HTTP/1.1 bodies and HTTP/2 request bodies, including requests without a declared length. |
-| `Limits::try_with_pipeline_depth` | 1 | The setting. |
 
 Lowering only `max_head_bytes` leaves the separate settings unchanged. Until explicitly
 set, the chunk line follows a lower `max_start_line`, trailer fields follow a lower

@@ -1,15 +1,14 @@
 //! Interim (1xx) responses and `Expect: 100-continue`, both sides.
 
 use straumr_http_core::{
-    ClientConn, ClientEvent, LimitKind, Limits, Request, Response, ServerConn, ServerEvent,
-    UsageError,
+    LimitKind, Limits, Response, UsageError,
+    h1::{ClientConn, ClientEvent, Request, ServerConn, ServerEvent},
 };
 use straumr_test_http1::{Ev, Opts, drive_client_opts};
 
 const INFORMATIONAL: Opts = Opts {
     report_trailers: false,
     report_informational: true,
-    unfold: false,
 };
 
 fn server_at_request_end(input: &[u8]) -> ServerConn {
@@ -46,7 +45,6 @@ fn test_server_send_informational_then_final_are_written_in_order() {
         first.unwrap() < second.unwrap() && second.unwrap() < fin.unwrap(),
         "{text}"
     );
-    assert_eq!(conn.requests_served(), 1);
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
 }
 

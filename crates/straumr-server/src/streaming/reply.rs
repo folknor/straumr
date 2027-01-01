@@ -232,7 +232,30 @@ pub(crate) enum ReplyBody {
 }
 
 impl ReplyBody {
-    fn stream(&mut self) -> Option<&mut Streamed> {
+    pub(super) fn offers_takeover(&self) -> bool {
+        matches!(self, Self::Upgrade(_))
+    }
+    /// Give the takeover, if there is one, to the driver. One that it has no use for stays
+    /// here until the failure has been reported.
+    pub(super) fn transfer<T>(
+        &mut self,
+        accept: impl FnOnce(Upgrade) -> Result<T, Upgrade>,
+    ) -> Result<Option<T>, crate::HandoffRefused> {
+        match std::mem::replace(self, Self::Unsaid) {
+            Self::Upgrade(upgrade) => match accept(*upgrade) {
+                Ok(handoff) => Ok(Some(handoff)),
+                Err(returned) => {
+                    *self = Self::Upgrade(Box::new(returned));
+                    Err(crate::HandoffRefused::WrongDriver)
+                }
+            },
+            other => {
+                *self = other;
+                Ok(None)
+            }
+        }
+    }
+    pub(super) fn stream(&mut self) -> Option<&mut Streamed> {
         match self {
             Self::Stream(stream) => Some(stream),
             _ => None,
@@ -664,37 +687,16 @@ impl Reply {
     fn handoff(response: Response<Handoff>, upgrade: Upgrade) -> Self {
         Self::new(response.into_head(), ReplyBody::Upgrade(Box::new(upgrade)))
     }
+    #[cfg(any(feature = "h2", feature = "compression"))]
     pub(crate) fn takes_over(&self) -> bool {
-        matches!(self.body, ReplyBody::Upgrade(_))
+        self.body.offers_takeover()
     }
-    pub(super) fn transfer<T>(
-        &mut self,
-        conn: &crate::ServerConn,
-        unread: bool,
-        accept: impl FnOnce(Upgrade) -> Result<T, Upgrade>,
-    ) -> Result<Option<T>, crate::HandoffRefused> {
-        crate::exchange::handoff(conn, self.response.status(), self.takes_over(), unread)?;
-        let upgrade = match std::mem::replace(&mut self.body, ReplyBody::Unsaid) {
-            ReplyBody::Upgrade(upgrade) => upgrade,
-            other => {
-                self.body = other;
-                return Ok(None);
-            }
-        };
-        match accept(*upgrade) {
-            Ok(handoff) => Ok(Some(handoff)),
-            Err(returned) => {
-                // Retain the closure until the failure has been reported.
-                self.body = ReplyBody::Upgrade(Box::new(returned));
-                Err(crate::HandoffRefused::WrongDriver)
-            }
-        }
-    }
-    pub(super) fn http1(
-        &mut self,
-    ) -> (straumr_http_core::ResponseSource<'_>, Option<&mut Streamed>) {
-        let source = straumr_http_core::ResponseSource::built(&self.response, self.outgoing_body());
-        (source, self.body.stream())
+    /// The head for the engine, and the body apart from it, which a driver can take what it
+    /// needs from while the head is prepared.
+    pub(super) fn http1(&mut self) -> (straumr_http_core::h1::ResponseSource<'_>, &mut ReplyBody) {
+        let source =
+            straumr_http_core::h1::ResponseSource::built(&self.response, self.outgoing_body());
+        (source, &mut self.body)
     }
     #[cfg(feature = "h2")]
     pub(super) fn http2(

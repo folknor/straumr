@@ -153,6 +153,64 @@ fn a_refused_handoff_says_why() {
     }
 }
 
+/// A head that cannot be sent at all is refused for that, whoever there is to
+/// take the connection over.
+#[test]
+fn a_bad_head_is_refused_before_its_handoff() {
+    use straumr_server::UsageError;
+    for tokio in [false, true] {
+        for (request, expected) in [
+            (
+                "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n",
+                Some(UsageError::BodyNotAllowed),
+            ),
+            (
+                "GET /other HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n",
+                Some(UsageError::UpgradeNotOffered),
+            ),
+            // The state that is wrong is the one of a request without an offer.
+            ("GET /other HTTP/1.1\r\nHost: a\r\n\r\n", None),
+        ] {
+            let mut app = App::default();
+            app.layer(|req, next| async {
+                if req.head().method() == Method::CONNECT {
+                    return Response::text(FinalStatus::OK, "no tunnel").into();
+                }
+                next.run(req).await
+            });
+            let demo = || Response::switching_protocols("demo");
+            app.route(Method::GET, "/other", BodyLimit(0), move |_| async move {
+                if tokio {
+                    Reply::takeover(demo(), |_| panic!("wrong driver"))
+                } else {
+                    Reply::takeover_tokio(demo(), |_| async { panic!("wrong driver") })
+                }
+            });
+            let (out, events) = serve(
+                tokio,
+                app,
+                |_| {},
+                |addr| ask(addr, request.as_bytes(), true),
+            );
+            assert!(out.starts_with("HTTP/1.1 500 "), "{request}: {out}");
+            let failed = failures(events);
+            let (phase, cause, error) = &failed[0];
+            assert_eq!(
+                (*phase, *cause),
+                (Phase::Response, FailureCause::Application)
+            );
+            let said: Option<&UsageError> = error.get_ref().and_then(|e| e.downcast_ref());
+            match expected {
+                Some(_) => assert_eq!(said, expected.as_ref(), "tokio={tokio}: {error:?}"),
+                None => assert!(
+                    matches!(said, Some(UsageError::InvalidState(_))),
+                    "tokio={tokio}: {error:?}"
+                ),
+            }
+        }
+    }
+}
+
 /// Also one that drains already. It has not drained then, and does not say so.
 #[test]
 fn a_tokio_server_that_is_dropped_says_that_it_ends() {

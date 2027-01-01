@@ -9,8 +9,10 @@
 //! One test runs every row and reports each failing row by section.
 
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpRule, Limits, Request, Response,
-    ServerConn, ServerEvent, UsageError, Version,
+    HttpRule, Limits, Response, UsageError,
+    h1::{
+        BodyFraming, BodyPlan, ClientConn, ClientEvent, Request, ServerConn, ServerEvent, Version,
+    },
 };
 use straumr_test_http1::{Ev, drive_client, drive_server, server_error};
 
@@ -48,7 +50,7 @@ fn heads(events: &[Ev]) -> Vec<&Ev> {
 /// Feeds `input` and runs `f` on the first request head.
 fn with_head(
     input: &[u8],
-    f: impl FnOnce(&straumr_http_core::RequestHead<'_>) -> Result<(), String>,
+    f: impl FnOnce(&straumr_http_core::h1::RequestHead<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(input);
@@ -1022,23 +1024,17 @@ const ROWS: &[Row] = &[
     },
     Row {
         section: "RFC 9112 5.2",
-        statement: "a user agent that receives obs-fold in a response MUST replace each fold with one or more SP before interpreting the value (opt-in here; refused by default)",
+        statement: "a user agent that receives obs-fold in a response MUST replace each fold with one or more SP before interpreting the value (deviation: the response is refused, which never misreads it)",
         check: || {
             let folded = b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n";
             let mut conn = ClientConn::new();
-            conn.set_leniency(
-                straumr_http_core::ClientLeniency::new().with_obs_fold_in_responses(true),
-            );
             conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
                 .map_err(|e| format!("{e:?}"))?;
             let _feed_result = conn.feed(folded);
-            match conn.poll() {
-                Ok(ClientEvent::Response(r)) => ensure(
-                    r.header("x") == Some(&b"a   b"[..]),
-                    "the fold was not replaced with SP",
-                ),
-                other => Err(format!("{other:?}")),
-            }
+            ensure(
+                conn.poll().err() == Some(HttpRule::ObsFold),
+                "the fold was not refused",
+            )
         },
     },
     Row {

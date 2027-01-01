@@ -1,6 +1,4 @@
 //! Outgoing message builders.
-#[cfg(feature = "client")]
-pub(crate) mod request;
 pub(crate) mod response;
 use crate::OutgoingBody;
 use bytes::Bytes;

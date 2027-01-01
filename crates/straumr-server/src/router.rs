@@ -1,6 +1,9 @@
 //! Method and raw path matching, with named segment captures.
 
-use crate::{Method, MethodSet, RequestMessage, Response};
+use crate::{
+    Method, RequestMessage, Response,
+    methods::{MethodSet, fallback_method},
+};
 use std::sync::Arc;
 
 /// A route table with literal segments, `:name` captures and terminal `*rest` captures.
@@ -447,8 +450,7 @@ impl<T> Router<T> {
                     allowed.insert(method);
                     if *method == requested {
                         selected = Some((true, value));
-                    } else if straumr_http_core::fallback_method(&requested).as_ref()
-                        == Some(method)
+                    } else if fallback_method(&requested).as_ref() == Some(method)
                         && selected.is_none()
                     {
                         selected = Some((false, value));
@@ -473,9 +475,7 @@ impl<T> Router<T> {
 }
 
 pub(crate) fn method_not_allowed(allowed: &MethodSet) -> Response {
-    let mut value = Vec::new();
-    allowed.write_allow(&mut value);
-    Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED).header("allow", value)
+    Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED).header("allow", allowed.allow())
 }
 
 #[cfg(test)]

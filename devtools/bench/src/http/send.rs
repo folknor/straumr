@@ -9,7 +9,7 @@
 //! `Engine::begin` collects the request's fields into a fresh
 //! `Vec<HeaderField>` (and formats `content-length` into a `String` when
 //! there is a body), and HPACK encodes them. HTTP/1.1's `begin` rebuilds
-//! the head through the `straumr_http_core::Request` builder, one call and
+//! the head through the `straumr_http_core::h1::Request` builder, one call and
 //! one field push per header. `--headers` sets how many fields the shape carries beyond the
 //! client's own, so each cost's growth with field count shows; `--body
 //! sized` sends a 256-byte body with `content-length`, and `--body expect`

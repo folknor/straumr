@@ -2,9 +2,11 @@
 //! per-line field budget, and the 0.4 reserved field names.
 
 use straumr_http_core::{
-    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, HttpRule,
-    LimitKind, Limits, OutgoingBody, Persistence, Progress, Request, Response, ResponseHeadRef,
-    ServerConn, ServerEvent, UsageError,
+    DateCache, HandOff, HttpDate, HttpRule, LimitKind, Limits, OutgoingBody, Response, UsageError,
+    h1::{
+        BodyPlan, ClientConn, ClientEvent, CloseReason, Persistence, Progress, Request,
+        ResponseHeadRef, ServerConn, ServerEvent,
+    },
 };
 use straumr_test_http1::{Ev, drive_server};
 
@@ -130,52 +132,6 @@ fn test_server_says_that_the_end_of_the_connection_ends_the_body() {
             assert_eq!(conn.persistence() == until_close, ends, "{head}");
         }
     }
-}
-
-/// Responses are counted when complete: full bodies when written,
-/// streamed ones at `end_body`, error answers too.
-#[test]
-fn test_server_requests_served_counts_completed_responses() {
-    let mut conn = ServerConn::new();
-    let _feed_result = conn.feed(
-        b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3 HTTP/1.1\r\n\r\n",
-    );
-    let mut out = Vec::new();
-    at_request_end(&mut conn);
-    conn.respond(
-        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(conn.requests_served(), 1);
-    at_request_end(&mut conn);
-    let BodyPlan::Stream(token) = conn
-        .respond(
-            &straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).content_length(1),
-            &mut out,
-        )
-        .unwrap()
-    else {
-        panic!("expected stream")
-    };
-    assert_eq!(conn.requests_served(), 1);
-    conn.send_body(token, b"x", &mut out).unwrap();
-    conn.end_body(token, &mut out).unwrap();
-    assert_eq!(conn.requests_served(), 2);
-    let err = conn.poll().unwrap_err();
-    assert_eq!(err, HttpRule::MissingHost);
-    conn.respond(&Response::from_error(&err), &mut out).unwrap();
-    assert_eq!(conn.requests_served(), 3);
-    // Interim responses are not completed responses.
-    let mut conn = ServerConn::new();
-    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    at_request_end(&mut conn);
-    conn.send_informational(
-        &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(conn.requests_served(), 0);
 }
 
 /// The server's progress at every step of an exchange.
@@ -393,51 +349,6 @@ fn test_error_answers_know_head_behind_empty_lines() {
     }
 }
 
-/// The client's progress at every step.
-#[test]
-fn test_client_progress_follows_each_phase() {
-    let mut conn = ClientConn::new();
-    let mut out = Vec::new();
-    assert_eq!(conn.progress(), Progress::Idle);
-    let token = conn
-        .send_request(&Request::post("/").header("host", "a").chunked(), &mut out)
-        .unwrap()
-        .unwrap();
-    assert_eq!(conn.progress(), Progress::WritingBody);
-    conn.end_body(token, &mut out).unwrap();
-    assert_eq!(conn.progress(), Progress::AwaitingResponse);
-    let _feed_result = conn.feed(b"HTTP/1.1 200 OK\r\n");
-    assert!(matches!(conn.poll().unwrap(), ClientEvent::NeedInput));
-    assert_eq!(conn.progress(), Progress::Head);
-    let _feed_result = conn.feed(b"Content-Length: 2\r\n\r\no");
-    assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(_)));
-    assert_eq!(conn.progress(), Progress::Body);
-    assert!(matches!(conn.poll().unwrap(), ClientEvent::Body(_)));
-    let _feed_result = conn.feed(b"k");
-    assert!(matches!(conn.poll().unwrap(), ClientEvent::Body(_)));
-    assert!(matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd));
-    assert_eq!(conn.progress(), Progress::Idle);
-    assert!(matches!(conn.poll().unwrap(), ClientEvent::Idle));
-    assert_eq!(conn.progress(), Progress::Idle);
-    // A response that closes.
-    conn.send_request(&Request::get("/").header("host", "a").close(), &mut out)
-        .unwrap();
-    let _feed_result = conn.feed(b"HTTP/1.1 204 No Content\r\n\r\n");
-    while !matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd) {}
-    assert_eq!(conn.progress(), Progress::Closed);
-    // An upgrade.
-    let mut conn = ClientConn::new();
-    conn.send_request(
-        &Request::get("/").header("host", "a").upgrade("ws"),
-        &mut out,
-    )
-    .unwrap();
-    let _feed_result = conn
-        .feed(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: ws\r\n\r\n");
-    assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(_)));
-    assert_eq!(conn.progress(), Progress::Upgraded);
-}
-
 /// `is_reusable` on the client: false while a request is outstanding, with
 /// unsolicited bytes buffered, and after EOF.
 #[test]
@@ -604,7 +515,7 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
                 OutgoingBody::Empty,
             );
             assert_eq!(
-                conn.prepare_response(&head)
+                conn.prepare_response(head)
                     .map(|prepared| prepared.commit(None, &mut out)),
                 Err(straumr_http_core::FieldRule::ReservedHeader
                     .at(straumr_http_core::FieldSection::Response.field(0))),
@@ -720,7 +631,7 @@ fn a_205_is_declared_empty_or_refused() {
             at_request_end(&mut conn);
             let mut out = Vec::new();
             let plan = conn
-                .prepare_response(&ResponseHeadRef::new(RESET, &[], body))
+                .prepare_response(ResponseHeadRef::new(RESET, &[], body))
                 .map(|prepared| prepared.commit(None, &mut out));
             let Some(streams) = streams else {
                 assert_eq!(plan, Err(UsageError::BodyNotAllowed), "{request} {body:?}");

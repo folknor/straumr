@@ -2,7 +2,7 @@
 //! HTTP core owns scanning, field spans and framing.
 
 use crate::{HeadReadError, RequestRefusal, ResponseRejected};
-use straumr_http_core::{HttpRule, LimitKind, UpgradeHeadScan as Scan};
+use straumr_http_core::{HttpRule, LimitKind, h1::UpgradeHeadScan as Scan};
 
 /// A resumable reader for the raw handshake head, for a server or a client
 /// reading from a socket in pieces.
@@ -135,7 +135,7 @@ pub(crate) fn is_visible(s: &[u8]) -> bool {
 
 #[cfg(test)]
 pub(crate) fn test_limit() -> straumr_http_core::OverLimit {
-    let mut scanner = straumr_http_core::UpgradeHeadScan::default();
+    let mut scanner = straumr_http_core::h1::UpgradeHeadScan::default();
     let HttpRule::OverLimit(limit) = scanner.request(&[b'a'; 256], 256).unwrap_err() else {
         panic!("expected head byte limit")
     };
@@ -179,7 +179,7 @@ fn start_line_and_whole_head_keep_their_distinct_http_statuses() {
     let limits = straumr_http_core::Limits::new()
         .try_with_max_start_line(16)
         .unwrap();
-    let mut http = straumr_http_core::ServerConn::with_limits(limits);
+    let mut http = straumr_http_core::h1::ServerConn::with_limits(limits);
     let wire = b"GET /too-long HTTP/1.1\r\nHost: a\r\n\r\n";
     assert_eq!(http.feed(wire), wire.len());
     let Err(error) = http.poll() else {

@@ -135,15 +135,14 @@ pub(crate) fn start_budget(limits: &Limits, skipped: usize) -> ByteBudget {
 /// A section is charged what its lines take when it is forwarded to HTTP/1.1.
 #[test]
 fn a_structured_section_costs_its_lines() {
-    use crate::{tuning, wire};
-    assert_eq!(FIELD_COST, wire::FIELD_OVERHEAD);
+    use crate::{field_line, h1::lines::write_request_line, tuning};
+    assert_eq!(FIELD_COST, field_line::FIELD_OVERHEAD);
     assert_eq!(tuning::COOKIE_JOIN, "; ".len());
     assert_eq!(
         tuning::STREAM_FIELD_COST,
-        wire::field_line_len(b"transfer-encoding", b"chunked")
+        field_line::field_line_len(b"transfer-encoding", b"chunked")
     );
-    assert_eq!(
-        request_cost(&Limits::new(), 3, 5),
-        Ok(wire::request_line_len(3, 5))
-    );
+    let mut line = Vec::new();
+    write_request_line(&mut line, b"GET", b"/a?bc");
+    assert_eq!(request_cost(&Limits::new(), 3, 5), Ok(line.len()));
 }

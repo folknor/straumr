@@ -1,4 +1,5 @@
 use crate::{AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal, ServerHandshake};
+use straumr_http_core::h1::UpgradeAnswer;
 
 /// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
 /// `content-length: 0`, `connection: close`, and `retry-after` when given.
@@ -23,19 +24,23 @@ pub fn write_refusal(
     retry_after_seconds: Option<u32>,
     out: &mut Vec<u8>,
 ) {
-    // budget: fixed status and framing plus at most ten decimal digits.
-    straumr_http_core::status::write_refusal_head(out, status);
+    use crate::fields;
+    let required = fields::required(status);
+    // budget: fixed: at most ten decimal digits
+    let delay = retry_after_seconds.map(|seconds| seconds.to_string());
+    let all = [
+        (fields::VERSION_FIELD, fields::VERSION.as_bytes()),
+        (
+            "retry-after",
+            delay.as_deref().unwrap_or_default().as_bytes(),
+        ),
+    ];
+    let own = &all[usize::from(!required)..1 + usize::from(delay.is_some())];
     // A second Connection field adds upgrade to the existing close option.
-    for (name, value) in crate::fields::refusal_fields(status) {
-        straumr_http_core::wire::upgrade_field(out, name, value.as_bytes())
-            .expect("fixed refusal field");
-    }
-    if let Some(secs) = retry_after_seconds {
-        straumr_http_core::wire::upgrade_field(out, "retry-after", secs.to_string().as_bytes())
-            .expect("decimal retry delay");
-    }
-    // budget: capacity
-    out.extend_from_slice(b"\r\n");
+    let refusal = UpgradeAnswer::refusal(status, required.then_some(fields::WEBSOCKET), own)
+        .expect("fixed fields, a decimal delay, and a protocol for 426 alone");
+    // budget: fixed: status, framing and the fields above
+    refusal.write(out);
 }
 
 /// An authorized request and the subprotocol chosen in the response.

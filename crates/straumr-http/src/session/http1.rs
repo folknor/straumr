@@ -4,7 +4,7 @@ use crate::{
     BeforeWrite, ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward, UnsentHead,
 };
 use straumr_base::time::Reading;
-use straumr_http_core as h1;
+use straumr_http_core::h1;
 
 #[derive(Default)]
 struct Output {
@@ -21,7 +21,7 @@ impl Drop for Output {
 
 // Body bytes can queue before the head has left. Keep a single contiguous
 // queue for dispatch accounting, wiping the old storage on every growth.
-impl h1::Output for Output {
+impl straumr_http_core::Output for Output {
     fn remaining_capacity(&self) -> usize {
         isize::MAX as usize - self.bytes.len()
     }
@@ -56,7 +56,11 @@ impl Output {
         target: &str,
         login: Option<&HeaderValue>,
     ) -> Result<Option<h1::BodyToken>> {
-        let fields: Vec<_> = request.headers.iter().map(h1::HeaderField::from).collect();
+        let fields: Vec<_> = request
+            .headers
+            .iter()
+            .map(straumr_http_core::HeaderField::from)
+            .collect();
         let mut head = h1::Request::new(request.method.clone(), target)
             .generated_header("host", request.host.authority().as_str());
         if let Some(plan) = request.upload {
@@ -70,7 +74,10 @@ impl Output {
             }
         }
         let login = login.map(|v| {
-            h1::HeaderField::sensitive(h1::fields::PROXY_AUTHORIZATION.as_bytes(), v.as_bytes())
+            straumr_http_core::HeaderField::sensitive(
+                straumr_http_core::fields::PROXY_AUTHORIZATION.as_bytes(),
+                v.as_bytes(),
+            )
         });
         // Before the login is written.
         self.protected = login.is_some();
@@ -183,12 +190,14 @@ impl Through {
 }
 
 fn unsolicited() -> Error {
-    Error::wire(WireFailure::Http1(h1::HttpRule::UnexpectedData))
+    Error::wire(WireFailure::Http1(
+        straumr_http_core::HttpRule::UnexpectedData,
+    ))
 }
 
 /// Why the core does not take a request.
-fn not_begun(e: h1::UsageError) -> Error {
-    use h1::{InvalidState as State, UsageError as Usage};
+fn not_begun(e: straumr_http_core::UsageError) -> Error {
+    use straumr_http_core::{InvalidState as State, UsageError as Usage};
     match e {
         Usage::InvalidState(State::ConnectionGone | State::ReachedEof) => {}
         Usage::InvalidState(_) | Usage::MissingHost => return Error::invariant_from(e),
@@ -202,12 +211,21 @@ fn not_begun(e: h1::UsageError) -> Error {
 #[test]
 fn fixed_framing_limits_retain_the_bound() {
     for (over, kind) in [
-        (h1::OverLimit::CHUNK_DIGITS, LimitKind::ResponseLine),
-        (h1::OverLimit::EMPTY_CODINGS, LimitKind::ResponseHeadBytes),
+        (
+            straumr_http_core::OverLimit::CHUNK_DIGITS,
+            LimitKind::ResponseLine,
+        ),
+        (
+            straumr_http_core::OverLimit::EMPTY_CODINGS,
+            LimitKind::ResponseHeadBytes,
+        ),
     ] {
         assert_eq!(over.max(), 16);
         assert_eq!(
-            Error::wire(WireFailure::Http1(h1::HttpRule::OverLimit(over))).kind(),
+            Error::wire(WireFailure::Http1(straumr_http_core::HttpRule::OverLimit(
+                over
+            )))
+            .kind(),
             ErrorKind::Limit(kind)
         );
     }
@@ -259,10 +277,10 @@ impl H1Engine {
         out.begin(&mut scratch, request, uri, Some(&login))?;
         let new = out.bytes.len();
         let body = &self.output()[old..];
-        if body.len() > h1::Output::remaining_capacity(&out) {
-            return Err(not_begun(h1::UsageError::OutputTooLarge));
+        if body.len() > straumr_http_core::Output::remaining_capacity(&out) {
+            return Err(not_begun(straumr_http_core::UsageError::OutputTooLarge));
         }
-        h1::Output::put(&mut out, body);
+        straumr_http_core::Output::put(&mut out, body);
         span.replace_head(new, out.bytes.len());
         // The old one wipes itself.
         self.out = out;
@@ -442,7 +460,7 @@ impl Engine for H1Engine {
         let event = self.conn.poll().map_err(|e| {
             // Which rule was broken does not tell whether a head was understood
             // before that. Whatever came, the peer has spoken.
-            if e != h1::HttpRule::UnexpectedEof {
+            if e != straumr_http_core::HttpRule::UnexpectedEof {
                 seen(());
             }
             Error::wire(WireFailure::Http1(e))
@@ -452,7 +470,7 @@ impl Engine for H1Engine {
             h1::ClientEvent::Continue => {
                 seen(());
                 self.interim = true;
-                ExchangeEvent::Interim(h1::status::CONTINUE)
+                ExchangeEvent::Interim(straumr_http_core::status::CONTINUE)
             }
             h1::ClientEvent::Informational(r) => {
                 seen(());
@@ -532,12 +550,14 @@ mod tests {
             let error = wire.send(token, bytes, true).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Invariant));
             let source = std::error::Error::source(&error).unwrap();
-            *source.downcast_ref::<h1::UsageError>().unwrap()
+            *source
+                .downcast_ref::<straumr_http_core::UsageError>()
+                .unwrap()
         };
         let long = refused(&mut wire, b"abcd");
         assert_eq!(
             long,
-            h1::UsageError::BodyOverrun {
+            straumr_http_core::UsageError::BodyOverrun {
                 remaining: 3,
                 attempted: 4
             }
@@ -546,7 +566,9 @@ mod tests {
         let now = Reading::system();
         wire.feed(answer, false, now).unwrap();
         wire.poll(false, now, &mut |()| {}).unwrap();
-        let declined = h1::UsageError::InvalidState(h1::InvalidState::UploadRefused);
+        let declined = straumr_http_core::UsageError::InvalidState(
+            straumr_http_core::InvalidState::UploadRefused,
+        );
         assert_eq!(refused(&mut wire, b"abc"), declined);
     }
 
@@ -580,7 +602,7 @@ mod tests {
             }
             fn response(
                 self: Box<Self>,
-                _: h1::Status,
+                _: straumr_http_core::Status,
                 _: &[&[u8]],
                 asked: Dispatch,
             ) -> ConnectResult<()> {
@@ -711,7 +733,7 @@ mod tests {
             }
             fn response(
                 self: Box<Self>,
-                _: h1::Status,
+                _: straumr_http_core::Status,
                 _: &[&[u8]],
                 _: Dispatch,
             ) -> ConnectResult<()> {
@@ -749,10 +771,13 @@ mod tests {
             if end == End::NoHead {
                 let error = begun.unwrap();
                 let source = std::error::Error::source(&error).unwrap();
-                let source = source.downcast_ref::<h1::UsageError>();
+                let source = source.downcast_ref::<straumr_http_core::UsageError>();
                 assert_eq!(
                     source,
-                    Some(&h1::FieldRule::TraceCredential.at(h1::FieldSection::Generated.field(1)))
+                    Some(
+                        &straumr_http_core::FieldRule::TraceCredential
+                            .at(straumr_http_core::FieldSection::Generated.field(1))
+                    )
                 );
             }
             assert_eq!(wire.output().is_empty(), failure.is_some(), "{end:?}");
@@ -777,7 +802,7 @@ mod tests {
             // The core may refuse it as well, and would be the source then. Here
             // the source is the place where this crate refused it itself.
             let source = std::error::Error::source(&again).unwrap();
-            assert!(!source.is::<h1::UsageError>(), "{end:?}");
+            assert!(!source.is::<straumr_http_core::UsageError>(), "{end:?}");
             assert!(
                 source.to_string().starts_with("invariant failed at "),
                 "{end:?}: {source}"
@@ -860,7 +885,7 @@ mod tests {
                 ));
             }
             assert!(wire.response_end(size == 0, false).unwrap().is_none());
-            assert_eq!(wire.conn.into_buffer().capacity(), 0);
+            assert!(!wire.conn.shrink_idle(), "nothing is left to free");
         }
     }
 

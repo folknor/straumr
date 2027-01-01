@@ -8,9 +8,11 @@
 
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit};
 use straumr_http_core::{
-    BodyFraming, FieldSpan, HandOff, HttpRule, LimitKind, Limits, Method, OwnedRequestHead,
-    OwnedResponseHead, ParseError, Parsed, Persistence, ResponseHead, Status, UpgradeHeadScan,
-    UsageError, Version, parse_request_head, parse_response_head,
+    FieldSpan, HandOff, HttpRule, LimitKind, Limits, Method, OwnedRequestHead, Status, UsageError,
+    h1::{
+        BodyFraming, OwnedResponseHead, ParseError, Parsed, Persistence, ResponseHead,
+        UpgradeHeadScan, Version, parse_request_head, parse_response_head,
+    },
 };
 use straumr_test_http1::reference_input;
 use straumr_test_support::http1::{

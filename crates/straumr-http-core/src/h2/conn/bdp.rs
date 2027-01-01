@@ -28,7 +28,7 @@
 //! Every acknowledgment schedules the next sample, whether or not it grew
 //! the window, so sampling never stops after the first one (rama #1362).
 use super::OutputEnd;
-use crate::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY};
+use crate::h2::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY};
 use std::time::Duration;
 use straumr_base::time::Reading;
 
@@ -45,7 +45,7 @@ pub(super) struct Bdp {
     next_at: Option<Reading>,
 }
 
-use crate::tuning::STABLE_SAMPLES;
+use crate::h2::tuning::STABLE_SAMPLES;
 impl Bdp {
     pub(super) const fn new(ceiling: u32) -> Self {
         Self {
@@ -128,7 +128,7 @@ impl Bdp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tuning::WIDEST_WINDOW;
+    use crate::h2::tuning::WIDEST_WINDOW;
     struct Receiver {
         window: u32,
         estimator: Bdp,

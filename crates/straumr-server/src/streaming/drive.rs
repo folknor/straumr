@@ -15,7 +15,8 @@ use crate::{
     ServerConn,
     blocking::{Stream, link::Link, transport::Conn},
     exchange::{
-        Exchange, Input, ReadFailure, ReadOrigin, UploadNeed, UploadPump, UploadStep, prepare,
+        Exchange, Input, ReadFailure, ReadOrigin, Takeover, UploadNeed, UploadPump, UploadStep,
+        prepare,
     },
     failure::{Failed, departed},
     goodbye::Goodbye,
@@ -1057,8 +1058,9 @@ impl<W: Wire> Default for Outgoing<W> {
 }
 
 /// Write a reply's head into `out`, and return its plan, with its body on the stage. In this
-/// order: validate, reserve the
-/// worker, check that a body declared empty is, commit. A reply that cannot
+/// order: validate, take over what follows a handoff, reserve the
+/// worker, check that a body declared empty is, commit. `unread` says that part of the
+/// request was not read, which rules out a handoff. A reply that cannot
 /// be sent anyway takes no worker and runs none of the application's code,
 /// and nothing that was found out here can still refuse the head.
 async fn commit<W: Wire>(
@@ -1066,15 +1068,24 @@ async fn commit<W: Wire>(
     c: &mut ServerConn,
     site: &Site<'_>,
     reply: &mut Reply,
-    stage: &mut Stage<W::Inline>,
+    unread: bool,
+    outgoing: &mut Outgoing<W>,
     out: &mut Vec<u8>,
 ) -> Result<(BodyPlan, Option<reply::Pending>), Unsent> {
-    let (source, stream) = reply.http1();
-    let mut prepared = prepare(c, source).map_err(Unsent::Refused)?;
+    let (source, body) = reply.http1();
+    let takeover = Takeover {
+        offered: body.offers_takeover(),
+        unread,
+    };
+    let mut prepared = prepare(c, source, takeover).map_err(Unsent::Refused)?;
+    // The wire must be able to deliver the handoff before its head is sent.
+    outgoing.handoff = body
+        .transfer(|upgrade| w.takes(upgrade))
+        .map_err(|reason| Unsent::Refused(Failed::application(reason.into())))?;
     if prepared.streams()
-        && let Some(body) = stream
+        && let Some(body) = body.stream()
     {
-        furnish(w, site.whose, body, stage).await?;
+        furnish(w, site.whose, body, &mut outgoing.stage).await?;
     }
     out.clear();
     let date = site.cfg.transport.clocks.date();
@@ -1274,24 +1285,10 @@ async fn answer<W: Wire>(
     let Site { app, cfg, whose } = *site;
     w.alive()?;
     w.life().phase(Phase::Response);
-    // CONNECT success depends on the request method. The wire must also
-    // be able to deliver the requested handoff before we send its head, and
-    // what is left of an upload would be taken for the new protocol.
-    let refusal = match reply.transfer(c, unread, |upgrade| w.takes(upgrade)) {
-        Ok(handoff) => {
-            outgoing.handoff = handoff;
-            None
-        }
-        Err(reason) => Some(reason),
-    };
     let clocks = &cfg.transport.clocks;
     stock(&mut bufs.wire, &SPARE_WIRE);
     let out = &mut bufs.wire;
-    let sent = if let Some(reason) = refusal {
-        Err(Unsent::Refused(Failed::application(reason.into())))
-    } else {
-        commit(w, c, site, reply, &mut outgoing.stage, out).await
-    };
+    let sent = commit(w, c, site, reply, unread, outgoing, out).await;
     let (plan, trailers) = match sent {
         Ok(plan) => plan,
         Err(unsent) => {
@@ -1301,7 +1298,7 @@ async fn answer<W: Wire>(
             }
             let (source, _) = replacement.http1();
             out.clear();
-            let plan = prepare(c, source)
+            let plan = prepare(c, source, Takeover::NONE)
                 .map_err(|failed| Failed::internal(failed.into_error()))?
                 .commit(clocks.date().as_ref(), out);
             *outgoing = Outgoing::default();

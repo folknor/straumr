@@ -1,13 +1,14 @@
 //! `ws:` and `wss:` URLs (RFC 6455 section 3).
 
 use crate::{error::UrlError, grammar::WebAuthority};
+use straumr_http_core::grammar::PathAndQuery;
 
 /// A validated HTTP opening destination. A socket address override cannot
 /// alter either of the two values sent to the server.
 #[derive(Clone, Copy)]
 pub struct Destination<'a> {
     authority: WebAuthority<&'a str>,
-    target: &'a str,
+    target: PathAndQuery<'a>,
 }
 impl<'a> Destination<'a> {
     /// Preserve explicit ports and the exact path and query supplied for a stream.
@@ -19,8 +20,7 @@ impl<'a> Destination<'a> {
     /// Reject malformed authorities and request targets before drawing entropy.
     pub fn new(authority: &'a str, target: &'a str) -> Result<Self, crate::ConfigError> {
         let authority = WebAuthority::parse(authority).ok_or(crate::ConfigError::InvalidHost)?;
-        straumr_http_core::grammar::PathAndQuery::parse(target)
-            .ok_or(crate::ConfigError::InvalidTarget)?;
+        let target = PathAndQuery::parse(target).ok_or(crate::ConfigError::InvalidTarget)?;
         Ok(Self { authority, target })
     }
     /// The value of Host.
@@ -31,13 +31,16 @@ impl<'a> Destination<'a> {
     /// The exact origin-form request target.
     #[must_use]
     pub fn target(self) -> &'a str {
-        self.target
+        self.target.as_str()
+    }
+    pub(crate) fn parts(self) -> (WebAuthority<&'a str>, PathAndQuery<'a>) {
+        (self.authority, self.target)
     }
 }
 impl core::fmt::Debug for Destination<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Destination")
-            .field("target_bytes", &self.target.len())
+            .field("target_bytes", &self.target().len())
             .finish_non_exhaustive()
     }
 }
@@ -47,7 +50,7 @@ impl WsUrl {
     pub fn destination(&self) -> Destination<'_> {
         Destination {
             authority: self.authority.view(),
-            target: self.target(),
+            target: PathAndQuery::parse(&self.target).expect("checked when it was read"),
         }
     }
 }

@@ -26,8 +26,8 @@ pub(crate) const WAKE_SETUP: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_USER_TIMEOUT_FLOOR: Duration = Duration::from_secs(90);
 pub(crate) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_LINGER_TIMEOUT: Duration =
-    straumr_http_core::RefusalDrain::DEFAULT.timeout;
-pub(crate) const DEFAULT_LINGER_BYTES: usize = straumr_http_core::RefusalDrain::DEFAULT.bytes;
+    straumr_host::socket::DrainBudget::DEFAULT.timeout;
+pub(crate) const DEFAULT_LINGER_BYTES: usize = straumr_host::socket::DrainBudget::DEFAULT.bytes;
 
 // Those of `HeadTimeouts`, and in `ExchangeConfig::streaming`.
 

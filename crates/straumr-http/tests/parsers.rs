@@ -1,6 +1,6 @@
 //! Deterministic boundaries and randomized payloads. No native fuzz runtime.
 use proptest::prelude::*;
-use straumr_http_core as h1;
+use straumr_http_core::h1;
 #[cfg(feature = "h2")]
 use straumr_http_core::h2::{conn, frame, hpack};
 
@@ -54,12 +54,12 @@ proptest! {
     }
     #[test]
     fn http1_fragments(payload in prop::collection::vec(any::<u8>(),0..1024)) {
-        let mut chunks = h1::ChunkedDecoder::new(&h1::Limits::new());
+        let mut chunks = h1::ChunkedDecoder::new(&straumr_http_core::Limits::new());
         let _decode_result = chunks.decode(&payload,true);
-        let mut scratch = [h1::FieldSpan::default();64];
-        let limits = h1::Limits::new();
+        let mut scratch = [straumr_http_core::FieldSpan::default();64];
+        let limits = straumr_http_core::Limits::new();
         drop(h1::parse_request_head(&payload,&limits,&mut scratch));
-        drop(h1::parse_response_head(&payload,&limits,h1::Method::GET,&mut scratch));
+        drop(h1::parse_response_head(&payload,&limits,straumr_http_core::Method::GET,&mut scratch));
     }
     #[cfg(any(feature = "blocking", feature = "tokio"))]
     #[test]

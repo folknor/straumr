@@ -182,11 +182,18 @@ impl<'a> Offers<'a> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Subprotocol(String);
+/// What a client offers, as the value of the field: the tokens, joined. Empty if it offers none.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct SubprotocolOffer(String);
 
-impl Subprotocol {
-    pub(crate) fn offer(tokens: &[&str]) -> Result<Vec<Self>, ConfigError> {
+impl SubprotocolOffer {
+    const SEPARATOR: &str = ", ";
+
+    pub(crate) const fn none() -> Self {
+        Self(String::new())
+    }
+
+    pub(crate) fn new(tokens: &[&str]) -> Result<Self, ConfigError> {
         // budget: fixed: insert into the bounded stack array
         if tokens.len() > crate::tuning::MAX_PROTOCOLS {
             return Err(ConfigError::TooManyProtocols {
@@ -198,14 +205,27 @@ impl Subprotocol {
         for token in tokens {
             offers.insert(token.as_bytes())?;
         }
-        // budget: caller: one entry per validated offer
-        Ok(tokens
-            .iter()
-            .map(|token| Self((*token).to_owned()))
-            // budget: caller
-            .collect())
+        // budget: caller: the validated offers
+        Ok(Self(tokens.join(Self::SEPARATOR)))
     }
 
+    /// The field value, if there is anything to offer.
+    pub(crate) fn value(&self) -> Option<&str> {
+        (!self.0.is_empty()).then_some(&self.0)
+    }
+
+    /// Every token. An empty offer has none, where splitting its text would give an empty one.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.value()
+            .into_iter()
+            .flat_map(|value| value.split(Self::SEPARATOR))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Subprotocol(String);
+
+impl Subprotocol {
     pub(crate) fn list(tokens: &[&str]) -> Result<Vec<Self>, ConfigError> {
         // budget: caller: one entry per configured protocol
         let mut seen = std::collections::HashSet::new();
@@ -256,6 +276,22 @@ mod tests {
         ] {
             assert_eq!(is_protocol(s), ok, "{s:?}");
         }
+    }
+
+    #[test]
+    fn an_offer_has_the_tokens_it_was_made_of() {
+        for (tokens, value) in [
+            (&[][..], None),
+            (&["a"], Some("a")),
+            (&["a", "b.c"], Some("a, b.c")),
+        ] {
+            let offer = SubprotocolOffer::new(tokens).unwrap();
+            assert_eq!(offer.iter().collect::<Vec<_>>(), tokens);
+            assert_eq!(offer.value(), value);
+        }
+        assert_eq!(SubprotocolOffer::none().iter().count(), 0);
+        assert!(SubprotocolOffer::new(&["a, b"]).is_err());
+        assert!(SubprotocolOffer::new(&[""]).is_err());
     }
 
     #[test]

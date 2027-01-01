@@ -233,7 +233,7 @@ mod tests {
             says(ResponseRejected::HeadTooLarge(crate::head::test_limit())),
             TOO_LARGE
         );
-        let mut scan = straumr_http_core::UpgradeHeadScan::default();
+        let mut scan = straumr_http_core::h1::UpgradeHeadScan::default();
         let many = [&b"GET / HTTP/1.1\r\n"[..], &b"a:\r\n".repeat(1 << 17)].concat();
         let many = scan.request(&many, many.len() + 1).unwrap_err();
         assert_eq!(many.limit(), Some(straumr_http_core::LimitKind::Headers));

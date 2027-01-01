@@ -66,23 +66,23 @@ features = [
     "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
     "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
     "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
-    "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
-    "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
-    "straumr-http/tokio", "straumr-http/webpki-roots", "straumr-pki/native-roots",
-    "straumr-pki/public-suffix", "straumr-pki/system-trust", "straumr-pki/test-support",
-    "straumr-pki/webpki-roots", "straumr-proxy/http-connector", "straumr-proxy/native-roots",
-    "straumr-proxy/pac", "straumr-proxy/public-suffix", "straumr-proxy/system-trust",
-    "straumr-proxy/tokio", "straumr-proxy/webpki-roots", "straumr-server/compression",
-    "straumr-server/extract", "straumr-server/files", "straumr-server/form",
-    "straumr-server/h2", "straumr-server/json", "straumr-server/multipart",
-    "straumr-server/stub", "straumr-server/tls", "straumr-server/tokio", "straumr-server/web",
-    "straumr-sftp/tokio", "straumr-test-support/observer", "straumr-test-support/tokio",
-    "straumr-test-wait/tokio", "straumr-tls/futures-io", "straumr-tls/native-roots",
-    "straumr-tls/public-suffix", "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
+    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
+    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
+    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
+    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
+    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
+    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
+    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
+    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
+    "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
+    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 parallel = { budget = 32 }
 # Explicit native flags for local builds. CI builds for the baseline CPU, where
@@ -130,23 +130,23 @@ features = [
     "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
     "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
     "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
-    "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
-    "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
-    "straumr-http/tokio", "straumr-http/webpki-roots", "straumr-pki/native-roots",
-    "straumr-pki/public-suffix", "straumr-pki/system-trust", "straumr-pki/test-support",
-    "straumr-pki/webpki-roots", "straumr-proxy/http-connector", "straumr-proxy/native-roots",
-    "straumr-proxy/pac", "straumr-proxy/public-suffix", "straumr-proxy/system-trust",
-    "straumr-proxy/tokio", "straumr-proxy/webpki-roots", "straumr-server/compression",
-    "straumr-server/extract", "straumr-server/files", "straumr-server/form",
-    "straumr-server/h2", "straumr-server/json", "straumr-server/multipart",
-    "straumr-server/stub", "straumr-server/tls", "straumr-server/tokio", "straumr-server/web",
-    "straumr-sftp/tokio", "straumr-test-support/observer", "straumr-test-support/tokio",
-    "straumr-test-wait/tokio", "straumr-tls/futures-io", "straumr-tls/native-roots",
-    "straumr-tls/public-suffix", "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
+    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
+    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
+    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
+    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
+    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
+    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
+    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
+    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
+    "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
+    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
@@ -169,13 +169,12 @@ resolve = "group"
 without = ["straumr-http-core/h2"]
 packages = ["straumr-http-core"]
 no_default_features = true
-features = ["straumr-http-core/client"]
 required_tests = [
-    { binary = "straumr-http-core", test = "server::tests::a_preface_is_refused_even_without_the_http2_engine" },
+    { binary = "straumr-http-core", test = "h1::server::tests::a_preface_is_refused_even_without_the_http2_engine" },
 ]
 lib_tests = true
 tests = ["adversarial", "conformance", "redaction", "rfc_cases", "smuggling"]
-skip = ["date::", "forward::", "grammar::", "memchr::", "out::", "wire::", "write::"]
+skip = ["date::", "field_line::", "forward::", "grammar::", "h1::lines::", "h1::request::", "memchr::", "out::", "output::"]
 parallel = { budget = 32 }
 
 [[check]]
@@ -187,9 +186,8 @@ without = [
 ]
 packages = ["straumr-dial"]
 no_default_features = true
-# Keep the features that the client enables on dial and the core.
+# Keep the features that the client enables on dial.
 features = [
-    "straumr-http-core/client",
     "straumr-dial/blocking", "straumr-dial/tokio",
     "straumr-dial/webpki-roots", "straumr-dial/public-suffix",
 ]
@@ -229,7 +227,6 @@ without = [
 packages = ["straumr-server"]
 no_default_features = true
 features = [
-    "straumr-http-core/client",
     # The table of tests/conformance.rs needs the last two.
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls", "straumr-server/stub",
     "straumr-server/compression",
@@ -632,13 +629,13 @@ message = "name the record-size constant from crates/straumr-tls/src/tls/limits.
 # certificate is read as an `AnyPublicKey`.
 [[textlint]]
 name = "tls-peer-share-owner"
-pattern = '\b(?:EcPublicKey|X25519PublicKey)\s*>?\s*::\s*\w|\bdiffie_hellman\b'
+pattern = '\b(?:EcPublicKey|X25519PublicKey|EcdhPublicKey(?:\s*(?:::)?\s*<\s*[\w:]+\s*>)?)\s*>?\s*::\s*\w|\bdiffie_hellman\b'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"]
 region = "code"
 test_code = "skip"
-message = "agree on the secret with EcdheKey in crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"
+message = "agree on the secret with what crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs has for it"
 
 # The codec owns handshake framing. Tests also forge malformed messages.
 [[textlint]]
@@ -1126,7 +1123,7 @@ packages = [
     "straumr-ws",
 ]
 features = [
-    "async-io-socket", "blocking", "client", "compression", "dial", "dns", "entropy", "extract", "failure", "files", "form", "futures-io",
+    "async-io-socket", "blocking", "compression", "dial", "dns", "entropy", "extract", "failure", "files", "form", "futures-io",
     "h2", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
     "system-trust", "tcp", "test-support", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
@@ -1215,23 +1212,23 @@ features = [
     "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
     "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
     "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
-    "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
-    "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
-    "straumr-http/tokio", "straumr-http/webpki-roots", "straumr-pki/native-roots",
-    "straumr-pki/public-suffix", "straumr-pki/system-trust", "straumr-pki/test-support",
-    "straumr-pki/webpki-roots", "straumr-proxy/http-connector", "straumr-proxy/native-roots",
-    "straumr-proxy/pac", "straumr-proxy/public-suffix", "straumr-proxy/system-trust",
-    "straumr-proxy/tokio", "straumr-proxy/webpki-roots", "straumr-server/compression",
-    "straumr-server/extract", "straumr-server/files", "straumr-server/form",
-    "straumr-server/h2", "straumr-server/json", "straumr-server/multipart",
-    "straumr-server/stub", "straumr-server/tls", "straumr-server/tokio", "straumr-server/web",
-    "straumr-sftp/tokio", "straumr-test-support/observer", "straumr-test-support/tokio",
-    "straumr-test-wait/tokio", "straumr-tls/futures-io", "straumr-tls/native-roots",
-    "straumr-tls/public-suffix", "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
+    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
+    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
+    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
+    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
+    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
+    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
+    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
+    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
+    "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
+    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 
 # macOS without its target installed: cargo builds the standard library from
@@ -1287,23 +1284,23 @@ features = [
     "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
     "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
     "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
-    "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
-    "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
-    "straumr-http/tokio", "straumr-http/webpki-roots", "straumr-pki/native-roots",
-    "straumr-pki/public-suffix", "straumr-pki/system-trust", "straumr-pki/test-support",
-    "straumr-pki/webpki-roots", "straumr-proxy/http-connector", "straumr-proxy/native-roots",
-    "straumr-proxy/pac", "straumr-proxy/public-suffix", "straumr-proxy/system-trust",
-    "straumr-proxy/tokio", "straumr-proxy/webpki-roots", "straumr-server/compression",
-    "straumr-server/extract", "straumr-server/files", "straumr-server/form",
-    "straumr-server/h2", "straumr-server/json", "straumr-server/multipart",
-    "straumr-server/stub", "straumr-server/tls", "straumr-server/tokio", "straumr-server/web",
-    "straumr-sftp/tokio", "straumr-test-support/observer", "straumr-test-support/tokio",
-    "straumr-test-wait/tokio", "straumr-tls/futures-io", "straumr-tls/native-roots",
-    "straumr-tls/public-suffix", "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
+    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
+    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
+    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
+    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
+    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
+    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
+    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
+    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
+    "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
+    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 
 [[lint_sweep]]
@@ -1326,7 +1323,7 @@ when = "off"
 name = "wasm"
 resolve = "alone"
 without = [
-    "straumr-http-core/h2", "straumr-http-core/client", "straumr-tls/ureq",
+    "straumr-http-core/h2", "straumr-tls/ureq",
     "straumr-tls/tokio", "straumr-tls/futures-io", "straumr-tls/webpki-roots",
     "straumr-tls/public-suffix",
 ]
@@ -2069,16 +2066,74 @@ message = "index the range, or say with let-else or match what happens without i
 
 # A request line and a field line are put together from parts in one place, so what is
 # between the parts cannot differ. A line that is constant is written out where it is sent.
-# The handshake of straumr-ws takes names and values from the application, and the writers
-# it uses refuse what would break out of a line.
+# The handshake of straumr-ws takes names and values from the application, and the heads that
+# the core writes for it refuse what would break out of a line.
 [[textlint]]
 name = "http1-line-owner"
 pattern = 'b"(?:: | HTTP/1\.1)'
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-ws/src/**/*.rs"]
-exclude = ["crates/straumr-http-core/src/wire.rs"]
+exclude = ["crates/straumr-http-core/src/field_line.rs", "crates/straumr-http-core/src/h1/lines.rs"]
 test_code = "skip"
-message = "use write_request_line, write_field or write_field_parts of crate::wire in the core, and upgrade_get, upgrade_field or upgrade_tokens of straumr_http_core::wire elsewhere"
+message = "use write_field of crate::field_line and write_request_line of crate::h1::lines in the core, and UpgradeRequest or UpgradeAnswer of straumr_http_core::h1 elsewhere"
+
+# The layers of straumr-http-core, in the order that its lib.rs gives: what both versions of HTTP
+# share, `h1`, the owned request head, and `h2`. Of the two protocols the root of the crate has
+# only the modules, so a name that is imported from there shows no later layer, but for those of
+# the head. Tests put a message through both.
+[[textlint]]
+name = "http-core-layer-shared"
+pattern = '\b(?:crate|super)::(?:\{[^;]*?\b)?(?:h1|h2|owned_head|OwnedRequestHead|HeadStorage)\b|\bcrate::(?:\{[^;]*?)?\*|\bsuper::super::(?:\{[^;]*?)?\*|\buse crate(?:;|\s+as\b)'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/lib.rs", "crates/straumr-http-core/src/owned_head.rs", "crates/straumr-http-core/src/owned_head/**/*.rs", "crates/straumr-http-core/src/h1/**/*.rs", "crates/straumr-http-core/src/h2/**/*.rs", "crates/straumr-http-core/src/**/tests.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "what both protocols share knows neither of them: see the order in crates/straumr-http-core/src/lib.rs"
+
+[[textlint]]
+name = "http-core-layer-h1"
+pattern = '\b(?:crate|super)::(?:\{[^;]*?\b)?(?:h2|owned_head|OwnedRequestHead|HeadStorage)\b|\bcrate::(?:\{[^;]*?)?\*|\bsuper::super::(?:\{[^;]*?)?\*|\buse crate(?:;|\s+as\b)'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/h1/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/h1/**/tests.rs", "crates/straumr-http-core/src/h1/**/tests/**"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "HTTP/1.1 knows neither HTTP/2 nor the owned head, which stands on it: see the order in crates/straumr-http-core/src/lib.rs"
+
+[[textlint]]
+name = "http-core-layer-head"
+pattern = '\b(?:crate|super)::(?:\{[^;]*?\b)?h2\b|\bcrate::(?:\{[^;]*?)?\*|\bsuper::super::(?:\{[^;]*?)?\*|\buse crate(?:;|\s+as\b)'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/owned_head.rs", "crates/straumr-http-core/src/owned_head/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/owned_head/**/tests.rs", "crates/straumr-http-core/src/owned_head/tests.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "HTTP/2 stands on the owned head: see the order in crates/straumr-http-core/src/lib.rs"
+
+# A request that came with HTTP/2 can go on with HTTP/1.1, and one file translates it.
+[[textlint]]
+name = "http-core-layer-h2"
+pattern = '\b(?:crate|super)::(?:\{[^;]*?\b)?h1\b|\bcrate::(?:\{[^;]*?)?\*|\bsuper::super::(?:\{[^;]*?)?\*|\buse crate(?:;|\s+as\b)'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/h2/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/h2/conn/forward_http1.rs", "crates/straumr-http-core/src/h2/**/tests.rs", "crates/straumr-http-core/src/h2/**/tests/**"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "HTTP/2 does not use HTTP/1.1, and h2/conn/forward_http1.rs translates to it: see the order in crates/straumr-http-core/src/lib.rs"
+
+[[textlint]]
+name = "http-core-layer-root"
+pattern = '\buse super::'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/*.rs", "crates/straumr-http-core/src/out/mod.rs", "crates/straumr-http-core/src/h1/mod.rs", "crates/straumr-http-core/src/h2/mod.rs"]
+region = "code"
+test_code = "skip"
+message = "above the root of a layer is the whole crate: name what is used from crate"
 
 # One byte budget for a whole head takes several limits, and a copy forgets one.
 [[textlint]]
@@ -2091,7 +2146,8 @@ region = "code"
 test_code = "skip"
 message = "use straumr_http_core::Limits::for_head"
 
-# What the HTTP engines go by is in one file, so that somebody can read what was chosen. This goes
+# What the HTTP engines go by is in one file, and that of HTTP/2 in one of its own, so that somebody
+# can read what was chosen. This goes
 # by the form, as `tls-limits-owner` does. The exceptions are, in this order: bits of the tables
 # of characters and names, what an HPACK entry and a field line cost, the ends of the ranges
 # of `Setting`, HPACK and Huffman codes, and the frames of HTTP/2 and a date.
@@ -2101,10 +2157,10 @@ pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|us
 except = ['pub const COUNT: usize = 8;', 'const PARAMETER_WIDTH: usize = size_of::<u16>\(\) \+ size_of::<u32>\(\);', 'const COUNT: usize = \[\$\(\$value as &\[u8\]\),\+\]\.len\(\);', 'const FIRST: usize = first_index\(\$name\);', '\bconst (?:TCHAR|FIELD_TEXT|QDTEXT|HEXDIG|HOST|TARGET|LENGTHS): (?:u8|u32) =', '\bconst (?:ENTRY_OVERHEAD|FIELD_OVERHEAD|PER_COOKIE|NAME_ROOM): usize =', '\bconst (?:CAP|FIELDS|INITIAL_WINDOW|WINDOW|TABLE): u64 =', '\bconst (?:MAX_LEN|MAX_TABLE_SIZE|STATIC_LEN): (?:u16|u32|usize) =', '\bconst (?:HEADER_LEN|TYPE_OFFSET|DEFAULT_MAX_FRAME_SIZE|MAX_FRAME_SIZE_LIMIT|MAX_WINDOW|INITIAL_WINDOW_SIZE|INITIAL_HEADER_TABLE_SIZE|MAX_SECONDS|END_STREAM|ACK|END_HEADERS|PADDED|PRIORITY): (?:u8|u32|u64|usize) =']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs"]
-exclude = ["crates/straumr-http-core/src/tuning.rs"]
+exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-http-core/src/h2/tuning.rs"]
 region = "code"
 test_code = "skip"
-message = "declare it in crates/straumr-http-core/src/tuning.rs, or except it here if a format gives it"
+message = "declare it in tuning.rs of crates/straumr-http-core/src, or in h2/tuning.rs there, or except it here if a format gives it"
 
 # The same for the server. The exceptions are the states of a stop token, keys of the poller that
 # no connection has, a day, the longest timer of Linux, the block that is read ahead and constants
@@ -2128,7 +2184,7 @@ pattern = '\bDuration::from_(?:secs|millis|micros|nanos)\(\d'
 except = ['\bDuration::from_nanos\(1\)', '\bsocket_timer\(.*Duration::from_millis\(1\)']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs"]
+exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-http-core/src/h2/tuning.rs", "crates/straumr-server/src/tuning.rs"]
 region = "code"
 test_code = "skip"
 message = "give the time a name in the tuning.rs of the crate"
@@ -2143,7 +2199,7 @@ pattern = '\b(?:max|min|new|at_least|BodyLimit|with_capacity|saturating_mul)\((?
 except = ['\[u8; (?:24|29)\]', '\blet mut digits = \[0u8; (?:16|20)\]', '\bline\.len\(\)\.min\(13\)', '\bend: end\.min\(12\)', '\bconst PSEUDO: usize = 198 \+ 5 \+ 4 \+ 28 \+ PROTOCOL_ROOM;', '\bsaturating_mul\(10\)', '^\s*\(1 << 4\) \| \(1 << 6\)']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs", "crates/straumr-http-core/src/h2/hpack/huffman.rs", "crates/straumr-http-core/src/h2/hpack/tables.rs", "crates/straumr-http-core/src/grammar/class.rs", "crates/straumr-server/src/web/compress/deflate/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-http-core/src/h2/tuning.rs", "crates/straumr-server/src/tuning.rs", "crates/straumr-http-core/src/h2/hpack/huffman.rs", "crates/straumr-http-core/src/h2/hpack/tables.rs", "crates/straumr-http-core/src/grammar/class.rs", "crates/straumr-server/src/web/compress/deflate/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "give the size a name in the tuning.rs of the crate, or except it here if a format gives it"
@@ -2158,7 +2214,7 @@ pattern = '^\s+\w+: (?:(?:const \{ )?[\w:]+\()*[1-9][\d_]*\b'
 except = ['\bnext_stream: 1,', '\bsections: 1,', '\bgzip_os: 255,', '\burgency: Urgency\(3\),']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs"]
+exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-http-core/src/h2/tuning.rs", "crates/straumr-server/src/tuning.rs"]
 region = "code"
 test_code = "skip"
 message = "give the default a name in the tuning.rs of the crate"

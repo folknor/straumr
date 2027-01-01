@@ -1,6 +1,4 @@
 //! Conversion between borrowed wire fields and the owned HTTP API.
-#[cfg(feature = "h2")]
-use crate::h2::hpack::HeaderList;
 use crate::{HeaderField, Headers, Status};
 use http::{
     HeaderMap, HeaderName, HeaderValue,
@@ -128,7 +126,9 @@ impl<'a> From<(&'a HeaderName, &'a HeaderValue)> for HeaderField<'a> {
     }
 }
 
-fn collect<'a>(fields: impl Iterator<Item = HeaderField<'a>>) -> Result<HeaderMap, HeaderMapError> {
+pub(crate) fn collect<'a>(
+    fields: impl Iterator<Item = HeaderField<'a>>,
+) -> Result<HeaderMap, HeaderMapError> {
     let mut map = HeaderMap::new();
     for (index, field) in fields.enumerate() {
         if field.name.starts_with(b":") {
@@ -149,24 +149,6 @@ impl TryFrom<Headers<'_>> for HeaderMap {
     type Error = HeaderMapError;
     fn try_from(fields: Headers<'_>) -> Result<Self, Self::Error> {
         collect(fields.map(|(name, value)| HeaderField::new(name.as_bytes(), value)))
-    }
-}
-
-/// Copy regular fields only. The connection engine validates pseudo-fields
-/// separately and exposes their values on the corresponding event.
-#[cfg(feature = "h2")]
-impl TryFrom<crate::h2::hpack::CompleteSection<'_>> for HeaderMap {
-    type Error = HeaderMapError;
-    fn try_from(fields: crate::h2::hpack::CompleteSection<'_>) -> Result<Self, Self::Error> {
-        collect(fields.iter())
-    }
-}
-#[cfg(feature = "h2")]
-impl TryFrom<&HeaderList> for HeaderMap {
-    type Error = HeaderMapError;
-    fn try_from(fields: &HeaderList) -> Result<Self, Self::Error> {
-        let fields = fields.complete().ok_or(HeaderMapError::Incomplete)?;
-        Self::try_from(fields)
     }
 }
 
@@ -191,38 +173,6 @@ mod tests {
             assert!(!error.to_string().contains(&source), "{error} / {source}");
         }
     }
-    #[test]
-    #[cfg(feature = "h2")]
-    fn map_errors_count_input_positions_including_pseudo_fields() {
-        let mut fields = HeaderList::new(200);
-        assert!(fields.push(HeaderField::new(b":status", b"200")));
-        assert!(fields.push(HeaderField::new(b"bad name", b"secret")));
-        let err = HeaderMap::try_from(&fields).unwrap_err();
-        assert!(matches!(err, HeaderMapError::Name { index: 1, .. }));
-        assert!(!format!("{err:?} {err}").contains("secret"));
-    }
-    #[test]
-    #[cfg(feature = "h2")]
-    fn regular_fields_keep_order_and_sensitivity_and_never_truncate() {
-        let mut list = HeaderList::new(256);
-        assert!(list.push(HeaderField::new(b":status", b"200")));
-        assert!(list.push(HeaderField::new(b"set-cookie", b"a=1")));
-        assert!(list.push(HeaderField::new(b"set-cookie", b"b=2")));
-        assert!(list.push(HeaderField::sensitive(b"x-custom", b"private")));
-        let map = HeaderMap::try_from(&list).unwrap();
-        assert_eq!(map.len(), 3);
-        let cookies = map.get_all("set-cookie").iter().collect::<Vec<_>>();
-        assert_eq!(cookies, ["a=1", "b=2"]);
-        assert!(cookies.iter().copied().all(HeaderValue::is_sensitive));
-        let custom = map.iter().find(|(name, _)| *name == "x-custom").unwrap();
-        assert!(HeaderField::from(custom).sensitive);
-        assert!(!list.push(HeaderField::new(b"x", &[0; 256])));
-        assert!(matches!(
-            HeaderMap::try_from(&list),
-            Err(HeaderMapError::Incomplete)
-        ));
-    }
-
     #[test]
     fn status_conversion_observes_the_narrower_wire_range() {
         for code in 100..=999 {

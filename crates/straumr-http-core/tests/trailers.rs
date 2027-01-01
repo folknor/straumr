@@ -9,8 +9,10 @@
 //! cannot carry them.
 
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpRule, LimitKind, Limits, Request, Response,
-    ServerConn, ServerEvent, UsageError,
+    HttpRule, LimitKind, Limits, Response, UsageError,
+    h1::{
+        BodyFraming, BodyPlan, ClientConn, ClientEvent, Progress, Request, ServerConn, ServerEvent,
+    },
 };
 use straumr_test_http1::{Ev, Opts, drive_server_opts, split};
 use straumr_test_support::http1::TRAILER_FORBIDDEN as FORBIDDEN;
@@ -18,7 +20,6 @@ use straumr_test_support::http1::TRAILER_FORBIDDEN as FORBIDDEN;
 const REPORT: Opts = Opts {
     report_trailers: true,
     report_informational: false,
-    unfold: false,
 };
 
 fn chunked_request(trailers: &[u8]) -> Vec<u8> {
@@ -232,51 +233,42 @@ fn test_client_trailers_reported_when_on_and_absent_when_off() {
     }
 }
 
-/// Trailer fields cannot reframe a pipelined response
-/// stream. With two GETs in flight, a `Content-Length: 50` in the first
+/// Trailer fields cannot reframe the next response. A `Content-Length: 50` in the first
 /// response's trailers is not applied to anything: the second response is
 /// framed by its own head, so the bodies are `z` then `ok`, with trailer
 /// reporting on or off and the input split at every byte. The field itself
 /// is dropped from the trailer event (RFC 9110 section 6.5.1), so with
 /// reporting on there is no event at all.
 #[test]
-fn test_client_trailers_cannot_reframe_the_next_pipelined_response() {
-    let wire: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\nContent-Length: 50\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    let get = || Request::get("/").header("host", "a");
+fn test_client_trailers_cannot_reframe_the_next_response() {
+    const RESPONSES: [(&[u8], &[u8]); 2] = [
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\nContent-Length: 50\r\n\r\n", b"z"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", b"ok"),
+    ];
+    let get = Request::get("/").header("host", "a");
     for report in [false, true] {
-        for cut in 0..wire.len() {
-            let mut conn =
-                ClientConn::with_limits(Limits::new().try_with_pipeline_depth(2).unwrap());
+        for cut in 0..RESPONSES[0].0.len() {
+            let mut conn = ClientConn::new();
             conn.set_report_trailers(report);
-            let mut out = Vec::new();
-            conn.send_request(&get(), &mut out).unwrap();
-            conn.send_request(&get(), &mut out).unwrap();
-            let mut pieces = split(wire, &[cut]).into_iter();
-            let (mut bodies, mut body, mut trailers) = (Vec::new(), Vec::new(), Vec::new());
-            loop {
-                match conn.poll().unwrap() {
-                    ClientEvent::Response(_) => body.clear(),
-                    ClientEvent::Body(b) => body.extend_from_slice(b),
-                    ClientEvent::Trailers(t) => {
-                        trailers.extend(t.map(|(n, v)| (n.to_string(), v.to_vec())));
+            for (wire, expected) in RESPONSES {
+                conn.send_request(&get, &mut Vec::new()).unwrap();
+                let mut pieces = split(wire, &[cut]).into_iter();
+                let mut body = Vec::new();
+                loop {
+                    match conn.poll().unwrap() {
+                        ClientEvent::Response(_) => {}
+                        ClientEvent::Body(b) => body.extend_from_slice(b),
+                        ClientEvent::ResponseEnd => break,
+                        ClientEvent::NeedInput => {
+                            let piece = pieces.next().expect("the response has ended");
+                            assert_eq!(conn.feed(piece), piece.len());
+                        }
+                        other => panic!("report {report}, cut {cut}: {other:?}"),
                     }
-                    ClientEvent::ResponseEnd => {
-                        bodies.push(String::from_utf8_lossy(&body).into_owned());
-                    }
-                    ClientEvent::NeedInput => {
-                        let piece = pieces.next().expect("input ran out before two responses");
-                        assert_eq!(conn.feed(piece), piece.len());
-                    }
-                    ClientEvent::Idle => break,
-                    other => panic!("unexpected {other:?}"),
                 }
+                assert_eq!(body, expected, "report {report}, cut {cut}");
+                assert!(conn.is_reusable());
             }
-            assert_eq!(bodies, ["z", "ok"], "report {report}, cut {cut}");
-            assert!(
-                trailers.is_empty(),
-                "report {report}, cut {cut}: {trailers:?}"
-            );
-            assert_eq!(conn.outstanding(), 0);
         }
     }
 }
@@ -414,10 +406,10 @@ fn test_trailers_on_content_length_body_are_refused() {
         conn.end_body_with_trailers(token, &[("x", b"1")], &mut out),
         Err(UsageError::TrailerNotAllowed)
     );
-    assert_eq!(conn.requests_served(), 0);
+    assert_eq!(conn.progress(), Progress::WritingBody);
     assert_eq!(out, before);
     conn.end_body_with_trailers(token, &[], &mut out).unwrap();
-    assert_eq!(conn.requests_served(), 1);
+    assert_eq!(conn.progress(), Progress::Idle);
 
     let mut client = ClientConn::new();
     let mut out = Vec::new();
@@ -491,7 +483,7 @@ fn test_server_head_streamed_answer_is_complete_at_head() {
             out.windows(17).any(|w| w == b"transfer-encoding")
                 || out.windows(17).any(|w| w == b"content-length: 4")
         );
-        assert_eq!(conn.requests_served(), 1);
+        assert_eq!(conn.progress(), Progress::Idle);
         let head_len = out.len();
         assert!(matches!(
             conn.send_body(token, b"data", &mut out),

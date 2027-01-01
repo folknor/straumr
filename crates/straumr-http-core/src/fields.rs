@@ -274,7 +274,6 @@ pub fn is_standard_hop_by_hop(name: &[u8]) -> bool {
 /// HTTP and beside what `Connection` lists. The authority has a place of its
 /// own on the next hop, and `proxy-authorization` is the credential for this
 /// proxy (RFC 9110 section 11.7.2).
-#[cfg(any(feature = "client", feature = "h2"))]
 pub(crate) fn goes_onward(name: &[u8]) -> bool {
     let p = policy(name);
     !p.hop
@@ -412,7 +411,6 @@ pub(crate) fn check_field_parts(name: &str, value: &[u8]) -> Result<(), FieldSyn
     check_trimmed_value(value)
 }
 
-#[cfg(feature = "client")]
 pub(crate) fn check_request_field(
     name: &str,
     value: &[u8],

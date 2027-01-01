@@ -14,7 +14,7 @@
 
 use super::Config;
 use super::error::ConnErrorKind;
-use crate::tuning::{MAX_UPDATES, UPDATES_PER_KIB};
+use crate::h2::tuning::{MAX_UPDATES, UPDATES_PER_KIB};
 
 /// Constructors for debits stay beside the accounts they spend.
 #[derive(Debug)]

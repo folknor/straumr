@@ -13,8 +13,11 @@ pub mod sections;
 
 use reference::{Framing, NameValue, Seen, Stop};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HandOff, HttpRule, LimitKind, Limits,
-    Request, Response, ResponseHead, ServerConn, ServerEvent, Version,
+    HandOff, HttpRule, LimitKind, Limits, Response,
+    h1::{
+        BodyFraming, ClientConn, ClientEvent, Request, ResponseHead, ServerConn, ServerEvent,
+        Version,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,8 +57,6 @@ pub enum Ev {
 pub struct Opts {
     pub report_trailers: bool,
     pub report_informational: bool,
-    /// Undo obsolete line folding in response heads (client).
-    pub unfold: bool,
 }
 
 fn fields_of<'a>(it: impl Iterator<Item = (&'a str, &'a [u8])>) -> Vec<(String, Vec<u8>)> {
@@ -89,7 +90,7 @@ pub fn split<'a>(input: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
 }
 
 /// The first protocol a request's `Upgrade` offers that a `101` can name.
-pub fn first_offered(r: &straumr_http_core::RequestHead<'_>) -> Option<String> {
+pub fn first_offered(r: &straumr_http_core::h1::RequestHead<'_>) -> Option<String> {
     r.upgrade_protocols()
         .find(|p| straumr_http_core::grammar::is_protocol(p))
         .and_then(|p| std::str::from_utf8(p).ok())
@@ -304,13 +305,12 @@ pub fn drive_client_opts(
     limits: Limits,
     opts: Opts,
 ) -> Vec<Ev> {
-    drive_client_heads(&[request], pieces, limits, opts, |_| {})
+    drive_client_heads(request, pieces, limits, opts, |_| {})
 }
 
-/// As [`drive_client_opts`], with every request sent before the first response
-/// (`limits` must allow it), and each reported head shown to `head` as well.
+/// As [`drive_client_opts`], with each reported head shown to `head` as well.
 pub fn drive_client_heads(
-    requests: &[&Request],
+    request: &Request,
     pieces: &[&[u8]],
     limits: Limits,
     opts: Opts,
@@ -319,11 +319,7 @@ pub fn drive_client_heads(
     let mut conn = ClientConn::with_limits(limits);
     conn.set_report_trailers(opts.report_trailers);
     conn.set_report_informational(opts.report_informational);
-    conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(opts.unfold));
-    let mut out = Vec::new();
-    for &request in requests {
-        conn.send_request(request, &mut out).expect("send");
-    }
+    conn.send_request(request, &mut Vec::new()).expect("send");
     let mut events = Vec::new();
     let mut next = 0;
     let mut pending: &[u8] = &[];

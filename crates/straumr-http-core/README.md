@@ -10,11 +10,14 @@ and `straumr-server`, with no `unsafe` code. If you want a ready-to-use HTTP
 client or server with I/O drivers, use `straumr-http` or `straumr-server`
 instead.
 
-- **HTTP/1.1** (crate root): RFC 9110 field grammar (`grammar`), methods,
-  status codes, versions, header and limit types, head parsing and message
-  framing (RFC 9112), chunked bodies, HTTP dates, and sans-IO connection state
-  machines.
-- **HTTP/2** (optional `h2` feature, independent of `client`): framing (`h2::frame`), HPACK (`h2::hpack`), and
+- **What both share** (crate root): RFC 9110 field grammar (`grammar`), methods,
+  status codes, header and limit types, HTTP dates, and the messages.
+- **HTTP/1.1** (`h1`): versions, head parsing and message framing (RFC 9112), chunked
+  bodies, and sans-IO client and server connection engines. `ServerConn` and `ClientConn` run
+  the same scanner, framing rules and body decoder, so they refuse the same smuggling
+  shapes for the same reasons. `UpgradeRequest` and `UpgradeAnswer` write the heads of an
+  upgrade for a protocol with a handshake of its own.
+- **HTTP/2** (`h2`, with the feature of that name): framing (`h2::frame`), HPACK (`h2::hpack`), and
   sans-IO client and server connection engines (`h2::conn`).
 
 ## Message heads
@@ -43,16 +46,12 @@ HTTP/2 also bounds compressed blocks and decoded HPACK field lists.
 
 No features are enabled by default.
 
-- `client` -- adds the HTTP/1.1 client side: `ClientConn`, `ClientEvent`,
-  `ClientLeniency`, `Request`, `ResponseHead`, `ParsedResponse`, and
-  `parse_response_head`. Both `ServerConn` and `ClientConn` run the same
-  scanner, framing rules, and body decoder, so they refuse the same smuggling
-  shapes for the same reasons.
+- `h2` -- adds the module `h2`, with both sides of HTTP/2.
 
 ## Example
 
 ```rust
-use straumr_http_core::{FinalStatus, Response, ServerConn, ServerEvent};
+use straumr_http_core::{FinalStatus, Response, h1::{ServerConn, ServerEvent}};
 
 let mut conn = ServerConn::new();
 let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -74,6 +73,10 @@ Use `Response::switching_protocols(product)` for a 101 and
 `Response::tunnel()` for a successful CONNECT. A 426 advertises protocols
 with `Response::upgrade_required(products)`. Inspect products with
 `upgrade_protocol()`. Only the HTTP/1 writer generates the paired fields.
+
+A proxy makes its answer with `Response::forward_from(&head)`, as it makes its request with
+`h1::Request::forward_from`. It leaves out what belongs to one hop, and keeps the declared length where the
+status lets there be one.
 
 ## Driving HTTP/2
 

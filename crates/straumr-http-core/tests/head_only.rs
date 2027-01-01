@@ -3,7 +3,10 @@
 //! Both methods leave the connection in the same state.
 
 use proptest::prelude::*;
-use straumr_http_core::{BodyPlan, Response, ServerConn, ServerEvent, UsageError};
+use straumr_http_core::{
+    Response, UsageError,
+    h1::{BodyPlan, ServerConn, ServerEvent},
+};
 
 /// A connection that has read `request` to its end.
 fn ready(request: &[u8]) -> ServerConn {
@@ -37,7 +40,7 @@ enum Next {
 fn after(
     conn: &mut ServerConn,
 ) -> (
-    straumr_http_core::Persistence,
+    straumr_http_core::h1::Persistence,
     Result<Next, straumr_http_core::HttpRule>,
 ) {
     (
@@ -260,7 +263,7 @@ fn test_head_only_errors_write_nothing() {
 /// the commit alone.
 #[test]
 fn test_abandoned_preparation_changes_nothing() {
-    use straumr_http_core::{FinalStatus, Progress};
+    use straumr_http_core::{FinalStatus, h1::Progress};
     const UPGRADE: &[u8] =
         b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n";
     for (request, given_up) in [
@@ -281,7 +284,6 @@ fn test_abandoned_preparation_changes_nothing() {
         let mut conn = ready(request);
         drop(conn.prepare_response(&given_up).unwrap());
         assert_eq!(conn.progress(), Progress::AwaitingResponse);
-        assert_eq!(conn.requests_served(), 0);
         let mut out = Vec::new();
         let answer = Response::new(FinalStatus::SERVICE_UNAVAILABLE);
         let plan = conn

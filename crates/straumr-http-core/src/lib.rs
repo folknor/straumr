@@ -1,14 +1,14 @@
-//! HTTP/2 framing, HPACK and connection engines require the `h2` feature.
+//! The HTTP messages that straumr's servers and clients share, without I/O.
 //!
-//! The HTTP/1.1 message layer straumr's server and client share, without
-//! I/O: the RFC 9110 field grammar, methods, status codes, versions, header
-//! and limit types, head parsing and framing (RFC 9112), chunked bodies,
-//! dates, and the sans-IO connection state machines.
+//! The root has what HTTP/1.1 and HTTP/2 have in common: the field grammar of RFC 9110,
+//! methods, status codes, header and limit types, dates, and the messages themselves.
+//! [`h1`] has the text, the framing and the connections of HTTP/1.1, and `h2`, with the
+//! feature of that name, has the frames, HPACK and the connections of HTTP/2.
 //!
-//! [`ServerConn`] is the server side of one connection. With the `client`
-//! feature, `ClientConn` is the client side, built on the same scanner,
-//! framing rules, and body decoder, so a request smuggled past one is
-//! refused by the other for the same reason.
+//! Each of these layers uses only those before it: the shared message code, `h1`,
+//! [`OwnedRequestHead`] and `h2`. An owned head is above `h1` because it reads and edits the
+//! text of a request by the rules there, and below `h2` because that hands its requests over
+//! as one. The one place in `h2` that knows of `h1` translates a request for a proxy.
 //!
 //! Nothing here is reported to `straumr-diagnostics`. An engine or a check returns
 //! its error and cannot know what that means: the same rules hold for what a peer
@@ -17,7 +17,7 @@
 //! [`WithCauses`] prints both, as it does for any error.
 //!
 //! ```
-//! use straumr_http_core::{Response, ServerConn, ServerEvent};
+//! use straumr_http_core::{Response, h1::{ServerConn, ServerEvent}};
 //!
 //! let mut conn = ServerConn::new();
 //! let _ = conn.feed(b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n");
@@ -37,6 +37,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod h1;
 #[cfg(feature = "h2")]
 pub mod h2;
 
@@ -45,90 +46,75 @@ pub mod h2;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-mod body;
-mod buffer;
-mod chunked;
 mod coding;
-mod entity_tag;
-pub use coding::ContentCoding;
-pub use entity_tag::{EntityTag, StrongTag};
-#[cfg(feature = "client")]
-mod client;
 mod date;
+mod entity_tag;
 mod error;
+mod facts;
+mod field_line;
 pub mod fields;
 mod forward;
 pub mod grammar;
 mod headers;
 mod http_types;
-pub use http_types::{HeaderInput, HeaderMapError};
 mod limits;
 mod memchr;
 mod message;
-pub use message::ContinueState;
 mod method;
-pub use message::{BodySize, FIELD_OVERHEAD, HeaderField, OutgoingBody, ResponseMessage};
 mod out;
-mod parse;
+mod output;
+mod owned_head;
 mod preface;
 mod protocol;
-pub use protocol::HttpProtocol;
-mod raw;
 mod redact;
-pub use redact::Hidden;
-mod server;
+mod request;
+mod scheme;
+mod span;
 pub mod status;
+mod target;
 mod tuning;
-pub use tuning::RefusalDrain;
-pub mod wire;
-mod write;
 
 /// Bytes that several owners share, see [`Response::body`].
 pub use bytes::Bytes;
 pub use straumr_base::WithCauses;
 
-pub use body::{BodyLength, BodyToken};
-pub use chunked::{ChunkStep, ChunkedDecoder};
-#[cfg(feature = "client")]
-pub use client::{ClientConn, ClientEvent, ClientLeniency};
+pub use coding::ContentCoding;
 pub use date::{DateCache, HttpDate, RetryAfter};
+pub use entity_tag::{EntityTag, StrongTag};
 pub use error::{
     FieldFailure, FieldPosition, FieldRule, FieldSection, HttpRule, InterimRefusal, InvalidState,
-    ParseError, UpgradeRefusal, UsageError,
+    UpgradeRefusal, UsageError,
 };
-pub use grammar::{Authority, OriginForm};
-mod scheme;
 pub use forward::HopByHop;
+pub use grammar::{Authority, OriginForm};
 pub use headers::{HeaderValues, Headers, ListElements};
+pub use http_types::{HeaderInput, HeaderMapError};
 pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits, OverLimit, Setting};
-pub use method::{Method, MethodSet, fallback_method};
-#[cfg(feature = "client")]
-pub use out::request::{Request, Submission};
+pub use message::{
+    BodyLength, BodySize, ContinueState, FIELD_OVERHEAD, HeaderField, OutgoingBody, ResponseMessage,
+};
+pub use method::Method;
 pub use out::response::{AnswerHead, Handoff, Head, Payload, Response, Whole, Wire};
-#[cfg(feature = "client")]
-pub use parse::response::{ParsedResponse, ResponseContext, ResponseHead, parse_response_head};
-pub use parse::{
-    BodyFraming, CloseReason, Persistence, TargetForm, Version,
-    request::{RequestHead, RequestMessage},
-    scanner::{FieldSpan, Span},
-};
+pub use output::Output;
+pub use owned_head::{HeadStorage, OwnedRequestHead};
 pub use preface::{H2_PREFACE, PrefaceMatch, h2_preface};
-#[cfg(feature = "client")]
-pub use raw::OwnedResponseHead;
-pub use raw::{
-    HeadStorage, OwnedRequestHead, Parsed, ParsedRequest, RawHead, StartLine, UpgradeHeadScan,
-    parse_request_head,
-};
+pub use protocol::HttpProtocol;
+pub use redact::Hidden;
+pub use request::RequestMessage;
 pub use scheme::{Scheme, Transport, WebScheme};
-pub use server::{PreparedResponse, Progress, ResponseSource, ServerConn, ServerEvent};
+pub use span::{FieldSpan, Span};
 pub use status::{
     AnswerStatus, FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass,
 };
-pub use write::{BodyPlan, Output, ResponseHeadRef};
+pub use target::TargetForm;
 
 /// Drivers move these between threads.
 #[cfg(test)]
 const _: () = {
+    use h1::{
+        BodyFraming, ChunkedDecoder, ClientConn, ClientEvent, OwnedResponseHead, PreparedResponse,
+        Request, RequestHead, ResponseHead, ServerConn, ServerEvent, Version,
+    };
     const fn assert<T: Send + Sync>() {}
     assert::<ServerConn>();
     assert::<ServerEvent<'_>>();
@@ -141,18 +127,11 @@ const _: () = {
     assert::<ChunkedDecoder>();
     assert::<Limits>();
     assert::<Method>();
-    assert::<MethodSet>();
     assert::<Version>();
     assert::<BodyFraming>();
     assert::<TargetForm>();
     assert::<StatusClass>();
-};
-
-#[cfg(all(test, feature = "client"))]
-const _: () = {
-    const fn assert<T: Send + Sync>() {}
     assert::<ClientConn>();
-    assert::<ClientLeniency>();
     assert::<ClientEvent<'_>>();
     assert::<Request>();
     assert::<ResponseHead<'_>>();

@@ -24,7 +24,9 @@ pub mod conn;
 mod error;
 pub mod frame;
 pub mod hpack;
+mod http_types;
 mod request_meta;
+mod tuning;
 
 pub use error::{ErrorCode, FrameError};
 pub use hpack::HpackError;

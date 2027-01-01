@@ -3,8 +3,7 @@ use crate::{
     HeaderField, HttpRule,
     tuning::{
         self, BODY_WINDOW, CHUNK_EXTENSION_BYTES, CHUNK_LINE, CONTROL_ROOM, COOKIE_JOIN,
-        FIELD_COST, HARD_CAP, INTERIM_BYTES, MAX_FIELDS, MAX_PIPELINE_DEPTH, TRAILER_BYTES,
-        TRAILER_FIELDS,
+        FIELD_COST, HARD_CAP, INTERIM_BYTES, MAX_FIELDS, TRAILER_BYTES, TRAILER_FIELDS,
     },
 };
 
@@ -67,6 +66,10 @@ pub(crate) const fn lower(a: usize, b: usize) -> usize {
 /// Use the `try_with_*` setters for external configuration. They return
 /// [`InvalidLimit`] for a value outside the supported range.
 ///
+/// Both engines take these, so a server holds a request to the same budgets whatever it
+/// came over. Those on chunks and on the lines of a head have no meaning in HTTP/2, which
+/// does not look at them.
+///
 /// See [`Limits::new`] for defaults and [`Setting::bounds`] for accepted ranges.
 ///
 /// # Examples
@@ -93,7 +96,6 @@ pub struct Limits {
     chunk_extension_bytes: Option<usize>,
     interim_bytes: Option<usize>,
     interim: u16,
-    pipeline_depth: u8,
     body: BodyLimit,
 }
 
@@ -128,7 +130,7 @@ impl BodyLimit {
 // spelling is also the getter that supplies the effective HTTP/1 budget.
 macro_rules! settings {
     ($( $setting:ident $getter:ident $range:expr => {
-        $( $(#[$doc:meta])* $kind:ident $status:ident $message:literal $(=> $(#[$cfg:meta])* $over:ident)?;)*
+        $( $(#[$doc:meta])* $kind:ident $status:ident $message:literal $(=> $over:ident)?;)*
     })*) => {
         impl Setting { $(
             #[doc = concat!("`", stringify!($getter), "`")]
@@ -152,7 +154,6 @@ macro_rules! settings {
         }
         impl Limits {
             $($($(
-                $(#[$cfg])*
                 pub(crate) const fn $over(&self)->OverLimit {
                     OverLimit{limit:LimitKind::$kind,max:self.$getter() as u64}
                 }
@@ -270,17 +271,15 @@ settings! {
     }
     INTERIM_BYTES max_interim_bytes (0, CAP) => {
         /// The interim heads before one response together, in HTTP/1.1.
-        InterimBytes BAD_REQUEST "interim heads together exceed the configured byte limit" => #[cfg(feature = "client")] over_interim_bytes;
+        InterimBytes BAD_REQUEST "interim heads together exceed the configured byte limit" => over_interim_bytes;
     }
     INTERIM max_interim (0, u16::MAX as u64) => {
         /// The number of interim responses before one response.
-        Interim BAD_REQUEST "more interim responses than the configured limit" => #[cfg(feature = "client")] over_interim;
+        Interim BAD_REQUEST "more interim responses than the configured limit" => over_interim;
     }
     BODY max_body (0, u64::MAX) => {
         /// The body, after chunked decoding.
         Body CONTENT_TOO_LARGE "body exceeds the configured limit";
-    }
-    PIPELINE_DEPTH pipeline_depth (1, MAX_PIPELINE_DEPTH as u64) => {
     }
     // Keep the decoded field limits in the shared diagnostic vocabulary. A client
     // may see core built with more features than it requested.
@@ -467,7 +466,6 @@ impl Limits {
     /// assert_eq!(limits.max_headers(), 100);
     /// assert_eq!(limits.max_interim(), 16);
     /// assert_eq!(limits.max_body().0, 1024 * 1024);
-    /// assert_eq!(limits.pipeline_depth(), 1);
     /// assert_eq!(limits.max_trailer_bytes(), 16 * 1024);
     /// assert_eq!(limits.max_trailer_fields(), 100);
     /// assert_eq!(limits.max_chunk_line(), 8 * 1024);
@@ -494,7 +492,6 @@ impl Limits {
             chunk_extension_bytes: None,
             interim_bytes: None,
             interim: tuning::INTERIM,
-            pipeline_depth: tuning::PIPELINE_DEPTH,
             body: BodyLimit(tuning::BODY),
         }
     }
@@ -928,43 +925,6 @@ impl Limits {
         self.interim
     }
 
-    /// Sets how many requests a client may have outstanding at once
-    /// (pipelining, RFC 9112 section 9.3.2). A depth of one (the
-    /// default) means one request at a time. Only idempotent requests with
-    /// full bodies are pipelined (see `ClientConn::can_send`, with the
-    /// `client` feature).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let l = straumr_http_core::Limits::new().try_with_pipeline_depth(8).unwrap();
-    /// assert_eq!(l.pipeline_depth(), 8);
-    /// assert!(straumr_http_core::Limits::new().try_with_pipeline_depth(0).is_err());
-    /// assert!(straumr_http_core::Limits::new().try_with_pipeline_depth(200).is_err());
-    /// ```
-    /// See [`Setting::bounds`] for the supported range.
-    pub const fn try_with_pipeline_depth(mut self, depth: u8) -> Result<Self, InvalidLimit> {
-        match Setting::PIPELINE_DEPTH.check(depth as u64) {
-            Ok(()) => {
-                self.pipeline_depth = depth;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// How many requests a client may have outstanding at once.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_http_core::Limits::new().pipeline_depth(), 1);
-    /// ```
-    #[must_use]
-    pub const fn pipeline_depth(&self) -> u8 {
-        self.pipeline_depth
-    }
-
     /// The largest accepted body, in bytes.
     ///
     /// # Examples
@@ -988,8 +948,7 @@ impl Limits {
     /// complete, with space left to read into. In addition to this buffer,
     /// parsing uses up to `max_headers` field records of 16 bytes each and
     /// up to `max_trailer_fields` records when trailers are reported.
-    /// Clients with pipelining enabled reserve a ring of `pipeline_depth`
-    /// request plans. Upgrade requests also retain the offered protocols.
+    /// Upgrade requests also retain the offered protocols.
     ///
     /// # Examples
     ///

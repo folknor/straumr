@@ -364,7 +364,7 @@ impl Reply {
 mod tests {
     use super::{super::coding::ranked, *};
     use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
-    use straumr_http_core::{ServerConn, ServerEvent};
+    use straumr_http_core::h1::{ServerConn, ServerEvent};
 
     #[test]
     fn live_encoder_admission_respects_identity_and_close() {

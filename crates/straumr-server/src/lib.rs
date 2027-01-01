@@ -1,7 +1,7 @@
 //! HTTP server with a sans-IO engine and optional streaming handlers. The callback
 //! server speaks HTTP/1.1, and those of the web layer HTTP/2 as well with the `h2` feature.
 //!
-//! Feed bytes to [`straumr_http_core::ServerConn`] to drive HTTP without transport I/O. With
+//! Feed bytes to [`straumr_http_core::h1::ServerConn`] to drive HTTP without transport I/O. With
 //! [`blocking::Server`], the handler receives each validated head and decides
 //! whether to respond or allow the driver to collect the body.
 //!
@@ -48,13 +48,17 @@ pub use straumr_base::time::{
 };
 pub use straumr_host::SystemClock;
 pub use straumr_http_core::{
-    AnswerHead, BodyFraming, BodyLimit, Bytes, FinalStatus, Handoff, Head, HttpProtocol, HttpRule,
-    InvalidLimit, LimitKind, Limits, Method, OverLimit, OwnedRequestHead, RefusalStatus,
-    RequestHead, RequestMessage, Response, Setting, UsageError, Version,
+    AnswerHead, BodyLimit, Bytes, FinalStatus, Handoff, Head, HttpProtocol, HttpRule, InvalidLimit,
+    LimitKind, Limits, Method, OverLimit, OwnedRequestHead, RefusalStatus, RequestMessage,
+    Response, Setting, UsageError,
+    h1::{BodyFraming, RequestHead, Version},
 };
-use straumr_http_core::{BodyPlan, HttpDate, PreparedResponse, Progress, ServerConn, ServerEvent};
+use straumr_http_core::{
+    HttpDate,
+    h1::{BodyPlan, PreparedResponse, Progress, ServerConn, ServerEvent},
+};
 #[cfg(feature = "web")]
-use straumr_http_core::{BodyToken, MethodSet, OutgoingBody};
+use straumr_http_core::{OutgoingBody, h1::BodyToken};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("straumr-server requires Unix or Windows sockets");
@@ -85,6 +89,8 @@ pub use content::{MultipartLimit, MultipartProblem};
 mod goodbye;
 mod life;
 mod locks;
+#[cfg(feature = "web")]
+mod methods;
 mod pace;
 pub use crate::model::DrainReason;
 pub use crate::model::ListenerId;

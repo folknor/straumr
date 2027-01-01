@@ -71,10 +71,6 @@ fn guide_http_core() {
                         l.max_interim().to_string(),
                     ),
                     (method!(Limits::with_max_body), bytes(l.max_body().0)),
-                    (
-                        method!(Limits::try_with_pipeline_depth),
-                        l.pipeline_depth().to_string(),
-                    ),
                 ],
             ),
             (

@@ -174,14 +174,6 @@ no_default_features = true
 features = ["h2"]
 
 [[lint_sweep]]
-name = "library-feature-client"
-resolve = "alone"
-when = "off"
-packages = ["straumr-http-core"]
-no_default_features = true
-features = ["client"]
-
-[[lint_sweep]]
 name = "library-feature-test-support"
 resolve = "alone"
 when = "off"

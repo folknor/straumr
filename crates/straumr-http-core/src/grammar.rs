@@ -142,7 +142,6 @@ pub(crate) fn field_value_error(first: u8) -> FieldSyntax {
 
 /// Validates a reason phrase: `*( HTAB / SP / VCHAR / obs-text )`.
 #[inline]
-#[cfg(any(test, feature = "client"))]
 pub(crate) fn is_reason(s: &[u8]) -> bool {
     s.iter().copied().all(class::is_field_text)
 }
@@ -649,15 +648,12 @@ pub(crate) struct Protocol<'a>(&'a [u8]);
 #[derive(Clone, Copy)]
 pub(crate) enum Selection {
     Send,
-    #[cfg(any(feature = "client", test))]
     Receive,
 }
 
 /// A checked product token that outlives its builder.
-#[cfg(feature = "client")]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Offered(Box<str>);
-#[cfg(feature = "client")]
 impl Offered {
     pub(crate) fn new(text: &str) -> Result<Self, crate::UsageError> {
         Protocol::parse(text.as_bytes())?;

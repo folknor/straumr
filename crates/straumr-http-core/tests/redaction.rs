@@ -18,9 +18,11 @@ use straumr_http_core::h2::{
     hpack::{Decoder, Encoder, HeaderList},
 };
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, FinalStatus, HeaderField, Limits, Method, OutgoingBody,
-    Request, Response, ResponseHeadRef, ServerConn, ServerEvent, parse_request_head,
-    parse_response_head,
+    FieldSpan, FinalStatus, HeaderField, Limits, Method, OutgoingBody, Response,
+    h1::{
+        ClientConn, ClientEvent, Request, ResponseHeadRef, ServerConn, ServerEvent,
+        parse_request_head, parse_response_head,
+    },
 };
 #[cfg(feature = "h2")]
 use straumr_http_core::{OriginForm, Scheme};
@@ -477,7 +479,7 @@ fn debug_bounds_lists_and_tokens() {
     #[cfg(feature = "h2")]
     let shown = shown.chain(both(&settings));
     for text in shown
-        .chain(both(&straumr_http_core::UpgradeHeadScan::default()))
+        .chain(both(&straumr_http_core::h1::UpgradeHeadScan::default()))
         .chain(both(&HeaderField::sensitive(b"private-name", b"value")))
     {
         assert!(text.len() < 1024);

@@ -7,9 +7,11 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, FieldSpan, HttpRule, Limits, Method, ParseError, Parsed,
-    Persistence, Request, ResponseHead, ServerConn, ServerEvent, Span, Status, Version,
-    parse_request_head, parse_response_head,
+    FieldSpan, HttpRule, Limits, Method, Span, Status,
+    h1::{
+        BodyFraming, ClientConn, ClientEvent, ParseError, Parsed, Persistence, Request,
+        ResponseHead, ServerConn, ServerEvent, Version, parse_request_head, parse_response_head,
+    },
 };
 
 /// Pieces that make near-HTTP requests: valid parts, and the bytes and
@@ -161,7 +163,7 @@ fn response_facts(r: &ResponseHead<'_>) -> ResponseFacts {
         start: raw.start_line(),
         version_span: raw.version(),
         status_span: match raw.line() {
-            straumr_http_core::StartLine::Response { status, .. } => status,
+            straumr_http_core::h1::StartLine::Response { status, .. } => status,
             _ => panic!(),
         },
     }

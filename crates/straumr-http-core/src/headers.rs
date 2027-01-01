@@ -1,10 +1,9 @@
 //! Field storage and iteration over indexed HTTP heads.
 use crate::{
-    FieldRule,
+    FieldRule, FieldSpan,
+    field_line::{field_layout, write_field},
     grammar::{ListSplit, is_upgrade_protocol, list_elements},
-    parse::scanner::Field,
     redact::{Hidden, Name},
-    wire::{field_layout, write_field},
 };
 use std::{fmt, slice};
 
@@ -12,7 +11,7 @@ use std::{fmt, slice};
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct IndexedHead {
     pub(crate) bytes: std::sync::Arc<Vec<u8>>,
-    pub(crate) fields: Vec<Field>,
+    pub(crate) fields: Vec<FieldSpan>,
 }
 
 impl fmt::Debug for IndexedHead {
@@ -38,7 +37,7 @@ impl IndexedHead {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct FieldLines {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) fields: Vec<Field>,
+    pub(crate) fields: Vec<FieldSpan>,
 }
 
 impl FieldLines {
@@ -54,7 +53,7 @@ impl FieldLines {
 
     fn push_with_limit(&mut self, name: &str, value: &[u8], limit: usize) -> Result<(), FieldRule> {
         let (field, _) = field_layout(self.bytes.len(), name.len(), value.len(), limit)?;
-        if self.fields.len() >= isize::MAX as usize / size_of::<Field>() {
+        if self.fields.len() >= isize::MAX as usize / size_of::<FieldSpan>() {
             return Err(crate::FieldRule::HeadersTooLarge);
         }
         write_field(&mut self.bytes, name, value);
@@ -158,7 +157,7 @@ impl LowercaseFields {
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::{ServerConn, ServerEvent};
+/// use straumr_http_core::h1::{ServerConn, ServerEvent};
 ///
 /// let mut conn = ServerConn::new();
 /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nX-One: 1\r\n\r\n");
@@ -170,11 +169,11 @@ impl LowercaseFields {
 #[derive(Clone)]
 pub struct Headers<'a> {
     head: &'a [u8],
-    fields: slice::Iter<'a, Field>,
+    fields: slice::Iter<'a, FieldSpan>,
 }
 
 impl<'a> Headers<'a> {
-    pub(crate) fn new(head: &'a [u8], fields: &'a [Field]) -> Self {
+    pub(crate) fn new(head: &'a [u8], fields: &'a [FieldSpan]) -> Self {
         Self {
             head,
             fields: fields.iter(),
@@ -219,7 +218,7 @@ impl fmt::Debug for Headers<'_> {
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::{ServerConn, ServerEvent};
+/// use straumr_http_core::h1::{ServerConn, ServerEvent};
 ///
 /// let mut conn = ServerConn::new();
 /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nVia: 1.1 p1\r\nVia: 1.1 p2\r\n\r\n");
@@ -282,14 +281,14 @@ impl fmt::Debug for HeaderValues<'_, '_> {
 
 /// Iterator over the elements of a list field (`#rule`) across every line
 /// with one name: what [`crate::RequestMessage::header_list`],
-/// [`crate::RequestHead::upgrade_protocols`], and
+/// [`crate::h1::RequestHead::upgrade_protocols`], and
 /// [`crate::RequestMessage::connection_options`] return. Elements are trimmed of whitespace, empty ones are skipped, and
 /// a comma inside a quoted string does not split an element.
 ///
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::{ServerConn, ServerEvent};
+/// use straumr_http_core::h1::{ServerConn, ServerEvent};
 ///
 /// let mut conn = ServerConn::new();
 /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, X-Trace\r\n\r\n");
@@ -337,7 +336,11 @@ pub(crate) fn header_text(value: Option<&[u8]>) -> Result<Option<&str>, std::str
     value.map(std::str::from_utf8).transpose()
 }
 
-pub(crate) fn find_header<'a>(head: &'a [u8], fields: &[Field], name: &str) -> Option<&'a [u8]> {
+pub(crate) fn find_header<'a>(
+    head: &'a [u8],
+    fields: &[FieldSpan],
+    name: &str,
+) -> Option<&'a [u8]> {
     fields
         .iter()
         .find(|f| f.name.of(head).eq_ignore_ascii_case(name.as_bytes()))
@@ -346,7 +349,7 @@ pub(crate) fn find_header<'a>(head: &'a [u8], fields: &[Field], name: &str) -> O
 
 pub(crate) fn header_values<'a, 'n>(
     head: &'a [u8],
-    fields: &'a [Field],
+    fields: &'a [FieldSpan],
     name: &'n str,
 ) -> HeaderValues<'a, 'n> {
     HeaderValues {
@@ -358,7 +361,10 @@ pub(crate) fn header_values<'a, 'n>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Response, ServerConn, ServerEvent};
+    use crate::{
+        Response,
+        h1::{ServerConn, ServerEvent},
+    };
 
     #[test]
     fn compact_fields_in_place_without_changing_the_remaining_lines() {
@@ -407,9 +413,8 @@ mod tests {
         let expected = [first.as_bytes(), b", d"];
         assert_eq!(response.header_all("x-key").collect::<Vec<_>>(), expected);
         check(response.header_list("X-KEY"));
-        #[cfg(feature = "client")]
         {
-            let request = crate::Request::get("/")
+            let request = crate::h1::Request::get("/")
                 .header("x-Key", first)
                 .header("X-Key", ", d");
             assert_eq!(request.header_all("x-key").collect::<Vec<_>>(), expected);

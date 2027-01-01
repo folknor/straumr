@@ -36,7 +36,7 @@ straumr-crypto.workspace = true
 straumr-tls = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
 straumr-host = { workspace = true, features = ["socket"] }
-straumr-http-core = { workspace = true, features = ["client"] }
+straumr-http-core.workspace = true
 straumr-dial = { workspace = true, optional = true, features = ["blocking"] }
 futures-lite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }

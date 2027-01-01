@@ -81,7 +81,7 @@ impl Preferences {
 /// ```
 /// use straumr_http_core::ContentCoding;
 /// use straumr_server::web::coding::ranked;
-/// # use straumr_http_core::{ServerConn, ServerEvent};
+/// # use straumr_http_core::h1::{ServerConn, ServerEvent};
 /// # let mut conn = ServerConn::new();
 /// # conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
 /// # let Ok(ServerEvent::Request(head)) = conn.poll() else { panic!("a request") };

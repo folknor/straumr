@@ -132,7 +132,7 @@ impl Encoder {
         let longest = |field: &HeaderField<'_>| field.name.len().max(field.value.len());
         if fields
             .iter()
-            .any(|field| longest(field) > crate::tuning::MAX_STRING)
+            .any(|field| longest(field) > crate::h2::tuning::MAX_STRING)
         {
             return Err(super::HpackError::IntegerOverflow);
         }

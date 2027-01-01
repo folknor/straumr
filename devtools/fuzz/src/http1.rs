@@ -1,43 +1,28 @@
-//! HTTP/1.1 targets: the field grammar, with and without line folds, and a
+//! HTTP/1.1 targets: the field grammar, and a
 //! whole server connection against the independent reference parser that the
 //! tests of straumr-http-core have too, and both connections against themselves under
 //! other splits of the same input.
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{
-    BodyLimit, ChunkStep, ChunkedDecoder, HttpRule, Limits, OverLimit, ParseError, Request,
+    BodyLimit, HttpRule, Limits, OverLimit,
+    h1::{ChunkStep, ChunkedDecoder, ParseError, Request},
 };
 use straumr_test_http1::{
     Ev, Opts, drive_client_opts, drive_server_opts, observe_server, reference_input, sections,
     split,
 };
-use straumr_test_support::http1::{
-    Section, Seen, Stop, chunk_size, field_section, reference, unfold,
-};
+use straumr_test_support::http1::{Section, Seen, Stop, chunk_size, field_section, reference};
 
 /// One field section, everywhere one can be.
 fn everywhere(data: &[u8], marks: &mut Marks) {
     let data = reference_input(data);
     sections::check(data);
-    complete(data, marks);
-}
-
-/// The check holds every reader to what the reference finds.
-fn complete(section: &[u8], marks: &mut Marks) {
-    if let Section::Complete { fields, .. } = field_section(section)
+    // The check holds every reader to what the reference finds.
+    if let Section::Complete { fields, .. } = field_section(data)
         && !fields.is_empty()
     {
         marks.reached("section");
-    }
-}
-
-/// One field section, everywhere a client that undoes folds reads one.
-fn obs_fold(data: &[u8], marks: &mut Marks) {
-    let data = reference_input(data);
-    sections::check_folded(data);
-    let unfolded = unfold(data);
-    if unfolded != data {
-        complete(&unfolded, marks);
     }
 }
 
@@ -163,7 +148,6 @@ impl<'a> Setup<'a> {
             opts: Opts {
                 report_trailers: flags & 2 != 0,
                 report_informational: flags & 4 != 0,
-                unfold: flags & 32 != 0,
             },
             request: setup[0] >> 3,
             cuts: cuts.to_vec(),
@@ -262,16 +246,6 @@ pub const TARGETS: &[Target] = &[
         seeds: || {
             let fields = b"X-A: 1\r\nX-B: \t two words \r\nObs: \xc3\xa9\r\n\r\n";
             vec![Seed::new("fields", fields, &["section"])]
-        },
-        mutate: None,
-    },
-    Target {
-        name: "obs_fold",
-        run: obs_fold,
-        words: WORDS,
-        seeds: || {
-            let folded = b"X-A: 1\r\n 2\r\nContent-Length:\r\n\t3\r\nX-B: a \r\n \r\n\tb\r\n\r\n";
-            vec![Seed::new("folds", folded, &["section"])]
         },
         mutate: None,
     },

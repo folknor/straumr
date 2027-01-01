@@ -1,4 +1,6 @@
 use super::*;
+use straumr_http_core::h1::UpgradeAnswer;
+
 /// Proof that a particular opening request passed an acceptance policy.
 ///
 /// # Examples
@@ -102,7 +104,9 @@ impl<'a> Decision<'a> {
         for (name, value) in extra {
             check_extra(name, value)?;
         }
-        self.write_fields(out, extra);
+        // budget: max_head: status, fixed headers, accept and one protocol, and
+        // budget: caller: extra fields beyond the fixed handshake
+        self.answer(extra, |answer| answer.write(out));
         Ok(())
     }
 
@@ -120,50 +124,44 @@ impl<'a> Decision<'a> {
         for (name, value) in extra {
             check_extra(name, value)?;
         }
-        let mut size = fields::Size(0);
-        self.write_fields(&mut size, extra);
-        if size.0 > limit {
-            return Err(ConfigError::ResponseTooLarge {
-                bytes: size.0,
-                limit,
-            });
-        }
-        self.write_fields(out, extra);
-        Ok(())
+        self.answer(extra, |answer| {
+            let bytes = answer.size();
+            if bytes > limit {
+                return Err(ConfigError::ResponseTooLarge { bytes, limit });
+            }
+            answer.write(out);
+            Ok(())
+        })
     }
 
     pub(in crate::server) fn try_write_response(
         &self,
         out: &mut Vec<u8>,
     ) -> Result<(), RequestRefusal> {
-        let mut size = fields::Size(0);
-        self.write_fields(&mut size, &[]);
-        // budget: max_head: fixed fields plus the selected protocol
-        out.try_reserve_exact(size.0)
-            .map_err(|_| RequestRefusal::AllocationFailed)?;
-        self.write_response(out);
-        Ok(())
+        self.answer(&[], |answer| {
+            // budget: max_head: fixed fields plus the selected protocol
+            out.try_reserve_exact(answer.size())
+                .map_err(|_| RequestRefusal::AllocationFailed)?;
+            answer.write(out);
+            Ok(())
+        })
     }
 
-    fn write_fields(&self, out: &mut impl straumr_http_core::Output, extra: &[(&str, &[u8])]) {
-        // budget: max_head: status, fixed headers, accept and one protocol
-        straumr_http_core::status::write_status_line(
-            out,
-            straumr_http_core::status::SWITCHING_PROTOCOLS,
-        );
-        for (name, value) in self.response_fields() {
-            straumr_http_core::wire::upgrade_field(out, name, value)
-                .expect("validated handshake field");
+    /// The whole `101`, for `extra` fields that [`check_extra`] has let through.
+    fn answer<T>(&self, extra: &[(&str, &[u8])], with: impl FnOnce(UpgradeAnswer<'_>) -> T) -> T {
+        let mut own = [("", &b""[..]); 2];
+        let mut count = 0;
+        for (place, field) in own.iter_mut().zip(self.end_to_end()) {
+            *place = field;
+            count += 1;
         }
-        for (name, value) in extra {
-            // budget: caller: extra fields beyond the fixed handshake
-            straumr_http_core::wire::upgrade_field(out, name, value).expect("checked extra field");
-        }
-        out.put(b"\r\n");
+        let answer = UpgradeAnswer::switching(fields::WEBSOCKET, &own[..count], extra)
+            .expect("a checked key, a token, and checked extra fields");
+        with(answer)
     }
 
     /// The `101` response's header fields as `(name, value)` pairs, for an
-    /// HTTP server that writes the status line itself: `upgrade`, `connection`,
+    /// HTTP server that writes the status line itself: `connection`, `upgrade`,
     /// `sec-websocket-accept`, and `sec-websocket-protocol` when one is
     /// selected. For straumr-server use [`AcceptPolicy::upgrade`], which
     /// leaves both hop-by-hop fields to the HTTP writer.
@@ -181,8 +179,8 @@ impl<'a> Decision<'a> {
     /// let decision = AcceptPolicy::new().with_protocols(&["chat"])?.check(&h)?;
     /// let fields: Vec<_> = decision.response_fields().collect();
     /// assert_eq!(fields, [
-    ///     ("upgrade", &b"websocket"[..]),
-    ///     ("connection", b"upgrade"),
+    ///     ("connection", &b"upgrade"[..]),
+    ///     ("upgrade", b"websocket"),
     ///     ("sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
     ///     ("sec-websocket-protocol", b"chat"),
     /// ]);
@@ -221,12 +219,13 @@ impl<'a> Decision<'a> {
     /// let decision = straumr_ws::AcceptPolicy::new().check(&h)?;
     /// let mut out = Vec::new();
     /// decision.write_response(&mut out);
-    /// assert_eq!(out, b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
-    ///     connection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+    /// assert_eq!(out, b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\
+    ///     upgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
-        self.write_fields(out, &[]);
+        // budget: max_head: status, fixed headers, accept and one protocol
+        self.answer(&[], |answer| answer.write(out));
     }
 }
 
@@ -257,7 +256,10 @@ impl<'s> Iterator for ResponseFields<'s> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let item = match self.next {
-                0 | 1 => Some(fields::SWITCH[usize::from(self.next)]),
+                0 | 1 => {
+                    let (name, value) = fields::SWITCH[usize::from(self.next)];
+                    Some((name, value.as_bytes()))
+                }
                 2 => Some((fields::ACCEPT_FIELD, self.accept)),
                 3 => self
                     .protocol

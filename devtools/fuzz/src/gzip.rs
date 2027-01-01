@@ -7,7 +7,7 @@
 //! script that says how to make the bodies, and how to cut them.
 use std::io;
 use straumr_fuzz_engine::{Marks, Seed, Target};
-use straumr_http_core::{RequestHead, ServerConn, ServerEvent};
+use straumr_http_core::h1::{RequestHead, ServerConn, ServerEvent};
 use straumr_server::{
     FinalStatus, Response,
     web::{BodyFilter, Compression, EncoderPool, Reply},

@@ -78,8 +78,6 @@
 
 mod bdp;
 mod budget;
-// Always there. The feature `client` is about HTTP/1.1: both roles of HTTP/2 are one
-// engine, and their events one enum, which a gate would split.
 mod client;
 mod server;
 pub use client::{RequestMarks, RequestParts, RequestTarget};
@@ -95,6 +93,7 @@ pub use output::RequestOutput;
 mod error;
 mod event;
 mod fields;
+mod forward_http1;
 mod ordered;
 use buffers::{Assembler, Input, OutputQueue};
 
@@ -151,7 +150,7 @@ use super::{
 use crate::Scheme;
 use crate::{
     HttpRule, InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, Setting, method::Kind,
-    redact::Hidden, tuning,
+    redact::Hidden,
 };
 use budget::{Bound, Ledger, Paid};
 pub use error::{
@@ -171,6 +170,7 @@ use crate::h2::error::{ErrorCode, FrameError};
 use crate::h2::frame::{
     self, Decoded, FlowTarget, Frame, FrameHeader, FrameType, Increment, SettingValues, StreamId,
 };
+use crate::h2::tuning;
 use crate::{
     HeaderField,
     h2::hpack::{CompleteSection, Decoder, Encoder, HeaderList},
@@ -683,7 +683,7 @@ impl Role for Server {}
 impl Role for Client {}
 
 /// The server side of a connection: see [`Connection`]. The module says of which
-/// version. [`crate::ServerConn`] is the same thing for HTTP/1.1.
+/// version. [`crate::h1::ServerConn`] is the same thing for HTTP/1.1.
 pub type ServerConn = Connection<Server>;
 
 /// The client side of a connection: see [`Connection`].
@@ -888,7 +888,7 @@ impl<R: Role> Connection<R> {
         }
         self.input.feed(
             bytes,
-            crate::tuning::input_capacity(self.config.get_max_frame_size()),
+            crate::h2::tuning::input_capacity(self.config.get_max_frame_size()),
         )
     }
 
@@ -1456,7 +1456,7 @@ impl<R: Role> Connection<R> {
 #[test]
 fn settings_partial_feed() {
     let cfg = Config::new();
-    let cap = crate::tuning::input_capacity(cfg.get_max_frame_size());
+    let cap = crate::h2::tuning::input_capacity(cfg.get_max_frame_size());
     let mut conn = ClientConn::new(cfg);
     assert_eq!(conn.feed(&vec![0; cap - 1]), cap - 1);
     assert_eq!(conn.feed(&[1, 2]), 1);

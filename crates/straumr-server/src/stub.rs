@@ -244,13 +244,14 @@ impl Reply {
             }
             Answer::Handoff(head) => (head.into_wire(), Vec::new(), true),
         };
-        let candidate = crate::exchange::handoff(conn, response.status(), offered, false)
-            .map(|()| response)
-            .map_err(|e| Failed::application(e.into()));
+        let takeover = crate::exchange::Takeover {
+            offered,
+            unread: false,
+        };
         let date = driver.io.date();
         let mut out = Vec::new();
         let (plan, response) =
-            crate::exchange::head_out(conn, candidate, date.as_ref(), &mut out, report)?;
+            crate::exchange::head_out(conn, response, takeover, date.as_ref(), &mut out, report)?;
         let output = |stream: &mut &Endpoint, data: &[u8]| {
             let sent = driver.io.output(
                 stream,

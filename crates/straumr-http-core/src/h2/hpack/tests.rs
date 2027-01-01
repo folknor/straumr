@@ -337,7 +337,7 @@ fn test_encoder_signals_table_size_changes() {
 /// change the table.
 #[test]
 fn a_refused_list_changes_nothing() {
-    let long = vec![0; crate::tuning::MAX_STRING + 1];
+    let long = vec![0; crate::h2::tuning::MAX_STRING + 1];
     let encoder = || {
         let mut encoder = Encoder::new(crate::h2::hpack::TableSize::INITIAL);
         encoder.set_peer_max_size(0);
@@ -519,7 +519,10 @@ fn overflowing_list_size_exceeds_even_the_largest_budget() {
 #[test]
 fn shared_integer_boundaries() {
     assert!(TableSize::new(MAX_TABLE_SIZE as usize + 1).is_none());
-    for (width, max) in [(5, MAX_TABLE_SIZE as usize), (7, crate::tuning::MAX_STRING)] {
+    for (width, max) in [
+        (5, MAX_TABLE_SIZE as usize),
+        (7, crate::h2::tuning::MAX_STRING),
+    ] {
         for value in [max, max + 1] {
             let mut bytes = Vec::new();
             int::encode(value, width, 0, &mut bytes);

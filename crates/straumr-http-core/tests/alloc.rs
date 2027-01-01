@@ -8,9 +8,11 @@
 //! allocations made by the test harness on other threads are not counted.
 
 use straumr_http_core::{
-    BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, FieldSpan, HttpDate, HttpRule,
-    LimitKind, Limits, Method, OutgoingBody, ParseError, Parsed, Request, Response,
-    ResponseHeadRef, ServerConn, ServerEvent, parse_request_head, parse_response_head,
+    FieldSpan, HttpDate, HttpRule, LimitKind, Limits, Method, OutgoingBody, Response,
+    h1::{
+        BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, ParseError, Parsed, Request,
+        ResponseHeadRef, ServerConn, ServerEvent, parse_request_head, parse_response_head,
+    },
 };
 use straumr_test_support::{Counting, Measured, measure};
 
@@ -454,7 +456,7 @@ fn test_prepare_borrowed_head_into_reused_vec_allocates_nothing() {
                 Ok(ServerEvent::RequestEnd) => {
                     out.clear();
                     let plan = conn
-                        .prepare_response(&head)
+                        .prepare_response(head)
                         .map(|prepared| prepared.commit(Some(&date), &mut out));
                     assert!(
                         plan == Ok(BodyPlan::Raw(13)),
@@ -724,46 +726,6 @@ fn test_client_reported_interim_and_trailers_steady_state_allocates_nothing() {
     assert_eq!(
         m.allocations, 0,
         "responses with hints and trailers allocated {m:?}"
-    );
-}
-
-/// The pipelining queue is a fixed array, so eight requests in
-/// flight at a time allocate nothing after warm-up.
-#[test]
-fn test_client_pipelined_steady_state_allocates_nothing() {
-    let mut conn = ClientConn::with_limits(Limits::new().try_with_pipeline_depth(8).unwrap());
-    let request = Request::get("/api/items").header("host", "api.example.com");
-    let mut out = Vec::with_capacity(8 * 64);
-    let wire = RESPONSE_JSON.repeat(8);
-    let round = |conn: &mut ClientConn, out: &mut Vec<u8>| {
-        out.clear();
-        for _ in 0..8 {
-            conn.send_request(&request, out).expect("send");
-        }
-        let mut fed = 0;
-        let mut ended = 0;
-        loop {
-            match conn.poll() {
-                Ok(ClientEvent::NeedInput) => fed += conn.feed(&wire[fed..]),
-                Ok(ClientEvent::ResponseEnd) => ended += 1,
-                Ok(ClientEvent::Idle) => break,
-                Ok(_) => {}
-                Err(e) => panic!("{e:?}"),
-            }
-        }
-        assert_eq!(ended, 8);
-    };
-    for _ in 0..16 {
-        round(&mut conn, &mut out);
-    }
-    let ((), m) = measure(|| {
-        for _ in 0..1250 {
-            round(&mut conn, &mut out);
-        }
-    });
-    assert_eq!(
-        m.allocations, 0,
-        "10,000 pipelined responses allocated {m:?}"
     );
 }
 

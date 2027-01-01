@@ -12,7 +12,10 @@
 //! why none does.
 
 use proptest::prelude::*;
-use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
+use straumr_http_core::{
+    FieldSpan, Limits,
+    h1::{Parsed, parse_request_head},
+};
 use straumr_test_http1::observe_server;
 use straumr_test_support::http1::{Seen, Stop, ip_literal_ok, reference};
 
@@ -246,28 +249,17 @@ proptest! {
     /// Every parser of a field section reads one the way the reference does.
     #[test]
     fn prop_field_sections_agree_everywhere(
-        lines in proptest::collection::vec(proptest::sample::select(FIELD_LINES), 0..5),
-        end in proptest::sample::select(SECTION_ENDS),
-        ops in proptest::collection::vec(op(), 0..4),
-    ) {
-        straumr_test_http1::sections::check(&mutate(&[&lines.concat(), end].concat(), &ops));
-    }
-
-    /// A client that undoes folds reads a section the way the reference reads
-    /// the section without them.
-    #[test]
-    fn prop_folded_sections_agree_everywhere(
         lines in proptest::collection::vec(
             prop_oneof![
-                proptest::sample::select(FIELD_LINES),
-                proptest::sample::select(FOLDED_LINES),
+                4 => proptest::sample::select(FIELD_LINES),
+                1 => proptest::sample::select(FOLDED_LINES),
             ],
             0..5,
         ),
         end in proptest::sample::select(SECTION_ENDS),
         ops in proptest::collection::vec(op(), 0..4),
     ) {
-        straumr_test_http1::sections::check_folded(&mutate(&[&lines.concat(), end].concat(), &ops));
+        straumr_test_http1::sections::check(&mutate(&[&lines.concat(), end].concat(), &ops));
     }
 }
 
@@ -282,35 +274,35 @@ const FOLDED_LINES: &[&[u8]] = &[
     b" \r\n",
 ];
 
-/// Folds in awkward places, each with what must become of it at the end of
-/// the input.
+/// A fold is refused wherever it is, in every place a field section can be.
+/// What breaks a rule before it, or hides it, is what is refused instead.
 #[test]
-fn test_folded_sections_read_as_the_rules_say() {
-    use straumr_http_core::HttpRule;
-    use straumr_test_support::http1::{Section, field_section, name_values, unfold};
-    let one = |value: &[u8]| Ok(Some(vec![(b"X".to_vec(), value.to_vec())]));
+fn test_folds_are_refused_everywhere() {
+    use straumr_test_support::http1::{FieldError, Section, field_section};
     for (data, expected) in [
-        (&b"Bad\r\n"[..], Err(HttpRule::InvalidHeaderName)),
-        // The line may go on, so nothing is wrong with it yet.
-        (b"Bad\r\n ", Ok(None)),
-        (b"Bad\r\n : x\r\n\r\n", Err(HttpRule::WhitespaceBeforeColon)),
-        (b"X: a\r\n\t\r\n b\r\n\r\n", one(b"a  \t   b")),
-        (b"X:\r\n a \r\n \r\n\r\n", one(b"a")),
-        (b"X: a\r\n\r\n b\r\n", one(b"a")),
-        (b" X: a\r\n\r\n", Err(HttpRule::ObsFold)),
-        (b"X: a\n b\r\n\r\n", Err(HttpRule::BareLf)),
-        (b"X: a\r\r\n b\r\n\r\n", Err(HttpRule::BareCr)),
-        (b"X: a\r\n", Ok(None)),
-        (b"X: a\r\n\r", Ok(None)),
+        (&b"X: a\r\n b\r\n\r\n"[..], Some(FieldError::ObsFold)),
+        (b"X: a\r\n\tb\r\n", Some(FieldError::ObsFold)),
+        (b"X: a\r\n\t\r\n b\r\n\r\n", Some(FieldError::ObsFold)),
+        (b"X:\r\n a \r\n \r\n\r\n", Some(FieldError::ObsFold)),
+        (b" X: a\r\n\r\n", Some(FieldError::ObsFold)),
+        (b"Content-Length:\r\n 3\r\n\r\n", Some(FieldError::ObsFold)),
+        (
+            b"Transfer-Encoding:\r\n chunked\r\n\r\n",
+            Some(FieldError::ObsFold),
+        ),
+        (b"Bad\r\n : x\r\n\r\n", Some(FieldError::InvalidHeaderName)),
+        (b"X: a\n b\r\n\r\n", Some(FieldError::BareLf)),
+        (b"X: a\r\r\n b\r\n\r\n", Some(FieldError::BareCr)),
+        // Behind the empty line it belongs to what follows.
+        (b"X: a\r\n\r\n b\r\n", None),
     ] {
-        let unfolded = unfold(data);
-        let read = match field_section(&unfolded) {
-            Section::Complete { fields, .. } => Ok(Some(name_values(&unfolded, &fields))),
-            Section::Refused { error, .. } => Err(straumr_test_http1::field_rule(error)),
-            Section::Incomplete { .. } => Ok(None),
+        let error = match field_section(data) {
+            Section::Refused { error, .. } => Some(error),
+            Section::Complete { .. } => None,
+            Section::Incomplete { .. } => panic!("{data:?}"),
         };
-        assert_eq!(read, expected, "{:?}", String::from_utf8_lossy(data));
-        straumr_test_http1::sections::check_folded(data);
+        assert_eq!(error, expected, "{:?}", String::from_utf8_lossy(data));
+        straumr_test_http1::sections::check(data);
     }
 }
 
@@ -348,7 +340,6 @@ fn test_refused_field_lines_agree_everywhere() {
             for after in [&b"\r\n\r\n"[..], b"\n", b"\r", b""] {
                 let section = [before, line, after].concat();
                 straumr_test_http1::sections::check(&section);
-                straumr_test_http1::sections::check_folded(&section);
             }
         }
     }

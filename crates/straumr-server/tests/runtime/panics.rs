@@ -56,9 +56,9 @@ fn polled(
     (call, rung)
 }
 fn request(id: Option<ConnectionId>, listener: usize) -> Request {
-    let mut conn = straumr_http_core::ServerConn::new();
+    let mut conn = straumr_http_core::h1::ServerConn::new();
     assert_eq!(conn.feed(GET), GET.len());
-    let straumr_http_core::ServerEvent::Request(head) = conn.poll().unwrap() else {
+    let straumr_http_core::h1::ServerEvent::Request(head) = conn.poll().unwrap() else {
         panic!("request")
     };
     Request::with_info(

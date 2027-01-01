@@ -165,7 +165,6 @@ fn test_client_upgrade_answered_without_101_stays_http() {
             };
             seen.push(event);
             assert!(!conn.is_upgraded(), "{status}: {seen:?}");
-            assert_ne!(conn.progress(), Progress::Upgraded, "{status}: {seen:?}");
         }
         assert_eq!(
             seen,
@@ -175,8 +174,7 @@ fn test_client_upgrade_answered_without_101_stays_http() {
                 "ResponseEnd".into()
             ]
         );
-        assert!(!conn.is_upgraded());
-        assert_eq!(conn.progress(), Progress::Idle);
+        assert!(conn.is_reusable());
     }
 }
 
@@ -211,7 +209,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
             "{shown}"
         );
         assert!(!conn.is_upgraded(), "{shown}");
-        assert_eq!(conn.progress(), Progress::Closed, "{shown}");
+        assert!(!conn.is_reusable(), "{shown}");
         assert!(matches!(conn.poll(), Ok(ClientEvent::Closed)), "{shown}");
     }
 }
@@ -251,7 +249,7 @@ fn test_server_101_before_the_upgrade_request_body_is_read_is_refused() {
 
 #[test]
 fn upgrade_required_has_the_same_contract_on_each_response_path() {
-    use straumr_http_core::{FinalStatus, InvalidState, OutgoingBody, ResponseHeadRef};
+    use straumr_http_core::{FinalStatus, InvalidState, OutgoingBody, h1::ResponseHeadRef};
     let missing = UsageError::InvalidState(InvalidState::MissingUpgrade);
     let status = FinalStatus::UPGRADE_REQUIRED;
     for (list, expected) in [
@@ -279,7 +277,7 @@ fn upgrade_required_has_the_same_contract_on_each_response_path() {
             let result = match path {
                 0 => conn.respond(&owned, out),
                 1 => conn
-                    .prepare_response(&borrowed)
+                    .prepare_response(borrowed)
                     .map(|prepared| prepared.commit(None, out)),
                 _ => conn.prepare_response(&owned).map(|p| p.commit(None, out)),
             };

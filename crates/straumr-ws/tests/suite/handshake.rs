@@ -209,7 +209,7 @@ fn test_from_head_rfc6455_request_accepted() {
         .write_response(&mut response);
     assert_eq!(
         response,
-        b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\
+        b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
 sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nsec-websocket-protocol: chat\r\n\r\n"
     );
 }
@@ -896,7 +896,10 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
 
 #[test]
 fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
-    use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
+    use straumr_http_core::{
+        FieldSpan, Limits,
+        h1::{Parsed, parse_request_head},
+    };
     use straumr_ws::Upgrade;
 
     let mut fields = [FieldSpan::default(); 16];
@@ -918,11 +921,11 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     let (response, connection) = policy.upgrade(&request, None).unwrap().into_state();
     assert_eq!(response.status(), 101);
     assert_eq!(response.upgrade_protocol(), Some(b"websocket".as_slice()));
-    let mut server = straumr_http_core::ServerConn::new();
+    let mut server = straumr_http_core::h1::ServerConn::new();
     assert_eq!(server.feed(RFC_REQUEST), RFC_REQUEST.len());
     while !matches!(
         server.poll().unwrap(),
-        straumr_http_core::ServerEvent::RequestEnd
+        straumr_http_core::h1::ServerEvent::RequestEnd
     ) {}
     let mut wire = Vec::new();
     server.respond(&response, &mut wire).unwrap();

@@ -9,8 +9,8 @@ mod request_head;
 mod responses;
 
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, HttpRule, LimitKind, Limits, Request, Response,
-    ServerConn, ServerEvent, TargetForm, Version,
+    HttpRule, LimitKind, Limits, Response, TargetForm,
+    h1::{BodyFraming, ClientConn, ClientEvent, Request, ServerConn, ServerEvent, Version},
 };
 use straumr_test_http1::{Ev, drive_client, drive_server};
 

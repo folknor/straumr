@@ -108,15 +108,6 @@ fn checked_builders_preserve_values_and_refuse_outside_the_range() {
             assert_eq!(refused.to_string(), text);
         }
     }
-    for depth in [0, MAX_PIPELINE_DEPTH + 1] {
-        assert!(base.try_with_pipeline_depth(depth).is_err());
-    }
-    assert_eq!(
-        base.try_with_pipeline_depth(MAX_PIPELINE_DEPTH)
-            .unwrap()
-            .pipeline_depth(),
-        MAX_PIPELINE_DEPTH
-    );
 }
 
 #[test]
@@ -372,7 +363,6 @@ fn settings_refusals() {
             )
         );
     }
-    #[cfg(feature = "client")]
     {
         let e = l.over_interim_bytes();
         assert_eq!(
@@ -380,7 +370,6 @@ fn settings_refusals() {
             (LimitKind::InterimBytes, Setting::INTERIM_BYTES, 109)
         );
     }
-    #[cfg(feature = "client")]
     {
         let e = l.over_interim();
         assert_eq!(

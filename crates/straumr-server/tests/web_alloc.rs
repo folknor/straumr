@@ -24,7 +24,7 @@ static GLOBAL: Counting = Counting;
 mod compression {
     use super::measure;
     use futures_lite::{AsyncReadExt, future::block_on};
-    use straumr_http_core::{ServerConn, ServerEvent};
+    use straumr_http_core::h1::{ServerConn, ServerEvent};
     use straumr_server::{OwnedRequestHead, web::Reply};
 
     fn head(coding: &str) -> OwnedRequestHead {

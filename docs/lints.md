@@ -238,7 +238,7 @@ integers and the hex module in test support are outside the rule.
 ## Numbers that somebody chose
 
 A limit, a default or an interval has one home in each of these crates, with the reason for it beside
-it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr-tls` `src/tls/limits.rs`
+it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, with `src/h2/tuning.rs` in the former for HTTP/2, and in `straumr-tls` `src/tls/limits.rs`
 for the engines. Trust limits live in `straumr-pki`, in the `limits.rs` of each module that goes by them. WebSocket keeps its public and private choices in
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and `src/tuning.rs`, socket defaults in
@@ -280,6 +280,15 @@ the codec what a configuration or an engine makes of it. The rules go by paths, 
 that a later layer gives to a type of an earlier one. So the preferred groups are constants of `tls/policy/groups.rs` and not of `NamedGroup`. Two identifiers of the codec are
 excepted in `tls-layer-names`, and `error.rs`, which tells the faults of all layers, belongs to none.
 What stands above the cryptography has no rule for its order.
+
+## Layers of straumr-http-core
+
+Its `lib.rs` gives their order: what both versions of HTTP share, `h1`, the owned request head, and `h2`.
+`http-core-layer-shared`, `http-core-layer-h1`, `http-core-layer-head` and `http-core-layer-h2` find a path to a layer
+that the file may not know, and an import of the whole crate, also as `super::super::*`. `h2` may not know `h1` either, but for
+`h2/conn/forward_http1.rs`, which translates a request for a proxy. In the files that are the root of a layer
+`http-core-layer-root` finds every `use super::`. Tests are left out, as they put a message through both. The rules go by paths, and
+do not see a type of `h1` that comes in through a method.
 
 ## Base64 and the calendar
 

@@ -1,6 +1,6 @@
 //! Bounded collection for a request that may exceed the local field budget.
 use super::hpack::HeaderList;
-use crate::tuning::METHOD_ROOM;
+use crate::h2::tuning::METHOD_ROOM;
 /// The longest name that is recognised of a field there was no room for.
 pub(super) const NAME_ROOM: usize = b":authority".len();
 

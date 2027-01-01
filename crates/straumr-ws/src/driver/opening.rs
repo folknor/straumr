@@ -8,8 +8,7 @@ use crate::{
 };
 use std::{convert::Infallible, io, time::Duration};
 use straumr_base::time::{Deadline, Reading};
-use straumr_host::stream::LAST_ANSWER_TIME;
-use straumr_http_core::RefusalDrain;
+use straumr_host::{socket::DrainBudget, stream::LAST_ANSWER_TIME};
 
 mod execute;
 #[cfg(any(feature = "dial", feature = "tokio"))]
@@ -268,7 +267,7 @@ pub(crate) struct Server {
     pub(crate) id: crate::conn::Id,
     state: ServerState,
     sent: usize,
-    drain: RefusalDrain,
+    drain: DrainBudget,
 }
 enum ServerState {
     Reading(crate::ServerOpening),
@@ -285,7 +284,7 @@ impl Server {
             id,
             state: ServerState::Reading(crate::ServerOpening::numbered(policy.clone(), id)),
             sent: 0,
-            drain: RefusalDrain::DEFAULT,
+            drain: DrainBudget::DEFAULT,
         }
     }
     fn refuse(&mut self, reason: RequestRefusal) {
@@ -465,7 +464,7 @@ fn settings_refusal_stops_at_the_injected_allowance() {
     let now = clock.time();
     for eof in [false, true] {
         let mut server = Server::new(&AcceptPolicy::new());
-        server.drain = RefusalDrain {
+        server.drain = DrainBudget {
             timeout: Duration::from_millis(31),
             bytes: 7,
         };

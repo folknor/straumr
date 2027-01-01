@@ -69,10 +69,10 @@ fn adaptive_window_keeps_growing_across_samples() {
     assert!(grown >= 5, "{windows:?}");
     assert_eq!(
         windows.last(),
-        Some(&crate::tuning::WIDEST_WINDOW),
+        Some(&crate::h2::tuning::WIDEST_WINDOW),
         "{windows:?}"
     );
-    assert!(c.windows.connection_window.value() >= crate::tuning::WIDEST_WINDOW);
+    assert!(c.windows.connection_window.value() >= crate::h2::tuning::WIDEST_WINDOW);
     // And the server could use it: a round trip carries the window.
     assert!(
         per_trip.last().is_some_and(|n| *n > 8 << 20),

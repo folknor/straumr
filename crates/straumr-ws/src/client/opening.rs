@@ -5,7 +5,7 @@ use crate::{
 use std::sync::Arc;
 use straumr_base::entropy::EntropySource;
 use straumr_base::wipe::Zeroizing;
-use straumr_http_core::{Method, Parsed};
+use straumr_http_core::{Method, h1::Parsed};
 
 /// Incremental verifier bound to one challenge and response budget.
 #[derive(Debug)]
@@ -69,7 +69,7 @@ impl<'c> ResponseReader<'c> {
 }
 #[derive(Debug, Default)]
 pub(super) struct ResponseScan {
-    scan: straumr_http_core::UpgradeHeadScan,
+    scan: straumr_http_core::h1::UpgradeHeadScan,
     interim: usize,
     progress: head::Progress<ResponseRejected>,
 }

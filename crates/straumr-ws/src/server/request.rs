@@ -1,7 +1,8 @@
 use crate::fields;
 use std::fmt;
 use straumr_http_core::{
-    BodyFraming, Limits, Method, OwnedRequestHead, Parsed, RequestHead, TargetForm,
+    Limits, Method, OwnedRequestHead, TargetForm,
+    h1::{BodyFraming, Parsed, RequestHead},
 };
 
 use crate::{

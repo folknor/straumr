@@ -6,7 +6,7 @@ use crate::{
     ExchangeConfig, RequestHead, ServerEvent, failure::Failed, goodbye::Goodbye, time::Deadline,
 };
 use std::io;
-use straumr_http_core::{CloseReason, Persistence};
+use straumr_http_core::h1::{CloseReason, Persistence};
 
 /// A bounded look behind queued bytes for the end of input. TLS can use
 /// several socket reads for one block, or exhaust them without a block.
@@ -67,20 +67,6 @@ pub enum HandoffRefused {
     Http2,
 }
 
-/// All HTTP/1 drivers agree on where a different protocol can begin.
-pub(crate) fn handoff(
-    conn: &ServerConn,
-    status: straumr_http_core::AnswerStatus,
-    offered: bool,
-    unread: bool,
-) -> Result<(), HandoffRefused> {
-    match (conn.would_hand_off(status), offered) {
-        (false, true) => Err(HandoffRefused::Unexpected),
-        (true, false) => Err(HandoffRefused::Missing),
-        (true, true) if unread => Err(HandoffRefused::UnreadBody),
-        _ => Ok(()),
-    }
-}
 impl std::fmt::Display for HandoffRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -152,23 +138,55 @@ impl HeadErrors {
             }
             (_, Parse(error)) => self.refusal(error),
         };
-        // A partial head must become a failed request before it can be answered.
-        if conn.progress() == Progress::Head {
-            conn.feed_eof();
-            drop(conn.poll());
-        }
+        conn.give_up_on_head();
         Some(response.close())
     }
 }
 
+/// What a driver knows of a takeover when it has a response.
+#[derive(Clone, Copy)]
+pub(crate) struct Takeover {
+    /// Somebody is there for the connection.
+    pub(crate) offered: bool,
+    /// Part of the request was not read, and would be taken for the new protocol.
+    pub(crate) unread: bool,
+}
+impl Takeover {
+    pub(crate) const NONE: Self = Self {
+        offered: false,
+        unread: false,
+    };
+}
+
 /// Validate a response before anything is done for it or written. One that
-/// cannot be sent is the application's mistake.
+/// cannot be sent is the application's mistake. Every driver of HTTP/1.1 comes
+/// through here, so they agree on where another protocol can begin.
 pub(crate) fn prepare<'a>(
     conn: &'a mut ServerConn,
-    response: impl Into<straumr_http_core::ResponseSource<'a>>,
+    response: impl Into<straumr_http_core::h1::ResponseSource<'a>>,
+    takeover: Takeover,
 ) -> Result<PreparedResponse<'a>, Failed> {
-    conn.prepare_response(response)
-        .map_err(|e| Failed::application(io::Error::new(io::ErrorKind::InvalidInput, e)))
+    use straumr_http_core::{InvalidState, UsageError};
+    let Takeover { offered, unread } = takeover;
+    let refused = |reason: HandoffRefused| Failed::application(reason.into());
+    match conn.prepare_response(response) {
+        Ok(prepared) => match (prepared.hand_off(), offered) {
+            (None, true) => Err(refused(HandoffRefused::Unexpected)),
+            (Some(_), false) => Err(refused(HandoffRefused::Missing)),
+            (Some(_), true) if unread => Err(refused(HandoffRefused::UnreadBody)),
+            _ => Ok(prepared),
+        },
+        Err(UsageError::InvalidState(InvalidState::IncompleteUpgrade)) if !offered => {
+            Err(refused(HandoffRefused::Missing))
+        }
+        Err(UsageError::InvalidState(InvalidState::IncompleteUpgrade)) if unread => {
+            Err(refused(HandoffRefused::UnreadBody))
+        }
+        Err(error) => Err(Failed::application(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            error,
+        ))),
+    }
 }
 
 /// Write the head of an answer that the server has made itself, in place of one
@@ -180,8 +198,8 @@ pub(crate) fn instead(
     out: &mut Vec<u8>,
 ) -> Result<(BodyPlan, Response), Failed> {
     out.clear();
-    let prepared =
-        prepare(conn, &response).map_err(|failed| Failed::internal(failed.into_error()))?;
+    let prepared = prepare(conn, &response, Takeover::NONE)
+        .map_err(|failed| Failed::internal(failed.into_error()))?;
     let plan = prepared.commit(date, out);
     Ok((plan, response))
 }
@@ -191,20 +209,24 @@ pub(crate) fn instead(
 /// drivers without a policy of their own for the fallback.
 pub(crate) fn head_out(
     conn: &mut ServerConn,
-    candidate: Result<Response<straumr_http_core::Wire>, Failed>,
+    response: Response<straumr_http_core::Wire>,
+    takeover: Takeover,
     date: Option<&HttpDate>,
     out: &mut Vec<u8>,
     report: impl FnOnce(Failed),
 ) -> Result<(BodyPlan, Response<straumr_http_core::Wire>), Failed> {
     out.clear();
-    let sent = candidate.and_then(|response| {
-        let plan = prepare(conn, &response)?.commit(date, out);
-        Ok((plan, response))
-    });
-    sent.or_else(|error| {
-        report(error);
-        instead(conn, crate::invalid_response(), date, out).map(|(plan, r)| (plan, r.into_wire()))
-    })
+    match prepare(conn, &response, takeover) {
+        Ok(prepared) => {
+            let plan = prepared.commit(date, out);
+            Ok((plan, response))
+        }
+        Err(error) => {
+            report(error);
+            instead(conn, crate::invalid_response(), date, out)
+                .map(|(plan, r)| (plan, r.into_wire()))
+        }
+    }
 }
 
 /// A committed raw body must be present in full. A discrepancy here
@@ -581,7 +603,6 @@ impl Exchange {
         let buffered = !conn.remaining_input().is_empty();
         let persistence = conn.persistence();
         if !persistence.is_keep_alive()
-            || conn.is_upgraded()
             || begun == NextInput::Lost
             || self.life.begin_head() == Claim::Lost
         {

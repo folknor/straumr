@@ -23,7 +23,7 @@ pub(crate) fn dictionary<A>(
     mut so_far: A,
     mut member: impl FnMut(A, &[u8], Item) -> A,
 ) -> Option<A> {
-    let mut s = Scan { b: value, at: 0 };
+    let mut s = DictionaryCursor { b: value, at: 0 };
     s.skip_sp();
     if s.done() {
         return Some(so_far);
@@ -52,12 +52,12 @@ pub(crate) fn dictionary<A>(
     }
 }
 
-struct Scan<'a> {
+struct DictionaryCursor<'a> {
     b: &'a [u8],
     at: usize,
 }
 
-impl<'a> Scan<'a> {
+impl<'a> DictionaryCursor<'a> {
     fn peek(&self) -> Option<u8> {
         self.b.get(self.at).copied()
     }

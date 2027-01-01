@@ -305,26 +305,6 @@ fn list(value: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// The section with every obsolete line fold (RFC 9112 section 5.2) replaced:
-/// a line that starts with whitespace continues the one before it, and the
-/// CR LF between them becomes two spaces, so nothing moves. The first line
-/// continues nothing, and what follows the empty line is not the section's.
-pub fn unfold(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    for line in input.split_inclusive(|&b| b == b'\n') {
-        if line == b"\r\n" {
-            out.extend_from_slice(&input[out.len()..]);
-            break;
-        }
-        if matches!(line, [b' ' | b'\t', ..]) && out.ends_with(b"\r\n") {
-            out.truncate(out.len() - 2);
-            out.extend_from_slice(b"  ");
-        }
-        out.extend_from_slice(line);
-    }
-    out
-}
-
 /// Where a field's name and value are in the section.
 pub type FieldRanges = (Range<usize>, Range<usize>);
 

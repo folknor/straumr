@@ -6,6 +6,7 @@
 //! for a stop between two waits.
 #[cfg(all(unix, feature = "async-io-socket"))]
 pub mod async_io;
+mod drain;
 #[cfg(feature = "tcp")]
 mod keepalive;
 #[cfg(all(unix, any(feature = "tokio-socket", feature = "async-io-socket")))]
@@ -18,6 +19,7 @@ mod waiting;
 
 #[cfg(feature = "tcp")]
 pub use crate::tuning::DEFAULT_TCP_KEEPALIVE;
+pub use drain::DrainBudget;
 #[cfg(feature = "tcp")]
 pub use keepalive::{Idle, Keepalive};
 pub use options::{Applied, OptionName, SetupError, Stage, no_linger, set_option};

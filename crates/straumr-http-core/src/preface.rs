@@ -16,7 +16,7 @@ pub enum PrefaceMatch {
 /// soon as a byte differs from it, and `PrefaceMatch::Undecided` while `input` is a shorter,
 /// so far matching prefix (read more to decide). At most 24 compares.
 ///
-/// [`ServerConn`](crate::ServerConn) checks this at the start of every
+/// [`ServerConn`](crate::h1::ServerConn) checks this at the start of every
 /// connection and refuses the preface with
 /// [`HttpRule::Http2Preface`](crate::HttpRule::Http2Preface); a driver
 /// that accepts HTTP/2 with prior knowledge routes the connection to an HTTP/2

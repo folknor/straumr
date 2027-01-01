@@ -360,45 +360,9 @@ pub(crate) const fn must_be_empty(kind: ResponseKind, status: Status) -> bool {
     status.as_u16() == 205 && !matches!(kind, ResponseKind::HandOff(_))
 }
 
-/// Begin an empty refusal. Append additional fields and a final CRLF.
-pub fn write_refusal_head<O: crate::Output + ?Sized>(out: &mut O, status: RefusalStatus) {
-    write_status_line(out, status.as_status());
-    crate::wire::push_framing(
-        out,
-        crate::body::Encoder::Length(crate::body::BodyLength::new(0)),
-    );
-    out.put(crate::wire::CLOSE);
-}
-
-/// Writes `HTTP/1.1 <code> <phrase>` CRLF: one copy from the compile-time
-/// table for a registered code, the parts otherwise (an unregistered code
-/// still gets the space after it, RFC 9112 section 4).
-#[inline]
-pub fn write_status_line<O: crate::Output + ?Sized>(out: &mut O, status: Status) {
-    if let Some(line) = status_line(status) {
-        out.put(line);
-    } else {
-        out.put(b"HTTP/1.1 ");
-        crate::wire::push_decimal(out, u64::from(status.as_u16()));
-        out.put(b" \r\n");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_status_line_table_matches_the_parts_for_every_code() {
-        for code in 100..=599u16 {
-            let status = Status::new(code).unwrap();
-            let mut out = Vec::new();
-            write_status_line(&mut out, status);
-            let expected = format!("HTTP/1.1 {status} {}\r\n", status.reason());
-            assert_eq!(out, expected.as_bytes(), "status {status}");
-            assert_eq!(status_line(status).is_some(), !status.reason().is_empty());
-        }
-    }
 
     #[test]
     fn test_a_body_follows_as_rfc_9112_6_3_says() {

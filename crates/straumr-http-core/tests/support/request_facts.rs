@@ -1,5 +1,6 @@
 use straumr_http_core::{
-    BodyFraming, FieldSpan, Persistence, RequestHead, Span, TargetForm, Version,
+    FieldSpan, Span, TargetForm,
+    h1::{BodyFraming, Persistence, RequestHead, Version},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,11 +44,11 @@ pub fn request_facts(r: &RequestHead<'_>) -> RequestFacts {
         fields: raw.fields().to_vec(),
         start: raw.start_line(),
         method_span: match raw.line() {
-            straumr_http_core::StartLine::Request { method, .. } => method,
+            straumr_http_core::h1::StartLine::Request { method, .. } => method,
             _ => panic!(),
         },
         target_span: match raw.line() {
-            straumr_http_core::StartLine::Request { target, .. } => target,
+            straumr_http_core::h1::StartLine::Request { target, .. } => target,
             _ => panic!(),
         },
         version_span: raw.version(),

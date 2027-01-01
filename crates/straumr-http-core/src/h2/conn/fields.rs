@@ -300,7 +300,7 @@ fn map(
     )
     .map_err(|e| Malformed::Http(e.into()))?;
     let bytes = list.storage();
-    let controls = crate::raw::Controls {
+    let controls = crate::request::Controls {
         method: method_span,
         target,
         authority,
@@ -308,9 +308,9 @@ fn map(
         extended: form == Form::Extended,
     };
     let fields = index[prefix..].to_vec();
-    let head = controls
-        .check(crate::headers::IndexedHead { bytes, fields }, limits)
-        .map_err(|rule| match rule {
+    let block = crate::headers::IndexedHead { bytes, fields };
+    let head =
+        OwnedRequestHead::structured(&controls, block, limits).map_err(|rule| match rule {
             HttpRule::ConnectBody if form == Form::Extended => Malformed::ContentLength,
             other => Malformed::Http(other),
         })?;
@@ -653,10 +653,10 @@ mod tests {
             section.get(":path").unwrap().as_ptr()
         );
         decoded.clear();
-        let mut conn = crate::ServerConn::new();
+        let mut conn = crate::h1::ServerConn::new();
         let wire = b"GET /a?b=c HTTP/1.1\r\nhost: example.com\r\ncontent-length: 3\r\nexpect: 100-continue\r\nx: 1\r\nx: 2\r\n\r\n";
         assert_eq!(conn.feed(wire), wire.len());
-        let crate::ServerEvent::Request(request) = conn.poll().unwrap() else {
+        let crate::h1::ServerEvent::Request(request) = conn.poll().unwrap() else {
             panic!()
         };
         let a: &crate::RequestMessage<'_> = &request;

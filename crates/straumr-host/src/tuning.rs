@@ -57,6 +57,12 @@ pub(crate) const WAIT_STEP: Duration = if cfg!(windows) {
 /// Bound what Winsock can accept before the next deadline check.
 #[cfg(feature = "socket")]
 pub(crate) const SEND_SLICE: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
+/// [`DrainBudget`](crate::socket::DrainBudget): long enough for an answer to arrive, and for the
+/// peer to stop sending over it.
+#[cfg(feature = "socket")]
+pub(crate) const DRAIN_TIME: Duration = Duration::from_secs(1);
+#[cfg(feature = "socket")]
+pub(crate) const DRAIN_BYTES: usize = 1024 * 1024;
 /// How often an interrupted read of a Unix socket on async-io is made again at once. After that it
 /// is left to the next poll, so that timers have their turn.
 #[cfg(all(unix, feature = "async-io-socket"))]

@@ -504,7 +504,10 @@ fn reply_once(
 
 #[test]
 fn client_consumes_server_framing() {
-    use straumr_http_core::{BodyPlan, FinalStatus, ServerConn, ServerEvent};
+    use straumr_http_core::{
+        FinalStatus,
+        h1::{BodyPlan, ServerConn, ServerEvent},
+    };
 
     for (method, legacy) in [
         (Method::GET, false),

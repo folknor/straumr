@@ -27,9 +27,8 @@ keys | algorithm | curve | default | ec | explicit | log | mldsa | pkcs1 | pkcs1
 media_type | another type | parameters | type
 mldsa_der | identity | private | public
 mldsa_keys | expanded | public
-mldsa_signature | verified
+mldsa_signature | read | verified
 ntlm | answered | code
-obs_fold | section
 ocsp | delegated | good | nonce | read | revoked | unsuccessful
 p384_mlkem1024_client_share | accepted
 p384_mlkem1024_server_share | accepted

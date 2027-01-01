@@ -29,7 +29,7 @@ straumr-http: download download_sized
 straumr-http-core: validate_field Authority::parse RequestPath::parse PathAndQuery::parse check_target_chars OwnedRequestHead::build
 
 = built_head: request
-straumr-http-core: upgrade_get upgrade_field upgrade_tokens OwnedResponseHead::build parse_decimal
+straumr-http-core: UpgradeRequest::new UpgradeAnswer::switching UpgradeAnswer::refusal OwnedResponseHead::build parse_decimal
 
 = h2_server: request
 straumr-http-core: Connection::feed FrameHeader::parse h2/frame/mod.rs::decode Settings::from_payload
@@ -356,19 +356,19 @@ straumr-crypto/src/ec/parameters.rs
 straumr-crypto: EcdsaSignature::from_der
 
 = keys: point
-straumr-crypto: EcPublicKey::from_sec1 EcPublicKey::from_uncompressed_sec1
+straumr-crypto: EcPublicKey::from_sec1 EcPublicKey::from_uncompressed_sec1 EcdhPublicKey::from_uncompressed_sec1
 
 = keys: default
 straumr-crypto: AnyPublicKey::from_spki_der AnyPublicKey::from_spki_pem AnyPublicKey::parse_spki SubjectPublicKeyInfo::from_der
 
 = keys: rsa
-straumr-crypto: AnyPublicKey::from_spki_der_with_rsa_policy AnyPublicKey::from_spki_pem_with_rsa_policy
+straumr-crypto: AnyPublicKey::from_spki_der_with_rsa_sizes AnyPublicKey::from_spki_pem_with_rsa_sizes
 
 = keys: pkcs1 default
 straumr-crypto: RsaPublicKey::from_pkcs1_der RsaPublicKey::from_pkcs1_pem
 
 = keys: pkcs1
-straumr-crypto: RsaPublicKey::from_pkcs1_der_with_policy RsaPublicKey::from_pkcs1_pem_with_policy
+straumr-crypto: RsaPublicKey::from_pkcs1_der_with_sizes RsaPublicKey::from_pkcs1_pem_with_sizes
 
 = keys: mldsa
 straumr-crypto: PublicKey::from_spki_der
@@ -388,7 +388,7 @@ straumr-crypto/src/ec/
 straumr-crypto: RsaPrivateKey::from_pkcs1_der
 
 = private_keys: pkcs1
-straumr-crypto: RsaPrivateKey::from_pkcs1_der_with_policy
+straumr-crypto: RsaPrivateKey::from_pkcs1_der_with_sizes
 
 = private_keys: jose
 straumr-crypto: Ps256Signer::from_pem Ps256Signer::from_pkcs8_der

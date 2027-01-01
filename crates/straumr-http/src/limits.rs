@@ -84,7 +84,6 @@ quantities! {
 use crate::InvalidSetting;
 #[cfg(feature = "h2")]
 quantities! { H2ResponseHeaderListSize(u32), StreamCount(u32), StreamWindow(u32), ConnectionWindow(u32) }
-use straumr_http_core as h1;
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;
 
@@ -182,7 +181,7 @@ impl ClientSetting {
 /// ```
 #[derive(Clone, Debug)]
 pub struct ClientLimits {
-    h1: h1::Limits,
+    h1: straumr_http_core::Limits,
     #[cfg(feature = "h2")]
     h2: h2::conn::ClientConfig,
     /// Origins a client keeps connections for. A request to one more takes the place of the
@@ -224,7 +223,7 @@ pub struct ClientLimits {
     pub pending_dials: PendingDialCount,
 }
 impl ClientLimits {
-    pub(crate) fn http1(&self) -> h1::Limits {
+    pub(crate) fn http1(&self) -> straumr_http_core::Limits {
         self.h1
     }
     #[cfg(feature = "h2")]
@@ -315,7 +314,8 @@ impl ClientLimits {
 impl Default for ClientLimits {
     fn default() -> Self {
         let mut limits = Self {
-            h1: h1::Limits::new().with_max_body(h1::BodyLimit(u64::MAX)),
+            h1: straumr_http_core::Limits::new()
+                .with_max_body(straumr_http_core::BodyLimit(u64::MAX)),
             #[cfg(feature = "h2")]
             h2: h2::conn::ClientConfig::new()
                 .try_max_output(u32::try_from(H2_OUTPUT_HIGH_WATER).unwrap())

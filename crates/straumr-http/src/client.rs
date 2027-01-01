@@ -4,7 +4,6 @@ mod defaults;
 pub(crate) mod dial;
 mod policy;
 mod repeat;
-use straumr_http_core as h1;
 #[cfg(test)]
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;

@@ -7,7 +7,7 @@ use std::{error::Error, fmt};
 /// A server can first send one [`crate::Response::from_error`].
 ///
 /// ```
-/// use straumr_http_core::{HttpRule, ServerConn};
+/// use straumr_http_core::{HttpRule, h1::ServerConn};
 /// let mut conn = ServerConn::new();
 /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n");
 /// let err = conn.poll().unwrap_err();
@@ -59,7 +59,9 @@ pub enum HttpRule {
     /// lines end.
     BareLf,
     /// A field line begins with whitespace: obsolete line folding, or
-    /// whitespace between the start line and the first field.
+    /// whitespace between the start line and the first field. Refused in responses
+    /// too, where RFC 9112 section 5.2 would let a client put spaces in place of the
+    /// fold: a hop that reads the line in another way sees other fields.
     ObsFold,
     /// A field name is empty, contains a non-token character, or the line
     /// has no colon.
@@ -228,62 +230,6 @@ where
     straumr_base::quotes_nobody!();
 }
 impl straumr_base::QuotesNobody for HttpRule {}
-
-/// Why [`parse_request_head`](crate::parse_request_head) or `parse_response_head`
-/// gives no head.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ParseError {
-    /// The peer's head was refused.
-    Peer(HttpRule),
-    /// The caller's slice has no room for the next field, though
-    /// [`Limits::max_headers`](crate::Limits::max_headers) allows it. The peer is not
-    /// at fault. Parse again with a longer slice.
-    FewSlots,
-    /// [`ChunkedDecoder::decode`](crate::ChunkedDecoder::decode) got fewer bytes than
-    /// [`ChunkStep::NeedMore`](crate::ChunkStep::NeedMore) told the caller to keep. The
-    /// peer is not at fault, and the decoder is as it was before the call.
-    ShortInput {
-        /// How many bytes were to be kept.
-        kept: usize,
-        /// How many there are.
-        given: usize,
-    },
-}
-impl From<HttpRule> for ParseError {
-    fn from(error: HttpRule) -> Self {
-        Self::Peer(error)
-    }
-}
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Peer(error) => fmt::Display::fmt(error, f),
-            Self::FewSlots => f.write_str("the slice for the fields of a head is too short"),
-            Self::ShortInput { kept, given } => write!(
-                f,
-                "input of {given} bytes, where {kept} were left from the last call"
-            ),
-        }
-    }
-}
-impl std::error::Error for ParseError
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-}
-impl straumr_base::QuotesNobody for ParseError {}
-impl From<ParseError> for std::io::Error {
-    fn from(error: ParseError) -> Self {
-        match error {
-            ParseError::Peer(error) => error.into(),
-            ParseError::FewSlots | ParseError::ShortInput { .. } => {
-                Self::new(std::io::ErrorKind::InvalidInput, error)
-            }
-        }
-    }
-}
 
 /// Why an interim response cannot go out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -462,12 +408,13 @@ pub enum InvalidState {
     InactiveResponse,
     ContinueNeedsBody,
     UpgradeNotForwardable,
+    /// An interim response, a 101 or a tunnel is no answer that can be passed on by itself.
+    NotAFinalAnswer,
     InactiveUpload,
     ExpectNeedsStream,
-    NotPipelinable,
     ReachedEof,
     UploadRefused,
-    PipelineFull,
+    ResponseOutstanding,
 }
 impl fmt::Display for InvalidState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -483,12 +430,12 @@ impl fmt::Display for InvalidState {
             Self::InactiveResponse => "no matching streamed response in progress",
             Self::ContinueNeedsBody => "100 Continue needs a request whose body is still to come",
             Self::UpgradeNotForwardable => "an upgrade request is hop-by-hop",
+            Self::NotAFinalAnswer => "only a final response within HTTP can be forwarded whole",
             Self::InactiveUpload => "token does not identify an active request body",
             Self::ExpectNeedsStream => "expect_continue needs a streamed body",
-            Self::NotPipelinable => "request cannot be pipelined on this connection",
             Self::ReachedEof => "the connection has reached EOF",
             Self::UploadRefused => "the server answered instead of sending 100 Continue",
-            Self::PipelineFull => "the pipeline depth is exhausted",
+            Self::ResponseOutstanding => "the last request is still being answered",
         })
     }
 }
@@ -651,12 +598,12 @@ mod tests {
         UsageError::InvalidState(InvalidState::InactiveResponse),
         UsageError::InvalidState(InvalidState::ContinueNeedsBody),
         UsageError::InvalidState(InvalidState::UpgradeNotForwardable),
+        UsageError::InvalidState(InvalidState::NotAFinalAnswer),
         UsageError::InvalidState(InvalidState::InactiveUpload),
         UsageError::InvalidState(InvalidState::ExpectNeedsStream),
-        UsageError::InvalidState(InvalidState::NotPipelinable),
         UsageError::InvalidState(InvalidState::ReachedEof),
         UsageError::InvalidState(InvalidState::UploadRefused),
-        UsageError::InvalidState(InvalidState::PipelineFull),
+        UsageError::InvalidState(InvalidState::ResponseOutstanding),
     ];
     #[test]
     fn status_mapping() {

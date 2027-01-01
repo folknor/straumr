@@ -3,7 +3,7 @@
 use crate::fields;
 use std::any::Any;
 
-use straumr_http_core::{RequestHead, Response};
+use straumr_http_core::{Response, h1::RequestHead};
 
 use crate::{AcceptPolicy, Connection, ConnectionId, Decision, RequestRefusal, ServerHandshake};
 
@@ -31,7 +31,7 @@ impl AcceptPolicy {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{RequestHead, Response};
+    /// use straumr_http_core::{Response, h1::RequestHead};
     /// use straumr_ws::{AcceptPolicy, ConnectionId, Endpoint, Transport, Upgrade};
     ///
     /// fn route(
@@ -157,7 +157,10 @@ mod tests {
 
     #[test]
     fn raw_and_http_responses_agree() {
-        use straumr_http_core::{Response, ServerConn, ServerEvent};
+        use straumr_http_core::{
+            Response,
+            h1::{ServerConn, ServerEvent},
+        };
 
         fn compare(raw: &[u8], response: &Response<impl straumr_http_core::Payload>) {
             let mut conn = ServerConn::new();

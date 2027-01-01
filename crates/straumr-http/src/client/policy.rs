@@ -751,7 +751,7 @@ mod tests {
         cfg.limits.url_bytes = UrlBytes::new(URL.len()).unwrap();
         cfg.limits.request_fields = RequestFields(2);
         cfg.limits.request_field_bytes = RequestFieldBytes(
-            2 * h1::FIELD_OVERHEAD
+            2 * straumr_http_core::FIELD_OVERHEAD
                 + "user-agent".len()
                 + "agent".len()
                 + "accept-encoding".len()

@@ -2,7 +2,7 @@
 //! has them, and the parts of the grammar that every second reading needs. Nothing here uses the
 //! readers that are under test.
 use straumr_fuzz_engine::MAX_INPUT;
-use straumr_http_core::{RequestHead, ServerConn, ServerEvent};
+use straumr_http_core::h1::{RequestHead, ServerConn, ServerEvent};
 
 /// The lines of an input, each the value of a field. `None` if one has a byte that no field can
 /// have, which is for the targets of whole heads, and if they are more than a head takes. An

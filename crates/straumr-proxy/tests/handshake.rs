@@ -755,7 +755,7 @@ fn malformed_connect_fields_are_never_skipped() {
         assert!(drive(&mut Script::new(reply.as_bytes()), &mut hs).is_err());
         let mut fields = [straumr_http_core::FieldSpan::default(); 8];
         assert!(
-            straumr_http_core::parse_response_head(
+            straumr_http_core::h1::parse_response_head(
                 reply.as_bytes(),
                 &straumr_http_core::Limits::new(),
                 straumr_http_core::Method::CONNECT,

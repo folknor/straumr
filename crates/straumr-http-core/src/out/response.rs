@@ -8,14 +8,15 @@
 
 use super::{Framing, OutBody};
 use crate::{
-    HeaderValues, HttpRule, ListElements, OutgoingBody, UsageError,
-    fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
+    BodySize, HeaderValues, HttpRule, ListElements, OutgoingBody, ResponseMessage, UsageError,
+    fields::{Role, check_advertised_protocols, check_response_field, check_upgrade_protocol},
     headers::FieldLines,
+    status::ResponseKind,
 };
 use bytes::Bytes;
 use std::fmt;
 
-/// A response for a [`ServerConn`](crate::ServerConn) to send.
+/// A response for a [`ServerConn`](crate::h1::ServerConn) to send.
 ///
 /// The status line, `content-length` / `transfer-encoding`, and
 /// `connection` are written by the connection, which knows the request's
@@ -168,7 +169,8 @@ impl Response {
 impl Response {
     /// A response with this status, no extra headers, and no body.
     ///
-    /// The client is told `content-length: 0`, but not in answer to `HEAD`:
+    /// The client is told `content-length: 0` where the status lets a length be, but not for a
+    /// `304`, which would say that of the representation, and not in answer to `HEAD`:
     /// nothing was said here of what `GET` would be sent, and a wrong length
     /// is worse than none (RFC 9110 section 8.6). A handler for `HEAD` that
     /// knows it says so with [`content_length`](Head::content_length), and so
@@ -249,7 +251,7 @@ impl Response {
             .body(text.as_bytes().to_vec())
     }
 
-    /// The response a server sends after [`ServerConn::poll`](crate::ServerConn::poll)
+    /// The response a server sends after [`ServerConn::poll`](crate::h1::ServerConn::poll)
     /// returned a parse error: the status from [`crate::RefusalStatus::for_request`], a short `text/plain` body with the error's
     /// one-line description, and [`close`](Head::close). The text is static
     /// and never includes the bytes that were refused.
@@ -257,7 +259,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{BodyLimit, Response, ServerConn};
+    /// use straumr_http_core::{BodyLimit, Response, h1::ServerConn};
     ///
     /// let r = Response::from_error(&BodyLimit(1000).exceeded());
     /// assert_eq!(r.status(), 413);
@@ -291,7 +293,7 @@ impl Response {
     /// [`UsageError::UpgradeNotOffered`]. For `h2c` (RFC 9113 section 3.1) it
     /// always fails with [`UsageError::DeprecatedProtocol`]. It fails with
     /// [`UsageError::InvalidState`] when the request is not a complete
-    /// upgrade request ([`RequestHead::is_upgrade`](crate::RequestHead::is_upgrade)
+    /// upgrade request ([`RequestHead::is_upgrade`](crate::h1::RequestHead::is_upgrade)
     /// false, or its body not yet read), and with
     /// [`UsageError::InvalidProtocol`] when `protocol` is not a token.
     ///
@@ -332,7 +334,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{Response, ServerConn, ServerEvent};
+    /// use straumr_http_core::{Response, h1::{ServerConn, ServerEvent}};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET /chat HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -376,7 +378,7 @@ impl<S: Copy> Head<S> {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{UsageError, Response, ServerConn};
+    /// use straumr_http_core::{UsageError, Response, h1::ServerConn};
     ///
     /// let bad = Response::new(straumr_http_core::FinalStatus::OK).header("content-length", "5");
     /// let mut conn = ServerConn::new();
@@ -471,10 +473,10 @@ impl Response {
 }
 impl Head {
     /// Streams the body with chunked encoding: after
-    /// [`ServerConn::respond`](crate::ServerConn::respond) returns
-    /// [`BodyPlan::Stream`](crate::BodyPlan::Stream), send data with
-    /// [`ServerConn::send_body`](crate::ServerConn::send_body) and end it
-    /// with [`ServerConn::end_body`](crate::ServerConn::end_body). For an
+    /// [`ServerConn::respond`](crate::h1::ServerConn::respond) returns
+    /// [`BodyPlan::Stream`](crate::h1::BodyPlan::Stream), send data with
+    /// [`ServerConn::send_body`](crate::h1::ServerConn::send_body) and end it
+    /// with [`ServerConn::end_body`](crate::h1::ServerConn::end_body). For an
     /// HTTP/1.0 client the connection falls back to closing the connection
     /// to end the body.
     ///
@@ -509,6 +511,79 @@ impl Head {
             head: self.into(),
             body: Wire(OutBody::Unbuffered(Framing::Length(len))),
         }
+    }
+}
+impl Response<Wire> {
+    /// A response for the client of a proxy, built from the one that the next server gave:
+    /// the same status, and every field except the hop-by-hop ones
+    /// ([`hop_by_hop`](crate::ResponseMessage::hop_by_hop), so also those that `Connection`
+    /// lists) in their order, each line of a repeated one by itself. Add `via` with
+    /// [`header`](Response::header).
+    ///
+    /// `content-length` is not copied but declared, and the connection to the client writes
+    /// the framing. A body of known length keeps it, and one of any other framing is
+    /// streamed. Pass its bytes on through `send_body` and `end_body`. The answer to a
+    /// `HEAD`, and a `304` to a `GET` or `HEAD`, keep the length that they declare, zero
+    /// included, and declare none if they came without. Where no length may be, as in a `204`,
+    /// it is left out. A `205` has no content, so one without a length says zero, and the
+    /// connection refuses one that declares more.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidState::NotAFinalAnswer`](crate::InvalidState::NotAFinalAnswer) for an interim
+    /// response, a `101` and a 2xx to `CONNECT`: the first has a call of its own
+    /// ([`informational`](Response::informational)), and the others hand over a connection
+    /// that only the proxy can take. [`InvalidState::MissingUpgrade`](crate::InvalidState::MissingUpgrade)
+    /// for a `426`, whose `upgrade` field is about the connection to the proxy and is not
+    /// passed on. Such a proxy says with [`Head::upgrade_required`] what it speaks itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{Response, h1::{ClientConn, ClientEvent, Request}};
+    ///
+    /// let mut upstream = ClientConn::new();
+    /// upstream.send_request(&Request::get("/").header("host", "app"), &mut Vec::new())?;
+    /// let _ = upstream.feed(b"HTTP/1.1 200 OK\r\nConnection: x-hop\r\nX-Hop: 1\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 2\r\n\r\nhi");
+    /// let ClientEvent::Response(head) = upstream.poll()? else { unreachable!() };
+    /// let answer = Response::forward_from(&head)?.header("via", "1.1 proxy");
+    /// let names: Vec<_> = answer.header_fields().map(|(name, _)| name).collect();
+    /// assert_eq!(names, [&b"Set-Cookie"[..], b"Set-Cookie", b"via"]);
+    /// assert_eq!(answer.outgoing_body(), straumr_http_core::OutgoingBody::Length(2));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn forward_from(head: &ResponseMessage<'_>) -> Result<Self, UsageError> {
+        let refused = UsageError::InvalidState(crate::InvalidState::NotAFinalAnswer);
+        let kind = head.kind();
+        let status = match kind {
+            ResponseKind::Continue | ResponseKind::Interim | ResponseKind::HandOff(_) => None,
+            _ => crate::FinalStatus::new(head.status().as_u16()),
+        };
+        let mut answer = Head::new(status.ok_or(refused)?);
+        for (name, value) in head.end_to_end_headers() {
+            if Role::of(name.as_bytes()) != Role::Length {
+                answer = answer.header(name, value);
+            }
+        }
+        let body = match kind {
+            ResponseKind::Head | ResponseKind::NotModified => {
+                head.content_length().map(Framing::Length)
+            }
+            ResponseKind::Body => match head.body_size() {
+                BodySize::Empty => None,
+                BodySize::Length(n) => Some(Framing::Length(n.get())),
+                // No content may follow a 205, whatever framing says that there is none.
+                BodySize::Unmeasured if status == Some(crate::FinalStatus::RESET_CONTENT) => None,
+                BodySize::Unmeasured => Some(Framing::Chunked),
+            },
+            _ => None,
+        };
+        let answer = Response {
+            head: answer.into(),
+            body: Wire(OutBody::Unbuffered(body.unwrap_or(Framing::Empty))),
+        };
+        answer.validate()?;
+        Ok(answer)
     }
 }
 impl Response {
@@ -643,10 +718,7 @@ impl<S: Copy> Head<S> {
     /// ```
     #[must_use]
     pub fn without_header(mut self, name: &str) -> Self {
-        if matches!(
-            crate::fields::Role::of(name.as_bytes()),
-            crate::fields::Role::Connection | crate::fields::Role::Upgrade
-        ) {
+        if matches!(Role::of(name.as_bytes()), Role::Connection | Role::Upgrade) {
             if let Some(extra) = &mut self.extra {
                 extra.protocol = None;
             }

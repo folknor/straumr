@@ -213,7 +213,7 @@ fn tags(h: &RequestMessage<'_>, condition: Condition, tag: Option<&EntityTag<'_>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_http_core::{ServerConn, ServerEvent};
+    use straumr_http_core::h1::{ServerConn, ServerEvent};
 
     #[test]
     fn compares_range_bounds_at_full_precision() {

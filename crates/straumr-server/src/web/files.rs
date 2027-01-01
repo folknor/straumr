@@ -6,7 +6,7 @@ use super::{
     coding::{ranked, unavailable},
     conditional::{self, ByteRange, Plan},
 };
-use crate::{Head, Method, MethodSet, RequestMessage};
+use crate::{Head, Method, RequestMessage, methods::MethodSet};
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
 use straumr_http_core::{ContentCoding, StrongTag};

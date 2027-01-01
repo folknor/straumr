@@ -70,13 +70,51 @@ impl BodySize {
         }
     }
 }
-impl From<crate::BodyFraming> for BodySize {
-    fn from(f: crate::BodyFraming) -> Self {
-        use crate::BodyFraming;
-        match f {
-            BodyFraming::None => Self::Empty,
-            BodyFraming::Length(n) => Self::Length(n),
-            BodyFraming::Chunked | BodyFraming::UntilClose => Self::Unmeasured,
+
+/// Bytes still owed by a fixed-length body. A transform that changes the
+/// wire length can check the original producer with an independent counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyLength(u64);
+
+impl BodyLength {
+    /// Start a body with the given declared length.
+    #[must_use]
+    pub const fn new(declared: u64) -> Self {
+        Self(declared)
+    }
+
+    /// Bytes still required before the body can end.
+    #[must_use]
+    pub const fn remaining(self) -> u64 {
+        self.0
+    }
+
+    /// Count a block, leaving the counter unchanged on overrun.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::BodyOverrun`] if the block exceeds the bytes left.
+    pub fn consume(&mut self, bytes: usize) -> Result<(), UsageError> {
+        self.0 = self
+            .0
+            .checked_sub(bytes as u64)
+            .ok_or(UsageError::BodyOverrun {
+                remaining: self.0,
+                attempted: bytes,
+            })?;
+        Ok(())
+    }
+
+    /// Check the producer's end of body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::BodyIncomplete`] if bytes are still owed.
+    pub fn finish(self) -> Result<(), UsageError> {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            Err(UsageError::BodyIncomplete { remaining: self.0 })
         }
     }
 }
@@ -261,7 +299,6 @@ impl OutgoingBody {
         Ok(announcement)
     }
 
-    #[cfg(any(feature = "client", feature = "h2"))]
     pub(crate) fn announce_request(
         self,
         method: crate::method::Kind,
@@ -306,7 +343,6 @@ impl fmt::Debug for ResponseMessage<'_> {
     }
 }
 impl<'a> ResponseMessage<'a> {
-    #[cfg(any(feature = "client", feature = "h2"))]
     pub(crate) fn new(
         head: &'a [u8],
         fields: &'a [crate::FieldSpan],
@@ -333,14 +369,12 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert_eq!(resp.status(), 200);
-    /// # }
     /// ```
     #[must_use]
     pub fn status(&self) -> crate::Status {
@@ -358,14 +392,12 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: y\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert_eq!(resp.headers().count(), 2);
-    /// # }
     /// ```
     #[must_use]
     pub fn headers(&self) -> Headers<'a> {
@@ -377,14 +409,12 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert_eq!(resp.header("content-type"), Some(&b"text/plain"[..]));
-    /// # }
     /// ```
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&'a [u8]> {
@@ -399,14 +429,12 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert_eq!(resp.header_str("server"), Ok(Some("x")));
-    /// # }
     /// ```
     pub fn header_str(&self, name: &str) -> Result<Option<&'a str>, std::str::Utf8Error> {
         crate::headers::header_text(self.header(name))
@@ -419,15 +447,13 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// let cookies: Vec<&[u8]> = resp.header_all("set-cookie").collect();
     /// assert_eq!(cookies, [&b"a=1"[..], &b"b=2; Path=/"[..]]);
-    /// # }
     /// ```
     #[must_use]
     pub fn header_all<'n>(&self, name: &'n str) -> HeaderValues<'a, 'n> {
@@ -442,15 +468,13 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{BodyFraming, ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{BodyFraming, ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::head("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert_eq!(resp.framing(), BodyFraming::None);
     /// assert_eq!(resp.content_length(), Some(1234));
-    /// # }
     /// ```
     #[must_use]
     pub fn content_length(&self) -> Option<u64> {
@@ -463,14 +487,12 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nVary: accept\r\nVary: origin, cookie\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert_eq!(resp.header_list("vary").count(), 3);
-    /// # }
     /// ```
     ///
     /// For `Connection` and `Proxy-Connection`, every comma starts another option, even after a stray quote.
@@ -481,19 +503,17 @@ impl<'a> ResponseMessage<'a> {
 
     /// Whether the status belongs to the informational class (1xx).
     /// This includes 101, which ends HTTP processing and is delivered as
-    /// `ClientEvent::Response`, with the `client` feature.
+    /// [`ClientEvent::Response`](crate::h1::ClientEvent::Response).
     ///
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     /// # let mut conn = ClientConn::new();
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert!(!resp.is_informational());
-    /// # }
     /// ```
     #[must_use]
     pub fn is_informational(&self) -> bool {
@@ -515,8 +535,7 @@ impl<'a> ResponseMessage<'a> {
     /// # Examples
     ///
     /// ```
-    /// # #[cfg(feature = "client")] {
-    /// use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     ///
     /// let mut conn = ClientConn::new();
     /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
@@ -524,7 +543,6 @@ impl<'a> ResponseMessage<'a> {
     /// let ClientEvent::Response(resp) = conn.poll()? else { panic!() };
     /// let names: Vec<&str> = resp.end_to_end_headers().map(|(name, _)| name).collect();
     /// assert_eq!(names, ["ETag", "Content-Length"]);
-    /// # }
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {

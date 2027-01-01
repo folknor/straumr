@@ -1,9 +1,12 @@
 use crate::fields;
 use crate::{
     ClientHandshake, Refusal, ResponseRejected,
-    grammar::{Listed, Singleton, Subprotocol},
+    grammar::{Listed, Singleton},
 };
-use straumr_http_core::{Limits, Method, OwnedResponseHead, ResponseHead};
+use straumr_http_core::{
+    Limits, Method,
+    h1::{OwnedResponseHead, ResponseHead},
+};
 
 impl ClientHandshake {
     /// Checks the server's response (RFC 6455 section 4.1, the client's
@@ -115,8 +118,7 @@ impl ClientHandshake {
                 selected = self
                     .protocols
                     .iter()
-                    .find(|p| p.as_str().as_bytes() == value)
-                    .map(Subprotocol::as_str);
+                    .find(|offered| offered.as_bytes() == value);
                 if selected.is_none() {
                     return Err(ResponseRejected::InvalidProtocol);
                 }

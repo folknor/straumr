@@ -2,16 +2,16 @@
 
 use super::ReplyTo;
 use super::{ResponsePlan, SendError, ServerConn};
+use crate::field_line::{Digits, decimal};
 use crate::headers::LowercaseFields;
 use crate::message::Announced;
 use crate::method::Kind;
-use crate::wire::{Digits, decimal};
 use crate::{HttpDate, InvalidState, Response, Status, UsageError};
 use crate::{message::ResponseRules, status::ResponseKind};
 
 /// A [`Response`] that has been checked, as an HTTP/2 head.
 ///
-/// What [`crate::ServerConn::respond`] refuses on HTTP/1.1 is refused here too:
+/// What [`crate::h1::ServerConn::respond`] refuses on HTTP/1.1 is refused here too:
 /// an error of the builder, or a body where the method or status allows none.
 /// The framing says the same, with a `content-length` if the length is known, and
 /// for `HEAD` only if it was declared, see [`Response::new`]. The connection is
@@ -183,10 +183,10 @@ mod tests {
                     let response = body(crate::Head::new(FinalStatus::new(code).unwrap()));
                     let undeclared = Response::new(FinalStatus::new(code).unwrap());
                     let head = ReplyHead::new(token(&method), &response, Some(&date()));
-                    let mut one = crate::ServerConn::new();
+                    let mut one = crate::h1::ServerConn::new();
                     let request = format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
                     assert_eq!(one.feed(request.as_bytes()), request.len());
-                    while !matches!(one.poll().unwrap(), crate::ServerEvent::RequestEnd) {}
+                    while !matches!(one.poll().unwrap(), crate::h1::ServerEvent::RequestEnd) {}
                     let mut out = Vec::new();
                     let plan = one
                         .prepare_response(&response)
@@ -208,9 +208,9 @@ mod tests {
                             }
                             // An empty body is a stream of none there.
                             let empty = said == Some("0");
-                            let follows = plan != crate::BodyPlan::None && !empty;
+                            let follows = plan != crate::h1::BodyPlan::None && !empty;
                             assert_eq!(head.has_body(), follows, "{method} {code}");
-                            if matches!(plan, crate::BodyPlan::Stream(_)) {
+                            if matches!(plan, crate::h1::BodyPlan::Stream(_)) {
                                 assert!(head.takes_body(), "{method} {code}");
                             }
                         }

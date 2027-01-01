@@ -1,7 +1,11 @@
 use super::*;
 
 /// The first request head of `input`, fed whole, checked by `f`.
-fn with_head(input: &[u8], limits: Limits, f: impl FnOnce(&straumr_http_core::RequestHead<'_>)) {
+fn with_head(
+    input: &[u8],
+    limits: Limits,
+    f: impl FnOnce(&straumr_http_core::h1::RequestHead<'_>),
+) {
     let mut conn = ServerConn::with_limits(limits);
     let _feed_result = conn.feed(input);
     match conn.poll() {

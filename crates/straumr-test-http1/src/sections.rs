@@ -10,27 +10,24 @@
 //! accepted with the same fields and length, unless what its fields say is
 //! wrong for the head around it: which those are is worked out here too, so
 //! neither a wrong refusal nor a wrong accept passes.
-//!
-//! [`check_folded`] does the same for a client that undoes obsolete line folds,
-//! against the reference reading of the unfolded section. Used by the same
-//! property tests and the `obs_fold` fuzz target.
 
 use straumr_http_core::{
-    BodyFraming, BodyLimit, ChunkStep, ChunkedDecoder, FieldSpan, HttpRule, Limits, Method,
-    ParseError, Parsed, RawHead, Request, ServerConn, ServerEvent, UpgradeHeadScan,
-    parse_request_head, parse_response_head,
+    BodyLimit, FieldSpan, HttpRule, Limits, Method,
+    h1::{
+        BodyFraming, ChunkStep, ChunkedDecoder, ParseError, Parsed, RawHead, Request, ServerConn,
+        ServerEvent, UpgradeHeadScan, parse_request_head, parse_response_head,
+    },
 };
 
 use crate::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
 use straumr_test_support::http1::{
     FieldRanges, Framing, NameValue, ResponseVerdict, Section, Then, field_section, framing,
-    is_dropped_trailer, name_values, response_verdict, unfold,
+    is_dropped_trailer, name_values, response_verdict,
 };
 
 const REPORT: Opts = Opts {
     report_trailers: true,
     report_informational: true,
-    unfold: false,
 };
 
 /// The fields' ranges in the message and the head's length, or `None` for an
@@ -327,9 +324,9 @@ fn check_connections(data: &[u8], section: &Section, said: &[NameValue], limits:
         assert_eq!(conn.remaining_input(), next, "after the request trailers");
     }
 
-    check_response_trailers(&reading, limits, REPORT);
-    let last = (&b"HTTP/1.1 204 N\r\n\r\n"[..], &[][..]);
-    check_interim(&reading, last, limits, REPORT);
+    check_response_trailers(&reading, limits);
+    check_interim(&reading, limits);
+    check_final_head(data, section, &reading, limits);
 }
 
 /// The input whole and one byte at a time.
@@ -338,13 +335,13 @@ fn arrivals(wire: &[u8]) -> [Vec<&[u8]>; 2] {
 }
 
 /// The section as a response's trailers.
-fn check_response_trailers(reading: &Reading<'_>, limits: Limits, opts: Opts) {
+fn check_response_trailers(reading: &Reading<'_>, limits: Limits) {
     // Anything left of the response is an error on the idle connection.
     const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
     let get = Request::get("/").header("host", "a");
     let wire = [RESPONSE, reading.wire].concat();
     for pieces in arrivals(&wire) {
-        let events = drive_client_opts(&get, &pieces, limits, opts);
+        let events = drive_client_opts(&get, &pieces, limits, REPORT);
         assert_eq!(
             events[1..],
             reading.trailer_events(),
@@ -353,14 +350,9 @@ fn check_response_trailers(reading: &Reading<'_>, limits: Limits, opts: Opts) {
     }
 }
 
-/// The section as an interim response's fields. `last` is the final head that
-/// follows, a 204, and the fields it has.
-fn check_interim(
-    reading: &Reading<'_>,
-    (last, last_fields): (&[u8], &[(String, Vec<u8>)]),
-    limits: Limits,
-    opts: Opts,
-) {
+/// The section as an interim response's fields, with a 204 behind it.
+fn check_interim(reading: &Reading<'_>, limits: Limits) {
+    const LAST: &[u8] = b"HTTP/1.1 204 N\r\n\r\n";
     let get = Request::get("/").header("host", "a");
     let upload = Request::put("/")
         .header("host", "a")
@@ -371,11 +363,11 @@ fn check_interim(
         (&get, b"HTTP/1.1 100 C\r\n", Some(100)),
         (&upload, b"HTTP/1.1 100 C\r\n", None),
     ] {
-        let last = if reading.error.is_none() { last } else { b"" };
+        let last = if reading.error.is_none() { LAST } else { b"" };
         let wire = [start, reading.wire, last].concat();
         let what = String::from_utf8_lossy(start);
         for pieces in arrivals(&wire) {
-            let events = drive_client_opts(request, &pieces, limits, opts);
+            let events = drive_client_opts(request, &pieces, limits, REPORT);
             if let Some(error) = reading.error {
                 assert_eq!(events, [Ev::Err(error)], "{what}");
             } else if interim_may_say(reading.said) {
@@ -388,7 +380,7 @@ fn check_interim(
                     interim,
                     Ev::Status {
                         status: 204,
-                        headers: last_fields.to_vec(),
+                        headers: Vec::new(),
                         framing: BodyFraming::None,
                     },
                     Ev::End,
@@ -416,32 +408,16 @@ fn check_interim(
     }
 }
 
-/// Checks every place where a client that undoes folds reads `data`, at most
-/// [`MAX_SECTION`] bytes, as a field section.
-pub fn check_folded(data: &[u8]) {
-    let unfolded = unfold(data);
-    assert_eq!(unfolded.len(), data.len());
-    let section = field_section(&unfolded);
-    let said = match &section {
-        Section::Complete { fields, .. } => name_values(&unfolded, fields),
-        _ => Vec::new(),
-    };
-    // The wire has the folds; only what is read from it has not.
-    let reading = Reading::new(data, &section, &said);
-    let limits = roomy(data.len());
-    let opts = Opts {
-        unfold: true,
-        ..REPORT
-    };
-
+/// The section as the fields of a final response, read by the connection.
+fn check_final_head(data: &[u8], section: &Section, reading: &Reading<'_>, limits: Limits) {
     // A tunnel's head may say anything about framing, and what follows it
-    // comes out as it went in, so nothing hides what was rewritten.
+    // comes out as it went in, so nothing hides what was read.
     const TUNNEL: &[u8] = b"HTTP/1.1 200 OK\r\n";
     const TAIL: &[u8] = b" \r\n\tx: y\r\n z\r\n\r\n q";
     let connect = Request::new(Method::CONNECT, "a:443").header("host", "a:443");
     let tail = if reading.error.is_none() { TAIL } else { b"" };
     let wire = [TUNNEL, reading.wire, tail].concat();
-    let (events, head) = match expected(&section, TUNNEL.len(), &[]) {
+    let (events, head) = match expected(section, TUNNEL.len(), &[]) {
         Ok(Some((fields, len))) => (
             vec![
                 Ev::Status {
@@ -451,29 +427,16 @@ pub fn check_folded(data: &[u8]) {
                 },
                 Ev::Upgraded(TAIL.to_vec()),
             ],
-            Some((fields, [TUNNEL, &unfolded].concat()[..len].to_vec())),
+            Some((fields, [TUNNEL, data].concat()[..len].to_vec())),
         ),
         _ => (reading.error.map(Ev::Err).into_iter().collect(), None),
     };
     for pieces in arrivals(&wire) {
         let mut shown = None;
-        let got = drive_client_heads(&[&connect], &pieces, limits, opts, |r| {
+        let got = drive_client_heads(&connect, &pieces, limits, REPORT, |r| {
             shown = Some((ranges(&r.raw()), r.raw().bytes().to_vec()));
         });
         assert_eq!(got, events, "tunnel");
         assert_eq!(shown, head, "tunnel head");
     }
-
-    // The head after an interim one is unfolded afresh.
-    let folded = b"HTTP/1.1 204 N\r\nA: 1\r\n 2\r\n\r\n";
-    let last = [("A".to_owned(), b"1   2".to_vec())];
-    check_interim(&reading, (folded, &last), limits, opts);
-
-    // Trailers are never unfolded.
-    let strict = field_section(data);
-    let said = match &strict {
-        Section::Complete { fields, .. } => name_values(data, fields),
-        _ => Vec::new(),
-    };
-    check_response_trailers(&Reading::new(data, &strict, &said), limits, opts);
 }

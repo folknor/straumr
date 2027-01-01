@@ -30,7 +30,7 @@ straumr-base = { workspace = true, features = ["entropy"] }
 straumr-diagnostics.workspace = true
 straumr-host.workspace = true
 straumr-tls = { workspace = true, features = ["futures-io"] }
-straumr-http-core = { workspace = true, optional = true, features = ["client"] }
+straumr-http-core = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["std"] }
@@ -56,7 +56,7 @@ mbrotli.workspace = true
 socket2.workspace = true
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true
-straumr-http-core = { workspace = true, features = ["client"] }
+straumr-http-core.workspace = true
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 

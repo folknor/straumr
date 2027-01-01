@@ -18,8 +18,11 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, HttpRule, LimitKind, Limits, Method, ParseError, Parsed,
-    Request, ResponseHead, Version, parse_response_head,
+    FieldSpan, HttpRule, LimitKind, Limits, Method,
+    h1::{
+        ClientConn, ClientEvent, ParseError, Parsed, Request, ResponseHead, Version,
+        parse_response_head,
+    },
 };
 
 #[derive(Debug, PartialEq, Eq)]

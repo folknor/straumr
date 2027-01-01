@@ -5,7 +5,8 @@ use straumr_ws as ws;
 #[test]
 fn websocket_request_corpus_agrees_at_the_http_handoff() {
     use straumr_http_core::{
-        FieldSpan, Limits, Parsed, ServerConn, ServerEvent, parse_request_head,
+        FieldSpan, Limits,
+        h1::{Parsed, ServerConn, ServerEvent, parse_request_head},
     };
     use ws::{AcceptPolicy, ServerHandshake};
 
@@ -79,7 +80,7 @@ fn websocket_request_corpus_agrees_at_the_http_handoff() {
             }
             (Err(a), Err(b)) => {
                 assert!(!valid_http, "{text:?}");
-                assert_eq!(a, straumr_http_core::ParseError::Peer(b));
+                assert_eq!(a, straumr_http_core::h1::ParseError::Peer(b));
                 assert!(standalone.is_err());
             }
             other => panic!("{text:?} {other:?}"),
@@ -91,7 +92,10 @@ fn websocket_request_corpus_agrees_at_the_http_handoff() {
 /// opening that follows, however the bytes arrive.
 #[test]
 fn websocket_opens_behind_a_request_with_a_stray_empty_line() {
-    use straumr_http_core::{FinalStatus, ServerConn, ServerEvent};
+    use straumr_http_core::{
+        FinalStatus,
+        h1::{ServerConn, ServerEvent},
+    };
 
     let first = "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab\r\n";
     let opening = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -126,8 +130,8 @@ fn websocket_opens_behind_a_request_with_a_stray_empty_line() {
 #[test]
 fn websocket_response_corpus_matches_http_client_heads() {
     use straumr_http_core::{
-        ClientConn, ClientEvent, FieldSpan, Limits, Parsed, Request as HttpRequest,
-        parse_response_head,
+        FieldSpan, Limits,
+        h1::{ClientConn, ClientEvent, Parsed, Request as HttpRequest, parse_response_head},
     };
 
     use straumr_proxy::{Handshake, HandshakeError as Error, Proxy, ProxyViolation, Step, Target};
@@ -226,7 +230,7 @@ fn websocket_response_corpus_matches_http_client_heads() {
             }
             (Err(a), Err(b)) => {
                 assert!(!valid_http, "{text:?}");
-                assert_eq!(a, straumr_http_core::ParseError::Peer(b));
+                assert_eq!(a, straumr_http_core::h1::ParseError::Peer(b));
                 assert!(standalone.is_err());
             }
             other => panic!("{text:?} {other:?}"),

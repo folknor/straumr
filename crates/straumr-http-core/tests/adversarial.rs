@@ -17,8 +17,10 @@ mod request_line;
 mod upgrade;
 
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpRule, LimitKind, Limits, Progress, Request,
-    Response, ServerConn, ServerEvent, UsageError,
+    HttpRule, LimitKind, Limits, Response, UsageError,
+    h1::{
+        BodyFraming, BodyPlan, ClientConn, ClientEvent, Progress, Request, ServerConn, ServerEvent,
+    },
 };
 use straumr_test_http1::{Ev, drive_client, drive_server, server_error};
 

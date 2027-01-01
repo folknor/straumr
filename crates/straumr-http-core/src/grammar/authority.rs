@@ -239,7 +239,7 @@ impl<'a> From<WebAuthority<&'a str>> for Authority<'a> {
 /// where this is made, and not when the request is sent.
 ///
 /// ```
-/// use straumr_http_core::{Request, grammar::TunnelAuthority};
+/// use straumr_http_core::{grammar::TunnelAuthority, h1::Request};
 ///
 /// let origin = TunnelAuthority::parse("example.com:443").unwrap();
 /// assert_eq!(Request::connect(origin).target(), "example.com:443");

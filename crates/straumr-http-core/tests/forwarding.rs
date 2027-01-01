@@ -1,349 +1,59 @@
 //! Proxy-side helpers, hop-by-hop removal and `Request::forward_from`, and two
-//! rules of a connection: HTTP/2 preface detection and the opt-in client
-//! obs-fold tolerance.
+//! rules of a connection: HTTP/2 preface detection and the refusal of
+//! obsolete line folds.
 
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HttpRule, LimitKind, Limits, Request,
-    Response, ServerConn, ServerEvent, UsageError,
+    HttpRule, InvalidState, Limits, Method, Response, UsageError,
+    h1::{BodyFraming, ClientConn, ClientEvent, Request, ServerConn, ServerEvent},
 };
-use straumr_test_http1::{Ev, Opts, drive_client_heads, drive_server};
+use straumr_test_http1::{Ev, drive_client, drive_server};
 
-/// A response's head fields, or the error, as a client with `lenient`
-/// obs-fold tolerance reads `pieces`.
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "The fixture request must encode before the response parser is exercised"
-)]
-fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>, HttpRule> {
-    let mut conn = ClientConn::new();
-    conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(lenient));
-    conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
-        .expect("send");
-    let mut next = 0;
-    loop {
-        match conn.poll()? {
-            ClientEvent::Response(r) => {
-                return Ok(r
-                    .headers()
-                    .map(|(n, v)| (n.to_string(), v.to_vec()))
-                    .collect());
-            }
-            ClientEvent::NeedInput => match pieces.get(next) {
-                Some(p) => {
-                    assert_eq!(conn.feed(p), p.len());
-                    next += 1;
-                }
-                None => conn.feed_eof(),
-            },
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-}
-
-/// Runs `input` whole and byte by byte; both must agree.
-fn client_head_every_split(
-    input: &[u8],
-    lenient: bool,
-) -> Result<Vec<(String, Vec<u8>)>, HttpRule> {
-    let whole = client_head(&[input], lenient);
-    let bytes: Vec<&[u8]> = input.chunks(1).collect();
-    assert_eq!(
-        whole,
-        client_head(&bytes, lenient),
-        "split changed the result"
-    );
-    for cut in 1..input.len() {
-        let (a, b) = input.split_at(cut);
-        assert_eq!(whole, client_head(&[a, b], lenient), "cut at {cut}");
-    }
-    whole
-}
-
-fn field<'a>(fields: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
-    fields
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_slice())
-}
-
-/// Obs-fold in a response is refused by default and, with the opt-in
-/// tolerance, replaced by spaces in place: whole, byte by byte, and at
-/// every cut.
+/// Neither side reads a folded field line, whole or split anywhere. What a
+/// fold would hide or reveal is never looked at, as the line in front of it
+/// is where the head is refused.
 #[test]
-fn test_obs_fold_in_response_refused_by_default_replaced_when_lenient() {
-    let folded =
-        b"HTTP/1.1 200 OK\r\nX-Long: one,\r\n two,\r\n\tthree\r\nContent-Length: 0\r\n\r\n";
-    assert_eq!(
-        client_head_every_split(folded, false),
-        Err(HttpRule::ObsFold)
-    );
-    let fields = client_head_every_split(folded, true).expect("lenient");
-    // Each fold's CR LF becomes two spaces; the continuation's own leading
-    // space or tab stays.
-    assert_eq!(field(&fields, "x-long"), Some(&b"one,   two,  \tthree"[..]));
-    assert_eq!(field(&fields, "content-length"), Some(&b"0"[..]));
-    assert_eq!(fields.len(), 2);
-}
-
-/// The tolerance covers folds only: every other refusal stays, and whitespace
-/// before the first field is still refused.
-#[test]
-fn test_obs_fold_leniency_tolerates_nothing_else() {
-    let cases: &[(&[u8], HttpRule)] = &[
-        (b"HTTP/1.1 200 OK\r\n X: a\r\n\r\n", HttpRule::ObsFold),
-        (b"HTTP/1.1 200 OK\r\nX: a\nY: b\r\n\r\n", HttpRule::BareLf),
-        (b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", HttpRule::BareCr),
-        (
-            b"HTTP/1.1 200 OK\r\nX : a\r\n\r\n",
-            HttpRule::WhitespaceBeforeColon,
-        ),
-        (
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
-            HttpRule::ConflictingFraming,
-        ),
-        // A fold cannot hide a second Content-Length line from the check.
-        (
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n x\r\nContent-Length: 2\r\n\r\n",
-            HttpRule::InvalidContentLength,
-        ),
-    ];
-    for &(input, err) in cases {
-        assert_eq!(
-            client_head_every_split(input, true),
-            Err(err),
-            "{}",
-            String::from_utf8_lossy(input)
-        );
-    }
-}
-
-/// A folded line still counts as one field line against the budgets.
-#[test]
-fn test_obs_fold_leniency_keeps_the_field_line_budget() {
-    let limits = Limits::new().try_with_max_field_line(16).unwrap();
-    let mut conn = ClientConn::with_limits(limits);
-    conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(true));
-    conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
-        .unwrap();
-    let _feed_result = conn.feed(b"HTTP/1.1 200 OK\r\nX: aaaaaa\r\n bbbbbbbb\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err().limit(), Some(LimitKind::FieldLine));
-}
-
-/// Requests are never parsed leniently: the server refuses every fold.
-#[test]
-fn test_server_never_tolerates_obs_fold() {
-    let events = drive_server(
-        &[b"GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n"],
-        Limits::new(),
-    );
-    assert_eq!(events.last(), Some(&Ev::Err(HttpRule::ObsFold)));
-}
-
-/// Interim heads are unfolded too, and the next head starts fresh.
-#[test]
-fn test_obs_fold_leniency_applies_to_each_head() {
-    let input = b"HTTP/1.1 103 Early Hints\r\nLink: </a>,\r\n </b>\r\n\r\nHTTP/1.1 200 OK\r\nX: 1\r\n 2\r\nContent-Length: 0\r\n\r\n";
-    let fields = client_head_every_split(input, true).expect("lenient");
-    assert_eq!(field(&fields, "x"), Some(&b"1   2"[..]));
-}
-
-/// Framing fields count as they read unfolded: they delimit the body, folds
-/// in the body and the trailers are left alone, and the next response, already
-/// buffered, is unfolded in its turn.
-#[test]
-fn test_unfolded_framing_fields_delimit_the_body() {
-    let opts = Opts {
-        report_trailers: true,
-        report_informational: false,
-        unfold: true,
-    };
-    let limits = Limits::new().try_with_pipeline_depth(2).unwrap();
+fn test_folds_are_refused_on_both_sides_at_every_split() {
     let get = Request::get("/").header("host", "a");
-    let accepted = |framing, rest: Vec<Ev>| Ok((framing, rest));
-    let body = |b: &[u8]| Ev::Body(b.to_vec());
-    for (fields, content, expected) in [
+    for (fields, error) in [
         (
-            "Content-Length:\r\n 6",
-            "a\r\n bc",
-            accepted(
-                BodyFraming::Length(std::num::NonZeroU64::new(6).unwrap()),
-                vec![body(b"a\r\n bc"), Ev::End],
-            ),
+            "X-Long: one,\r\n two,\r\n\tthree\r\nContent-Length: 0",
+            HttpRule::ObsFold,
         ),
-        (
-            "Content-Length: 6\r\n\t\r\n ",
-            "\r\n\tabc",
-            accepted(
-                BodyFraming::Length(std::num::NonZeroU64::new(6).unwrap()),
-                vec![body(b"\r\n\tabc"), Ev::End],
-            ),
-        ),
-        // A continuation is not a field, whatever it looks like.
+        (" X: a", HttpRule::ObsFold),
+        ("Content-Length:\r\n 6", HttpRule::ObsFold),
         (
             "X: a\r\n Content-Length: 1\r\nContent-Length: 3",
-            "abc",
-            accepted(
-                BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap()),
-                vec![body(b"abc"), Ev::End],
-            ),
+            HttpRule::ObsFold,
         ),
-        (
-            "Content-Length: 1\r\n 2",
-            "",
-            Err(HttpRule::InvalidContentLength),
-        ),
-        (
-            "Transfer-Encoding:\r\n\tchunked",
-            "4\r\n\r\n a\r\n0\r\nT: 1\r\n\r\n",
-            accepted(
-                BodyFraming::Chunked,
-                vec![
-                    body(b"\r\n a"),
-                    Ev::Trailers(vec![("T".into(), b"1".to_vec())]),
-                    Ev::End,
-                ],
-            ),
-        ),
-        (
-            "Transfer-Encoding: chunked",
-            "0\r\nT: 1\r\n 2\r\n\r\n",
-            accepted(BodyFraming::Chunked, vec![Ev::Err(HttpRule::ObsFold)]),
-        ),
-        (
-            "Transfer-Encoding: x,\r\n chunked",
-            "",
-            Err(HttpRule::UnsupportedTransferEncoding),
-        ),
+        ("Transfer-Encoding: x,\r\n chunked", HttpRule::ObsFold),
         (
             "Transfer-Encoding:\r\n chunked\r\nContent-Length:\r\n 3",
-            "",
-            Err(HttpRule::ConflictingFraming),
+            HttpRule::ObsFold,
         ),
+        ("X: a\n b: c", HttpRule::BareLf),
+        ("X: a\rb", HttpRule::BareCr),
+        ("X : a", HttpRule::WhitespaceBeforeColon),
     ] {
-        let wire = format!(
-            "HTTP/1.1 200 OK\r\n{fields}\r\n\r\n{content}HTTP/1.1 204 N\r\nN: 1\r\n 2\r\n\r\n"
-        );
-        let wire = wire.as_bytes();
-        let bytes: Vec<&[u8]> = wire.chunks(1).collect();
-        let cuts = (0..wire.len()).map(|cut| vec![&wire[..cut], &wire[cut..]]);
-        for pieces in cuts.chain([bytes]) {
-            let events = drive_client_heads(&[&get, &get], &pieces, limits, opts, |_| {});
-            let (framing, rest) = match &expected {
-                Err(error) => {
-                    assert_eq!(events, [Ev::Err(*error)], "{fields:?}");
-                    continue;
-                }
-                Ok(accepted) => accepted,
-            };
-            assert!(
-                matches!(&events[0], Ev::Status { status: 200, framing: f, .. } if f == framing),
-                "{fields:?}: {events:?}"
-            );
-            let next = Ev::Status {
-                status: 204,
-                headers: vec![("N".into(), b"1   2".to_vec())],
-                framing: BodyFraming::None,
-            };
-            let refused = matches!(rest.last(), Some(Ev::Err(_)));
-            let after = if refused { vec![] } else { vec![next, Ev::End] };
-            let (body, following) = events[1..].split_at(rest.len());
-            assert_eq!(body, rest, "{fields:?}");
-            assert_eq!(following, after, "{fields:?}");
+        let response = format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n");
+        let interim = format!("HTTP/1.1 103 E\r\n{fields}\r\n\r\nHTTP/1.1 204 N\r\n\r\n");
+        for wire in [response.as_bytes(), interim.as_bytes()] {
+            for pieces in every_split(wire) {
+                let events = drive_client(&get, &pieces, Limits::new());
+                assert_eq!(events, [Ev::Err(error)], "{fields:?}");
+            }
+        }
+        let request = format!("GET / HTTP/1.1\r\nHost: a\r\n{fields}\r\n\r\n");
+        for pieces in every_split(request.as_bytes()) {
+            let events = drive_server(&pieces, Limits::new());
+            assert_eq!(events, [Ev::Err(error)], "{fields:?}");
         }
     }
 }
 
-/// A head is read under the tolerance that was set when its first byte was
-/// seen, and a change made while it arrives waits for the next one.
-#[test]
-fn test_leniency_is_decided_at_the_first_byte_of_a_head() {
-    const FOLDED: &[u8] = b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n";
-    const INTERIM: &[u8] = b"HTTP/1.1 103 E\r\n\r\n";
-    const CONTINUE: &[u8] = b"HTTP/1.1 100 C\r\n\r\n";
-    let get = Request::get("/").header("host", "a");
-    let upload = Request::put("/")
-        .header("host", "a")
-        .content_length(1)
-        .expect_continue();
-    let leniency = |on| ClientLeniency::new().with_obs_fold_in_responses(on);
-    let start = |request: &Request, lenient| {
-        let limits = Limits::new().try_with_pipeline_depth(2).unwrap();
-        let mut conn = ClientConn::with_limits(limits);
-        conn.set_leniency(leniency(lenient));
-        conn.set_report_informational(true);
-        conn.send_request(request, &mut Vec::new()).expect("send");
-        conn
-    };
-    let feed = |conn: &mut ClientConn, bytes: &[u8]| assert_eq!(conn.feed(bytes), bytes.len());
-    let check = |conn: &mut ClientConn, lenient: bool| match conn.poll() {
-        Ok(ClientEvent::Response(r)) => {
-            assert!(lenient);
-            assert_eq!(r.header("x"), Some(&b"a   b"[..]));
-        }
-        Err(e) => assert_eq!((e, lenient), (HttpRule::ObsFold, false)),
-        Ok(other) => panic!("unexpected {other:?}"),
-    };
-    for lenient in [false, true] {
-        // Polled with nothing there, or fed and not polled: still open.
-        for fed_first in [false, true] {
-            let mut conn = start(&get, !lenient);
-            assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)));
-            if fed_first {
-                feed(&mut conn, FOLDED);
-                conn.set_leniency(leniency(lenient));
-            } else {
-                conn.set_leniency(leniency(lenient));
-                feed(&mut conn, FOLDED);
-            }
-            check(&mut conn, lenient);
-        }
-
-        // From the first byte on, also with the fold's line end held back.
-        let continued = FOLDED.windows(7).position(|w| w == b"Content").unwrap();
-        for cut in 1..FOLDED.len() - 1 {
-            let mut conn = start(&get, lenient);
-            feed(&mut conn, &FOLDED[..cut]);
-            // The strict scanner refuses the continuation once it is whole.
-            if !lenient && cut >= continued {
-                assert_eq!(conn.poll().unwrap_err(), HttpRule::ObsFold, "{cut}");
-                continue;
-            }
-            assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)), "{cut}");
-            conn.set_leniency(leniency(!lenient));
-            feed(&mut conn, &FOLDED[cut..]);
-            check(&mut conn, lenient);
-        }
-
-        // A change during a head is kept for the next one.
-        let mut conn = start(&get, !lenient);
-        feed(&mut conn, &INTERIM[..9]);
-        assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)));
-        conn.set_leniency(leniency(lenient));
-        feed(&mut conn, &[&INTERIM[9..], FOLDED].concat());
-        assert!(matches!(conn.poll(), Ok(ClientEvent::Informational(_))));
-        check(&mut conn, lenient);
-
-        // After either interim event, with the final head buffered.
-        for (request, interim) in [(&get, INTERIM), (&upload, CONTINUE)] {
-            let mut conn = start(request, !lenient);
-            feed(&mut conn, &[interim, FOLDED].concat());
-            assert!(matches!(
-                conn.poll(),
-                Ok(ClientEvent::Informational(_) | ClientEvent::Continue)
-            ));
-            conn.set_leniency(leniency(lenient));
-            check(&mut conn, lenient);
-        }
-
-        // Between two buffered responses.
-        let mut conn = start(&get, !lenient);
-        conn.send_request(&get, &mut Vec::new()).expect("pipeline");
-        feed(&mut conn, &[b"HTTP/1.1 204 N\r\n\r\n", FOLDED].concat());
-        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
-        assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
-        conn.set_leniency(leniency(lenient));
-        check(&mut conn, lenient);
-    }
+/// The input in two pieces, cut anywhere, and one byte at a time.
+fn every_split(wire: &[u8]) -> impl Iterator<Item = Vec<&[u8]>> {
+    let cuts = (0..wire.len()).map(|cut| vec![&wire[..cut], &wire[cut..]]);
+    cuts.chain([wire.chunks(1).collect()])
 }
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -680,4 +390,149 @@ fn client_body_reads_grow_beyond_the_initial_window() {
         assert!(matches!(conn.poll().unwrap(), ClientEvent::Body(_)));
     }
     panic!("body reads stayed within the initial {initial} bytes");
+}
+
+/// The connection to the next server that got `wire` in answer, and the request on it.
+fn answered_by(method: &str, wire: &str) -> (ClientConn, Vec<u8>) {
+    let method: Method = method.parse().unwrap();
+    let target = if method == Method::CONNECT {
+        "a:1"
+    } else {
+        "/"
+    };
+    let mut request = Request::new(method.clone(), target).header("host", "a:1");
+    if wire.starts_with("HTTP/1.1 101") {
+        request = request.upgrade("x");
+    }
+    let mut upstream = ClientConn::new();
+    upstream.set_report_informational(true);
+    let mut asked = Vec::new();
+    upstream.send_request(&request, &mut asked).unwrap();
+    assert_eq!(upstream.feed(wire.as_bytes()), wire.len());
+    (upstream, asked)
+}
+
+/// What a proxy writes to its client for the answer `wire` of the next server to the
+/// same request, without the body.
+fn passed_on(method: &str, wire: &str) -> Result<String, UsageError> {
+    let (mut upstream, asked) = answered_by(method, wire);
+    let Ok(ClientEvent::Response(head) | ClientEvent::Informational(head)) = upstream.poll() else {
+        panic!("{wire:?}")
+    };
+    let answer = Response::forward_from(&head)?;
+    let mut downstream = ServerConn::new();
+    assert_eq!(downstream.feed(&asked), asked.len());
+    while !matches!(downstream.poll(), Ok(ServerEvent::RequestEnd)) {}
+    let mut out = Vec::new();
+    downstream.respond(&answer, &mut out)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The framing is written anew from what the answer declared, which for `HEAD` and `304`
+/// can also be nothing.
+#[test]
+fn a_forwarded_response_says_of_its_body_what_it_was_told() {
+    for (method, head, declared) in [
+        ("GET", "200 OK\r\nContent-Length: 3", "content-length: 3"),
+        ("GET", "200 OK\r\nContent-Length: 0", "content-length: 0"),
+        (
+            "GET",
+            "200 OK\r\nTransfer-Encoding: chunked",
+            "transfer-encoding: chunked",
+        ),
+        ("GET", "200 OK", "transfer-encoding: chunked"),
+        (
+            "GET",
+            "205 Reset Content\r\nContent-Length: 0",
+            "content-length: 0",
+        ),
+        ("GET", "205 Reset Content", "content-length: 0"),
+        (
+            "GET",
+            "205 Reset Content\r\nTransfer-Encoding: chunked",
+            "content-length: 0",
+        ),
+        ("GET", "204 No Content", ""),
+        ("GET", "204 No Content\r\nContent-Length: 9", ""),
+        ("GET", "304 Not Modified", ""),
+        (
+            "GET",
+            "304 Not Modified\r\nContent-Length: 0",
+            "content-length: 0",
+        ),
+        (
+            "GET",
+            "304 Not Modified\r\nContent-Length: 7",
+            "content-length: 7",
+        ),
+        ("POST", "304 Not Modified\r\nContent-Length: 7", ""),
+        ("HEAD", "200 OK", ""),
+        ("HEAD", "200 OK\r\nTransfer-Encoding: chunked", ""),
+        ("HEAD", "200 OK\r\nContent-Length: 0", "content-length: 0"),
+        (
+            "HEAD",
+            "404 Not Found\r\nContent-Length: 12",
+            "content-length: 12",
+        ),
+        (
+            "CONNECT",
+            "502 Bad Gateway\r\nContent-Length: 1",
+            "content-length: 1",
+        ),
+    ] {
+        let wire = format!("HTTP/1.1 {head}\r\nX-End: 1\r\n\r\n");
+        let line = head.split("\r\n").next().unwrap();
+        let declared = match declared {
+            "" => String::new(),
+            field => format!("{field}\r\n"),
+        };
+        assert_eq!(
+            passed_on(method, &wire).unwrap(),
+            format!("HTTP/1.1 {line}\r\n{declared}X-End: 1\r\n\r\n"),
+            "{method} {head}"
+        );
+    }
+}
+
+/// Repeated fields stay apart and in order, and what the next hop said of its own
+/// connection stays behind.
+#[test]
+fn a_forwarded_response_keeps_exactly_the_end_to_end_fields() {
+    let wire = "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nConnection: X-Hop, x-two\r\nKeep-Alive: 5\r\n\
+        X-Hop: 1\r\nVary: a\r\nSet-Cookie: b=2, c\r\nX-Two: 1\r\nProxy-Connection: close\r\nTrailer: x\r\n\
+        Upgrade: y\r\nVary: b\r\nconnection: content-length\r\nContent-Length: 0\r\nX-Two: 2\r\nEmpty:\r\n\r\n";
+    assert_eq!(
+        passed_on("GET", wire).unwrap(),
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nSet-Cookie: a=1\r\nVary: a\r\n\
+         Set-Cookie: b=2, c\r\nVary: b\r\nEmpty: \r\n\r\n"
+    );
+}
+
+#[test]
+fn what_is_no_answer_by_itself_is_not_forwarded_as_one() {
+    let refused =
+        |method, head| passed_on(method, &format!("HTTP/1.1 {head}\r\n\r\n")).unwrap_err();
+    let no_answer = UsageError::InvalidState(InvalidState::NotAFinalAnswer);
+    assert_eq!(refused("GET", "103 Early Hints\r\nLink: </a>"), no_answer);
+    assert_eq!(
+        refused(
+            "GET",
+            "101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: x"
+        ),
+        no_answer
+    );
+    assert_eq!(refused("CONNECT", "200 OK"), no_answer);
+    // What it asks for is the next server's wish for its own connection.
+    assert_eq!(
+        refused(
+            "GET",
+            "426 Upgrade Required\r\nConnection: upgrade\r\nUpgrade: x\r\nContent-Length: 0"
+        ),
+        UsageError::InvalidState(InvalidState::MissingUpgrade)
+    );
+    // No client expects content there, so none is passed on.
+    assert_eq!(
+        refused("GET", "205 Reset Content\r\nContent-Length: 3"),
+        UsageError::BodyNotAllowed
+    );
 }

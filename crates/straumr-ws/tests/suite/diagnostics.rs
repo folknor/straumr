@@ -3,7 +3,7 @@ use crate::common;
 
 use std::time::Duration;
 use straumr_diagnostics::{EventSubject, Level};
-use straumr_http_core::{ServerConn, ServerEvent};
+use straumr_http_core::h1::{ServerConn, ServerEvent};
 use straumr_test_support::observed;
 use straumr_ws::model::WsFailure;
 use straumr_ws::telemetry::Event;

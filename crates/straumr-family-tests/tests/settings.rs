@@ -140,7 +140,7 @@ fn guide_websocket() {
         accept_until,
         connect_until
     );
-    let drain = straumr_http_core::RefusalDrain::DEFAULT;
+    let drain = straumr_host::socket::DrainBudget::DEFAULT;
     let transport = straumr_server::TransportConfig::default();
     assert_eq!(
         drain.timeout,

@@ -189,7 +189,6 @@ fn a_connect_goes_on_as_it_came() {
             (view.method(), view.target()),
             (crate::Method::CONNECT, authority)
         );
-        #[cfg(feature = "client")]
         assert_eq!(request.forward_http1().unwrap().target(), authority);
     }
     for authority in ["a", "a:", "a:0", "a:65536"] {

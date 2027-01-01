@@ -14,7 +14,10 @@
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
-use straumr_http_core::{HttpRule, ServerConn, ServerEvent, Version};
+use straumr_http_core::{
+    HttpRule,
+    h1::{ServerConn, ServerEvent, Version},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Head {

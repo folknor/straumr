@@ -17,7 +17,7 @@ mod static_files;
 use futures_lite::AsyncReadExt;
 use futures_lite::{future::block_on, io::Cursor};
 use std::sync::Arc;
-use straumr_http_core::{ServerConn, ServerEvent};
+use straumr_http_core::h1::{ServerConn, ServerEvent};
 use straumr_server::{
     BodyLimit, OwnedRequestHead, Response,
     web::{forwarded::*, headers::*, *},

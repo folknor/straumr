@@ -1,7 +1,7 @@
 //! Prefix integers (RFC 7541 section 5.1).
 
 use super::HpackError;
-use crate::tuning::MAX_CONTINUATION;
+use crate::h2::tuning::MAX_CONTINUATION;
 
 /// Field representations and size updates (RFC 7541 section 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

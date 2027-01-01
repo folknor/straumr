@@ -1376,7 +1376,7 @@ fn test_close_with_a_code() {
 fn stalled_head_output_is_bounded_and_refusals_leave_updates_pending() {
     let (mut conn, mut reader) = open(Config::new().try_encoder_table_size(0).unwrap());
     run_ok(&mut conn, &Client::bare().get(1, "/").take());
-    let limit = crate::tuning::OUTGOING_SECTION;
+    let limit = crate::h2::tuning::OUTGOING_SECTION;
     let big = vec![b'v'; limit];
     let send = |conn: &mut ServerConn, n: usize| {
         conn.send_headers(
@@ -1560,12 +1560,11 @@ fn test_request_event_lends_the_received_section() {
     };
     let received = request.unwrap();
     let fields = received.fields;
-    #[cfg(feature = "client")]
     {
         let request = received.forward_http1().unwrap();
         assert_eq!(request.header_value("cookie"), Some(&b"a=1; b=2"[..]));
         let mut out = Vec::new();
-        let token = crate::ClientConn::new()
+        let token = crate::h1::ClientConn::new()
             .send_request(&request, &mut out)
             .unwrap();
         assert!(token.is_some());
@@ -1728,7 +1727,7 @@ fn sections_can_start_above_the_default_output_mark() {
             Ok(ResponsePlan::Interim)
         );
     }
-    assert!(conn.output().len() > crate::tuning::OUTPUT as usize);
+    assert!(conn.output().len() > crate::h2::tuning::OUTPUT as usize);
     assert_eq!(
         conn.send_headers(sid(1), crate::status::OK, &[], AfterHeaders::End),
         Ok(ResponsePlan::Ended)

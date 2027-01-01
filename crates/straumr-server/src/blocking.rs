@@ -623,12 +623,14 @@ impl Driver {
             WriteLimit::Reply(crate::pace::Pace::new(self.config.transport.write_timeout));
         let mut out = Vec::new();
         let date = self.io.date();
-        let candidate = crate::exchange::handoff(conn, response.status(), false, false)
-            .map(|()| response.into_wire())
-            .map_err(|e| Failed::application(e.into()));
-        let (plan, response) = head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
-            self.io.failure(Phase::Response, failed);
-        })?;
+        let (plan, response) = head_out(
+            conn,
+            response.into_wire(),
+            crate::exchange::Takeover::NONE,
+            date.as_ref(),
+            &mut out,
+            |failed| self.io.failure(Phase::Response, failed),
+        )?;
         let mut body = match plan {
             crate::BodyPlan::None => &[][..],
             crate::BodyPlan::Raw(n) => crate::exchange::raw_body(response.body_bytes(), n)?,

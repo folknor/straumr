@@ -14,8 +14,9 @@ use crate::{
 use std::sync::Arc;
 use straumr_base::entropy::EntropySource;
 use straumr_http_core::{
-    ClientConn, ClientEvent, HttpRule,
+    HttpRule,
     grammar::{TunnelAuthority, WebAuthority},
+    h1::{ClientConn, ClientEvent},
 };
 
 pub(super) struct Connect {
@@ -132,7 +133,7 @@ impl Connect {
         let mut out = SecretBuf::default();
         self.conn
             .send_request(
-                straumr_http_core::Request::connect(self.authority.view())
+                straumr_http_core::h1::Request::connect(self.authority.view())
                     .with_fields(&fields, &[]),
                 &mut out,
             )

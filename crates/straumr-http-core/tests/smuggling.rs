@@ -5,8 +5,11 @@
 //! produce a second request from the leftover bytes.
 
 use straumr_http_core::{
-    BodyFraming, ClientConn, FieldSpan, HttpRule, Limits, Method, ParseError, Parsed, Request,
-    Response, ServerConn, ServerEvent, UsageError, parse_request_head,
+    FieldSpan, HttpRule, Limits, Method, Response, UsageError,
+    h1::{
+        BodyFraming, ClientConn, ParseError, Parsed, Request, ServerConn, ServerEvent,
+        parse_request_head,
+    },
 };
 use straumr_test_http1::{Ev, drive_server};
 

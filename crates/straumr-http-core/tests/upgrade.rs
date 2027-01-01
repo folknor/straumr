@@ -1,7 +1,8 @@
 //! Incremental and component-based parsers share HTTP/1 interpretation.
 
 use straumr_http_core::{
-    BodyFraming, HttpRule, LimitKind, Limits, Method, OwnedRequestHead, Parsed, UpgradeHeadScan,
+    HttpRule, LimitKind, Limits, Method, OwnedRequestHead,
+    h1::{BodyFraming, Parsed, UpgradeHeadScan},
 };
 
 #[test]

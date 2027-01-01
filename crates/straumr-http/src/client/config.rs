@@ -304,7 +304,7 @@ impl AddressPins {
         socket: SocketAddr,
     ) -> std::result::Result<Option<SocketAddr>, InvalidSetting> {
         let parsed = url::Host::parse(host).map_err(|_| InvalidSetting::Host)?;
-        let name = h1::grammar::WebAuthority::parse(host)
+        let name = straumr_http_core::grammar::WebAuthority::parse(host)
             .ok_or(InvalidSetting::Host)?
             .host();
         if parsed.to_string() != host {

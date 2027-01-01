@@ -317,7 +317,7 @@ mod tests {
     use super::*;
     use crate::{
         h2::request_meta::{Measured, NAME_ROOM, Summary},
-        tuning::METHOD_ROOM,
+        h2::tuning::METHOD_ROOM,
     };
 
     #[test]

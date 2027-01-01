@@ -287,9 +287,9 @@ fn an_app_compresses_what_its_layers_have_let_through() {
     });
     let ask = |app: &App, path: &str| {
         let wire = format!("GET {path} HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n");
-        let mut conn = straumr_http_core::ServerConn::new();
+        let mut conn = straumr_http_core::h1::ServerConn::new();
         assert_eq!(conn.feed(wire.as_bytes()), wire.len());
-        let Ok(straumr_http_core::ServerEvent::Request(h)) = conn.poll() else {
+        let Ok(straumr_http_core::h1::ServerEvent::Request(h)) = conn.poll() else {
             panic!("request")
         };
         app.call_blocking(Request::new(h.to_owned(), Vec::new()).unwrap())
