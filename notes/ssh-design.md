@@ -1,0 +1,330 @@
+# straumr-ssh: design
+
+State of 2027-01-01, for straumr#251. The owner has decided the questions at the end. Two reviews are worked in. Both are attached to the ticket, and what they say of our code was not checked again.
+It rests on `ssh.md` and on six reports of Codex readers, which are attached to straumr#251 and hold the field-level detail,
+the RFC sections and the places in other people's code. Nothing was built or run. Where the readers disagreed, this says
+which way it goes and why.
+
+## What it is
+
+A client for one thing: reach a server that the application trusts, log in with what the application gives, and hand over
+one byte stream to the `sftp` subsystem. straumr-sftp uses it in place of the system's `ssh`.
+
+It is no command-line tool. It reads no home directory, no configuration file, no environment and no agent socket by itself,
+starts no program, and never asks a person anything.
+
+What decided most of the questions at the end: a weaker or rarer way is left out until a server that somebody measured needs it.
+
+Left out: a server, terminals, shells and commands, forwarding of ports, agents and X11, compression, SSH 1, CBC, SHA-1
+signatures, DSA, finite-field key exchange, GSSAPI, login by host, keyboard-interactive login, and host certificates.
+
+## Place in the family
+
+| Layer | What it does |
+|---|---|
+| straumr-crypto | gets a context for ML-DSA, the composite of ML-DSA-87 with P-384, and AES-CTR with bcrypt-pbkdf for key files. No Ed25519 |
+| **straumr-ssh** | the core without I/O or clock, and thin blocking and Tokio drivers over any connected stream |
+| straumr-sftp | its protocol, transfers and local files as today, over the new stream |
+
+straumr-ssh depends on base, crypto, diagnostics and, for the drivers, host. It takes a **connected socket**. Dialling is not in
+it, since straumr-dial brings TLS with it: the application connects, and says by name which server it means.
+
+Any `Read` and `Write` is not enough for the blocking driver. Either call can block for good, and then nobody reads while a write
+waits, and no deadline holds. By the second review straumr-host has the parts, and the blocking pump of straumr-ws is the closest
+model: a connected `TimedSocket` as the ordinary way in, and a driver over `BoundedIo` where its promises hold. A stream without bounds is
+refused. Both drivers share one pump. Open for step 1: how a signer wakes it, which clock a deadline belongs to (with brief 21 of
+`hygiene.md`), and who renews keys or notices a deadline while the application makes no call.
+
+## Connection
+
+One enum holds the state, and each state owns what only it needs. A message that is not allowed in a state has no decoder there.
+
+```rust
+enum Client {
+    Identification(Identification),
+    Initial(Exchange<Initial>),
+    Running(Service),
+    Rekey(Exchange<Resume>),   // the service waits inside
+    Closed,
+}
+
+enum Exchange<R> {
+    AwaitOffer(AwaitOffer<R>),
+    DiscardGuess(DiscardGuess<R>),
+    AwaitReply(AwaitReply<R>),
+    WriteNewKeys(WriteNewKeys<R>),
+    AwaitNewKeys(AwaitNewKeys<R>),
+}
+```
+
+- Sending and receiving have their own keys, counters and switch. There is no common "encrypted" flag.
+- The first exchange and every later one use the same code.
+- Only `WriteNewKeys` can install keys for sending, and only `AwaitNewKeys` for receiving. A failure uses up the exchange.
+- The first exchange hash stays the session identifier.
+- While keys are renewed, application data waits and the peer's traffic that is still allowed is handled. Every queue has a limit.
+- New keys after 1 GiB in a direction or an hour, whichever is first, earlier where a cipher asks for it.
+- "The service waits inside" has two gates, one for each direction. After our `KEXINIT` the peer's service packets still arrive, until its
+  own. After our `NEWKEYS` we may send again while the peer's is still to come. Either side can start, both at once too, and it can
+  happen during login, while a signature is pending, and while the channel closes.
+- **Strict key exchange**: the first offer carries `kex-strict-c-v00@openssh.com`, and the server's has to carry `kex-strict-s-v00@openssh.com`.
+  Whether the server's `KEXINIT` was its very first packet is checked once that is known. During the first exchange nothing else is taken,
+  not even `IGNORE` or `DEBUG`. Each direction's sequence number starts over after its `NEWKEYS`, every time.
+- `ext-info-c` stands in the first offer too. `EXT_INFO` is taken in the two places that RFC 8308 allows, and nowhere else.
+  None of these markers can be chosen as an exchange.
+- Four cases are kept apart: a message number that nobody knows, answered with `UNIMPLEMENTED` and its sequence number, a known message in
+  the wrong state, which ends the connection, an unknown request, answered by the rules for requests, and the numbers 60 to 79,
+  which mean what the login method in progress says.
+- We introduce ourselves as `SSH-2.0-straumr`, without a version. It tells a server less, and recordings outlive a release.
+- `SSH-1.99` is read as 2.0, as RFC 4253 asks, also with a line that ends in LF alone.
+  In the first exchange strictness wins: there an unknown message ends the connection too.
+- The suite is narrower than what RFC 4253 makes mandatory. The README says so.
+
+Rules on the wire that an implementer would otherwise have to guess:
+
+- **The secret of the hybrid** (RFC 10042): we send 1,216 bytes and get 1,120, the ML-KEM part first in both. The secret is the SHA-256 of the two secrets,
+  ML-KEM first, and goes as an SSH *string* into the exchange hash and the keys. Neither TLS's construction nor SSH's usual `mpint` will do.
+  The length is checked first, and an X25519 result of zero is refused.
+- **Three counters for each direction**: bytes sent for the renewal, the packet sequence, and GCM's own invocation counter. Only the second starts over.
+- **GCM**: the length is clear and authenticated, the encrypted part alone is padded to 16, the tag has 16 bytes.
+- **The server's reply and its `NEWKEYS` can come together**, before ours has left. What is not yet due stays in the input. A packet gets its keys
+  and number when it is built, and is never changed afterwards.
+- **A wrong guess** of the server is judged by the preferred exchange *and* the preferred host key, and exactly one packet is dropped.
+- **Renewal**: strict markers in later offers mean nothing. A reply that may not be sent yet waits. When the queue for those is full, we go on
+  reading up to the peer's `KEXINIT` if that is allowed, and otherwise end the connection. Waiting alone could hang both sides.
+- **The second `EXT_INFO`** comes right before "logged in" and replaces the first. It can come without a first. `server-sig-algs` may never come:
+  then RSA is tried with SHA-512. We do not offer `ext-info-in-auth@openssh.com`.
+- **RSA has two kinds of names**: `rsa-sha2-512` is the signature, `ssh-rsa` the key, in `known_hosts` too.
+- **P-384 signatures** are two `mpint`s, not DER.
+- **OpenSSH opens the channel without any credit.** The request for `sftp` goes out all the same, credit may come before the answer, and data waits for both.
+- There is no second service request after the login.
+
+**Offered by default**
+
+| | In this order |
+|---|---|
+| Key exchange | `mlkem768x25519-sha256` and nothing else, so that recorded traffic is never protected by a curve alone. A server without it is refused |
+| Cipher | `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`. No ChaCha20, since OpenSSH offers both of these. To be confirmed with 10.6 on nas |
+| MAC | `hmac-sha2-256`, for form's sake. These ciphers need none, and none is built |
+| Compression | `none` |
+
+**Decided 2027-01-01: X25519 is allowed inside the ML-KEM hybrid**, as in TLS, and never alone. `docs/crypto-transition.md` has the reasons. The one machine that straumr
+has to reach today is nas, with OpenSSH 10.6p2, which has the hybrid. The order of the ciphers follows straumr-tls and OpenSSH.
+
+## Trust
+
+The application fills a store before anything is sent. There is no callback that says yes, no "accept any", and no "accept new".
+
+```rust
+let mut hosts = HostStore::new();
+hosts.pin(Scope::exact(&server), key)?;             // this key
+hosts.revoke(Scope::any(), old_key)?;               // never this one
+let hosts = hosts.import_known_hosts(text)?;        // text, never a path. Takes the store and gives it back only if all went well
+let trust: HostTrust = hosts.freeze()?;
+```
+
+- `start` takes the name and port that the application means. A proxy's address or the address that won a race says nothing of trust.
+- Without a usable entry for that server it fails before a byte is sent.
+- Only algorithms that an entry could satisfy are offered. So a server with several keys shows one that we can judge.
+- `HostMatch` can only be made by the verifier, after signature, revocation and entry. Without one there is no way to login in the types.
+  It belongs to one exchange and one server, and cannot be carried to another connection.
+- A revocation wins over every grant.
+- No host certificates in the first version, so no certificate algorithm is offered. The host trust report has the rules for the day
+  that somebody needs them.
+- `known_hosts` text is taken whole or not at all, with the line that failed. A line left out could have been a revocation.
+  A well-formed line with a key of a kind that we do not accept, such as Ed25519, is no failure: ordinary files are full of them. It
+  grants nothing and is reported. Lines with `@cert-authority` are passed over in the same way. Both mean trusting less. A
+  `@revoked` line counts whatever its kind. If it holds a certificate, the key inside is what is revoked, as with OpenSSH. If that key
+  cannot be read, the text is refused.
+- Names match as in OpenSSH: lists with commas, `*`, `?`, `!` before a name, which wins within its line, `[host]:port`, and hashed names.
+  The last need HMAC-SHA1, for this alone. A hashed line that we could not match might be a revocation, so they are not optional.
+- The kind named in a line has to be the kind inside the key. Nothing may follow the key's own fields.
+- A failed import uses up the store. Else a program that ignores the error would go on without the revocations of that text.
+- Keys are compared as keys, whatever the spelling or the signature's hash. A revoked RSA key is revoked for both.
+- Usable entries are counted after the revocations, before a byte is sent.
+- A host name has one form everywhere: pins, patterns, hashes and revocations. Case, literal addresses, brackets and port 22 are settled there.
+- All this holds for the store as it was when the connection began. Later revocations need a new connection.
+- If only keys of other kinds are known for a server, `start` says so, and not that the server is unknown.
+- Another port never falls back to the bare name. That differs from `ssh`, and the README has to say so.
+- On new keys the server has to show the same host key again, with a fresh signature that is checked.
+- OpenSSH announces its other host keys after the login. That changes nothing here.
+- `HostEvidence` tells afterwards which entry matched and the fingerprint.
+
+**Accepted**, in this order: `ssh-mldsa87-p384`, `ecdsa-sha2-nistp384`, `rsa-sha2-512`, `rsa-sha2-256` with at least 3072 bits.
+No P-256 and no Ed25519, alone or in a composite. nas is reached by its RSA key of 3072 bits. Its OpenSSH does not have
+`ssh-mldsa87-p384` yet, so until then the proof of who the server is stays classical. We log in there with a P-384 key of our own.
+
+## Login
+
+```rust
+struct Login { user: User, attempts: Vec<Credential>, limits: LoginLimits }
+
+enum Credential {
+    NoCredentials,   // the server knows the user by other means
+    Password(Password),
+    PublicKey(Identity),
+}
+```
+
+- Credentials are tried in the application's order, and only after the server is trusted.
+- The signer works as in straumr-tls: `start_sign`, `resume`, and the session goes on meanwhile. It gets the whole message, the
+  scheme and the verified server. Agents and hardware keys fit behind it. An agent helper is not in the first version.
+- Our own check of each signature comes before it is sent.
+- The server's list of signature algorithms picks between SHA-512 and SHA-256 for RSA. SHA-1 is never used.
+- A key is used by signing at once. Asking first whether the server would take it saves a signature, and costs a state and its checks. It is left out.
+- "Logged in" is taken only as the answer to a signed request, to a password, or to `NoCredentials` if the application chose that. We never
+  ask without credentials on our own. A server that is sent a signature and does not check it looks like one that did: nobody can tell.
+- "Sent" and "prepared" are told apart. A signature still pending, a request still in our queue, or an attempt that failed cannot be what the server
+  says yes to.
+- A pending signature belongs to one attempt. It is dropped when the connection ends, and waits while keys are renewed.
+- A refused login says which steps succeeded, what was tried last and what the server still offers. It never guesses whether the
+  password or the user was wrong, since the server does not say.
+- The server's banner is untrusted text, limited, and shown only when asked for.
+- A password that has to be changed is an error of its own. Nothing is changed.
+- Passwords, keys and answers are wiped, with the packets that carried them.
+
+Key files: a decoder for bytes in OpenSSH's format, plain and with a passphrase. The latter needs bcrypt-pbkdf and AES-CTR. Its
+errors never quote the key.
+
+## The channel
+
+One `session` channel, one request for `sftp`, and data only after the server agreed.
+
+- 2 MiB receive window and 32 KiB packets, as OpenSSH has. Credit goes back as SFTP takes the bytes, never twice.
+- A server that opens a channel always gets a refusal. Requests other than the exit status and the exit signal are refused, in order, with a
+  reply only where one is asked for.
+- Half-closes, the exit status and the close are recorded apart. A peer may send them in several orders.
+- The server's error output goes into a limited tail and takes part in the same window.
+- Reading goes on while a write waits. Control messages move without credit.
+
+**What straumr-sftp needs beyond a stream.** After a lost connection it says whether a change may have reached the server. Its
+`OutputLog` and `Arrival` do that today and keep their meaning:
+
+- **Before a write**, the driver has to know which of the SFTP bytes could become readable for the server by it. Those are the bytes of each
+  packet whose end, tag included, lies within what is offered to the socket. They may have arrived from then on, also if the write never
+  returns. "Written whole" afterwards would be too late.
+- **After a write**, only the packets that the count covers are settled. One write can finish several, or none.
+- **On reading**, each piece of SFTP data carries the mark of the read that brought the first byte of its packet, through decryption and
+  buffers. Else an answer that came before a request was sent could pass for the answer to it.
+
+**`OutputLog` and `Arrival` stay in straumr-sftp.** straumr-ssh knows nothing of them. It gives two things, and the adapter in straumr-sftp does the rest:
+
+- It carries a mark that the caller puts on each read, and hands it back with the data. The mark is opaque and can be cloned.
+- It shows **one finished packet at a time**, with the bytes still to be written and the number of SFTP bytes that are complete at its end. A control
+  packet has none. The packet stays as it is until it is written.
+
+The adapter offers that number if the write would reach the end of the tag, and nothing otherwise. It settles it if the write did reach the end.
+
+```rust
+impl<M: Clone> Client<M> {
+    pub fn input(&mut self, wire: &[u8], mark: M) -> Result<usize>;
+    pub fn input_ended(&mut self) -> Result<()>;          // the socket, not the channel
+    pub fn advance(&mut self, now: Reading) -> Result<()>;
+    pub fn next_deadline(&self) -> Deadline;
+    pub fn needs(&self) -> Needs;                         // input, room, a signer, or nothing
+    pub fn event(&mut self) -> Result<Option<Event<'_, M>>>;
+    pub fn consume_data(&mut self, bytes: usize) -> Result<()>;  // also a part. Gives back that much credit
+    pub fn send(&mut self, data: &[u8]) -> Result<Accepted>;     // queued, no more
+    pub fn packet(&self) -> Option<Outgoing<'_>>;         // wire bytes left, and SFTP bytes complete at the end
+    pub fn written(&mut self, wire: usize) -> Result<()>;
+    pub fn send_eof(&mut self) -> Result<()>;
+    pub fn close(&mut self) -> Result<()>;
+}
+```
+
+The case that decides it: a read races a write that returns short, and a later write finishes the request before the read is looked at. That read still
+counts as early. So the mark is taken at the read and never again. New keys, error output and other control traffic do not keep an idle SFTP operation alive.
+
+`Sftp::from_command` and `Sftp::from_io` both go. Tests and benches put a peer behind straumr-sftp through an internal entry. Integration
+tests, family tests and benches are crates of their own, so `pub(crate)` does not reach them, and a hidden public function would still be
+published. So it stands behind a build setting of this repository, as `straumr_probe` does, and a test shows that an ordinary build lacks it.
+It bypasses SSH as a whole, and never the trust inside of it.
+
+**What goes from straumr-sftp**: `ssh.rs`, `ssh/`, `process.rs`, `process/`, `driver/blocking/pipes.rs`, `driver/tokio/{child,stderr}.rs`, and the
+parts of the drivers, settings, errors and events that describe a process. The protocol, the session, transfers, the ledger and local files
+stay. The channels report has the list file by file.
+
+## Limits
+
+| | Limit |
+|---|---|
+| Identification line | 255 bytes. Before it at most 64 KiB in 1,023 lines |
+| Packet | 256 KiB, checked before memory is taken |
+| Waiting control replies | 32, and 64 KiB in all |
+| Server's error output | 16 KiB kept |
+| Login | six attempts |
+| Open at once | one signature, one exchange, one channel |
+
+All are in one place, with deadlines for the handshake, the login and a renewal of keys.
+
+## Tests
+
+The conformance report lists 68 requirements with the section and the test for each. That table is the plan.
+
+- **Foreign evidence first.** A client that is tested against a server of ours proves little: both can be wrong in the same way. No
+  algorithm is switched on before a foreign fixture for it passes.
+- **Two fixtures exist** for the hybrid exchange: RustCrypto's from OpenSSH, and the Go recording in neotales-ssh.
+- **Recorded sessions** with OpenSSH and Go, replayed byte by byte with fixed entropy and clock. The first difference stops the test.
+  Nobody has a recorded SFTP session that we could use, so we make our own.
+- **Live runs** against both before a release, with each cipher forced, in `reference/releasing.md`.
+- GCM hides a wrong sequence number, so tests of renewed keys check the counters directly.
+
+The known failures in `ssh.md` were compared with the 68 requirements. All that concern a client are covered by them but these, which are added:
+
+- Any error while a host key is judged, an internal one among them, ends the connection.
+- No error, cause or `Debug` of the key file decoder shows secret material from its input. Tested with secrets that are easy to recognise.
+
+And two for straumr-sftp, before any of its present code goes:
+
+- The write that carries the end of a request never returns. The request may have arrived.
+- An answer whose first byte came before its request was offered is not taken for its answer.
+
+The tests that straumr-sftp has for this today stay, those in `driver/blocking/state/tests.rs` above all, and get cases for a tag cut at every byte,
+control packets in between, retries, cancelling and an early end.
+
+What the two fixtures do not show: both were made with other host keys or ciphers. They prove the hybrid and the exchange hash. A recording of our own with RSA,
+GCM and P-384 is needed before step 3 is done.
+
+## Order of work
+
+Each step is done when its tests pass, and not before.
+
+1. **Contracts, on paper and as types**: the stream that the blocking driver takes, the mark and the packet, how a signer wakes the
+   connection, the limits, the internal entry for tests, and how today's `SshConfig` maps to the new settings.
+2. Side by side: wire types and identification, the trust store with `known_hosts` and the key inside a revoked certificate, the key file decoder, and the
+   recorder with its fixed entropy, clock and signer. Each parser comes with its fuzz target. In straumr-crypto: AES-CTR, bcrypt-pbkdf, the two
+   parts of an ECDSA signature as numbers, and RSA keys from the fields of OpenSSH's file, which lacks two that ours asks for.
+3. The first exchange whole: negotiation, the hybrid, strict key exchange, the host key judged, `NEWKEYS`, AES-GCM and the first `EXT_INFO`, with
+   every message number in every state. Against the two fixtures, then a recording from OpenSSH up to the accepted login service.
+4. One driver, so that real connections can be tried from here on.
+5. Side by side: renewed keys with traffic that crosses, login, and the channel.
+6. The second driver, and recordings of whole sessions for both.
+7. straumr-sftp over it. The process code goes in the same change.
+8. Live runs, README, `docs/security.md`, CHANGELOG.
+
+On its own, whenever a server has such a key: a context for ML-DSA in straumr-crypto (`representative` takes one already, the public
+functions do not) and the composite with P-384. `ssh-mldsa87-p384` is not offered before that.
+
+This meets the hygiene briefs from step 1 on. `hygiene.md` has the one order for both plans, at the start of part D. Step 7 has one owner for all that it touches:
+straumr-sftp, host, the family tests, the fuzzers, benches, manifests, the gate and CI.
+
+## Decided by the owner
+
+| | Question | Answer |
+|---|---|---|
+| 1 | Servers without strict key exchange, the repair for Terrapin | **Decided 2027-01-01: always refused, with no setting.** No server that was measured needs it. The error says what the server lacks |
+| 2 | Ed25519 and P-256 host keys, which NIST phases out | **Neither.** An earlier yes to Ed25519 was given without knowing that it had been removed on purpose on 2026-12-22 (370dea41). The one machine that straumr has to reach has an RSA host key |
+| 3 | Login that the server grants without a check | **Decided 2027-01-01: the library's user decides**, with a login method `NoCredentials`, as Tailscale SSH needs. With any other method chosen, such a login is an error |
+| 4 | Host certificates in the first version | **Decided 2027-01-01: no.** No measured server used one, and a mistake there trusts the wrong server. The changelog has to say that straumr-sftp loses them |
+| 5 | Key files with a passphrase in the first version | **Decided 2027-01-01: yes.** The application passes the passphrase along. Without one the decoder says `PassphraseRequired`. We never ask anybody |
+| 6 | Keyboard-interactive in the first version | **Decided 2027-01-01: no, for now.** straumr-sftp does not have it today either, and no measured server needs it. The error of a refused login names what the server offers, so a need will show |
+| 7 | `from_command` and `from_io` in straumr-sftp | **Decided 2027-01-01: both go.** The one way in is straumr-ssh. `session::Session` stays public for a transport of one's own. Tests and benches get an internal entry |
+| 8 | Certificates for `*.example.org` | falls away with 4 |
+| 9 | Code from others | **Decided 2027-01-01: the client is our own**, from the specifications. Borrowed with `NOTICE` are test data where the licence is clear, and small pieces that stand alone, such as what opens a protected key file |
+| 10 | When | **now**, after the owner's objection of 2027-01-01. No further release of straumr-sftp starts `ssh`. If straumr-ssh is not ready when the P-256 rule has to go out, that release goes without straumr-sftp |
+
+## Not settled
+
+- The licences of some test files, which are not those of the projects around them.
+- How straumr-sftp maps today's `SshConfig` to the new settings, field by field. Step 1.
+- Which trait the blocking driver's stream has. Step 1.
+- Servers other than OpenSSH. None is known that straumr has to reach.

@@ -2295,6 +2295,8 @@ region = "code"
 test_code = "skip"
 message = "an endpoint knows neither the protocols nor where settings come from: see the order in crates/straumr-proxy/src/lib.rs"
 
+# A layer and not a crate: it would spare a user of SOCKS alone the TLS, but the connector shares
+# logins, nonces and forwarding with it.
 [[textlint]]
 name = "proxy-layer-protocols"
 pattern = '\b(?:crate::(?:environment|work|helpers|system|pac|resolver|network|unclaimed|logins|down|connector|http)|(?:Connect|Route|Lookup)(?:Error|Result)|ConnectFailure|straumr_dial)\b'
@@ -2480,6 +2482,9 @@ region = "code"
 test_code = "skip"
 message = "give the default a name in the tuning.rs of the crate"
 
+# The application stays in the crate of the server as long as nobody else uses either half. A crate
+# of its own would have to make public how the two park uploads, settle failed bodies, reserve
+# workers and replace a reply before its head is sent, and the server could not hold their order.
 # Reject qualified, grouped and renamed imports alike, including
 # use super::{web as framework}; and use crate::router::Router;
 [[textlint]]
@@ -2770,7 +2775,8 @@ test_code = "skip"
 message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-ws/src/lib.rs"
 
 # The engine offers the drivers of this crate no more than it offers anybody's, so it makes nothing
-# visible to the crate alone.
+# visible to the crate alone. It reports what it finds by itself: handed to the drivers, reports would
+# be a queue that every caller has to empty, and a driver from outside could lose them.
 [[textlint]]
 name = "ws-layer-engine"
 pattern = '\b(?:crate|super)::(?:opening|driver|blocking|tokio|dial|locks)\b|\bpub\(\s*(?:in\s+)?crate\s*\)|\bsuper::super\b|\bcrate::(?:\{|\*|[A-Z])|\buse\s+crate\s+as\b|\bcrate::(?:frame\b|[a-z_]+\s*(?:[;,({}]|\bas\b))'
