@@ -11,6 +11,7 @@ straumr-server = { workspace = true, features = ["compression", "h2", "tokio", "
 straumr-test-support.workspace = true
 straumr-test-crypto.workspace = true
 straumr-ssh.workspace = true
+straumr-host = { workspace = true, features = ["socket"] }
 straumr-test-pki.workspace = true
 straumr-test-proxy.workspace = true
 straumr-proxy = { workspace = true, features = ["http-connector", "webpki-roots"] }

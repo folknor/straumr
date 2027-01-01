@@ -211,10 +211,17 @@ impl<'a> Exchange<'a> {
         if let Some(out) = &mut self.output {
             return Ok(Turn::Write(out.offer(cap).map_err(|_| Error::Closed)?));
         }
-        if let State::Accepted(v) = &self.state {
-            return Ok(Turn::Accepted(v.evidence()));
+        Ok(match &self.state {
+            State::Accepted(v) => Turn::Accepted(v.evidence()),
+            _ => Turn::Input,
+        })
+    }
+
+    pub(crate) fn evidence(&self) -> Option<Evidence<'_>> {
+        match &self.state {
+            State::Accepted(v) => Some(v.evidence()),
+            _ => None,
         }
-        Ok(Turn::Input)
     }
     /// True after a completed inbound identification or packet.
     pub fn at_boundary(&self) -> bool {

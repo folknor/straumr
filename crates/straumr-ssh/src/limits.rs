@@ -21,6 +21,7 @@ pub const CHANNEL_DATA: usize = 32 * 1024;
 pub const REKEY_BYTES: u64 = 1 << 30;
 pub const KEY_AGE: Duration = Duration::from_secs(3600);
 pub const SIGNER_RETRY: Duration = Duration::from_millis(10);
+pub const READ_BUFFER: usize = 8192;
 pub const HANDSHAKE: Duration = Duration::from_secs(30);
 pub const LOGIN: Duration = Duration::from_secs(60);
 pub const REKEY: Duration = Duration::from_secs(30);

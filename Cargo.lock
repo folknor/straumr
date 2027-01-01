@@ -1188,6 +1188,7 @@ dependencies = [
  "serde_json",
  "straumr-base",
  "straumr-crypto",
+ "straumr-host",
  "straumr-http",
  "straumr-proxy",
  "straumr-server",
@@ -1324,6 +1325,7 @@ dependencies = [
  "straumr-crypto",
  "straumr-host",
  "straumr-test-crypto",
+ "straumr-test-support",
 ]
 
 [[package]]

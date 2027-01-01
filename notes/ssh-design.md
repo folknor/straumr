@@ -59,6 +59,19 @@ way can expire while parked. A caller that needs uninterrupted service must keep
   verify the answer locally. No out-of-band completion slot that a stale response could fill.
   Refusal or failure ends login. On timeout, cancellation or disconnect drop the operation.
 
+The blocking entry is `blocking::Client::start` over `wait::Blocking`, frozen trust,
+the intended server and an absolute connection deadline. It uses OS entropy.
+`handshake` drives through encrypted service acceptance. `maintain` returns after progress
+or at a caller deadline, and `next_deadline` gives the next required wake while parked.
+The client retains the exchange and read-ahead and lends the evidence.
+
+Keep `pump::Pump` across the service transition. Its `Core` supplies deadlines, advances
+with a reading and task context, and signals when input may cross pending output.
+Its `Port` supplies raw read marks, receives the possible and settled counts and
+returns pending only for known non-delivery. A polling driver can run the same bounded
+step and supply its own context. A blocking call probes with a zero wait inside the
+hard write bound. A stream without a two-way watch gets short waits on output.
+
 ## Replacing SshConfig
 
 The application supplies a connected transport and `settings::Settings<HostTrust, Identity>`. These
@@ -390,8 +403,9 @@ control packets in between, retries, cancelling and an early end.
 
 The two hybrid fixtures have other host keys or ciphers. The additional OpenSSH 10.6p2 recordings in
 devtools/live/testdata cover RSA-SHA-512 with AES-128-GCM, RSA-SHA-256 with AES-256-GCM and
-P-384 with AES-128-GCM through acceptance of ssh-userauth. Only the manual recorder starts sshd.
-The gate replays each recording with three fragment sizes. The ssh_exchange fuzz target drives
+P-384 with AES-128-GCM through acceptance of ssh-userauth. Only the manual live runner starts sshd. It exercises the blocking driver with OS
+entropy separately from recording. The gate replays each recording through the
+core and the blocking client with three fragment sizes. The ssh_exchange fuzz target drives
 server wire input through the same core.
 
 ## Order of work
@@ -402,9 +416,8 @@ family integration. Remaining steps keep their numbers. Each is done when its te
 
 2. Remaining in SSH2b: the key file decoder and its fuzz target. In straumr-crypto: AES-CTR, bcrypt-pbkdf, the two
    parts of an ECDSA signature as numbers, and RSA keys from the fields of OpenSSH's file, which lacks two that ours asks for.
-4. One driver, so that real connections can be tried from here on.
 5. Side by side: renewed keys with traffic that crosses, login, and the channel.
-6. The second driver, and recordings of whole sessions for both.
+6. The Tokio driver, and recordings of whole sessions for both.
 7. straumr-sftp over it. The process code goes in the same change.
 8. Live runs, README, `docs/security.md`, CHANGELOG.
 
