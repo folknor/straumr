@@ -16,7 +16,12 @@ struct HostMatch {
     session: [u8; 32],
 }
 impl Reply {
-    pub(super) fn verify(self, hosts: &Candidates<'_>, payload: &[u8]) -> Result<Box<Verified>> {
+    pub(super) fn verify(
+        self,
+        hosts: &Candidates<'_>,
+        payload: &[u8],
+        prior: Option<&Verified>,
+    ) -> Result<Box<Verified>> {
         let (blob, peer, sig) =
             wire::decode(payload, |r| Ok((r.string()?, r.string()?, r.string()?)))?;
         let agreement = self.hybrid.finish(self.prefix, blob, peer)?;
@@ -24,13 +29,17 @@ impl Reply {
         let source = hosts
             .source(self.choice.scheme, &host)
             .map_err(Error::Trust)?;
+        if prior.is_some_and(|v| v.proof.host != host) {
+            return Err(Error::ChangedHost);
+        }
+        let session = prior.map_or(agreement.h, |v| v.proof.session);
         host.verify(self.choice.scheme, &agreement.h, sig)
             .map_err(|_| Error::Signature)?;
         Ok(Box::new(Verified {
-            send: Direction::new(self.choice.send, &agreement, *b"AC")?,
-            receive: Direction::new(self.choice.receive, &agreement, *b"BD")?,
+            send: Direction::new(self.choice.send, &agreement, &session, *b"AC")?,
+            receive: Direction::new(self.choice.receive, &agreement, &session, *b"BD")?,
             proof: HostMatch {
-                session: agreement.h,
+                session,
                 choice: self.choice,
                 source,
                 host,

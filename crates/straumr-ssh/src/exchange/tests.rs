@@ -26,6 +26,7 @@ fn directional_selection_and_both_guesses() {
         offer::select(
             [Scheme::P384, Scheme::RsaSha512, Scheme::RsaSha256].into_iter(),
             &proposal(lists, guess),
+            true,
         )
     };
     for (index, value, error) in [
@@ -113,30 +114,31 @@ fn reply() -> Reply {
     Reply {
         hybrid: hybrid::Hybrid::start(&mut drbg(b"hybrid", b"")).unwrap(),
         prefix: Sha256::new(),
-        choice: offer::select([Scheme::P384].into_iter(), &proposal(LISTS, false)).unwrap(),
+        choice: offer::select([Scheme::P384].into_iter(), &proposal(LISTS, false), true).unwrap(),
     }
 }
 fn signed(label: &[u8]) -> Vec<u8> {
+    sign_hash(label, b"host", &agreement().h)
+}
+fn sign_hash(label: &[u8], host: &[u8], hash: &[u8; 32]) -> Vec<u8> {
     let mut sig = Writer::new(108).unwrap();
-    for n in p384_key(label)
-        .sign_natural(&agreement().h)
-        .unwrap()
-        .components()
-    {
+    for n in p384_key(label).sign_natural(hash).unwrap().components() {
         sig.positive(&n).unwrap();
     }
     let mut blob = Writer::new(160).unwrap();
     blob.name(EC).unwrap();
     blob.string(&sig.finish()).unwrap();
     let mut w = Writer::new(1600).unwrap();
-    w.string(key(b"host").blob()).unwrap();
+    w.string(key(host).blob()).unwrap();
     w.string(&[9; 1120]).unwrap();
     w.string(&blob.finish()).unwrap();
     w.finish().to_vec()
 }
 fn verified() -> Box<Verified> {
     let t = trust(b"host");
-    reply().verify(&start(&t).hosts, &signed(b"host")).unwrap()
+    reply()
+        .verify(&start(&t).hosts, &signed(b"host"), None)
+        .unwrap()
 }
 #[test]
 fn possession_and_pin_are_both_required() {
@@ -145,7 +147,7 @@ fn possession_and_pin_are_both_required() {
             let t = trust(pin);
             let mut x = start(&t);
             drain(&mut x);
-            x.state = State::AwaitReply(Box::new(reply()));
+            x.state = Client::Initial(Kex::AwaitReply(Box::new(reply())));
             let mut rng = drbg(b"packet", b"");
             let mut payload = vec![31];
             payload.extend(signed(signer));
@@ -153,7 +155,7 @@ fn possession_and_pin_are_both_required() {
             let result = x.input(&Marked::new(&packet, ()).unwrap(), &mut rng);
             if pin == b"host" && signer == b"host" {
                 assert_eq!(result, Ok(packet.len()));
-                assert!(matches!(x.state, State::WriteNewKeys(_)));
+                assert!(matches!(x.state, Client::Initial(Kex::WriteNewKeys(_))));
             } else {
                 assert_eq!(
                     result,
@@ -168,35 +170,50 @@ fn possession_and_pin_are_both_required() {
         }
     }
 }
+fn running(keys: Box<Verified>, extensions: bool) -> Client {
+    Client::Running(Running {
+        keys,
+        service: Service::AwaitAccept { extensions },
+        replies: Default::default(),
+        renew: Deadline::Never,
+    })
+}
+
 #[test]
 fn every_message_in_every_state() {
     use Action::*;
     let states = [
-        State::Identification(Identification::default()),
-        State::AwaitOffer(vec![], vec![]),
-        State::DiscardGuess(Box::new(reply())),
-        State::AwaitReply(Box::new(reply())),
-        State::WriteNewKeys(verified()),
-        State::AwaitNewKeys(verified()),
-        State::Service(verified(), true),
-        State::Service(verified(), false),
-        State::Accepted(verified()),
-        State::Closed,
+        Client::Identification(Identification::default()),
+        Client::Initial(Kex::AwaitOffer(vec![])),
+        Client::Initial(Kex::DiscardGuess(Box::new(reply()))),
+        Client::Initial(Kex::AwaitReply(Box::new(reply()))),
+        Client::Initial(Kex::WriteNewKeys(verified())),
+        Client::Initial(Kex::AwaitNewKeys((verified(), Deadline::Never))),
+        running(verified(), true),
+        running(verified(), false),
+        Client::Running(Running {
+            keys: verified(),
+            service: client::Service::Accepted,
+            replies: Default::default(),
+            renew: Deadline::Never,
+        }),
+        Client::Closed,
     ];
     for (i, state) in states.iter().enumerate() {
         for n in 0..=255 {
             let expected = match (i, n) {
                 (2, _) => Ok(Discard),
-                (_, 1) => Ok(Disconnect),
+                (1..=8, 1) => Ok(Disconnect),
+                (6..=8, 20) => Ok(Offer),
                 (1, 20) => Ok(Offer),
                 (3, 31) => Ok(Reply),
                 (5, 21) => Ok(NewKeys),
                 (6, 7) => Ok(Extensions),
-                (6 | 7, 2) => Ok(Ignore),
-                (6 | 7, 3) => Ok(Unimplemented),
-                (6 | 7, 4) => Ok(Debug),
+                (6..=8, 2) => Ok(Ignore),
+                (6..=8, 3) => Ok(Unimplemented),
+                (6..=8, 4) => Ok(Debug),
                 (6 | 7, 6) => Ok(Accept),
-                (6 | 7, 0 | 9..=19 | 22..=29 | 54..=59 | 83..=89 | 101..=191 | 194..=255) => {
+                (6..=8, 0 | 9..=19 | 22..=29 | 54..=59 | 83..=89 | 101..=191 | 194..=255) => {
                     Ok(Unknown)
                 }
                 _ => Err(Error::Unexpected),
@@ -211,15 +228,15 @@ fn exact_one_discard_and_strict_sequence_switches() {
     let mut x = start(&t);
     let mut rng = drbg(b"packet", b"");
     drain(&mut x);
-    x.state = State::DiscardGuess(Box::new(reply()));
+    x.state = Client::Initial(Kex::DiscardGuess(Box::new(reply())));
     let packet = |body: &[u8]| clear::encode(body, &mut drbg(b"padding", b"")).unwrap();
     let ignored = packet(&[2]);
     let mut reply = vec![31];
     reply.extend(signed(b"host"));
     let reply = packet(&reply);
     let new = packet(&[21]);
-    let mut server = Direction::new(Cipher::Aes128, &agreement(), *b"BD").unwrap();
-    let mut client = Direction::new(Cipher::Aes256, &agreement(), *b"AC").unwrap();
+    let mut server = Direction::new(Cipher::Aes128, &agreement(), &agreement().h, *b"BD").unwrap();
+    let mut client = Direction::new(Cipher::Aes256, &agreement(), &agreement().h, *b"AC").unwrap();
     let unknown = server.seal(&[200], &mut rng).unwrap();
     let accept = server
         .seal(b"\x06\0\0\0\x0cssh-userauth", &mut rng)
@@ -227,7 +244,7 @@ fn exact_one_discard_and_strict_sequence_switches() {
     let all = [&ignored[..], &reply, &new, &unknown, &accept].concat();
     let mut rest = &all[..];
     let mut feed = |x: &mut Exchange<'_>, expected: usize| {
-        let n = x.input(&Marked::new(rest, 42).unwrap(), &mut rng).unwrap();
+        let n = x.input(&Marked::new(rest, ()).unwrap(), &mut rng).unwrap();
         assert_eq!(n, expected);
         rest = &rest[n..];
     };
@@ -246,7 +263,12 @@ fn exact_one_discard_and_strict_sequence_switches() {
     feed(&mut x, unknown.len());
     assert_eq!(client.open(&mut drain(&mut x)).unwrap(), [3, 0, 0, 0, 0]);
     feed(&mut x, accept.len());
-    let State::Accepted(keys) = x.state else {
+    let Client::Running(Running {
+        keys,
+        service: Service::Accepted,
+        ..
+    }) = x.state
+    else {
         panic!()
     };
     assert_eq!((keys.send.sequence, keys.receive.sequence), (2, 2));
@@ -278,7 +300,7 @@ fn authenticated_before_dispatch() {
     let t = trust(b"host");
     let mut rng = drbg(b"packet", b"");
     for cipher in [Cipher::Aes128, Cipher::Aes256] {
-        let make = || Direction::new(cipher, &agreement(), *b"BD").unwrap();
+        let make = || Direction::new(cipher, &agreement(), &agreement().h, *b"BD").unwrap();
         let mut sender = make();
         let mut receiver = make();
         for len in (1..=32).chain([32768, limits::PACKET - 5]) {
@@ -295,7 +317,7 @@ fn authenticated_before_dispatch() {
             drain(&mut x);
             let mut v = verified();
             v.receive = make();
-            x.state = State::Service(v, true);
+            x.state = running(v, true);
             let mut bad = good.clone();
             bad[i] ^= 1;
             bad.extend(&good);
@@ -311,16 +333,18 @@ fn authenticated_before_dispatch() {
 fn budget_and_abandoned_offer_are_terminal() {
     let t = trust(b"host");
     let mut x = start(&t);
+    let mut rng = drbg(b"time", b"");
     let end = x.now + limits::HANDSHAKE;
-    x.advance(end - std::time::Duration::from_nanos(1)).unwrap();
-    assert_eq!(x.advance(end), Err(Error::Timeout));
+    x.advance(end - std::time::Duration::from_nanos(1), &mut rng)
+        .unwrap();
+    assert_eq!(x.advance(end, &mut rng), Err(Error::Timeout));
     assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
     let mut x = start(&t);
     assert!(matches!(x.turn(NonZeroUsize::MAX), Ok(Turn::Write(_))));
     assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
     let mut x = start(&t);
     assert_eq!(
-        x.advance(x.now - std::time::Duration::from_nanos(1)),
+        x.advance(x.now - std::time::Duration::from_nanos(1), &mut rng),
         Err(Error::Clock)
     );
 }
@@ -338,8 +362,9 @@ fn service_requires_exact_accept_and_immediate_extensions() {
     ] {
         let mut x = start(&t);
         drain(&mut x);
-        x.state = State::Service(verified(), true);
-        let mut peer = Direction::new(Cipher::Aes128, &agreement(), *b"BD").unwrap();
+        x.state = running(verified(), true);
+        let mut peer =
+            Direction::new(Cipher::Aes128, &agreement(), &agreement().h, *b"BD").unwrap();
         for (message, display) in [
             (&b"\x04\x00\0\0\0\x01x\0\0\0\0"[..], None),
             (b"\x04\x01\0\0\0\x01\x1b\0\0\0\0", Some("\\u{1b}")),
@@ -391,10 +416,10 @@ fn exact_initial_offer_and_no_initial_wrap() {
         fields = &fields[4 + expected.len()..];
     }
     assert_eq!(fields, [0; 5]);
-    let State::AwaitOffer(server, ours) = &x.state else {
+    let Client::Initial(Kex::AwaitOffer(ours)) = &x.state else {
         panic!()
     };
-    assert_eq!(server, b"SSH-1.99-peer comment  ");
+    assert_eq!(x.server, b"SSH-1.99-peer comment  ");
     assert_eq!(ours, payload);
     x.received = u32::MAX;
     let packet = clear::encode(&proposal(LISTS, false), &mut rng).unwrap();
@@ -403,3 +428,5 @@ fn exact_initial_offer_and_no_initial_wrap() {
         Err(Error::Exhausted)
     );
 }
+
+mod renewal;

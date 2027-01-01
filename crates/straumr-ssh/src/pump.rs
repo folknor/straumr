@@ -70,7 +70,7 @@ pub(crate) struct Initial<'a, R> {
 
 impl<R: CryptoRng> Core<()> for Initial<'_, R> {
     fn advance(&mut self, now: Reading, _: &mut Context<'_>) -> Result<()> {
-        self.exchange.advance(now)?;
+        self.exchange.advance(now, &mut self.rng)?;
         if self.connection.passed(now).ok_or(WaitError::ForeignClock)? {
             return Err(Error::ConnectionTimeout);
         }
@@ -84,7 +84,7 @@ impl<R: CryptoRng> Core<()> for Initial<'_, R> {
         }
     }
     fn duplex(&self) -> bool {
-        false
+        self.exchange.duplex()
     }
     fn work(&mut self) -> Result<Work<'_>> {
         Ok(match self.exchange.turn(NonZeroUsize::MAX)? {

@@ -14,10 +14,11 @@ impl Direction {
     pub(super) fn new(
         choice: Cipher,
         agreement: &hybrid::Agreement,
+        session: &[u8; 32],
         labels: [u8; 2],
     ) -> Result<Self> {
-        let iv = agreement.derive(labels[0], &agreement.h)?;
-        let key = agreement.derive(labels[1], &agreement.h)?;
+        let iv = agreement.derive(labels[0], session)?;
+        let key = agreement.derive(labels[1], session)?;
         let (algorithm, size) = match choice {
             Cipher::Aes128 => (AeadAlgorithm::Aes128Gcm, 16),
             Cipher::Aes256 => (AeadAlgorithm::Aes256Gcm, 32),
@@ -34,6 +35,13 @@ impl Direction {
             sequence: 0,
             bytes: 0,
         })
+    }
+    pub(super) fn due(&self) -> bool {
+        self.bytes >= limits::REKEY_BYTES
+            || self.sequence >= u32::MAX - limits::REKEY_RESERVE
+            || self
+                .invocation
+                .is_none_or(|n| n >= u64::MAX - u64::from(limits::REKEY_RESERVE))
     }
     fn next(&mut self, len: usize) -> Result<[u8; 12]> {
         let n = self.invocation.ok_or(Error::Exhausted)?;
@@ -105,7 +113,13 @@ mod tests {
             .unwrap()
             .finish(Sha256::new(), b"key", &[9; 1120])
             .unwrap();
-        let mut d = Direction::new(Cipher::Aes256, &agreement, *b"AC").unwrap();
+        let mut d = Direction::new(Cipher::Aes256, &agreement, &agreement.h, *b"AC").unwrap();
+        d.invocation = Some(u64::MAX - u64::from(limits::REKEY_RESERVE) - 1);
+        assert!(!d.due());
+        d.next(36).unwrap();
+        assert!(d.due());
+        d.sequence = 0;
+        d.bytes = 0;
         d.invocation = Some(u64::MAX - 1);
         let first = d.next(36).unwrap();
         let last = d.next(52).unwrap();

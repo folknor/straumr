@@ -25,17 +25,32 @@ fn contains(list: &str, name: &str) -> bool {
     list.split(',').any(|s| s == name)
 }
 
-pub(super) fn encode(hosts: &Candidates<'_>, rng: &mut impl CryptoRng) -> Result<Vec<u8>> {
+fn schemes<'a>(
+    hosts: &'a Candidates<'_>,
+    prior: Option<&'a Verified>,
+) -> impl Iterator<Item = Scheme> + 'a {
+    hosts.schemes().filter(move |&scheme| {
+        prior.is_none_or(|v| hosts.source(scheme, v.evidence().host).is_ok())
+    })
+}
+pub(super) fn encode(
+    hosts: &Candidates<'_>,
+    prior: Option<&Verified>,
+    rng: &mut impl CryptoRng,
+) -> Result<Vec<u8>> {
     let mut cookie = [0; 16];
     rng.try_fill_bytes(&mut cookie)
         .map_err(|_| Error::Entropy)?;
     let mut w = Writer::new(512)?;
     w.byte(20)?;
     w.raw(&cookie)?;
-    w.names(&format!("{METHOD},ext-info-c,kex-strict-c-v00@openssh.com"))?;
+    if prior.is_none() {
+        w.names(&format!("{METHOD},ext-info-c,kex-strict-c-v00@openssh.com"))?;
+    } else {
+        w.names(METHOD)?;
+    }
     w.names(
-        &hosts
-            .schemes()
+        &schemes(hosts, prior)
             .map(Scheme::name)
             .collect::<Vec<_>>()
             .join(","),
@@ -58,7 +73,18 @@ pub(super) struct Choice {
     pub discard: bool,
 }
 
-pub(super) fn select(mut schemes: impl Iterator<Item = Scheme>, bytes: &[u8]) -> Result<Choice> {
+pub(super) fn negotiate(
+    hosts: &Candidates<'_>,
+    prior: Option<&Verified>,
+    bytes: &[u8],
+) -> Result<Choice> {
+    select(schemes(hosts, prior), bytes, prior.is_none())
+}
+pub(super) fn select(
+    mut schemes: impl Iterator<Item = Scheme>,
+    bytes: &[u8],
+    initial: bool,
+) -> Result<Choice> {
     let (lists, guess) = wire::decode(bytes, |r| {
         if r.byte()? != 20 {
             return Err(wire::Error::Invalid);
@@ -76,7 +102,7 @@ pub(super) fn select(mut schemes: impl Iterator<Item = Scheme>, bytes: &[u8]) ->
         Ok((lists, guess))
     })?;
     let [methods, hosts, outgoing, incoming, _, _, c1, c2, _, _] = lists;
-    if !contains(methods, STRICT) {
+    if initial && !contains(methods, STRICT) {
         return Err(Error::MissingStrict);
     }
     if !contains(methods, METHOD) {
