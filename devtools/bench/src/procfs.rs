@@ -34,12 +34,7 @@ pub fn task_file(dir: &std::path::Path, field: &str) -> Result<Option<String>, F
     let path = dir.join(field);
     match std::fs::read_to_string(&path) {
         Ok(value) => Ok(Some(value)),
-        Err(e)
-            if (e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3))
-                && matches!(dir.try_exists(), Ok(false)) =>
-        {
-            Ok(None)
-        }
+        Err(e) if straumr_test_base::task_vanished(dir, &e) => Ok(None),
         Err(e) => Err(crate::common::Class::Unavailable.error(format!("{}: {e}", path.display()))),
     }
 }

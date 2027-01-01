@@ -54,6 +54,16 @@ pub fn require_loopback_lookup() {
     );
 }
 
+/// A task can exit between listing its directory and opening or reading
+/// a file in it. Linux can report ESRCH through an already open file.
+/// A missing field in a task that still exists is a real error.
+pub fn task_vanished(dir: &std::path::Path, error: &std::io::Error) -> bool {
+    let missing = error.kind() == std::io::ErrorKind::NotFound;
+    #[cfg(target_os = "linux")]
+    let missing = missing || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error());
+    missing && matches!(dir.try_exists(), Ok(false))
+}
+
 /// Count Linux task names as bytes, including names truncated within a UTF-8 character.
 pub fn count_threads(matches: impl Fn(&[u8]) -> bool) -> std::io::Result<usize> {
     let mut count = 0;
@@ -63,7 +73,7 @@ pub fn count_threads(matches: impl Fn(&[u8]) -> bool) -> std::io::Result<usize> 
             Ok(name) => {
                 count += usize::from(matches(name.strip_suffix(b"\n").unwrap_or(&name)));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => (),
+            Err(e) if task_vanished(&path, &e) => (),
             Err(e) => return Err(e),
         }
     }

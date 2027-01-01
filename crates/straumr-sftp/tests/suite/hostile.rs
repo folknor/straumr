@@ -163,25 +163,44 @@ fn a_reply_to_an_unknown_request_ends_the_session(driver: Driver) {
 
 fn a_trickle_of_bytes_is_not_progress(driver: Driver) {
     let clock = HandClock::new();
+    let (done, finished) = mpsc::channel();
     let mut sftp = scripted(driver, on(&clock), move |read, write| {
         write.write_all(&version(&[]))?;
         let request = expect_request(read)?;
+        // A pipe write need not wait for a read. Without pacing, the whole
+        // reply can arrive while the client is still counting its own write
+        // as progress. Spend each second in a fresh client wait instead.
+        let mut previous = None;
         for byte in attrs(request.id, 1, 1) {
+            let mut stopped = false;
+            straumr_test_wait::eventually("stat to finish or wait again", || {
+                stopped = finished.try_recv().is_ok();
+                stopped || (Some(clock.mark()) != previous && !clock.pending().is_empty())
+            });
+            if stopped {
+                break;
+            }
+            previous = Some(clock.mark());
+            clock.advance(Duration::from_secs(1));
             if !send(write, &[byte])? {
                 break;
             }
-            clock.advance(Duration::from_secs(1));
         }
         read.read_to_end(&mut Vec::new()).map(drop)
     })
     .unwrap();
-    assert!(matches!(
-        sftp.stat(common::remote("/a")),
-        Err(Error::TimedOut {
-            limit: straumr_sftp::Expired::Idle(_),
-            ..
-        })
-    ));
+    let result = sftp.stat(common::remote("/a"));
+    let _sent = done.send(());
+    assert!(
+        matches!(
+            result,
+            Err(Error::TimedOut {
+                limit: straumr_sftp::Expired::Idle(_),
+                ..
+            })
+        ),
+        "stat returned {result:?}"
+    );
 }
 
 fn the_deadline_holds_against_a_busy_server(driver: Driver) {
