@@ -111,7 +111,10 @@ fn observer_can_access_the_other_half_after_a_turn() {
                 SEEN.take().as_slice(),
                 [crate::telemetry::Event::WsRefusalWriteFailed {
                     connection: _,
-                    kind: io::ErrorKind::BrokenPipe,
+                    kind: straumr_base::IoCode {
+                        kind: io::ErrorKind::BrokenPipe,
+                        raw: None
+                    },
                 }]
             ));
             assert!(!DROPPED.get());

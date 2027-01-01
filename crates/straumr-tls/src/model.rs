@@ -206,11 +206,11 @@ pub enum TlsCause {
     /// An earlier driver call unwound.
     EarlierPanic,
     /// The wait for a signature ended.
-    Wait(std::io::ErrorKind),
+    Wait(straumr_base::IoCode),
     /// TLS itself.
     Tls(TlsFailure),
     /// The connection under it.
-    Transport(std::io::ErrorKind),
+    Transport(straumr_base::IoCode),
     /// Whoever ran it did not say.
     Unknown,
 }
@@ -244,11 +244,11 @@ pub enum KeyLogEnd {
 /// A failed line, or the permanent end of logging for this writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyLogFailure {
-    Write(std::io::ErrorKind),
-    Flush(std::io::ErrorKind),
+    Write(straumr_base::IoCode),
+    Flush(straumr_base::IoCode),
     Both {
-        write: std::io::ErrorKind,
-        flush: std::io::ErrorKind,
+        write: straumr_base::IoCode,
+        flush: straumr_base::IoCode,
     },
     Ended(KeyLogEnd),
 }

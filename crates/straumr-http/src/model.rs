@@ -174,10 +174,10 @@ pub enum HttpFailure {
     /// A limit of the client was reached.
     Limit(HttpLimit),
     /// This host failed, and what the system said, if it was that.
-    Local(Option<std::io::ErrorKind>),
+    Local(Option<straumr_base::IoCode>),
     Socket(SocketFailure),
     /// The OS refused to start the blocking connection worker.
-    WorkerRefused(Option<std::io::ErrorKind>),
+    WorkerRefused(Option<straumr_base::IoCode>),
     /// The runtime dropped a connection task without completing it.
     TaskCancelled,
     /// A connection task unwound. No panic payload is included.
@@ -195,16 +195,16 @@ pub enum HttpFailure {
     /// The proxy failed in another way, or its settings did.
     Proxy,
     /// The name did not resolve, or the peer or the way to it refused the connection.
-    Unreachable(std::io::ErrorKind),
+    Unreachable(straumr_base::IoCode),
     /// This host has no way to any of the addresses.
-    NoRoute(std::io::ErrorKind),
+    NoRoute(straumr_base::IoCode),
     /// The system gave up waiting for an answer.
-    Silent(std::io::ErrorKind),
+    Silent(straumr_base::IoCode),
     Timeout,
     /// An HTTP/2 ping got no answer in time.
     PingTimeout,
     /// The connection broke.
-    Transport(Option<std::io::ErrorKind>),
+    Transport(Option<straumr_base::IoCode>),
     /// The peer broke the rules of HTTP.
     Protocol,
     /// The connection ended before a message did.
@@ -249,7 +249,7 @@ pub enum HttpShutdown {
     /// Read the entire drain allowance.
     DrainLimit,
     /// A transport operation failed.
-    Failed(std::io::ErrorKind),
+    Failed(straumr_base::IoCode),
 }
 straumr_base::positions!(
     /// One-based position of a request on its connection.

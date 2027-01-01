@@ -103,7 +103,7 @@ pub use output::Output;
 pub use owned_head::{HeadStorage, OwnedRequestHead};
 pub use preface::{H2_PREFACE, PrefaceMatch, h2_preface};
 pub use protocol::HttpProtocol;
-pub use redact::Hidden;
+pub use redact::{Hidden, header_names};
 pub use request::RequestMessage;
 pub use scheme::{Scheme, Transport, WebScheme};
 pub use span::{FieldSpan, Span};

@@ -100,7 +100,7 @@ impl Beside<'_> {
             Err(error) => {
                 return self
                     .bell
-                    .broken(Failure::Poll(std::io::Error::from(error).kind()));
+                    .broken(Failure::Poll((&std::io::Error::from(error)).into()));
             }
         }
         let ends = PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL;
@@ -132,7 +132,7 @@ impl<'a> Borrowed<'a> {
             None => match create() {
                 Ok(bell) => Arc::new(bell),
                 Err(error) => {
-                    sink.handler_wait(Err(Failure::Open(error.kind())));
+                    sink.handler_wait(Err(Failure::Open(crate::events::io_code(&error))));
                     return None;
                 }
             },
@@ -148,7 +148,7 @@ impl<'a> Borrowed<'a> {
         if self.sound
             && let Err(error) = self.bell.try_drain()
         {
-            self.broken(Failure::Drain(error.kind()));
+            self.broken(Failure::Drain(crate::events::io_code(&error)));
         }
         self.sound
     }

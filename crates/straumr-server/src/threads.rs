@@ -240,7 +240,7 @@ impl Threads {
         let report = {
             let mut refusing = self.0.refusing.lock();
             let attempt = match &started {
-                Err(error) => Err(crate::ListenerEvent::NoThread { kind: error.kind() }),
+                Err(error) => Err(crate::ListenerEvent::NoThread { kind: error.into() }),
                 Ok(_) => Ok(crate::Streak::Worker),
             };
             refusing.defer(&self.0.events, attempt)

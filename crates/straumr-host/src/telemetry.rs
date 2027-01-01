@@ -26,7 +26,7 @@ straumr_diagnostics::events! {Event {
     /// Those that find no room are counted in `ReportsOmitted`.
     ProcessOutlivesKill {
         /// The kill was refused with this error, if any.
-        refused: Option<std::io::ErrorKind>,
+        refused: Option<straumr_base::IoCode>,
         owner: ProcessOwner,
         /// The number that the system gave the process.
         pid: ProcessId,
@@ -48,7 +48,7 @@ straumr_diagnostics::events! {Event {
         /// The number that the system gave the process. Another one can have it by now.
         pid: ProcessId,
         op: ProcessStopOp,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(
         Warn,
         Some(match owner {
@@ -60,7 +60,7 @@ straumr_diagnostics::events! {Event {
     /// own error or event says.
     ThreadStartFailed {
         role: ThreadRole,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(
         Warn,
         if let ThreadRole::Http(id) = role {

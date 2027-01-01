@@ -162,7 +162,10 @@ impl Failure {
                         straumr_diagnostics::report!(crate::telemetry::Event::SftpPipeFailed {
                             session,
                             op: PipeOp::WriteDiagnostics,
-                            kind: error.kind()
+                            kind: error.as_io().map_or_else(
+                                || error.kind().into(),
+                                straumr_host::failure::io_code
+                            )
                         });
                     }
                     return Err(error);

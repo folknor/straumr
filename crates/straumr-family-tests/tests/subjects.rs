@@ -92,7 +92,7 @@ mod tests {
                 },
                 cause,
                 phase: straumr_server::model::ServerPhase::Handshake,
-                kind: std::io::ErrorKind::Other,
+                kind: std::io::ErrorKind::Other.into(),
             })
         };
         let proxy = |cause| {

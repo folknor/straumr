@@ -277,8 +277,11 @@ impl fmt::Debug for Settings<'_> {
             return f.write_str("Settings(ACK)");
         }
         let mut map = f.debug_map();
-        let mut omitted = self.len().saturating_sub(8);
-        for param in self.iter().take(8) {
+        // SETTINGS counts unknown identifiers among the omissions even inside
+        // the preview. Its map of numeric parameters has no header-name policy.
+        use crate::h2::tuning::SETTINGS_PREVIEW;
+        let mut omitted = self.len().saturating_sub(SETTINGS_PREVIEW);
+        for param in self.iter().take(SETTINGS_PREVIEW) {
             let (id, value) = param.wire();
             if id.name().is_some() {
                 map.entry(&id, &value);

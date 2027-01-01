@@ -60,8 +60,10 @@ impl Drop for DialIo {
                 let mut cx = Context::from_waker(Waker::noop());
                 // Pending is ordinary cancellation. Only a completed failure is reported.
                 if let Poll::Ready(Err(e)) = Pin::new(&mut io).poll_close(&mut cx) {
-                    crate::reports::Report::Cleanup(crate::model::WsCleanup::DialClose(e.kind()))
-                        .send(self.connection);
+                    crate::reports::Report::Cleanup(crate::model::WsCleanup::DialClose(
+                        straumr_host::failure::io_code(&e),
+                    ))
+                    .send(self.connection);
                 }
             });
         }

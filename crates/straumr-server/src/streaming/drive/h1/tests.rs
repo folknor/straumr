@@ -117,7 +117,7 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
                 ..
             } => u64::MAX,
             ListenerEvent::NoThread { kind } => {
-                assert_eq!(kind, io::ErrorKind::OutOfMemory);
+                assert_eq!(kind, io::ErrorKind::OutOfMemory.into());
                 0
             }
             ListenerEvent::Refused {

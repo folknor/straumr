@@ -204,8 +204,9 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
             // The errors are the writer's as well, and so is their drop.
             let (write, flush) = straumr_base::ambient::foreign(|| {
                 let write = write_line(&mut *sink, line.as_bytes(), &mut partial);
-                let write = write.err().map(|e| e.kind());
-                (write, sink.flush().err().map(|e| e.kind()))
+                let code = |e: std::io::Error| straumr_host::failure::io_code(&e);
+                let write = write.err().map(code);
+                (write, sink.flush().err().map(code))
             });
             drop(line);
             out = self.writer.lock();
@@ -344,7 +345,7 @@ mod tests {
 
         let sink = WriterKeyLog::new(Sink(true));
         let id = sink.status().sink;
-        let error = std::io::ErrorKind::Other;
+        let error = straumr_base::IoCode::from(std::io::ErrorKind::Other);
         let both = KeyLogFailure::Both {
             write: error,
             flush: error,
@@ -419,7 +420,7 @@ mod tests {
             });
             assert_eq!(
                 sink.status().failure,
-                Some(KeyLogFailure::Write(std::io::ErrorKind::WriteZero))
+                Some(KeyLogFailure::Write(std::io::ErrorKind::WriteZero.into()))
             );
         }
         sink.writer_lock_for_test().sink.as_mut().unwrap().remaining = usize::MAX;
@@ -528,7 +529,7 @@ mod tests {
         log_one(&log);
         assert_eq!(
             log.status().failure,
-            Some(KeyLogFailure::Write(std::io::ErrorKind::Interrupted))
+            Some(KeyLogFailure::Write(std::io::ErrorKind::Interrupted.into()))
         );
         assert_eq!(log.writer_lock_for_test().sink().0, 9);
     }
@@ -654,7 +655,7 @@ mod tests {
                 if let Some(crate::telemetry::Event::TlsKeyLogFailed { sink, failure }) =
                     event.get()
                     && sink == observed.status().sink
-                    && failure == KeyLogFailure::Flush(std::io::ErrorKind::BrokenPipe)
+                    && failure == KeyLogFailure::Flush(std::io::ErrorKind::BrokenPipe.into())
                 {
                     panic!("observer failed");
                 }

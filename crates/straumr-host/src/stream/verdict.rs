@@ -166,6 +166,14 @@ pub fn conclude(error: io::Error) -> io::Error {
 /// What [`conclude`] puts around an error that was no timeout.
 struct Concluded(straumr_base::IoCause);
 
+/// Both final classifications retain the system cause. Only Over is a timeout.
+pub(crate) fn original_failure(error: &io::Error) -> Option<&io::Error> {
+    ended_by(error).or_else(|| {
+        let concluded = error.get_ref()?.downcast_ref::<Concluded>()?;
+        Some(&*concluded.0)
+    })
+}
+
 impl fmt::Display for Concluded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the call was given up and cannot be made again")

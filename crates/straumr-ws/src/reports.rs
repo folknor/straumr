@@ -13,7 +13,7 @@ pub(crate) enum Report {
     PingAllocationFailed,
     Failed(Role, WsFailure),
     Refused(PolicyRefusal),
-    RefusalWriteFailed(std::io::ErrorKind),
+    RefusalWriteFailed(straumr_base::IoCode),
     CloseTimeout,
     WriteTimeout,
     PongSuppressed,
@@ -131,7 +131,10 @@ mod deferred {
             Report::Failed(Role::Server, WsFailure::AllocationFailed),
             Report::Failed(Role::Server, WsFailure::MessageTimeout),
             Report::Failed(Role::Server, WsFailure::IdleTimeout),
-            Report::RefusalWriteFailed(std::io::ErrorKind::BrokenPipe),
+            Report::RefusalWriteFailed(straumr_base::IoCode {
+                kind: std::io::ErrorKind::BrokenPipe,
+                raw: None,
+            }),
         ];
     }
 

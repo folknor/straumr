@@ -445,7 +445,23 @@ impl ConnectError {
             ConnectReason::Setup(peer, error) => match (error.tls(), error.fault()) {
                 (Some(e), _) => Some(Known::Tls(*peer, e.clone())),
                 (None, crate::tls::TlsSetupFault::Policy) => None,
-                (None, fault) => Some(Known::Told(ConnectFailure::Local(Some(fault.io_kind())))),
+                (None, fault) => {
+                    let raw = match &**error {
+                        crate::tls::TlsSetupError::Worker(e) => {
+                            straumr_host::failure::io_code(e).raw
+                        }
+                        crate::tls::TlsSetupError::Roots(e) => {
+                            e.shortage().and_then(io::Error::raw_os_error)
+                        }
+                        _ => None,
+                    };
+                    Some(Known::Told(ConnectFailure::Local(Some(
+                        straumr_base::IoCode {
+                            kind: fault.io_kind(),
+                            raw,
+                        },
+                    ))))
+                }
             },
             _ => None,
         };
@@ -562,7 +578,7 @@ impl ConnectError {
         let io = self
             .source()
             .and_then(|s| s.downcast_ref::<io::Error>())
-            .map(io::Error::kind);
+            .map(straumr_host::failure::io_code);
         match self.kind() {
             ErrorKind::Invalid => F::Invalid,
             ErrorKind::Local(_) => F::Local(io),

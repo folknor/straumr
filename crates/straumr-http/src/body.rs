@@ -739,7 +739,7 @@ mod blocking_tests {
                 events,
                 [straumr_host::telemetry::Event::ThreadStartFailed {
                     role: ThreadRole::Read,
-                    kind: error.kind()
+                    kind: error.into()
                 }]
             );
             let mut next = Body::reader_on(service.clone(), io::empty(), None).open();
@@ -837,7 +837,7 @@ mod blocking_tests {
         assert!(error.body_failure().is_none());
         assert_eq!(
             error.diagnostic(),
-            crate::model::HttpFailure::Local(Some(io::ErrorKind::QuotaExceeded))
+            crate::model::HttpFailure::Local(Some(io::ErrorKind::QuotaExceeded.into()))
         );
         assert_eq!(io::Error::from(error).kind(), io::ErrorKind::QuotaExceeded);
         drop(queued);

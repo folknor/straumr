@@ -216,8 +216,10 @@ pub fn failure_cause(error: &io::Error) -> crate::model::TlsCause {
         StreamFailure::Tls(error) | StreamFailure::Truncated(error) => {
             TlsCause::Tls(error.diagnostic())
         }
-        StreamFailure::Transport(error) => TlsCause::Transport(error.kind()),
-        StreamFailure::Wait(e) => TlsCause::Wait(e.kind()),
+        StreamFailure::Transport(error) => {
+            TlsCause::Transport(straumr_host::failure::io_code(error))
+        }
+        StreamFailure::Wait(e) => TlsCause::Wait(straumr_host::failure::io_code(e)),
         StreamFailure::EarlierPanic => TlsCause::EarlierPanic,
         StreamFailure::Unmarked => TlsCause::Unknown,
         StreamFailure::PeerClosed => TlsCause::PeerClosed,
@@ -356,7 +358,7 @@ mod tests {
         assert_eq!(failure_cause(&closed(true)), TlsCause::PeerClosed);
         assert_eq!(
             failure_cause(&wait(ErrorKind::TimedOut.into())),
-            TlsCause::Wait(ErrorKind::TimedOut)
+            TlsCause::Wait(ErrorKind::TimedOut.into())
         );
         assert_eq!(failure_cause(&closed(false)), TlsCause::Closed);
         for error in [
@@ -372,7 +374,7 @@ mod tests {
             closed(false),
             io::Error::other("transport"),
         ] {
-            let expected = TlsCause::Transport(error.kind());
+            let expected = TlsCause::Transport(straumr_host::failure::io_code(&error));
             assert_eq!(failure_cause(&Failure::terminal(error).error()), expected);
         }
     }

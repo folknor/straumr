@@ -75,13 +75,13 @@ straumr_diagnostics::events! {Event {
         queued: bool,
         /// One before it failed, or was abandoned by whoever began it.
         retry: bool,
-        failure: Option<std::io::ErrorKind>,
+        failure: Option<straumr_base::IoCode>,
     } => Meta::new(Debug, None),
     /// A caller joined an unfinished trust load, possibly one abandoned by its leader.
     DialRootJoined { abandoned: bool, } => Meta::new(Debug,None),
     /// A caller found the waiting list of an unfinished trust load full, so its connection failed.
     /// The load goes on for those who wait.
     DialRootJoinRefused {
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Warn, None),
 }}

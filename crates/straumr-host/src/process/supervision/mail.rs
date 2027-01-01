@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) struct Mail {
-    pub(super) refused: Option<io::ErrorKind>,
+    pub(super) refused: Option<straumr_base::IoCode>,
     pub(super) untold: straumr_diagnostics::queue::Queue<Event>,
     /// Whether a thread is there that tells them.
     pub(super) telling: bool,
@@ -43,7 +43,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             mail = self.mail.lock();
             mail.telling = false;
             // It has a place of its own, which the last refusal takes.
-            if mail.refused.replace(error.kind()).is_some() {
+            if mail.refused.replace((&error).into()).is_some() {
                 mail.untold.omit(straumr_diagnostics::Level::Warn);
             }
             mail.again = Some(now + self.policy.reporter_retry);
@@ -66,7 +66,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             drop(mail);
             contain(|| straumr_diagnostics::emit(event));
             if let Some(kind) = refused {
-                contain(|| straumr_diagnostics::emit(REPORTER.refusal(&kind.into())));
+                contain(|| straumr_diagnostics::emit(REPORTER.refusal(kind)));
             }
             if let Some(loss) = lost {
                 contain(|| straumr_diagnostics::emit(loss));

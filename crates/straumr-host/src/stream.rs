@@ -46,6 +46,7 @@ pub use ending::{Confirmation, Delivery, EndCall, OutputEnd, Punctual, WriteEnd}
 pub use exchange::{Exchanged, Look, Step, exchange};
 pub use loss::{ask_past_loss, read_past_loss, read_until_loss, say_loss, waits_past_loss};
 pub use suspension::without_waiting;
+pub(crate) use verdict::original_failure;
 pub use verdict::{
     AfterRead, AfterWrite, Terminal, after_read, after_write, conclude, deferred, ended_by,
     lasting, news_of_loss, over, poll_again, poll_stream, recalled, terminal_timeout, timed_out,

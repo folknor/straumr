@@ -12,12 +12,38 @@ use std::fmt;
 
 use crate::grammar::is_token;
 
+use crate::tuning::{PREVIEW, PREVIEW_NAME_BYTES};
+
+/// Show up to eight names, never field values. Each pair supplies the raw
+/// name and whether the field is sensitive. The total counts repeated fields.
+/// Supplying a fresh iterator keeps pretty printing and repeated formatting
+/// independent, even for maps whose iterators cannot be cloned.
+pub fn header_names<'a, I: Iterator<Item = (&'a [u8], bool)>>(
+    total: usize,
+    fields: impl Fn() -> I,
+) -> impl fmt::Debug {
+    fmt::from_fn(move |f| {
+        let mut list = f.debug_list();
+        for (bytes, sensitive) in fields().take(PREVIEW) {
+            if sensitive {
+                list.entry(&"..");
+            } else {
+                list.entry(&Name(bytes));
+            }
+        }
+        if total > PREVIEW {
+            list.entry(&format_args!("{} omitted", total - PREVIEW));
+        }
+        list.finish()
+    })
+}
+
 pub(crate) fn preview<T: fmt::Debug>(
     f: &mut fmt::Formatter<'_>,
     mut items: impl Iterator<Item = T>,
 ) -> fmt::Result {
     let mut list = f.debug_list();
-    list.entries(items.by_ref().take(8));
+    list.entries(items.by_ref().take(PREVIEW));
     if items.next().is_some() {
         list.finish_non_exhaustive()
     } else {
@@ -28,7 +54,7 @@ pub(crate) fn preview<T: fmt::Debug>(
 pub(crate) struct Method<'a>(pub(crate) &'a crate::Method);
 impl fmt::Debug for Method<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.as_str().len() > 64 {
+        if self.0.as_str().len() > PREVIEW_NAME_BYTES {
             Hidden(self.0.as_str().as_bytes()).fmt(f)
         } else {
             self.0.fmt(f)
@@ -51,7 +77,7 @@ pub(crate) struct Name<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Name<'a> {
     pub(crate) fn text(&self) -> Option<&'a str> {
-        if self.0.len() > 64 {
+        if self.0.len() > PREVIEW_NAME_BYTES {
             return None;
         }
         is_token(self.0.strip_prefix(b":").unwrap_or(self.0))
@@ -73,6 +99,39 @@ impl fmt::Debug for Name<'_> {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn previews_bound_names_and_hide_marked_fields() {
+        let names = [
+            (b"visible".as_slice(), false),
+            (b"x-private", true),
+            (b"bad\nname", false),
+            (b"\xff", false),
+            (&[b'x'; 64], false),
+            (&[b'y'; 65], false),
+            (b"", false),
+            (b"last", false),
+            (b"ninth", false),
+        ];
+        let shown = header_names(names.len(), || names.iter().copied());
+        for text in [format!("{shown:?}"), format!("{shown:#?}")] {
+            for present in [
+                "visible",
+                "<8 bytes>",
+                "<1 bytes>",
+                &"x".repeat(64),
+                "<65 bytes>",
+                "<0 bytes>",
+                "last",
+                "1 omitted",
+            ] {
+                assert!(text.contains(present), "{text}");
+            }
+            for absent in ["private", "bad", "yyy", "ninth"] {
+                assert!(!text.contains(absent), "{text}");
+            }
+        }
+    }
 
     #[test]
     fn a_name_is_shown_only_if_it_is_one() {

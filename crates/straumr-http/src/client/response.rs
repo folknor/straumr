@@ -75,7 +75,7 @@ impl std::fmt::Debug for Response {
             .field("protocol", &self.protocol)
             .field("handshake", &self.handshake)
             .field("redirect_refused", &self.redirect_refused)
-            .field("headers", &crate::request::DebugHeaders(&self.headers))
+            .field("headers", &crate::request::debug_headers(&self.headers))
             .finish_non_exhaustive()
     }
 }

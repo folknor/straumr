@@ -189,8 +189,10 @@ fn accept_by<S: Punctual>(
                         // The refusal is out, and nobody comes back to end this.
                         AfterWrite::NoRoom | AfterWrite::Deferred | AfterWrite::Final => {}
                     }
-                    crate::reports::Report::Cleanup(crate::model::WsCleanup::Goodbye(e.kind()))
-                        .send(phase_id);
+                    crate::reports::Report::Cleanup(crate::model::WsCleanup::Goodbye(
+                        straumr_host::failure::io_code(&e),
+                    ))
+                    .send(phase_id);
                 }
                 stream
                     .shut_output()

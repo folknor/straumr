@@ -78,8 +78,15 @@ async fn every_address_refuses() {
     let failed = Event::HttpDialFailed {
         connection,
         stage: Some(Stage::Dial),
-        cause: HttpFailure::Unreachable(std::io::ErrorKind::ConnectionRefused),
+        cause: error.diagnostic(),
     };
+    assert!(matches!(
+        error.diagnostic(),
+        HttpFailure::Unreachable(straumr_base::IoCode {
+            kind: std::io::ErrorKind::ConnectionRefused,
+            raw: Some(_)
+        })
+    ));
     assert_eq!(
         failed.subject(),
         Some(EventSubject::Connection(connection.id))
@@ -140,7 +147,7 @@ async fn a_failure_that_two_share() {
     let failed = Event::HttpDialFailed {
         connection,
         stage: Some(Stage::Dial),
-        cause: HttpFailure::Silent(std::io::ErrorKind::TimedOut),
+        cause: HttpFailure::Silent(std::io::ErrorKind::TimedOut.into()),
     };
     assert_eq!(
         told(),

@@ -49,7 +49,9 @@ fn run_web_diagnostics_reach_the_observer() {
         // It cannot be opened as a file.
         let lock = crate::local::lock_name(&scratch.path().join("s.sock")).unwrap();
         std::fs::create_dir(&lock).unwrap();
-        let kind = io::ErrorKind::IsADirectory;
+        let error_code = io::Error::from(rustix::io::Errno::ISDIR);
+        assert_eq!(error_code.kind(), io::ErrorKind::IsADirectory);
+        let kind = (&error_code).into();
         let bound = crate::local::bind(scratch.path().join("s.sock")).unwrap();
         let binding = bound.1.binding;
         drop(bound);
@@ -67,7 +69,7 @@ fn run_web_diagnostics_reach_the_observer() {
         );
         expected.push(Event::ServerSocketCleanupFailed {
             binding,
-            kind: error.kind(),
+            kind: (&error).into(),
         });
     }
     #[cfg(feature = "tokio")]

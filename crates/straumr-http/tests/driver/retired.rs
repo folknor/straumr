@@ -274,6 +274,6 @@ fn a_failed_write_that_nobody_waits_for() {
     else {
         unreachable!()
     };
-    let broken = HttpFailure::Transport(Some(io::ErrorKind::BrokenPipe));
+    let broken = HttpFailure::Transport(Some(io::ErrorKind::BrokenPipe.into()));
     assert_eq!((end, requests), (failed(broken), 1));
 }

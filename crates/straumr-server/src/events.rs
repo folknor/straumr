@@ -8,6 +8,25 @@
 //! end once the server is done and nothing is left to report, whatever requests
 //! the application has kept.
 mod event;
+
+/// Follow only our own operation labels. Application errors can have unrelated
+/// causes and calling their source methods could invoke application code.
+pub(crate) fn io_code(error: &std::io::Error) -> straumr_base::IoCode {
+    let cause = crate::time::said(error);
+    #[cfg(feature = "web")]
+    let cause = cause
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<crate::blocking::park::WatchError>())
+        .map_or(cause, |e| &e.source);
+    let cause = cause
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<crate::blocking::WakeError>())
+        .map_or(cause, |e| &e.error);
+    straumr_base::IoCode {
+        kind: error.kind(),
+        ..straumr_host::failure::io_code(cause)
+    }
+}
 mod reported;
 /// Between a listener and HTTP, in [`ListensOn`].
 pub use crate::model::ServerSecurity as Security;

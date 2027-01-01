@@ -16,6 +16,10 @@ fn what_is_printed_is_not_what_others_wrote() {
         assert!(!shown.contains("SECRET") && !shown.contains("Theirs"));
         assert!(shown.contains("Other"));
     }
+    let system = Reported::new(
+        straumr_host::failure::SocketOperation::Wait.failed(io::Error::from_raw_os_error(24)),
+    );
+    assert!(format!("{system:?}").contains("Some(24)"));
     // The error is still there, for whoever asks for it.
     assert_eq!(owned.to_string(), "SECRET");
     assert!(

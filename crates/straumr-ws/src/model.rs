@@ -49,15 +49,15 @@ pub enum WsCleanup {
     /// The failure Close could not be allocated.
     CloseAllocation,
     /// The TLS refusal goodbye failed.
-    Goodbye(std::io::ErrorKind),
+    Goodbye(straumr_base::IoCode),
     /// The transport failed to end its output.
-    Shutdown(std::io::ErrorKind),
+    Shutdown(straumr_base::IoCode),
     /// A refusal drain read failed.
-    Discard(std::io::ErrorKind),
+    Discard(straumr_base::IoCode),
     /// The bounded refusal drain reached its byte limit.
     DrainLimit,
     /// The deadline ended refusal cleanup.
     Expired,
     /// A usable, flushed stream failed its one close attempt during dial cancellation.
-    DialClose(std::io::ErrorKind),
+    DialClose(straumr_base::IoCode),
 }

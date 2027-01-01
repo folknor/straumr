@@ -15,7 +15,7 @@ fn fatal_accept_keeps_listener_and_kind() {
         Event::ServerAcceptFailed {
             server: Some(id),
             listener: crate::ListenerId(3),
-            kind: io::ErrorKind::InvalidInput,
+            kind: straumr_base::IoCode { kind: io::ErrorKind::InvalidInput, raw: None },
         } if id==server
     ));
     assert_eq!(told.level(), Level::Error);
@@ -25,7 +25,12 @@ fn fatal_accept_keeps_listener_and_kind() {
 fn listener_address_failure_survives_projection() {
     let kind = io::ErrorKind::NotConnected;
     let transport = ListenerTransport::tcp(Err(kind.into()));
-    assert_eq!(transport, ListenerTransport::Tcp { address: Err(kind) });
+    assert_eq!(
+        transport,
+        ListenerTransport::Tcp {
+            address: Err(kind.into())
+        }
+    );
     let local = ListensOn {
         listener: crate::ListenerId(1),
         transport,
@@ -34,6 +39,6 @@ fn listener_address_failure_survives_projection() {
     assert!(
         matches!(local.diagnostic(Some(straumr_base::ids::ServerId::next())), crate::telemetry::Event::ServerListening {
         transport: crate::model::ServerTransport::Tcp { port: Err(k) }, ..
-    } if k == kind)
+    } if k == kind.into())
     );
 }

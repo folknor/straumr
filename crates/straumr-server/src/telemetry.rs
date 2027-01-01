@@ -49,14 +49,14 @@ straumr_diagnostics::events! {Event {
     ServerAcceptFailed {
         server: Option<ServerId>,
         listener: ListenerId,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Error, server.map(Subject::Server)),
     /// This listener could not accept, and tries again. Once per streak, whose end is
     /// [`ServerRecovered`](Self::ServerRecovered).
     ServerAcceptRetry {
         server: Option<ServerId>,
         listener: ListenerId,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Warn, server.map(Subject::Server)),
     ServerAccepted {
         connection: ServerConnection,
@@ -81,7 +81,7 @@ straumr_diagnostics::events! {Event {
         connection: ServerConnection,
         cause: FailureCause,
         phase: ServerPhase,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => cause.metadata(connection),
     /// This connection was told to make room for a peer that waits. There is one for each that
     /// was, however many were chosen at once.
@@ -109,17 +109,17 @@ straumr_diagnostics::events! {Event {
     /// A panic interrupted the poller. The server retries with the same pending batch.
     ServerPollPanicked { server: Option<ServerId>, } => Meta::new(Error,server.map(Subject::Server)),
     /// The server's worker pool could not start a thread. Once per streak.
-    ServerNoThread { server: Option<ServerId>, kind: std::io::ErrorKind, } => Meta::new(Warn,server.map(Subject::Server)),
+    ServerNoThread { server: Option<ServerId>, kind: straumr_base::IoCode, } => Meta::new(Warn,server.map(Subject::Server)),
     /// The system does not watch the socket of a parked connection. Once per streak: this is the
     /// connection that began it.
     ServerPollRegistrationFailed {
         connection: ServerConnection,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Warn, connection.id.map(Subject::Connection)),
     /// The operating system failed to remove a socket watch.
     ServerPollRemovalFailed {
         connection: ServerConnection,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Warn, connection.id.map(Subject::Connection)),
     /// A Unix socket bind or cleanup could not lock the path. Without the lock
     /// only a free name can be bound and cleanup skips removal. `WouldBlock` means that somebody
@@ -128,19 +128,19 @@ straumr_diagnostics::events! {Event {
     ServerPathLockUnavailable {
         binding: BindingId,
         operation: PathOperation,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Warn, Some(Subject::SocketBinding(binding))),
     /// The listener loop is ending.
     ServerPollWaitFatal {
         server: Option<ServerId>,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Error, server.map(Subject::Server)),
     /// The wait will be retried. Once per streak, whose end is
     /// [`ServerRecovered`](Self::ServerRecovered).
     ServerPollWaitFailed {
         server: Option<ServerId>,
         waits_for: ServerWaitsFor,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Warn, server.map(Subject::Server)),
     ServerLingerLimit {
         connection: ServerConnection,
@@ -190,7 +190,7 @@ straumr_diagnostics::events! {Event {
     /// The file of a Unix socket is still there although its server has ended.
     ServerSocketCleanupFailed {
         binding: BindingId,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => Meta::new(Warn, Some(Subject::SocketBinding(binding))),
     ServerStopping {
         server: Option<ServerId>,
@@ -216,7 +216,7 @@ straumr_diagnostics::events! {Event {
         connection: ServerConnection,
         phase: ServerPhase,
         cause: FailureCause,
-        kind: std::io::ErrorKind,
+        kind: straumr_base::IoCode,
     } => cause.metadata(connection),
     ServerStubUnmatched {
         connection: ServerConnection,

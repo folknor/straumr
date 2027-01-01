@@ -16,6 +16,24 @@ pub fn raw_os_error(error: &io::Error) -> Option<i32> {
     primary(error).raw_os_error()
 }
 
+/// Keep the outer classification even when a terminal timeout was remapped.
+/// Follow only host wrappers, never application-provided source chains.
+pub fn io_code(error: &io::Error) -> straumr_base::IoCode {
+    let cause = primary(error);
+    #[cfg(feature = "stream")]
+    let cause = {
+        let mut inner = cause;
+        while let Some(original) = crate::stream::original_failure(inner) {
+            inner = primary(original);
+        }
+        inner
+    };
+    straumr_base::IoCode {
+        kind: error.kind(),
+        raw: cause.raw_os_error(),
+    }
+}
+
 /// Whether the error says that the peer has left, or that nobody is connected.
 ///
 /// A socket reset can arrive as an abort on Windows. A synthetic abort
@@ -121,6 +139,38 @@ mod tests {
         }
         assert!(!spawn_exhausted(&io::ErrorKind::WouldBlock.into()));
         assert!(!poll_shortage(&io::ErrorKind::InvalidInput.into()));
+    }
+
+    #[test]
+    fn socket_diagnostics_keep_both_codes_separate() {
+        let operation = SocketOperation::Connect;
+        let error = SocketError {
+            operation,
+            cause: operation.failed(io::Error::from_raw_os_error(24)).into(),
+            cleanup: Some(io::Error::from_raw_os_error(13).into()),
+        };
+        let report = error.summary();
+        assert_eq!(report.kind.raw, Some(24));
+        assert_eq!(report.cleanup.unwrap().raw, Some(13));
+    }
+
+    #[cfg(all(unix, feature = "stream"))]
+    #[test]
+    fn final_reports_keep_the_outer_kind_and_the_inner_code() {
+        use io::ErrorKind::{ConnectionAborted, Other};
+        use rustix::io::Errno;
+        let op = SocketOperation::Wait;
+        for (errno, kind) in [(Errno::TIMEDOUT, ConnectionAborted), (Errno::INTR, Other)] {
+            let error = op.failed(crate::stream::conclude(op.failed(errno.into())));
+            assert_eq!(
+                io_code(&error),
+                straumr_base::IoCode {
+                    kind,
+                    raw: Some(errno.raw_os_error())
+                }
+            );
+            assert_eq!(io_code(&io::Error::other(error)).raw, None);
+        }
     }
 
     #[test]

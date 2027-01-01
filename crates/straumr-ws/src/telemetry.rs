@@ -66,8 +66,8 @@ straumr_diagnostics::events! {Event {
     WsRefusalWriteFailed {
         /// Connection that owns the WebSocket.
         connection: ConnectionId,
-        /// Operating system error category.
-        kind: std::io::ErrorKind,
+        /// I/O category and optional system code.
+        kind: straumr_base::IoCode,
     } => Meta::new(Debug, Some(Subject::Connection(connection))),
     /// A write deadline expired.
     WsWriteTimeout {

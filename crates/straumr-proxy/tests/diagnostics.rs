@@ -298,13 +298,19 @@ fn run_failures_before_and_after_route_attempts() {
     let routes = Resolver::routes(vec![Route::Proxy(proxy)]);
     let c = client(HttpConnector::new(ProxyConnector::new(routes)));
     let sent = c.send(Request::get("http://example.invalid/").build().unwrap());
-    let number = sent.err().unwrap().connection().unwrap();
+    let error = sent.err().unwrap();
+    let number = error.connection().unwrap();
     let refused = std::io::ErrorKind::ConnectionRefused;
+    let HttpFailure::Unreachable(code) = error.diagnostic() else {
+        panic!("{error:?}")
+    };
+    assert_eq!(code.kind, refused);
+    assert!(code.raw.is_some());
     let told = process_events::drain();
     let failed = straumr_http::telemetry::Event::HttpDialFailed {
         connection: number,
         stage: Some(HttpDialStage::Dial),
-        cause: HttpFailure::Unreachable(refused),
+        cause: HttpFailure::Unreachable(code),
     };
     assert_eq!(
         told.last().and_then(straumr_diagnostics::Event::get),

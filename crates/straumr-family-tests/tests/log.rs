@@ -57,7 +57,7 @@ fn each_event_level_can_enable_diagnostics() {
         Event::new(straumr_sftp::telemetry::Event::SftpPipeFailed {
             session,
             op,
-            kind: std::io::ErrorKind::BrokenPipe,
+            kind: std::io::ErrorKind::BrokenPipe.into(),
         })
     };
     let server = Some(straumr_base::ids::ServerId::next());
@@ -72,7 +72,7 @@ fn each_event_level_can_enable_diagnostics() {
             connection,
             cause: FailureCause::Tls(failure),
             phase: ServerPhase::Handshake,
-            kind: std::io::ErrorKind::InvalidData,
+            kind: std::io::ErrorKind::InvalidData.into(),
         })
     };
     let drained = |survivors| {
@@ -88,7 +88,7 @@ fn each_event_level_can_enable_diagnostics() {
     let accepting = |fails| {
         let listener = connection.listener;
         if fails {
-            let kind = std::io::ErrorKind::Other;
+            let kind = (&std::io::Error::from_raw_os_error(24)).into();
             return Event::new(straumr_server::telemetry::Event::ServerAcceptRetry {
                 server,
                 listener,
@@ -125,7 +125,7 @@ fn each_event_level_can_enable_diagnostics() {
                 owner: ProcessOwner::SftpSession(session),
                 pid: straumr_host::process::ProcessId(7),
                 op: ProcessStopOp::Kill,
-                kind: std::io::ErrorKind::PermissionDenied,
+                kind: std::io::ErrorKind::PermissionDenied.into(),
             }),
         ),
         (
@@ -215,6 +215,13 @@ fn each_event_level_can_enable_diagnostics() {
         assert_eq!((asked(), &events[..]), (before, &[event][..]));
         assert!(LOGGER.0.lock().unwrap().is_none());
     }
+    log::set_max_level(log::LevelFilter::Warn);
+    straumr_diagnostics::dispatch(&accepting(true));
+    let rendered = MESSAGE.lock().unwrap().clone();
+    assert!(
+        rendered.contains("ServerAcceptRetry") && rendered.contains("raw: Some(24)"),
+        "{rendered}"
+    );
     log::set_max_level(log::LevelFilter::Error);
     straumr_diagnostics::dispatch(&handshake(TlsFailure::Internal));
     assert!(MESSAGE.lock().unwrap().starts_with(&format!(

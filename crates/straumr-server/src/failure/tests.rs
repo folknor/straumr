@@ -671,7 +671,7 @@ fn only_the_listener_attributes_the_socket_operation() {
         panic!()
     };
     assert_eq!(failure.operation, operation);
-    assert_eq!(failure.kind, error.kind());
+    assert_eq!(failure.kind, error.kind().into());
     let reset = operation.failed(io::ErrorKind::ConnectionReset.into());
     assert_eq!(FailureCause::socket_setup(&reset), FailureCause::Transport);
     let refused = operation.failed(io::Error::from_raw_os_error(13));

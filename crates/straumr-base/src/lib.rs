@@ -15,6 +15,30 @@ pub mod cf;
 mod described;
 #[cfg(feature = "entropy")]
 pub mod entropy;
+/// The copyable part of an I/O failure for diagnostics. No payload or message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct IoCode {
+    /// Classification of the reported operation.
+    pub kind: std::io::ErrorKind,
+    /// System code of its primary cause, when available.
+    pub raw: Option<i32>,
+}
+
+impl From<&std::io::Error> for IoCode {
+    fn from(error: &std::io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            raw: error.raw_os_error(),
+        }
+    }
+}
+
+impl From<std::io::ErrorKind> for IoCode {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        Self { kind, raw: None }
+    }
+}
+
 mod line;
 mod lock;
 mod locks;

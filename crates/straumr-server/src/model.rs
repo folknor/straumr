@@ -18,7 +18,7 @@ pub struct ServerConnection {
 #[non_exhaustive]
 pub enum ServerTransport {
     Tcp {
-        port: Result<u16, std::io::ErrorKind>,
+        port: Result<u16, straumr_base::IoCode>,
     },
     Unix,
 }
@@ -56,6 +56,7 @@ pub enum ServerStreak {
     Wait(ServerWaitsFor),
     Poller,
     Worker,
+    /// Recovery groups failures by category. Several system codes can share a streak.
     Registration {
         listener: ListenerId,
         kind: std::io::ErrorKind,
@@ -149,10 +150,10 @@ pub enum StubPhase {
 /// Why the blocking handler must sample its client until this wait ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandlerWaitFailure {
-    Open(std::io::ErrorKind),
-    Poll(std::io::ErrorKind),
+    Open(straumr_base::IoCode),
+    Poll(straumr_base::IoCode),
     Descriptor,
-    Drain(std::io::ErrorKind),
+    Drain(straumr_base::IoCode),
 }
 
 /// Why a newly accepted connection did not receive a place.

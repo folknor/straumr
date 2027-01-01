@@ -123,7 +123,7 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
                             .map(SocketError::summary)
                             .unwrap_or(SocketFailure {
                                 operation: Op::Connect,
-                                kind: e.kind(),
+                                kind: straumr_host::failure::io_code(&e),
                                 cleanup: None,
                             });
                     straumr_diagnostics::report!(crate::telemetry::Event::DialPortRejected {
@@ -419,7 +419,7 @@ mod tests {
                         ),
                         failure: SocketFailure {
                             operation: Op::Connect,
-                            kind: AddrInUse,
+                            kind: AddrInUse.into(),
                             cleanup: None
                         },
                         retry: index + 1 < made,

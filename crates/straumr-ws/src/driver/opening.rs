@@ -412,15 +412,17 @@ impl OpeningPhase for Server {
         use ServerState::*;
         let report = |event| Report::Cleanup(event).send(self.id);
         let failure = match &done {
-            Failed(_, e) | Stopped(_, HandBack(e, _)) => Some(e.kind()),
+            Failed(_, e) | Stopped(_, HandBack(e, _)) => Some(straumr_host::failure::io_code(e)),
             _ => None,
         };
         match self.state {
             Refusing(reason, _) => {
                 if whole.passed(now).unwrap_or(true) || failure.is_some() || matches!(done, Expired)
                 {
-                    Report::RefusalWriteFailed(failure.unwrap_or(io::ErrorKind::TimedOut))
-                        .send(self.id);
+                    Report::RefusalWriteFailed(
+                        failure.unwrap_or_else(|| io::ErrorKind::TimedOut.into()),
+                    )
+                    .send(self.id);
                     return Some(Err(Error::Request(reason)));
                 }
                 match done {

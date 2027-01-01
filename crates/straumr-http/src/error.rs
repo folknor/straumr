@@ -616,7 +616,9 @@ impl Error {
         let io = source.and_then(|source| source.downcast_ref::<io::Error>());
         match event {
             EventRule::Local(local) => match local {
-                LocalKind::Thread => HttpFailure::WorkerRefused(io.map(io::Error::kind)),
+                LocalKind::Thread => {
+                    HttpFailure::WorkerRefused(io.map(straumr_host::failure::io_code))
+                }
                 LocalKind::Task => HttpFailure::TaskCancelled,
                 LocalKind::Random
                 | LocalKind::Tls
@@ -628,9 +630,11 @@ impl Error {
                 | LocalKind::DecoderAllocation
                 | LocalKind::LoginProvider
                 | LocalKind::ProxyCapacity
-                | LocalKind::ProxyLookup => HttpFailure::Local(io.map(io::Error::kind)),
+                | LocalKind::ProxyLookup => {
+                    HttpFailure::Local(io.map(straumr_host::failure::io_code))
+                }
             },
-            EventRule::Transport => HttpFailure::Transport(io.map(io::Error::kind)),
+            EventRule::Transport => HttpFailure::Transport(io.map(straumr_host::failure::io_code)),
             EventRule::Tls(peer) => tls_event(
                 peer,
                 io.map_or(TlsCause::Unknown, straumr_tls::failure_cause),

@@ -99,6 +99,22 @@ impl Turn {
 /// The duty to say what comes of an attempt.
 type Claim = Sender<Arc<Result<RootCertStore, RootsError>>>;
 
+// The loader exposes an I/O error directly for a stopped load, and
+// through a SkipReason when no usable root was found.
+fn root_code(error: &RootsError) -> straumr_base::IoCode {
+    let raw = std::error::Error::source(error)
+        .and_then(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .or_else(|| cause.source()?.downcast_ref::<io::Error>())
+        })
+        .and_then(io::Error::raw_os_error);
+    straumr_base::IoCode {
+        kind: error.kind(),
+        raw,
+    }
+}
+
 impl Configured {
     fn within(places: Arc<Places>) -> Self {
         Self {
@@ -180,7 +196,7 @@ impl Configured {
             match action {
                 Action::Join(result) => {
                     let outcome = result.inspect_err(|e| {
-                        report!(Event::DialRootJoinRefused { kind: e.kind() });
+                        report!(Event::DialRootJoinRefused { kind: e.into() });
                     })?;
                     if turn.waiting {
                         report!(Event::DialRootJoined {
@@ -215,11 +231,8 @@ impl Configured {
                             // panic: Report the failure before resuming on the worker.
                             let outcome = std::panic::catch_unwind(load);
                             let failure = match &outcome {
-                                Ok(result) => result
-                                    .as_ref()
-                                    .err()
-                                    .map(|e| io::Error::from(e.clone()).kind()),
-                                Err(_) => Some(io::ErrorKind::Other),
+                                Ok(result) => result.as_ref().err().map(root_code),
+                                Err(_) => Some(io::ErrorKind::Other.into()),
                             };
                             report!(Event::DialRootLoad {
                                 queued,
@@ -238,7 +251,7 @@ impl Configured {
                         report!(Event::DialRootLoad {
                             queued,
                             retry,
-                            failure: Some(e.kind())
+                            failure: Some(e.into())
                         });
                     })?;
                     return outcome.map_err(io::Error::from);
@@ -384,7 +397,7 @@ mod tests {
         assert_eq!(
             events,
             [Event::DialRootJoinRefused {
-                kind: io::ErrorKind::QuotaExceeded,
+                kind: io::ErrorKind::QuotaExceeded.into(),
             }]
         );
 
@@ -416,7 +429,7 @@ mod tests {
             [Event::DialRootLoad {
                 queued: false,
                 retry: false,
-                failure: Some(io::ErrorKind::QuotaExceeded),
+                failure: Some(io::ErrorKind::QuotaExceeded.into()),
             }]
         );
         drop(waiter);
@@ -436,7 +449,7 @@ mod tests {
             [Event::DialRootLoad {
                 queued: true,
                 retry: true,
-                failure: Some(io::ErrorKind::QuotaExceeded),
+                failure: Some(io::ErrorKind::QuotaExceeded.into()),
             }]
         );
         assert!(block_on(poll_once(group_place(&group))).unwrap().is_ok());

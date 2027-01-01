@@ -157,7 +157,7 @@ async fn session_events() {
         let failure = Event::SftpPipeFailed {
             session,
             op,
-            kind: ErrorKind::BrokenPipe,
+            kind: ErrorKind::BrokenPipe.into(),
         };
         assert_eq!(
             seen.iter().filter(|e| **e == failure).count(),
@@ -196,7 +196,7 @@ fn check_dead(error: Error) {
     let told = Event::SftpPipeFailed {
         session: failure.session().unwrap(),
         op: PipeOp::ReadOutput,
-        kind: ErrorKind::TimedOut,
+        kind: ErrorKind::TimedOut.into(),
     };
     assert!(events().contains(&told));
 }
@@ -220,7 +220,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
                 Event::SftpPipeFailed {
                     session: one,
                     op: PipeOp::ReadOutput,
-                    kind: ErrorKind::InvalidData,
+                    kind: straumr_base::IoCode { kind: ErrorKind::InvalidData, raw: None },
                 },
                 Event::SftpEnded {
                     session: two,

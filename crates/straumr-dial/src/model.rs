@@ -7,7 +7,7 @@ use straumr_host::failure::SocketFailure;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectFailure {
     /// This host failed, and what the system said, if it was that.
-    Local(Option<std::io::ErrorKind>),
+    Local(Option<straumr_base::IoCode>),
     Socket(SocketFailure),
     /// TLS with the origin of this connection, which is the server of the script if the connection
     /// is for [fetching one](ClientPurpose::PacScript).
@@ -22,14 +22,14 @@ pub enum ConnectFailure {
     /// The proxy failed in another way, or its settings did.
     Proxy,
     /// The name did not resolve, or the peer or the way to it refused the connection.
-    Unreachable(std::io::ErrorKind),
+    Unreachable(straumr_base::IoCode),
     /// This host has no way to any of the addresses.
-    NoRoute(std::io::ErrorKind),
+    NoRoute(straumr_base::IoCode),
     /// The system gave up waiting for an answer.
-    Silent(std::io::ErrorKind),
+    Silent(straumr_base::IoCode),
     Timeout,
     /// The connection broke.
-    Transport(Option<std::io::ErrorKind>),
+    Transport(Option<straumr_base::IoCode>),
     Invalid,
 }
 /// One address in one race. A rejected port and a later retry belong to the same attempt.

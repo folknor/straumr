@@ -323,9 +323,18 @@ fn a_tls_failure_is_named_by_its_owner() {
 
 #[test]
 fn a_root_worker_that_failed_is_no_policy_error() {
+    let os = crate::TlsSetupError::Worker(io::Error::from_raw_os_error(24).into());
+    let error = Error::from(ConnectError::setup(os));
+    assert_eq!(
+        error.diagnostic(),
+        HttpFailure::Local(Some(straumr_base::IoCode {
+            kind: io::ErrorKind::Other,
+            raw: Some(24),
+        }))
+    );
     let cause = crate::TlsSetupError::Worker(io::Error::from(io::ErrorKind::QuotaExceeded).into());
     let failure = ConnectError::setup(cause);
-    let expected = HttpFailure::Local(Some(io::ErrorKind::Other));
+    let expected = HttpFailure::Local(Some(io::ErrorKind::Other.into()));
     assert_eq!(HttpFailure::from(failure.diagnostic()), expected);
     let error = Error::from(failure);
     assert_eq!(

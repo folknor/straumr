@@ -26,8 +26,8 @@ pub enum SocketOperation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocketFailure {
     pub operation: SocketOperation,
-    pub kind: std::io::ErrorKind,
-    pub cleanup: Option<std::io::ErrorKind>,
+    pub kind: straumr_base::IoCode,
+    pub cleanup: Option<straumr_base::IoCode>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -47,8 +47,8 @@ impl SocketError {
     pub fn summary(&self) -> SocketFailure {
         SocketFailure {
             operation: self.operation,
-            kind: self.cause.kind(),
-            cleanup: self.cleanup.as_deref().map(io::Error::kind),
+            kind: super::io_code(&self.cause),
+            cleanup: self.cleanup.as_deref().map(super::io_code),
         }
     }
     pub fn wrap(self) -> io::Error {

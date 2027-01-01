@@ -258,7 +258,11 @@ fn a_script_that_nobody_serves() {
     let failed = events.iter().find_map(|event| match event.get::<Http>()? {
         Http::HttpDialFailed {
             connection,
-            cause: HttpFailure::Unreachable(std::io::ErrorKind::ConnectionRefused),
+            cause:
+                HttpFailure::Unreachable(straumr_base::IoCode {
+                    kind: std::io::ErrorKind::ConnectionRefused,
+                    raw: Some(_),
+                }),
             ..
         } => {
             is_about(event, connection);

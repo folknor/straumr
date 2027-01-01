@@ -89,8 +89,8 @@ straumr_diagnostics::events! {Event {
         session: SessionId,
         /// Operation that failed.
         op: PipeOp,
-        /// Operating system error category.
-        kind: std::io::ErrorKind,
+        /// I/O category and optional system code.
+        kind: straumr_base::IoCode,
     } => Meta::new(
         if op.is_transport() { Debug } else { Warn },
         Some(Subject::Session(session)),

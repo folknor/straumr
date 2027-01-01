@@ -376,7 +376,10 @@ impl DeliveryFailure {
             connection,
             phase: failure.phase,
             cause: failure.cause,
-            kind: failure.kind,
+            kind: match &failed.error {
+                crate::time::Halt::Lost(error) => crate::events::io_code(error),
+                _ => failure.kind.into(),
+            },
         });
         failure
     }

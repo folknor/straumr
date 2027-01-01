@@ -8,6 +8,10 @@
 //! estimate in `conn/bdp.rs`.
 
 use std::time::Duration;
+
+/// Maximum number of parameters inspected for Debug.
+pub(crate) const SETTINGS_PREVIEW: usize = 8;
+
 // The defaults of `h2::conn::Config`. What is not here is an initial value of HTTP/2 or
 // follows from `Limits`.
 

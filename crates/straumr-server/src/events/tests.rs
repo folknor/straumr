@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn accept_reports_keep_the_code_without_the_payload() {
+    use crate::telemetry::Event;
+    use straumr_base::IoCode;
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let sink = EventSink::new(tx);
+    let listener = crate::ListenerId(3);
+    let system = io::Error::from_raw_os_error(24);
+    let expected = IoCode {
+        kind: system.kind(),
+        raw: Some(24),
+    };
+    let synthetic = io::Error::new(system.kind(), "private payload");
+    let ((), events) = straumr_diagnostics::gather(|| {
+        sink.emit(ListenerEvent::AcceptRetry {
+            listener,
+            error: Reported::new(straumr_host::failure::SocketOperation::Wait.failed(system)),
+        });
+        sink.emit(ListenerEvent::AcceptFailed {
+            listener,
+            error: Reported::new(Arc::new(synthetic)),
+        });
+    });
+    assert_eq!(
+        events,
+        [
+            Event::ServerAcceptRetry {
+                server: sink.counts.server,
+                listener,
+                kind: expected
+            },
+            Event::ServerAcceptFailed {
+                server: sink.counts.server,
+                listener,
+                kind: expected.kind.into()
+            },
+        ]
+    );
+    assert!(!events[1].line().to_string().contains("private payload"));
+    assert!(
+        matches!(rx.try_recv(), Ok(ListenerEvent::AcceptRetry { error, .. })
+        if straumr_host::failure::raw_os_error(&error) == Some(24))
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(ListenerEvent::AcceptFailed { error, .. })
+        if error.to_string() == "private payload")
+    );
+}
+
+#[test]
 fn dropped_events_counts_each_send_after_receiver_drop() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let sink = EventSink::new(tx);

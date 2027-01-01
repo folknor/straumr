@@ -62,7 +62,7 @@ pub(super) fn observe_all<const REPORT: bool, P: Process>(
                 owner: one.owner,
                 pid: one.process.id(),
                 op: ProcessStopOp::Reap,
-                kind: error.kind(),
+                kind: crate::failure::io_code(error),
             });
         }
         match result {
@@ -71,7 +71,12 @@ pub(super) fn observe_all<const REPORT: bool, P: Process>(
             Probe::Ours(error) => {
                 if one.pending_kill {
                     one.pending_kill = false;
-                    one.refused = one.process.kill().err().map(|e| e.kind());
+                    one.refused = one
+                        .process
+                        .kill()
+                        .as_ref()
+                        .err()
+                        .map(crate::failure::io_code);
                     one.mark = at + policy.warn;
                     if REPORT && let Some(kind) = one.refused {
                         events.push(Event::ProcessStopFailed {
@@ -151,7 +156,7 @@ impl<P: Process + Send + 'static> Desk<P> {
                         transfer(
                             process,
                             false,
-                            kill.as_ref().err().map(std::io::Error::kind),
+                            kill.as_ref().err().map(crate::failure::io_code),
                         );
                         Disposition::HandedOff(match other {
                             Probe::Ours(error) => error,
@@ -172,7 +177,7 @@ impl<P: Process + Send + 'static> Desk<P> {
                 owner,
                 pid,
                 op,
-                kind: error.kind()
+                kind: crate::failure::io_code(error)
             });
         });
         stopped

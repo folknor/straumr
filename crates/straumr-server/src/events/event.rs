@@ -84,7 +84,7 @@ pub enum ListenerEvent {
     /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
     /// until a thread has started again, reported as Recovered.
     NoThread {
-        kind: io::ErrorKind,
+        kind: straumr_base::IoCode,
     },
     /// The first fallback to periodic disconnect checks in a streak.
     HandlerSampling {
@@ -103,7 +103,7 @@ pub enum ListenerEvent {
     /// The system cannot wait for the listeners, and never will. The server ends with
     /// this error.
     PollWaitFatal {
-        kind: io::ErrorKind,
+        kind: straumr_base::IoCode,
     },
     /// The system does not watch the sockets of parked connections. Such a connection is
     /// looked at now and then instead. Once per listener and error kind until
@@ -161,14 +161,14 @@ pub struct ListensOn {
 #[non_exhaustive]
 pub enum ListenerTransport {
     Tcp {
-        address: Result<SocketAddr, io::ErrorKind>,
+        address: Result<SocketAddr, straumr_base::IoCode>,
     },
     Unix,
 }
 impl ListenerTransport {
     pub(crate) fn tcp(address: io::Result<SocketAddr>) -> Self {
         Self::Tcp {
-            address: address.map_err(|e| e.kind()),
+            address: address.map_err(|e| super::io_code(&e)),
         }
     }
 }
@@ -232,12 +232,12 @@ impl ListenerEvent {
             Self::AcceptFailed { listener, error } => Event::ServerAcceptFailed {
                 server,
                 listener: *listener,
-                kind: error.kind(),
+                kind: super::io_code(error),
             },
             Self::AcceptRetry { listener, error } => Event::ServerAcceptRetry {
                 server,
                 listener: *listener,
-                kind: error.kind(),
+                kind: super::io_code(error),
             },
             Self::Failure {
                 stream,
@@ -251,7 +251,7 @@ impl ListenerEvent {
                 connection: info.diagnostic(server),
                 cause: *cause,
                 phase: *phase,
-                kind: error.kind(),
+                kind: super::io_code(error),
             },
             Self::Panicked {
                 stream,
@@ -288,7 +288,7 @@ impl ListenerEvent {
             Self::PollWaitFailed { waits_for, error } => Event::ServerPollWaitFailed {
                 server,
                 waits_for: *waits_for,
-                kind: error.kind(),
+                kind: super::io_code(error),
             },
             Self::PollWaitFatal { kind } => Event::ServerPollWaitFatal {
                 server,
@@ -297,12 +297,12 @@ impl ListenerEvent {
             #[cfg(feature = "web")]
             Self::PollRegistrationFailed { key, error } => Event::ServerPollRegistrationFailed {
                 connection: key.diagnostic(server),
-                kind: error.kind(),
+                kind: super::io_code(error),
             },
             #[cfg(feature = "web")]
             Self::PollRemovalFailed { key, error } => Event::ServerPollRemovalFailed {
                 connection: key.diagnostic(server),
-                kind: error.kind(),
+                kind: super::io_code(error),
             },
             Self::Stopping { kind } => Event::ServerStopping {
                 server,

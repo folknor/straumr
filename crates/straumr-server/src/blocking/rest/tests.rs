@@ -12,7 +12,7 @@ fn handler_sampling_counts_fallbacks_until_a_sound_wait_recovers() {
         assert!(Borrowed::open(home, || Err(kind.into())).is_none());
     }
     assert!(
-        matches!(rx.try_recv(), Ok(ListenerEvent::HandlerSampling { reason: Failure::Open(k), total: 1 }) if k == kind)
+        matches!(rx.try_recv(), Ok(ListenerEvent::HandlerSampling { reason: Failure::Open(k), total: 1 }) if k == kind.into())
     );
     assert!(rx.try_recv().is_err());
     drop(Borrowed::open(home, Bell::new).unwrap());

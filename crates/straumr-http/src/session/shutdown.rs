@@ -31,18 +31,18 @@ impl Shutdown {
     }
 }
 
-/// For whoever looks at no more than the kind of an error. What a connector has put into it can
+/// Snapshot the error before releasing it. What a connector has put into it can
 /// panic when it is dropped.
-fn plain<T>(result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+fn plain<T>(result: Poll<io::Result<T>>) -> Poll<std::result::Result<T, straumr_base::IoCode>> {
     result.map_err(|error| {
-        let kind = error.kind();
+        let code = straumr_host::failure::io_code(&error);
         discard(error);
-        kind.into()
+        code
     })
 }
 
-fn interrupted<T>(result: &Poll<io::Result<T>>) -> bool {
-    matches!(result, Poll::Ready(Err(e)) if was_interrupted(e))
+fn interrupted<T>(result: &Poll<std::result::Result<T, straumr_base::IoCode>>) -> bool {
+    matches!(result, Poll::Ready(Err(e)) if e.kind == io::ErrorKind::Interrupted)
 }
 
 /// Closes the transport, which over TLS tells the peer that this end was meant. A
@@ -81,9 +81,12 @@ async fn goodbye(
             }
             closed = plain(Pin::new(&mut *io).poll_close(cx));
         }
-        match straumr_host::stream::poll_again(closed, cx) {
+        if interrupted(&closed) {
+            closed = straumr_host::stream::come_again(cx);
+        }
+        match closed {
             Poll::Ready(Ok(())) => Poll::Ready(Outcome::Complete),
-            Poll::Ready(Err(e)) => Poll::Ready(Outcome::Failed(e.kind())),
+            Poll::Ready(Err(e)) => Poll::Ready(Outcome::Failed(e)),
             Poll::Pending if hurry || slot.wanted() => Poll::Ready(Outcome::Yielded),
             Poll::Pending => alarm.poll(cx).map(|_| Outcome::Expired),
         }
@@ -113,35 +116,36 @@ async fn farewell<E: Engine>(
             if writing {
                 let mut io = Pin::new(&mut *io);
                 let output = wire.output();
-                let step =
-                    if !output.is_empty() {
-                        match plain(io.as_mut().poll_write(cx, output).map(|result| {
+                let step = if !output.is_empty() {
+                    match plain(
+                        io.as_mut().poll_write(cx, output).map(|result| {
                             straumr_base::Transfer::Write.count(output.len(), result)
-                        })) {
-                            Poll::Ready(Ok(0)) => {
-                                return Poll::Ready(Outcome::Failed(io::ErrorKind::WriteZero));
-                            }
-                            Poll::Ready(Ok(n)) => {
-                                // No request counts these bytes: all were answered.
-                                wire.consume(n, straumr_base::time::now(clock.as_ref()));
-                                Poll::Ready(Ok(()))
-                            }
-                            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                            Poll::Pending => Poll::Pending,
+                        }),
+                    ) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Outcome::Failed(io::ErrorKind::WriteZero.into()));
                         }
-                    } else if !flushed {
-                        let step = plain(io.as_mut().poll_flush(cx));
-                        flushed = step.is_ready() && !interrupted(&step);
-                        step
-                    } else {
-                        let step = plain(io.as_mut().poll_close(cx));
-                        writing = step.is_pending() || interrupted(&step);
-                        step
-                    };
+                        Poll::Ready(Ok(n)) => {
+                            // No request counts these bytes: all were answered.
+                            wire.consume(n, straumr_base::time::now(clock.as_ref()));
+                            Poll::Ready(Ok(()))
+                        }
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Pending => Poll::Pending,
+                    }
+                } else if !flushed {
+                    let step = plain(io.as_mut().poll_flush(cx));
+                    flushed = step.is_ready() && !interrupted(&step);
+                    step
+                } else {
+                    let step = plain(io.as_mut().poll_close(cx));
+                    writing = step.is_pending() || interrupted(&step);
+                    step
+                };
                 match step {
                     Poll::Ready(Ok(())) => progress = true,
                     step if interrupted(&step) => progress = true,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Outcome::Failed(e.kind())),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Outcome::Failed(e)),
                     Poll::Pending => {}
                 }
             }
@@ -164,7 +168,7 @@ async fn farewell<E: Engine>(
                         }
                         progress = true;
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Outcome::Failed(e.kind())),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Outcome::Failed(e)),
                     Poll::Pending => {}
                 }
             }

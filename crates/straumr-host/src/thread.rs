@@ -96,13 +96,13 @@ impl NamedThread {
     }
 
     pub(crate) fn report_refusal(self, error: &io::Error) {
-        straumr_diagnostics::report!(self.refusal(error));
+        straumr_diagnostics::report!(self.refusal(error.into()));
     }
 
-    pub(crate) fn refusal(self, error: &io::Error) -> Event {
+    pub(crate) fn refusal(self, kind: straumr_base::IoCode) -> Event {
         Event::ThreadStartFailed {
             role: self.role,
-            kind: error.kind(),
+            kind,
         }
     }
 
@@ -157,17 +157,15 @@ mod tests {
 
     #[test]
     fn a_refused_pump_keeps_its_full_identity() {
-        let error = io::ErrorKind::PermissionDenied.into();
+        let error = straumr_base::IoCode::from(io::ErrorKind::PermissionDenied);
         let id = ConnectionId::next();
-        let event = NamedThread::new(ThreadRole::Http(id)).refusal(&error);
+        let event = NamedThread::new(ThreadRole::Http(id)).refusal(error);
         assert_eq!(
             event.subject(),
             Some(straumr_diagnostics::EventSubject::Connection(id))
         );
         assert_eq!(
-            NamedThread::new(ThreadRole::Timer)
-                .refusal(&error)
-                .subject(),
+            NamedThread::new(ThreadRole::Timer).refusal(error).subject(),
             None
         );
     }
@@ -266,7 +264,7 @@ mod tests {
                 events,
                 [Event::ThreadStartFailed {
                     role: ThreadRole::Read,
-                    kind: error.kind(),
+                    kind: (&error).into(),
                 }]
             );
         } else {

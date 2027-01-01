@@ -8,6 +8,10 @@
 //! What a caller can set is in [`Limits`](crate::Limits), and
 //! [`Setting::bounds`](crate::Setting::bounds) has the ranges.
 
+// The size of a Debug preview, independent of wire limits.
+pub(crate) const PREVIEW: usize = 8;
+pub(crate) const PREVIEW_NAME_BYTES: usize = 64;
+
 // Charges for structured sections and HPACK storage.
 pub(crate) const FIELD_COST: usize = 4;
 pub(crate) const COOKIE_JOIN: usize = 2;

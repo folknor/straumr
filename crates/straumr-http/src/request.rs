@@ -58,23 +58,11 @@ impl AsRef<[u8]> for Secret {
 
 /// A bounded preview of the field names. A value can be or hold a secret under any
 /// name: a token of the application's own, or a signed URL in `Location`.
-pub(crate) struct DebugHeaders<'a>(pub(crate) &'a HeaderMap);
-
-impl std::fmt::Debug for DebugHeaders<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut list = f.debug_list();
-        for (name, value) in self.0.iter().take(8) {
-            if value.is_sensitive() || name.as_str().len() > 64 {
-                list.entry(&"..");
-            } else {
-                list.entry(name);
-            }
-        }
-        if self.0.len() > 8 {
-            list.entry(&format_args!("{} omitted", self.0.len() - 8));
-        }
-        list.finish()
-    }
+pub(crate) fn debug_headers(map: &HeaderMap) -> impl std::fmt::Debug {
+    straumr_http_core::header_names(map.len(), || {
+        map.iter()
+            .map(|(name, value)| (name.as_str().as_bytes(), value.is_sensitive()))
+    })
 }
 
 /// Shows the names of the headers, no values, and not the URL.
@@ -82,7 +70,7 @@ impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")
             .field("method", &self.method)
-            .field("headers", &DebugHeaders(&self.headers))
+            .field("headers", &debug_headers(&self.headers))
             .finish_non_exhaustive()
     }
 }
@@ -418,13 +406,24 @@ impl std::fmt::Debug for ConstructionError {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn debug_hides_sensitive_names_even_for_custom_headers() {
+        let mut map = HeaderMap::new();
+        let mut value = HeaderValue::from_static("sentinel");
+        value.set_sensitive(true);
+        map.append("x-private", value);
+        map.append("x-public", HeaderValue::from_static("sentinel"));
+        let names = debug_headers(&map);
+        assert_eq!(format!("{names:?}"), r#"["..", "x-public"]"#);
+    }
+
+    #[test]
     fn debug_bounds_repeated_headers() {
         let mut map = HeaderMap::new();
         let key = http::HeaderName::from_bytes(&[b'x'; 1024]).unwrap();
         for _ in 0..1000 {
             map.append(key.clone(), HeaderValue::from_static("sentinel"));
         }
-        let preview = DebugHeaders(&map);
+        let preview = debug_headers(&map);
         for text in [format!("{preview:?}"), format!("{preview:#?}")] {
             assert!(text.len() < 512 && text.contains("992 omitted") && !text.contains("sentinel"));
         }

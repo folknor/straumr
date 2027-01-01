@@ -1044,7 +1044,7 @@ mod tests {
             assert!(error.raw_os_error().is_some(), "{error:?}");
             let refusal = straumr_host::telemetry::Event::ThreadStartFailed {
                 role: straumr_host::ThreadRole::Lookup,
-                kind: error.kind(),
+                kind: (&error).into(),
             };
             assert_eq!(events, [refusal]);
             // The place and the turn are there for the next one, who tries for itself.

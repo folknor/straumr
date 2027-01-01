@@ -139,15 +139,19 @@ impl DialError {
     #[doc(hidden)]
     pub fn diagnostic(&self) -> crate::model::ConnectFailure {
         use crate::model::ConnectFailure as Failure;
+        let code = |error: &io::Error| straumr_base::IoCode {
+            kind: error.kind(),
+            raw: self.raw_os_error(),
+        };
         match self {
             Self::Local(error) => self
                 .socket_failure()
-                .map_or(Failure::Local(Some(error.kind())), Failure::Socket),
-            Self::NoRoute(error) => Failure::NoRoute(error.kind()),
-            Self::Unreachable(error) => Failure::Unreachable(error.kind()),
-            Self::UnknownName(error) | Self::Silent(error) => Failure::Silent(error.kind()),
+                .map_or_else(|| Failure::Local(Some(code(error))), Failure::Socket),
+            Self::NoRoute(error) => Failure::NoRoute(code(error)),
+            Self::Unreachable(error) => Failure::Unreachable(code(error)),
+            Self::UnknownName(error) | Self::Silent(error) => Failure::Silent(code(error)),
             Self::Retired => Failure::Transport(None),
-            Self::Invalid(InvalidAddress::TooMany) => Failure::Local(Some(self.io_kind())),
+            Self::Invalid(InvalidAddress::TooMany) => Failure::Local(Some(self.io_kind().into())),
             Self::Invalid(_) => Failure::Invalid,
             Self::Expired(_) => Failure::Timeout,
         }

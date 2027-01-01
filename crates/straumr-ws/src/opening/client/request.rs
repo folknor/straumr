@@ -94,6 +94,7 @@ struct ClientOrigin(String);
 
 #[derive(Clone, PartialEq, Eq)]
 struct ExtraHeader {
+    sensitive: bool,
     name: String,
     value: WipedVec,
 }
@@ -358,7 +359,22 @@ impl<K> ClientRequest<K> {
     /// assert_eq!(bad, Err(ConfigError::Header { index: 0, fault: HeaderFault::Handshake }));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn with_header(mut self, name: &str, value: &[u8]) -> Result<Self, ConfigError> {
+    pub fn with_header(self, name: &str, value: &[u8]) -> Result<Self, ConfigError> {
+        self.extra_header(name, value, false)
+    }
+
+    /// As [`with_header`](Self::with_header), hiding even the name in `Debug`.
+    /// The field is still sent in the opening request.
+    pub fn with_sensitive_header(self, name: &str, value: &[u8]) -> Result<Self, ConfigError> {
+        self.extra_header(name, value, true)
+    }
+
+    fn extra_header(
+        mut self,
+        name: &str,
+        value: &[u8],
+        sensitive: bool,
+    ) -> Result<Self, ConfigError> {
         check_extra(self.configured().headers.len(), name, value)?;
         self.check_size(
             self.minimum_size()?
@@ -367,7 +383,11 @@ impl<K> ClientRequest<K> {
         // configured: held against the request budget above
         let (name, value) = (name.to_owned(), value.to_vec().into());
         // configured: one entry
-        self.configure().headers.push(ExtraHeader { name, value });
+        self.configure().headers.push(ExtraHeader {
+            name,
+            value,
+            sensitive,
+        });
         Ok(self)
     }
 }
@@ -440,13 +460,13 @@ impl<K> ClientRequest<K> {
         let own = own
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)));
-        let extra = self
-            .configured()
-            .headers
-            .iter()
-            .map(|h| (h.name.as_str(), &h.value[..]));
-        own.chain(extra)
-            .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
+        let extra = self.configured().headers.iter().map(|h| HeaderField {
+            name: h.name.as_bytes(),
+            value: &h.value,
+            sensitive: h.sensitive,
+        });
+        own.map(|(name, value)| HeaderField::new(name.as_bytes(), value))
+            .chain(extra)
     }
 
     /// Measure the supplied fields with HTTP framing. Apply the limit only
@@ -522,16 +542,11 @@ impl<K> fmt::Debug for ClientRequest<K> {
             .field("headers", &self.configured().headers.len())
             .field(
                 "names",
-                &fmt::from_fn(|f| {
-                    f.debug_list()
-                        .entries(self.configured().headers.iter().take(8).map(|h| {
-                            if h.name.len() <= 64 {
-                                h.name.as_str()
-                            } else {
-                                ".."
-                            }
-                        }))
-                        .finish()
+                &straumr_http_core::header_names(self.configured().headers.len(), || {
+                    self.configured()
+                        .headers
+                        .iter()
+                        .map(|h| (h.name.as_bytes(), h.sensitive))
                 }),
             )
             .finish_non_exhaustive()
@@ -541,6 +556,42 @@ impl<K> fmt::Debug for ClientRequest<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_preview_preserves_the_wire_and_bounds_the_names() {
+        let mut client = ClientHandshake::with_nonce([0; 16])
+            .with_sensitive_header("x-private", b"sentinel")
+            .unwrap()
+            .with_header(&"a".repeat(64), b"sentinel")
+            .unwrap()
+            .with_header(&"b".repeat(65), b"sentinel")
+            .unwrap();
+        assert!(
+            ClientHandshake::with_nonce([0; 16])
+                .with_sensitive_header("bad name", b"x")
+                .is_err()
+        );
+        for _ in 0..5 {
+            client = client.with_header("visible", b"sentinel").unwrap();
+        }
+        client = client.with_header("ninth", b"sentinel").unwrap();
+        for text in [format!("{client:?}"), format!("{client:#?}")] {
+            assert!(text.contains(&"a".repeat(64)) && text.contains("<65 bytes>"));
+            assert!(text.contains("1 omitted") && text.contains("visible"));
+            for hidden in ["private", "sentinel", "bbb", "ninth"] {
+                assert!(!text.contains(hidden), "{text}");
+            }
+        }
+        let mut wire = Vec::new();
+        client
+            .write_request(Destination::new("example.com", "/").unwrap(), &mut wire)
+            .unwrap();
+        assert!(
+            String::from_utf8(wire)
+                .unwrap()
+                .contains("x-private: sentinel\r\n")
+        );
+    }
 
     #[test]
     fn the_preflight_counts_every_optional_field() {

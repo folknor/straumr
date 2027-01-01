@@ -1648,7 +1648,7 @@ fn run_every_driver_serves_the_same_exchange() {
             return;
         };
         let failure = match event {
-            Event::ServerFailed { phase, kind, .. } => (phase, kind),
+            Event::ServerFailed { phase, kind, .. } => (phase, kind.kind),
             // The stub's own name for a reply it cannot send.
             Event::ServerStubFailed {
                 connection,
@@ -1657,7 +1657,7 @@ fn run_every_driver_serves_the_same_exchange() {
                 ..
             } => {
                 assert!(connection.server.is_some() && connection.id.is_some());
-                (phase, kind)
+                (phase, kind.kind)
             }
             Event::ServerPanicked { phase, .. } => {
                 PANICS.lock().unwrap().push(phase);
