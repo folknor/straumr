@@ -316,8 +316,12 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             );
         }
         let result = public.verify_mu(&representative, sig);
-        let prepared = public.prepared().verify_mu(&representative, sig);
-        assert_eq!(prepared, result, "{id:?}");
+        // With a matrix to expand and keep, and with one that is there.
+        let public = public.for_reuse();
+        assert_eq!(public.verify_mu(&representative, sig), result, "{id:?}");
+        assert_eq!(public.kept().is_some(), result.is_ok(), "{id:?}");
+        public.keep_matrix();
+        assert_eq!(public.verify_mu(&representative, sig), result, "{id:?}");
         match want {
             0 => assert_eq!(result, Ok(()), "{id:?}"),
             1 => assert!(result.is_err(), "{id:?}"),

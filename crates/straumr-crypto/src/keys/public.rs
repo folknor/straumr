@@ -120,13 +120,13 @@ impl AnyPublicKey {
         };
         spki(algorithm, &self.bits())
     }
-    /// Does ahead what each verification with the key would do again, for a key that verifies
+    /// Keeps what each verification with the key would work out again, for a key that verifies
     /// many signatures, such as that of an authority. Only ML-DSA has such work, see
-    /// [`PublicKey::prepared`] for the memory it takes. Other keys stay as they are.
+    /// [`PublicKey::for_reuse`] for the memory it takes, and when. Other keys stay as they are.
     #[must_use]
-    pub fn prepared(self) -> Self {
+    pub fn for_reuse(self) -> Self {
         match self {
-            Self::MlDsa(k) => Self::MlDsa(k.prepared()),
+            Self::MlDsa(k) => Self::MlDsa(k.for_reuse()),
             Self::Rsa(_) | Self::RsaPss(..) | Self::Ecdsa(_) | Self::X25519(_) => self,
         }
     }

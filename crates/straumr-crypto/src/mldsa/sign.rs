@@ -143,7 +143,7 @@ impl PrivateKey {
     }
 }
 
-/// Entries of the matrix that a verification has at a time, if the key is not prepared. They
+/// Entries of the matrix that a verification has at a time, if the key keeps none. They
 /// are 8 KiB, and enough streams at once for every kernel, also where a row has fewer.
 const MATRIX_SLAB: usize = 8;
 
@@ -194,12 +194,22 @@ impl PublicKey {
         let rows = t1.as_chunks::<T1_BYTES>().0;
         let count = p.k * p.l;
         let mut scratch = Vec::new();
-        if self.matrix.is_none() {
-            scratch.resize_with(MATRIX_SLAB, Ntt::zero);
-        }
+        // Kept only if the signature is right. Nobody has to wait for an expansion of another
+        // thread, and a wrong signature leaves nothing behind.
+        let mut expanded = None;
+        let whole = match &self.matrix {
+            Some(kept) => Some(match kept.get() {
+                Some(matrix) => matrix,
+                None => &*expanded.insert(sample::matrix(rho, p)),
+            }),
+            None => {
+                scratch.resize_with(MATRIX_SLAB, Ntt::zero);
+                None
+            }
+        };
         for first in (0..count).step_by(MATRIX_SLAB) {
             let end = count.min(first + MATRIX_SLAB);
-            let slab = if let Some(matrix) = &self.matrix {
+            let slab = if let Some(matrix) = whole {
                 &matrix[first..end]
             } else {
                 let slab = &mut scratch[..end - first];
@@ -232,6 +242,10 @@ impl PublicKey {
         let mut check = [0; 64];
         h.finalize_into(&mut check[..p.commitment]);
         if digest.ct_eq(&check[..p.commitment]).declassify() {
+            if let (Some(kept), Some(matrix)) = (&self.matrix, expanded) {
+                // Another thread can have been first, with the same matrix.
+                drop(kept.set(matrix));
+            }
             Ok(())
         } else {
             Err(VerifyError::Verification)

@@ -432,32 +432,96 @@ fn a_signature_takes_one_draw() {
     }
 }
 
+impl PublicKey {
+    pub(super) fn kept(&self) -> Option<&Vec<Ntt>> {
+        self.matrix.as_ref()?.get()
+    }
+    /// Fills an empty place, whatever becomes of a signature.
+    pub(super) fn keep_matrix(&self) {
+        let p = self.set.params();
+        let matrix = || sample::matrix(&self.bytes[p.public().rho], p);
+        self.matrix.as_ref().unwrap().get_or_init(matrix);
+    }
+}
+
 #[test]
-fn a_prepared_key_keeps_one_matrix() {
+fn a_key_for_reuse_keeps_the_matrix_of_the_first_right_signature() {
+    use crate::signature::Signature as Sig;
     for &set in SETS {
         let key = PrivateKey::from_seed(set, &[42; 32]);
+        let good = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
         let plain = key.public_key().clone();
-        assert!(plain.matrix.is_none());
-        let prepared = plain.clone().prepared();
-        let matrix = prepared.matrix.as_ref().unwrap();
+        let reused = plain.clone().for_reuse();
+        assert_eq!(reused, plain);
+        assert_eq!(reused.as_bytes(), plain.as_bytes());
+        // Asking again keeps the place.
+        let again = reused.clone().for_reuse();
+        let place = |key: &PublicKey| Arc::as_ptr(key.matrix.as_ref().unwrap());
+        assert_eq!(place(&again), place(&reused));
+
+        // A malformed one, a response out of range and one that fails at the very end.
+        let fields = set.params().signature();
+        let mut range = good.to_vec();
+        range[fields.response].fill(0);
+        let mut wrong = good.to_vec();
+        wrong[fields.commitment.start] ^= 1;
+        let refused = [
+            (&good[1..], VerifyError::MalformedSignature),
+            (&range[..], VerifyError::Verification),
+            (&wrong[..], VerifyError::Verification),
+        ];
+        for (sig, error) in refused {
+            assert_eq!(reused.verify(b"", Sig(sig)), Err(error));
+            assert!(reused.kept().is_none());
+        }
+        assert_eq!(reused.verify(b"", Sig(&good)), Ok(()));
+        let matrix = reused.kept().unwrap();
         assert_eq!(matrix.len(), key.0.matrix.len());
         assert!(matrix.iter().zip(&key.0.matrix).all(|(a, b)| a.0 == b.0));
-        assert_eq!(prepared, plain);
-        assert_eq!(prepared.as_bytes(), plain.as_bytes());
-        let again = prepared.clone().prepared();
-        assert!(Arc::ptr_eq(matrix, again.matrix.as_ref().unwrap()));
+        assert!(core::ptr::eq(matrix, again.kept().unwrap()));
+        for (sig, error) in refused {
+            assert_eq!(again.verify(b"", Sig(sig)), Err(error));
+        }
+        assert_eq!(again.verify(b"", Sig(&good)), Ok(()));
+        assert!(core::ptr::eq(matrix, reused.kept().unwrap()));
 
-        // Verification goes by the matrix that is kept, and expands none.
-        let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
-        let sig = crate::signature::Signature(&sig);
-        assert_eq!(prepared.verify(b"", sig), Ok(()));
-        let mut spoilt = prepared.clone();
+        // It is the one that verification goes by.
+        let spoilt = plain.clone().for_reuse();
         let zeros = matrix.iter().map(|_| Ntt::zero()).collect();
-        spoilt.matrix = Some(Arc::new(zeros));
-        assert_eq!(spoilt.verify(b"", sig), Err(VerifyError::Verification));
+        assert!(spoilt.matrix.as_ref().unwrap().set(zeros).is_ok());
+        assert_eq!(
+            spoilt.verify(b"", Sig(&good)),
+            Err(VerifyError::Verification)
+        );
 
-        let any = crate::keys::AnyPublicKey::MlDsa(plain).prepared();
+        assert_eq!(plain.verify(b"", Sig(&good)), Ok(()));
+        assert!(plain.matrix.is_none());
+        let any = crate::keys::AnyPublicKey::MlDsa(plain).for_reuse();
         assert!(matches!(any, crate::keys::AnyPublicKey::MlDsa(key) if key.matrix.is_some()));
+    }
+}
+
+/// Each may expand the matrix for itself. All of them succeed, and one matrix stays.
+#[test]
+fn first_verifications_at_once_keep_one_matrix() {
+    let key = PrivateKey::from_seed(SETS[0], &[42; 32]);
+    let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
+    for _ in 0..16 {
+        let public = key.public_key().clone().for_reuse();
+        let start = std::sync::Barrier::new(4);
+        let verify = || {
+            let public = public.clone();
+            start.wait();
+            let sig = crate::signature::Signature(&sig);
+            assert_eq!(public.verify(b"", sig), Ok(()));
+            core::ptr::from_ref(public.kept().unwrap()).addr()
+        };
+        let places = std::thread::scope(|scope| {
+            let threads = [(); 4].map(|()| scope.spawn(verify));
+            threads.map(|thread| thread.join().unwrap())
+        });
+        let kept = core::ptr::from_ref(public.kept().unwrap()).addr();
+        assert_eq!(places, [kept; 4]);
     }
 }
 
@@ -471,7 +535,8 @@ fn small_stack() {
             let key = PrivateKey::from_seed(SETS[2], &[0; 32]);
             let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
             let public = key.public_key().clone();
-            for public in [public.clone(), public.prepared()] {
+            let kept = public.clone().for_reuse();
+            for public in [&public, &kept, &kept] {
                 public
                     .verify(b"", crate::signature::Signature(&sig))
                     .unwrap();

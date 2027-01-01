@@ -28,6 +28,7 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use poly::{Acc, N, Ntt, Poly, Q, canonical, power2round, vector};
+use std::sync::OnceLock;
 use straumr_base::wipe::{Zeroize, Zeroizing};
 
 mod params;
@@ -208,11 +209,12 @@ pub struct PublicKey {
     set: ParameterSet,
     bytes: Arc<[u8]>,
     tr: [u8; 64],
-    /// The expanded matrix, if [`prepared`](Self::prepared) has made it.
-    matrix: Option<Arc<Vec<Ntt>>>,
+    /// The place for the expanded matrix, if [`for_reuse`](Self::for_reuse) has asked for one.
+    /// The first verification that succeeds fills it.
+    matrix: Option<Arc<OnceLock<Vec<Ntt>>>>,
 }
 
-/// Whether a key is prepared makes no difference. The set and the bytes determine the rest.
+/// Whether a key keeps its matrix makes no difference. The set and the bytes determine the rest.
 impl PartialEq for PublicKey {
     fn eq(&self, other: &Self) -> bool {
         self.set == other.set && self.bytes == other.bytes
@@ -246,16 +248,15 @@ impl PublicKey {
             matrix: None,
         })
     }
-    /// Expands the matrix of the key once and keeps it, for a key that verifies many
-    /// signatures. Without this each verification expands it again. It takes 16, 30 or 56 KiB
-    /// for ML-DSA-44, -65 and -87, which clones share. The public key that a [`PrivateKey`]
-    /// gives is not prepared.
+    /// For a key that verifies many signatures: the first verification that succeeds keeps the
+    /// matrix which it expanded from the key, and later ones use it. Without this each
+    /// verification expands the matrix again. It takes 16, 30 or 56 KiB for ML-DSA-44, -65 and
+    /// -87. Until there is one, every verification that needs it has one of its own, also
+    /// several at once, and one that fails keeps nothing. Clones of the result share the
+    /// matrix. The public key that a [`PrivateKey`] gives does not keep one.
     #[must_use]
-    pub fn prepared(mut self) -> Self {
-        if self.matrix.is_none() {
-            let p = self.set.params();
-            self.matrix = Some(Arc::new(sample::matrix(&self.bytes[p.public().rho], p)));
-        }
+    pub fn for_reuse(mut self) -> Self {
+        self.matrix.get_or_insert_default();
         self
     }
     /// Parameter set bound to this key.

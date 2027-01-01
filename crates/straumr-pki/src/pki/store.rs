@@ -141,7 +141,8 @@ impl TrustAnchor {
             .map_err(StoreError::UnsupportedCritical)?;
         Ok(Self {
             subject_der: cert.subject_der().owned(),
-            key: IssuerKey::new(key),
+            // It can verify in every search, and no verdict on a signature outlives one.
+            key: IssuerKey::new(key.for_reuse()),
             spki_der: cert.spki_der().owned(),
             cert_sha256,
             authority: match (
@@ -196,7 +197,9 @@ impl TrustAnchor {
 /// Lookups are indexed by subject, so a
 /// large store costs a handshake nothing per entry. The store is not capped:
 /// everything in it comes from the application, never from a peer, and how
-/// much it trusts is its own choice.
+/// much it trusts is its own choice. An ML-DSA root takes 16 to 56 KiB more
+/// from the first signature of its own that was verified, see
+/// [`for_reuse`](straumr_crypto::keys::AnyPublicKey::for_reuse). Clones share that too.
 #[derive(Clone, Default)]
 pub struct RootCertStore {
     anchors: Arc<Anchors>,
