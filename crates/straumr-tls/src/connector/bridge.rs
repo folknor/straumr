@@ -91,7 +91,7 @@ struct Wire {
 }
 
 struct Budget {
-    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    clock: straumr_base::Shared<dyn Fn() -> Instant + Send + Sync>,
     started: Instant,
     timeout: NextTimeout,
 }
@@ -99,7 +99,7 @@ struct Budget {
 impl Budget {
     fn connecting(d: &ConnectionDetails) -> Self {
         Self {
-            clock: Arc::clone(&d.current_time),
+            clock: straumr_base::Shared::new(Arc::clone(&d.current_time)),
             started: d.now,
             timeout: d.timeout,
         }
@@ -352,7 +352,7 @@ mod tests {
             role: UreqRole::Proxy,
             transport: Box::new(Fails(Box::new(Empty), None)),
             budget: Budget {
-                clock: Arc::new(Instant::now),
+                clock: straumr_base::Shared::new(Arc::new(Instant::now)),
                 started: Instant::now(),
                 timeout: NextTimeout::default(),
             },
@@ -389,7 +389,7 @@ mod tests {
                 role: UreqRole::Origin,
                 transport: Box::new(Fails(Box::new(LazyBuffers::new(16, 16)), Some(error))),
                 budget: Budget {
-                    clock: Arc::new(Instant::now),
+                    clock: straumr_base::Shared::new(Arc::new(Instant::now)),
                     started: Instant::now(),
                     timeout: NextTimeout {
                         after: Duration::NotHappening,
@@ -418,7 +418,7 @@ mod tests {
         let second = Duration::from_secs(1);
         let remaining = |started, now, after| {
             Budget {
-                clock: Arc::new(move || now),
+                clock: straumr_base::Shared::new(Arc::new(move || now)),
                 started,
                 timeout: NextTimeout {
                     after,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub(crate) type RouteLogin = Login<Selected>;
 #[derive(Clone)]
 pub(crate) struct Selected {
-    pub provider: Arc<dyn LoginProvider>,
+    pub provider: straumr_base::Shared<dyn LoginProvider>,
     account: Account,
 }
 #[derive(Clone)]
@@ -31,7 +31,10 @@ impl Selected {
     }
 }
 impl RouteLogin {
-    pub fn select(proxy: &Proxy, provider: Option<Arc<dyn LoginProvider>>) -> Self {
+    pub fn select(
+        proxy: &Proxy,
+        provider: Option<straumr_base::Shared<dyn LoginProvider>>,
+    ) -> Self {
         let password = match proxy.login() {
             Login::Socks4(user) => return Self::Socks4(user.clone()),
             Login::Socks5(login) => return Self::Socks5(login.clone()),

@@ -213,8 +213,8 @@ impl StopToken {
     /// runtime to advance, such as that of a current-thread Tokio server, wakes no thread, so
     /// `timeout` is then measured by the system's.
     pub fn wait(&self, timeout: impl Into<straumr_base::time::Timeout>, clocks: &Clocks) -> bool {
-        let clock = BlockingClock::new(Arc::clone(clocks.clock()))
-            .unwrap_or_else(|| BlockingClock::require(Arc::clone(SystemClock::shared())));
+        let clock = BlockingClock::new(clocks.clock().clone())
+            .unwrap_or_else(|| BlockingClock::require(SystemClock::shared().clone()));
         let mut sleeper = Sleeper::alone(clock);
         let end = Deadline::after(sleeper.now(), timeout);
         let waker = sleeper.waker();
@@ -375,7 +375,7 @@ mod tests {
                 .unwrap();
             let clock = straumr_host::TokioClock::try_new(runtime.handle().clone()).unwrap();
             let clocks = Clocks {
-                monotonic: Some(Arc::new(clock)),
+                monotonic: Some(straumr_base::Shared::new(Arc::new(clock))),
                 ..Clocks::default()
             };
             let source = StopSource::new();

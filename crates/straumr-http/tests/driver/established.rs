@@ -66,7 +66,7 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
     });
     let tls = TlsPolicy::with_trust(Trust::roots(roots).unwrap());
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(Direct(tls)),
+        connector: straumr_base::Shared::new(Arc::new(Direct(tls))),
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         addresses: [("localhost", address)].try_into().unwrap(),
         total_timeout: straumr_base::time::Timeout::After(patience()),

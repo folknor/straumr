@@ -339,7 +339,10 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         let work = Pump::new(line, session, io, slot);
         // The caller has given up.
         drop(call);
-        futures_lite::future::block_on(pump(work, Arc::new(straumr_host::SystemClock)));
+        futures_lite::future::block_on(pump(
+            work,
+            straumr_base::Shared::new(Arc::new(straumr_host::SystemClock)),
+        ));
         assert!(free.load(SeqCst));
     }
 }

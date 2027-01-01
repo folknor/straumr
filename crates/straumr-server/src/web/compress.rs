@@ -102,12 +102,12 @@ pub struct Compression {
     /// use straumr_server::web::{Compression, worth_compressing};
     ///
     /// let compression = Compression {
-    ///     worth_compressing: std::sync::Arc::new(|kind| !kind.is("application","x-tiles") && worth_compressing(kind)),
+    ///     worth_compressing: straumr_base::Shared::new(std::sync::Arc::new(|kind| !kind.is("application","x-tiles") && worth_compressing(kind))),
     ///     ..Compression::default()
     /// };
     /// assert!((compression.worth_compressing)(&straumr_server::web::MediaType::JSON));
     /// ```
-    pub worth_compressing: std::sync::Arc<dyn Fn(&MediaType<'_>) -> bool + Send + Sync>,
+    pub worth_compressing: straumr_base::Shared<dyn Fn(&MediaType<'_>) -> bool + Send + Sync>,
 }
 impl std::fmt::Debug for Compression {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,7 +128,7 @@ impl Default for Compression {
             gzip_mtime: 0,
             gzip_os: 255,
             min_length: DEFAULT_MIN_LENGTH,
-            worth_compressing: std::sync::Arc::new(worth_compressing),
+            worth_compressing: straumr_base::Shared::new(std::sync::Arc::new(worth_compressing)),
         }
     }
 }

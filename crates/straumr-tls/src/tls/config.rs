@@ -49,17 +49,17 @@ impl EntropySource for ConfigRng {
 /// What a client and a server can both be told.
 #[derive(Clone)]
 pub(crate) struct Common {
-    pub(crate) clock: Arc<dyn WallClock>,
+    pub(crate) clock: straumr_base::Shared<dyn WallClock>,
     pub(crate) rng: ConfigRng,
     pub(crate) record_size_limit: Option<RecordSizeLimit>,
     pub(crate) require_extended_master_secret: bool,
-    pub(crate) key_log: Option<Arc<dyn KeyLog>>,
+    pub(crate) key_log: Option<straumr_base::Shared<dyn KeyLog>>,
 }
 
 impl Default for Common {
     fn default() -> Self {
         Self {
-            clock: Arc::new(SystemClock),
+            clock: Arc::new(SystemClock).into(),
             rng: ConfigRng(straumr_base::entropy::SharedEntropy::default()),
             record_size_limit: None,
             require_extended_master_secret: true,
@@ -409,7 +409,7 @@ impl ClientConfig {
         mut self,
         require_extended_master_secret: Option<bool>,
         entropy: Option<straumr_base::entropy::SharedEntropy>,
-        clock: Option<Arc<dyn WallClock>>,
+        clock: Option<straumr_base::Shared<dyn WallClock>>,
     ) -> Result<Self, ConfigError> {
         let settings = Arc::make_mut(&mut self.settings);
         let common = &mut settings.common;
@@ -577,7 +577,7 @@ impl ServerConfig {
     /// The clock that the server has its date from: for how long its own certificate lasts, and
     /// for the certificates of clients unless [`ClientAuth::verification_time`] fixes another
     /// time for those.
-    pub fn clock(&self) -> &Arc<dyn WallClock> {
+    pub fn clock(&self) -> &straumr_base::Shared<dyn WallClock> {
         &self.engines.common.clock
     }
 
@@ -614,8 +614,8 @@ macro_rules! common_settings {
             /// Where the date comes from, for whoever needs one: the clock certificates are
             /// checked by, unless the trust fixes another time for that. A platform verifier
             /// may apply a time policy of its own.
-            pub fn clock(mut self, clock: Arc<dyn WallClock>) -> Self {
-                self.settings.common.clock = clock;
+            pub fn clock(mut self, clock: impl Into<straumr_base::Shared<dyn WallClock>>) -> Self {
+                self.settings.common.clock = clock.into();
                 self
             }
 
@@ -651,8 +651,9 @@ macro_rules! common_settings {
             ///
             /// Every `build` with one reports the event `TlsKeyLogEnabled` of
             /// `straumr-diagnostics`, so that one that was left in is noticed.
+            // shared: Take the reference into Shared on entry.
             pub fn key_log(mut self, sink: Arc<dyn KeyLog>) -> Self {
-                self.settings.common.key_log = Some(sink);
+                self.settings.common.key_log = Some(straumr_base::Shared::new(sink));
                 self
             }
         }
@@ -777,7 +778,7 @@ impl ClientTarget {
         mut self,
         required: Option<bool>,
         entropy: Option<straumr_base::entropy::SharedEntropy>,
-        clock: Option<Arc<dyn WallClock>>,
+        clock: Option<straumr_base::Shared<dyn WallClock>>,
     ) -> Result<Self, ConfigError> {
         self.config = self.config.with_runtime(required, entropy, clock)?;
         Ok(self)
@@ -897,16 +898,19 @@ fn runtime_variants_keep_builder_and_engine_in_agreement() {
         ))
     );
     let base = build(ClientPolicy::public());
-    let clock: Arc<dyn WallClock> = Arc::new(SystemClock);
+    let clock: straumr_base::Shared<dyn WallClock> = Arc::new(SystemClock).into();
     let rng: straumr_base::entropy::SharedEntropy = straumr_base::entropy::SharedEntropy::default();
     let variant = base
         .clone()
-        .with_runtime(Some(false), Some(rng.clone()), Some(Arc::clone(&clock)))
+        .with_runtime(Some(false), Some(rng.clone()), Some(clock.clone()))
         .unwrap();
     assert!(Arc::ptr_eq(&base.engines.plan, &variant.engines.plan));
     for config in [variant.clone(), variant.to_builder().build().unwrap()] {
         assert!(!config.engines.common.core.require_extended_master_secret);
-        assert!(Arc::ptr_eq(&clock, &config.engines.common.core.clock));
+        assert!(straumr_base::Shared::ptr_eq(
+            &clock,
+            &config.engines.common.core.clock
+        ));
         assert!(&rng == config.entropy_source());
     }
     assert!(base.engines.common.core.require_extended_master_secret);

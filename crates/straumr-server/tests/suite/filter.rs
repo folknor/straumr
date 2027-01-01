@@ -487,9 +487,10 @@ fn a_panic_below_the_filters_fails_the_body() {
             }),
         );
         let mut config = Config::default();
-        config.transport.clocks.monotonic = Some(AskedClock::new(|| {
-            assert!(!ARMED.replace(false), "test clock panic");
-        }));
+        config.transport.clocks.monotonic =
+            Some(straumr_base::Shared::new(AskedClock::new(|| {
+                assert!(!ARMED.replace(false), "test clock panic");
+            })));
         let (mut peer, finish) = serve(app, true, config);
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .unwrap();

@@ -95,7 +95,7 @@ impl Stream {
     }
     /// A read or a write of one that is not parked.
     pub(super) fn call(&self) -> Taken<'_> {
-        let clock = Arc::clone(self.link.io.clock());
+        let clock = self.link.io.clock().clone();
         Taken {
             waits: &self.waits,
             socket: self.link.stream.endpoint(),

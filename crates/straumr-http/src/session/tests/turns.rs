@@ -15,6 +15,7 @@ impl Asked {
 }
 /// A proxy that says when it is ready.
 fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
+    #[derive(Clone)]
     struct Hook {
         asked: Arc<Asked>,
         _held: Arc<()>,
@@ -28,11 +29,11 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
             }
             Poll::Pending
         }
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
+        fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             assert!(self.asked.ready.load(SeqCst));
             Ok(PreparedForward {
                 header: None,
-                exchange: self,
+                exchange: straumr_base::panics::Contained::new(Box::new(self.clone())),
             })
         }
     }
@@ -47,7 +48,7 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
             Ok(())
         }
         fn response(
-            self: Box<Self>,
+            &mut self,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -68,9 +69,14 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
 #[test]
 fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
     let asked = Arc::<Asked>::default();
-    let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+    let (mut w, first) = wired(|cfg, _, _| {
+        http1::H1Engine::new(
+            cfg,
+            Some(straumr_base::panics::Contained::new(hook(&asked))),
+        )
+    });
     let mut cx = Context::from_waker(Waker::noop());
-    let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
+    let clock: straumr_base::Shared<dyn Clock> = straumr_test_support::HandClock::new().into();
     let now = straumr_base::time::now(clock.as_ref());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
     let end = Deadline::after(now, Duration::from_secs(5));
@@ -91,8 +97,13 @@ fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
 fn what_is_ready_for_one_request_is_never_used_for_another() {
     let asked = Arc::<Asked>::default();
     asked.ready.store(true, SeqCst);
-    let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
-    let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
+    let (mut w, first) = wired(|cfg, _, _| {
+        http1::H1Engine::new(
+            cfg,
+            Some(straumr_base::panics::Contained::new(hook(&asked))),
+        )
+    });
+    let clock: straumr_base::Shared<dyn Clock> = straumr_test_support::HandClock::new().into();
     let mut cx = Context::from_waker(Waker::noop());
     let gone = w.queue(first, Deadline::Never, Body::empty());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
@@ -133,7 +144,12 @@ fn nobody_hears_of_a_refusal_before_the_proxy_has_let_go() {
     }
     for ends in [Ends::Late, Ends::Closed, Ends::TakenDown] {
         let asked = Arc::<Asked>::default();
-        let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+        let (w, first) = wired(|cfg, _, _| {
+            http1::H1Engine::new(
+                cfg,
+                Some(straumr_base::panics::Contained::new(hook(&asked))),
+            )
+        });
         let total = Duration::from_secs(5);
         let end = w.now + total;
         let mut p = pump_of(w);
@@ -166,8 +182,13 @@ fn a_refusal_in_the_place_of_another_request_finds_the_turn_free() {
     }
     let asked = Arc::<Asked>::default();
     asked.ready.store(true, SeqCst);
-    let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
-    let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
+    let (mut w, first) = wired(|cfg, _, _| {
+        http1::H1Engine::new(
+            cfg,
+            Some(straumr_base::panics::Contained::new(hook(&asked))),
+        )
+    });
+    let clock: straumr_base::Shared<dyn Clock> = straumr_test_support::HandClock::new().into();
     let gone = w.queue(first, Deadline::Never, Body::empty());
     let mut cx = Context::from_waker(Waker::noop());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
@@ -187,7 +208,12 @@ fn a_refusal_in_the_place_of_another_request_finds_the_turn_free() {
 fn a_forwarding_connection_takes_one_request_after_the_other() {
     let asked = Arc::<Asked>::default();
     asked.ready.store(true, SeqCst);
-    let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+    let (w, first) = wired(|cfg, _, _| {
+        http1::H1Engine::new(
+            cfg,
+            Some(straumr_base::panics::Contained::new(hook(&asked))),
+        )
+    });
     let mut p = pump_of(w);
     let mut place = Some(first);
     for number in 1..=3 {
@@ -218,7 +244,12 @@ fn a_request_waits_for_a_proxy_to_be_ready() {
     }
     for ends in [Ends::Ready, Ends::Late, Ends::GivenUp, Ends::Closed] {
         let asked = Arc::<Asked>::default();
-        let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+        let (w, first) = wired(|cfg, _, _| {
+            http1::H1Engine::new(
+                cfg,
+                Some(straumr_base::panics::Contained::new(hook(&asked))),
+            )
+        });
         let total = Duration::from_secs(5);
         let end = w.now + total;
         let mut p = pump_of(w);

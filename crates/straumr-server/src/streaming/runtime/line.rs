@@ -21,7 +21,7 @@ pub(super) struct Line<'p, S, O> {
 impl<'p, S, O> Line<'p, S, O> {
     pub(super) fn new(socket: TaskWire<'p, S, O>) -> Self {
         let wake = Arc::clone(&socket.wake);
-        let alarm = Alarm::off(Arc::clone(socket.cfg.transport.clocks.clock()));
+        let alarm = Alarm::off(socket.cfg.transport.clocks.clock().clone());
         Self {
             socket,
             evicted: Box::pin(async move { wake.notified().await }),

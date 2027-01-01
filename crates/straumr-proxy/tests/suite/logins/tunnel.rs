@@ -233,7 +233,7 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
         ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
             Err(LoginError::AuthenticationRejected)
         }
-        fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+        fn finish(&mut self, _: &[u8]) -> std::result::Result<(), LoginError> {
             Ok(())
         }
     }
@@ -297,7 +297,7 @@ fn a_login_as_somebody_else_leaves_the_password_alone() {
         ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
             self.initial()
         }
-        fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+        fn finish(&mut self, _: &[u8]) -> std::result::Result<(), LoginError> {
             Ok(())
         }
     }
@@ -581,7 +581,7 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
         ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
             Err(self.failure())
         }
-        fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+        fn finish(&mut self, _: &[u8]) -> std::result::Result<(), LoginError> {
             Err(self.failure())
         }
     }

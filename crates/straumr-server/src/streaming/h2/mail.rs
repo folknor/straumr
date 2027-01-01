@@ -99,7 +99,7 @@ pub(super) struct Mail {
     stream: StreamId,
     bell: Arc<MailBell>,
     pub state: Arc<UploadState>,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     inner: MailLock<Inner>,
 }
 struct Inner {
@@ -163,7 +163,7 @@ impl Mail {
         stream: StreamId,
         bell: Arc<MailBell>,
         state: Arc<UploadState>,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
         pace: straumr_base::time::Timeout,
     ) -> Arc<Self> {
         Arc::new(Self {

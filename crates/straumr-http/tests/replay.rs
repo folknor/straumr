@@ -116,7 +116,7 @@ impl Origin {
     }
     fn config(&self) -> Config {
         Config {
-            connector: Arc::new(Counted(Arc::clone(&self.dials))),
+            connector: straumr_base::Shared::new(Arc::new(Counted(Arc::clone(&self.dials)))),
             total_timeout: straumr_base::time::Timeout::After(patience()),
             replay: Replay::StaleConnection,
             ..Config::default()
@@ -124,7 +124,9 @@ impl Origin {
     }
     fn ends_on_reuse(&self) -> Config {
         Config {
-            connector: Arc::new(EndsOnReuse(Counted(Arc::clone(&self.dials)))),
+            connector: straumr_base::Shared::new(Arc::new(EndsOnReuse(Counted(Arc::clone(
+                &self.dials,
+            ))))),
             ..self.config()
         }
     }
@@ -384,7 +386,7 @@ fn a_redirect_can_be_made_again_too() {
     // The client would, and this request does not, behind the redirect either.
     let origin = Origin::new(vec![redirect("GET /a ")]);
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(Counted(Arc::clone(&origin.dials))),
+        connector: straumr_base::Shared::new(Arc::new(Counted(Arc::clone(&origin.dials)))),
         ..config
     })
     .unwrap();

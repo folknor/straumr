@@ -535,7 +535,7 @@ mod tests {
     #[cfg(debug_assertions)]
     const FIRST_LOCK: u32 = line!() + 5;
     #[cfg(debug_assertions)]
-    const VIOLATIONS: [(&str, &str, fn()); 13] = [
+    const VIOLATIONS: [(&str, &str, fn()); 14] = [
         ("Outer of straumr-base", "Inner", || {
             let _inner = INNER.lock();
             drop(OUTER.lock());
@@ -579,6 +579,11 @@ mod tests {
         ("code of others", "Outer", || {
             let _outer = OUTER.lock();
             crate::panics::discard(());
+        }),
+        ("code of others", "Outer", || {
+            let value = crate::Shared::new(std::sync::Arc::new(()));
+            let _outer = OUTER.lock();
+            drop(value.clone());
         }),
         ("code of others", "Inner", || {
             let value = crate::panics::Contained::new(());

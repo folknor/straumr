@@ -86,6 +86,52 @@ impl<T> Drop for Contained<T> {
     }
 }
 
+/// A shared application object. Clones keep the same object and the same
+/// protection against a panic on final drop, even during unwinding.
+/// Release handles outside locks. Calls through a handle can still panic.
+///
+/// The underlying Arc is never lent out. An application retaining its own
+/// references is responsible for their release.
+pub struct Shared<T: ?Sized>(Contained<Arc<T>>);
+
+impl<T: ?Sized> Shared<T> {
+    /// Take responsibility for this reference.
+    pub fn new(value: Arc<T>) -> Self {
+        Self(Contained::new(value))
+    }
+
+    /// Whether both refer to the same allocation.
+    #[must_use]
+    pub fn ptr_eq(one: &Self, other: &Self) -> bool {
+        Arc::ptr_eq(&one.0, &other.0)
+    }
+}
+
+impl<T: ?Sized> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: ?Sized> Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: ?Sized> AsRef<T> for Shared<T> {
+    fn as_ref(&self) -> &T {
+        self
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shared(..)")
+    }
+}
+
 /// Run both, also if the first panics. That panic goes on in the end, and one of the second goes
 /// on only if the first had none.
 ///

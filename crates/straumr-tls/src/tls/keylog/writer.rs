@@ -2,6 +2,7 @@ use super::limits::{KEY_LOG_BATCH_EXTRA, KEY_LOG_RETRIES};
 use super::{KeyLog, KeyLogRecord};
 use crate::model::{KeyLogEnd, KeyLogFailure};
 use straumr_base::ids::KeyLogId;
+use straumr_base::panics::Contained;
 
 use crate::locks::KeyLogLock;
 
@@ -10,6 +11,7 @@ use crate::locks::KeyLogLock;
 /// lock. While it drains, up to 64 more lines can join that batch in FIFO
 /// order. Further calls count as dropped, even if the writer is reentering
 /// on every line. An unwinding writer stops the sink and discards the batch.
+/// A panic dropping the writer is contained, even during unwinding.
 /// There is no background worker. The draining call holds the sink alive.
 /// I/O failures produce a `TlsKeyLogFailed` diagnostic when the errors change.
 /// Exhaustion and unwinding each produce one final diagnostic.
@@ -36,7 +38,7 @@ fn report_failure(sink: KeyLogId, failure: KeyLogFailure) {
 type Line = straumr_base::wipe::Zeroizing<alloc::string::String>;
 
 pub(crate) struct Output<W> {
-    sink: Option<W>,
+    sink: Option<Contained<W>>,
     status: KeyLogStatus,
     partial: bool,
     pending: alloc::collections::VecDeque<Line>,
@@ -112,7 +114,7 @@ fn write_line(
 #[cfg(test)]
 impl<W> Output<W> {
     pub(crate) fn sink(&self) -> &W {
-        self.sink.as_ref().unwrap()
+        self.sink.as_deref().unwrap()
     }
 }
 
@@ -141,7 +143,7 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
     fn with_allowance(w: W, remaining: Option<u64>) -> Self {
         Self {
             writer: KeyLogLock::new(Output {
-                sink: Some(w),
+                sink: Some(Contained::new(w)),
                 admitted: 0,
                 pending: alloc::collections::VecDeque::new(),
                 status: KeyLogStatus {
@@ -201,7 +203,7 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
             drop(out);
             // The errors are the writer's as well, and so is their drop.
             let (write, flush) = straumr_base::ambient::foreign(|| {
-                let write = write_line(&mut sink, line.as_bytes(), &mut partial);
+                let write = write_line(&mut *sink, line.as_bytes(), &mut partial);
                 let write = write.err().map(|e| e.kind());
                 (write, sink.flush().err().map(|e| e.kind()))
             });
@@ -551,21 +553,61 @@ mod tests {
         assert_eq!(log.status().dropped, 1);
     }
 
+    const CHILD: straumr_test_wait::child::Case<'static> =
+        straumr_test_wait::child::Case::new("tls::keylog::writer::tests::writer_unwinds", "");
+
     #[test]
+    fn writer_destruction_preserves_the_first_panic() {
+        let mut command = CHILD.command();
+        command.ignored();
+        command.run();
+    }
+
+    #[test]
+    #[ignore = "a second panic would abort the process"]
+    fn writer_unwinds() {
+        let Some(entered) = CHILD.enter() else { return };
+        unwinding_stops_the_batch_and_discards_queued_lines();
+        an_unwinding_observer_does_not_drop_the_same_line_twice();
+        entered.complete();
+    }
+
     fn unwinding_stops_the_batch_and_discards_queued_lines() {
-        struct Panics(alloc::sync::Weak<WriterKeyLog<Panics>>);
+        struct Panics {
+            log: alloc::sync::Weak<WriterKeyLog<Panics>>,
+            stopped: Arc<std::sync::OnceLock<Option<KeyLogFailure>>>,
+            _payload: straumr_test_wait::hostile::Payload,
+        }
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                let log = self.log.upgrade().unwrap();
+                self.stopped.set(log.status().failure).unwrap();
+                log_one(&*log);
+            }
+        }
         impl std::io::Write for Panics {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                log_one(&*self.0.upgrade().unwrap());
+                log_one(&*self.log.upgrade().unwrap());
                 panic!("writer failed")
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        let log = Arc::new_cyclic(|own| WriterKeyLog::new(Panics(alloc::sync::Weak::clone(own))));
+        let (payload, drops) = straumr_test_wait::hostile::Payload::counted();
+        let stopped = Arc::new(std::sync::OnceLock::new());
+        let log = Arc::new_cyclic(|own| {
+            WriterKeyLog::new(Panics {
+                log: alloc::sync::Weak::clone(own),
+                stopped: Arc::clone(&stopped),
+                _payload: payload,
+            })
+        });
         let ((), events) = straumr_test_events::observed_as::<crate::telemetry::Event, _>(|| {
-            assert!(std::panic::catch_unwind(|| log_one(&*log)).is_err());
+            let panic = std::panic::catch_unwind(|| log_one(&*log)).unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"writer failed"));
+            assert_eq!(drops.count(), 1);
+            assert_eq!(log.status().dropped, 3);
             log_one(&*log);
         });
         let failure = KeyLogFailure::Ended(KeyLogEnd::Unwound);
@@ -577,13 +619,15 @@ mod tests {
                 failure,
             }]
         );
-        assert_eq!(log.status().dropped, 3);
+        assert_eq!(stopped.get(), Some(&Some(failure)));
+        assert_eq!(log.status().dropped, 4);
         assert!(log.writer_lock_for_test().pending.is_empty());
     }
 
-    #[test]
     fn an_unwinding_observer_does_not_drop_the_same_line_twice() {
-        struct FlushFails;
+        struct FlushFails {
+            _payload: straumr_test_wait::hostile::Payload,
+        }
         impl std::io::Write for FlushFails {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                 Ok(bytes.len())
@@ -593,7 +637,17 @@ mod tests {
             }
         }
 
-        let log = Arc::new(WriterKeyLog::new(FlushFails));
+        let (payload, drops) = straumr_test_wait::hostile::Payload::counted();
+        let panic = std::panic::catch_unwind(|| {
+            let _log = WriterKeyLog::new(FlushFails {
+                _payload: payload.another(),
+            });
+            panic!("outer");
+        })
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"outer"));
+        assert_eq!(drops.count(), 1);
+        let log = Arc::new(WriterKeyLog::new(FlushFails { _payload: payload }));
         let observed = Arc::clone(&log);
         let result = straumr_test_events::observe(
             move |event| {
@@ -607,7 +661,11 @@ mod tests {
             },
             || std::panic::catch_unwind(|| log_one(&*log)),
         );
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"observer failed")
+        );
+        assert_eq!(drops.count(), 2);
         assert_eq!(
             log.status().failure,
             Some(KeyLogFailure::Ended(KeyLogEnd::Unwound))

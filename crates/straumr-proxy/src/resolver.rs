@@ -63,7 +63,7 @@ impl std::ops::Deref for Inner {
 struct Selection {
     /// Of the caches, which outlive every lookup and are filled on threads
     /// of their own.
-    clock: Arc<dyn straumr_base::time::Clock>,
+    clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
     options: Options,
     plan: Plan,
     callers: crate::work::Callers,
@@ -100,10 +100,12 @@ impl Resolver {
     pub fn builder() -> ResolverBuilder {
         ResolverBuilder::default()
     }
-    pub(crate) fn clock(&self) -> &Arc<dyn straumr_base::time::Clock> {
+    pub(crate) fn clock(&self) -> &straumr_base::Shared<dyn straumr_base::time::Clock> {
         &self.0.clock
     }
-    pub(crate) fn given_clock(&self) -> Option<&Arc<dyn straumr_base::time::Clock>> {
+    pub(crate) fn given_clock(
+        &self,
+    ) -> Option<&straumr_base::Shared<dyn straumr_base::time::Clock>> {
         self.0.options.clock.as_ref()
     }
 
@@ -229,7 +231,7 @@ impl Resolver {
     fn fetching_by(&self, policy: straumr_dial::TlsPolicy, pac_tls: bool) -> Self {
         let selection = Arc::clone(&self.0.selection);
         let engine = if selection.plan.web() {
-            let clock = Arc::clone(&selection.clock);
+            let clock = selection.clock.clone();
             let engine = selection.options.engine(clock, policy, &selection.network);
             let engine = Arc::new(engine);
             selection.register(&engine);
@@ -276,7 +278,7 @@ impl Resolver {
     }
 
     fn allowance(&self) -> Allowance {
-        Allowance::new(Arc::clone(&self.0.clock), self.0.options.lookup_timeout())
+        Allowance::new(self.0.clock.clone(), self.0.options.lookup_timeout())
     }
 
     /// False if all paths of this URL's origin get the same routes. Only a PAC

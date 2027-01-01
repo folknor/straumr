@@ -234,7 +234,7 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
         };
         let mut polled =
             WebSocket::from_upgraded(stream, input, crate::engine::Connection::server()).unwrap();
-        let clock = Arc::clone(straumr_host::SystemClock::shared());
+        let clock = straumr_host::SystemClock::shared().clone();
         let mut stream = straumr_host::stream::Blocking::new(
             super::blocking::Dialled(connected()),
             straumr_host::BlockingClock::require(clock),

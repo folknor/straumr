@@ -305,12 +305,12 @@ impl Coverage {
 /// account of each step: after a local failure it is not told of the peers that
 /// are still tried. The default ignores it.
 #[derive(Clone, Default)]
-pub struct DialWaitObserver(Option<Arc<dyn Fn(DialWait) + Send + Sync>>);
+pub struct DialWaitObserver(Option<straumr_base::Shared<dyn Fn(DialWait) + Send + Sync>>);
 
 impl DialWaitObserver {
     /// `hear` can be called from the lookup worker's thread.
     pub fn new(hear: impl Fn(DialWait) + Send + Sync + 'static) -> Self {
-        Self(Some(Arc::new(hear)))
+        Self(Some(straumr_base::Shared::new(Arc::new(hear))))
     }
     pub(crate) fn on(&self, wait: DialWait) {
         if let Some(hear) = &self.0 {

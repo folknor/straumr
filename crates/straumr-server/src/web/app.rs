@@ -2,8 +2,6 @@ use super::{Params, Reply, Request, Route, Routes, Threads, sync};
 #[cfg(test)]
 use crate::BodyLimit;
 use crate::{Response, UsageError, router::is_path};
-#[cfg(feature = "tokio")]
-use std::sync::Arc;
 use std::{borrow::Cow, future::Future};
 
 #[test]
@@ -210,7 +208,7 @@ impl App {
                 matched,
                 leave,
                 #[cfg(feature = "tokio")]
-                Arc::clone(req.info().clocks.clock()),
+                req.info().clocks.clock().clone(),
                 sync::Offload {
                     workers: sync::Workers {
                         permits: self.workers.clone(),

@@ -2,6 +2,7 @@
 use super::*;
 use crate::stream::tests::{asked, hand, start_time};
 use ErrorKind::{Interrupted, WouldBlock};
+use std::sync::Arc;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Mutex};
 const MS: Duration = Duration::from_millis(1);
 /// What a step comes to, and how long it takes.
@@ -102,7 +103,7 @@ type Ran = (Result<u8, ErrorKind>, Vec<u128>);
 fn play<T>(
     steps: &[Does],
     around: impl FnMut(&Mutex<Reading>) -> io::Result<Deadline> + 'static,
-    call: impl FnOnce(Reading, &Arc<dyn Clock>, Script) -> T,
+    call: impl FnOnce(Reading, &straumr_base::Shared<dyn Clock>, Script) -> T,
 ) -> (T, Vec<u128>) {
     let start = start_time();
     let (now, clock) = hand(start);

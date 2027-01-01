@@ -94,7 +94,11 @@ pub(crate) enum Decision<F = Forward> {
     Forward(F),
 }
 impl Decision {
-    pub fn select(mode: Mode, proxy: &Proxy, provider: Option<Arc<dyn LoginProvider>>) -> Self {
+    pub fn select(
+        mode: Mode,
+        proxy: &Proxy,
+        provider: Option<straumr_base::Shared<dyn LoginProvider>>,
+    ) -> Self {
         let login = RouteLogin::select(proxy, provider);
         if !mode.allows_forwarding(proxy) {
             return Self::Tunnel(login);

@@ -529,7 +529,7 @@ fn driver_expect() {
             .build()
             .unwrap();
         let c = BlockingClient::try_new(Config {
-            clock: Some(clock),
+            clock: Some(straumr_base::Shared::new(clock)),
             continue_timeout: straumr_base::time::Timeout::After(T),
             ..setup()
         })

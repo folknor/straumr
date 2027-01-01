@@ -48,7 +48,7 @@ pub struct Config {
     /// A blocking client needs timers that advance while its thread waits.
     /// A blocking client rejects a clock that needs its runtime to advance.
     /// Default: system clock for blocking, current runtime clock for Tokio.
-    pub clock: Option<Arc<dyn Clock>>,
+    pub clock: Option<straumr_base::Shared<dyn Clock>>,
     /// Default: HTTP/1.1.
     pub protocol: ProtocolPolicy,
     /// Every request needs a connection, so there has to be some time for it.
@@ -117,7 +117,7 @@ pub struct Config {
     /// it, so do not count on task-local values. If it panics there, the panic goes on in
     /// that request.
     /// Default: direct.
-    pub connector: Arc<dyn Connector>,
+    pub connector: straumr_base::Shared<dyn Connector>,
     /// Default: manual.
     pub redirects: Redirect,
     /// Whether a request is made again if its pooled connection is gone.
@@ -282,7 +282,7 @@ impl Default for Config {
             }),
             max_connections_per_host: ConnectionsPerHost::new(defaults::PER_HOST).unwrap(),
             addresses: AddressPins::default(),
-            connector: Arc::new(direct()),
+            connector: straumr_base::Shared::new(Arc::new(direct())),
             redirects: Redirect::default(),
             replay: Replay::default(),
             scheme_policy: SchemePolicy::default(),
@@ -301,9 +301,9 @@ impl Config {
     /// default will do. The caller cannot: some fields exist only with `h2`.
     #[doc(hidden)]
     pub fn pac_script(
-        connector: Arc<dyn Connector>,
-        clock: Arc<dyn Clock>,
-        resolver: Option<Arc<dyn straumr_dial::Resolver>>,
+        connector: straumr_base::Shared<dyn Connector>,
+        clock: straumr_base::Shared<dyn Clock>,
+        resolver: Option<straumr_base::Shared<dyn straumr_dial::Resolver>>,
         redirects: NonZeroUsize,
         decoded_limit: DecodedBytes,
     ) -> Self {

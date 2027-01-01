@@ -8,9 +8,9 @@ use alloc::sync::Arc;
 pub(super) enum ServerSetup<C> {
     Handshake(Arc<C>),
     Established {
-        _clock: Arc<dyn crate::tls::WallClock>,
-        _verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
-        _log: Option<Arc<dyn crate::tls::KeyLog>>,
+        _clock: straumr_base::Shared<dyn crate::tls::WallClock>,
+        _verifier: Option<straumr_base::Shared<dyn crate::tls::CertificateVerifier>>,
+        _log: Option<straumr_base::Shared<dyn crate::tls::KeyLog>>,
     },
 }
 impl<C> ServerSetup<C> {
@@ -26,7 +26,7 @@ impl<C> ServerSetup<C> {
     ) -> Result<(), Error> {
         let common = shared(self.active()?);
         *self = Self::Established {
-            _clock: Arc::clone(&common.clock),
+            _clock: common.clock.clone(),
             _verifier: common
                 .client_auth
                 .as_ref()

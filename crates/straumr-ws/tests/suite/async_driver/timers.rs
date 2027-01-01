@@ -204,8 +204,13 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_keepalive(Keepalive::new().with_idle_timeout(idle))
             .server();
-        let (mut recv, mut send) =
-            WebSocket::from_upgraded_with_clock(stream, &[], conn, Arc::new(clock)).split();
+        let (mut recv, mut send) = WebSocket::from_upgraded_with_clock(
+            stream,
+            &[],
+            conn,
+            straumr_base::Shared::new(Arc::new(clock)),
+        )
+        .split();
         let woken = Arc::new(Count(AtomicUsize::new(0)));
         let sender = Waker::from(Arc::clone(&woken));
         let mut close = pin!(send.close(CloseCode::NORMAL));
@@ -271,7 +276,12 @@ fn a_close_that_expires_while_arming_needs_no_timer_wake() {
     let clock = Arc::new(Slow(straumr_base::time::TimeSource::new(Mutex::new(
         std::time::Instant::now(),
     ))));
-    let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], Connection::server(), clock);
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        stream,
+        &[],
+        Connection::server(),
+        straumr_base::Shared::new(clock),
+    );
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
         pin!(ws.close(CloseCode::NORMAL)).poll(&mut cx),

@@ -82,7 +82,7 @@ pub struct ProxyConnector {
 pub(crate) struct Config {
     pub(crate) entropy: straumr_base::entropy::SharedEntropy,
     /// Of the connections opened here. An HTTP client brings its own.
-    clock: Option<Arc<dyn Clock>>,
+    clock: Option<straumr_base::Shared<dyn Clock>>,
     resolver: Resolver,
     timeout: straumr_base::time::Timeout,
     keepalive: straumr_base::time::Timeout,
@@ -92,9 +92,9 @@ pub(crate) struct Config {
     login_backoff: straumr_base::time::Timeout,
     proxy_tls: TlsPolicy,
     pub(crate) origin_tls: TlsPolicy,
-    provider: Option<Arc<dyn LoginProvider>>,
-    observer: Option<Arc<Observer>>,
-    network: Arc<dyn Network>,
+    provider: Option<straumr_base::Shared<dyn LoginProvider>>,
+    observer: Option<straumr_base::Shared<Observer>>,
+    network: straumr_base::Shared<dyn Network>,
     memory: Arc<ConnectorMemory>,
     overrides: Overrides,
 }

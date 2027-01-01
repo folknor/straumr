@@ -185,7 +185,7 @@ fn client_config(roots: RootCertStore, route: Option<(Way, SocketAddr)>) -> http
         None => Way::Direct.connector(policy, ""),
     };
     http::Config {
-        connector,
+        connector: straumr_base::Shared::new(connector),
         total_timeout: straumr_base::time::Timeout::After(patience()),
         ..http::Config::default()
     }

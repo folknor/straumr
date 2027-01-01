@@ -286,7 +286,7 @@ fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
             Instant::now(),
         )));
         let options = SessionOptions {
-            clock: Some(Arc::new(Tricky(now, trick))),
+            clock: Some(straumr_base::Shared::new(Arc::new(Tricky(now, trick)))),
             ..quick()
         };
         let error = silent(Driver::Blocking, options).unwrap_err();

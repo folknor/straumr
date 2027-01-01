@@ -33,7 +33,12 @@ fn a_hall_begins_with_what_was_asked_before_it() {
         assert!(before.stop.mark());
         let clock = AskedClock::new(|| panic!("no time counts"));
         let admission = crate::Admission::default();
-        let hall = Arc::new(Hall::new(Nobody, clock, &admission, before));
+        let hall = Arc::new(Hall::new(
+            Nobody,
+            straumr_base::Shared::new(clock),
+            &admission,
+            before,
+        ));
         assert!(hall.token().stopping() && hall.stopped());
         let (tx, events) = sync_channel(8);
         let term = Term::begin(Arc::clone(&hall), EventSink::new(tx), Vec::new());
@@ -152,7 +157,12 @@ fn abort_during_clock_sampling_wins() {
         }
     });
     let admission = crate::Admission::default();
-    let stop = Arc::new(Hall::new(Nobody, clock, &admission, Before::default()));
+    let stop = Arc::new(Hall::new(
+        Nobody,
+        straumr_base::Shared::new(clock),
+        &admission,
+        Before::default(),
+    ));
     HANDLE.with(|handle| handle.set(Some(std::sync::Arc::clone(&stop))));
     stop.shutdown();
     assert_eq!(stop.check(|| stop.now()), Err(Cancelled::Forced));

@@ -45,15 +45,16 @@ fn a_clock_that_blocking_code_cannot_use_is_told_to_the_observer() {
     let heard = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&heard);
     let connector =
-        ProxyConnector::new_with_clock(Resolver::direct(), clock).on_failure(move |_, e| {
-            assert!(matches!(
-                e.error(),
-                ConnectFailure::Lookup(crate::LookupError::Unsupported(
-                    crate::UnsupportedFeature::BlockingClock
-                ))
-            ));
-            count.fetch_add(1, SeqCst);
-        });
+        ProxyConnector::new_with_clock(Resolver::direct(), straumr_base::Shared::new(clock))
+            .on_failure(move |_, e| {
+                assert!(matches!(
+                    e.error(),
+                    ConnectFailure::Lookup(crate::LookupError::Unsupported(
+                        crate::UnsupportedFeature::BlockingClock
+                    ))
+                ));
+                count.fetch_add(1, SeqCst);
+            });
     let target = Target::parse("http://o.example/").unwrap();
     assert!(connector.connect_blocking(&target).is_err());
     assert_eq!(heard.load(SeqCst), 1);
@@ -368,11 +369,11 @@ fn a_proxy_with_an_untried_address_stays_up() {
         let routes = vec![Route::Proxy(proxy.clone()), Route::Direct];
         let mut c = ProxyConnector::new(Resolver::routes(routes))
             .with_timeout(straumr_base::time::Timeout::After(Duration::from_secs(10)));
-        Arc::make_mut(&mut c.config).clock = Some(Arc::new(Jump {
+        Arc::make_mut(&mut c.config).clock = Some(straumr_base::Shared::new(Arc::new(Jump {
             start: straumr_base::time::TimeSource::new(crate::testing::monotonic_now()),
             reads: Mutex::default(),
             at,
-        }));
+        })));
         let opened = future::block_on(c.connect(&target));
         // Connections are served in order: any earlier one is the proxy's.
         let own = std::net::TcpStream::connect(second.address()).unwrap();

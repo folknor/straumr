@@ -624,10 +624,10 @@ impl Bench {
         };
         let mut config = Config {
             protocol: self.wire.policy(),
-            connector: Arc::new(Dialer {
+            connector: straumr_base::Shared::new(Arc::new(Dialer {
                 direct: Direct(policy),
                 dials: Arc::clone(&self.dials),
-            }),
+            })),
             decode: false,
             ..Config::default()
         };

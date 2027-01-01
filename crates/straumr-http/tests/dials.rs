@@ -70,7 +70,8 @@ impl Resolver for Both {
 async fn every_address_refuses() {
     let (one, two) = (ClosedPort::new(), ClosedPort::new());
     let both = Both(vec![one.address(), two.address()]);
-    let client = client(|config| config.dial.resolver = Some(Arc::new(both)));
+    let client =
+        client(|config| config.dial.resolver = Some(straumr_base::Shared::new(Arc::new(both))));
     let error = client.send(get("http://a.test/")).await.err().unwrap();
     assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
     let connection = error.connection().unwrap();
@@ -121,7 +122,7 @@ fn failing() -> Arc<Fails> {
 async fn a_failure_that_two_share() {
     let connector = failing();
     let client = client(|config| {
-        config.connector = Arc::<Fails>::clone(&connector);
+        config.connector = straumr_base::Shared::new(Arc::<Fails>::clone(&connector));
         config.protocol = straumr_http::ProtocolPolicy::Http2PriorKnowledgeOnHttp;
     });
     let (one, two, ()) = join_woken!(
@@ -171,12 +172,12 @@ async fn a_dial_that_is_given_up() {
             config.clock = Some(clock.handle());
             config.total_timeout = straumr_base::time::Timeout::After(TOTAL);
             config.connector = if dial_first {
-                Arc::new(ExpiresDuringPoll(
+                straumr_base::Shared::new(Arc::new(ExpiresDuringPoll(
                     Arc::clone(&connector),
                     Arc::clone(&clock),
-                ))
+                )))
             } else {
-                Arc::<Fails>::clone(&connector)
+                straumr_base::Shared::new(Arc::<Fails>::clone(&connector))
             };
         });
         let mut send = Box::pin(woken_within(patience(), client.send(get("http://a.test/"))));

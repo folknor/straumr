@@ -53,7 +53,7 @@ use crate::opening::{ConfigError, UrlError, WsUrl};
 #[derive(Clone)]
 pub struct Dialer {
     route: Route,
-    clock: Option<Arc<dyn Clock>>,
+    clock: Option<straumr_base::Shared<dyn Clock>>,
     entropy: straumr_base::entropy::SharedEntropy,
     timeout: Timeout,
     options: DialOptions,
@@ -63,7 +63,7 @@ pub struct Dialer {
 #[derive(Clone)]
 enum Route {
     Direct(Box<Direct>),
-    Custom(Arc<dyn Connector>),
+    Custom(straumr_base::Shared<dyn Connector>),
 }
 
 impl Route {
@@ -128,7 +128,7 @@ impl Dialer {
     /// its sleeps without driver locks. None of that may block. The clock must release its own locks before it
     /// wakes a task, which may read the clock at once.
     #[must_use]
-    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+    pub fn with_clock(mut self, clock: straumr_base::Shared<dyn Clock>) -> Self {
         self.clock = Some(clock);
         self
     }
@@ -211,8 +211,9 @@ impl Dialer {
     /// # let _ = dialer;
     /// ```
     #[must_use]
+    // shared: Take the reference into Shared on entry.
     pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> Self {
-        self.route = Route::Custom(connector);
+        self.route = Route::Custom(straumr_base::Shared::new(connector));
         self
     }
 
@@ -258,8 +259,9 @@ impl Dialer {
     /// # let _ = dialer;
     /// ```
     #[must_use]
+    // shared: Take the reference into Shared on entry.
     pub fn with_resolver(mut self, resolver: Arc<dyn Resolver>) -> Self {
-        self.options.resolver = Some(resolver);
+        self.options.resolver = Some(straumr_base::Shared::new(resolver));
         self
     }
 
@@ -360,7 +362,7 @@ impl Connected {
 struct Opened {
     stream: Connected,
     /// The one it was opened on.
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     driver: crate::driver::Session,
     protocol: Option<crate::opening::Subprotocol>,
 }

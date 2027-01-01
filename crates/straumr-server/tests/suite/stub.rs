@@ -293,7 +293,9 @@ fn stub_uses_driver_expectation_policy_and_date() {
                 },
                 transport: straumr_server::TransportConfig {
                     clocks: Clocks {
-                        wall: HandClock::dated(straumr_base::time::UnixSecond::EPOCH),
+                        wall: straumr_base::Shared::new(HandClock::dated(
+                            straumr_base::time::UnixSecond::EPOCH,
+                        )),
                         ..Clocks::default()
                     },
                     ..Default::default()
@@ -483,7 +485,7 @@ fn a_server_that_knows_no_time_sends_no_date() {
         let clock = HandClock::new();
         clock.date(unix);
         let mut config = Config::default();
-        config.transport.clocks.wall = clock;
+        config.transport.clocks.wall = straumr_base::Shared::new(clock);
         let rule = Rule::new(
             1,
             |_| true,

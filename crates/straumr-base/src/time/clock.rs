@@ -57,7 +57,7 @@ pub fn unix(clock: &dyn WallClock) -> Option<UnixTime> {
 
 /// Whether the two clocks report interchangeable readings on the same timeline.
 #[must_use]
-pub fn same_time(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
+pub fn same_time(one: &crate::Shared<dyn Clock>, other: &crate::Shared<dyn Clock>) -> bool {
     TimeBase::of(one.as_ref()) == TimeBase::of(other.as_ref())
 }
 
@@ -80,6 +80,29 @@ pub trait WallClock: Send + Sync {
     /// that. What this means is for whoever asks: a certificate is refused, and a
     /// server adds no date to its responses.
     fn unix(&self) -> Option<UnixTime>;
+}
+
+impl<C: Clock + 'static> From<Arc<C>> for crate::Shared<dyn Clock> {
+    fn from(clock: Arc<C>) -> Self {
+        Self::new(clock)
+    }
+}
+// shared: Convert an already erased clock.
+impl From<Arc<dyn Clock>> for crate::Shared<dyn Clock> {
+    fn from(clock: Arc<dyn Clock>) -> Self {
+        Self::new(clock)
+    }
+}
+impl<C: WallClock + 'static> From<Arc<C>> for crate::Shared<dyn WallClock> {
+    fn from(clock: Arc<C>) -> Self {
+        Self::new(clock)
+    }
+}
+// shared: Convert an already erased clock.
+impl From<Arc<dyn WallClock>> for crate::Shared<dyn WallClock> {
+    fn from(clock: Arc<dyn WallClock>) -> Self {
+        Self::new(clock)
+    }
 }
 
 /// A deadline and the clock it is judged by. Derive it from a timeout.
@@ -111,7 +134,7 @@ pub trait WallClock: Send + Sync {
 #[derive(Clone)]
 pub struct Cutoff {
     end: Deadline,
-    clock: Arc<dyn Clock>,
+    clock: crate::Shared<dyn Clock>,
 }
 
 /// Whose end a [capped](Cutoff::cap) cutoff has.
@@ -134,7 +157,8 @@ impl fmt::Debug for Cutoff {
 impl Cutoff {
     /// `timeout` from now, as [`Deadline::after`].
     #[must_use]
-    pub fn after(clock: Arc<dyn Clock>, timeout: impl Into<Timeout>) -> Self {
+    pub fn after(clock: impl Into<crate::Shared<dyn Clock>>, timeout: impl Into<Timeout>) -> Self {
+        let clock = clock.into();
         // A timeout that is off needs no reading.
         let end = match timeout.into() {
             Timeout::Off => Deadline::Never,
@@ -146,7 +170,8 @@ impl Cutoff {
     /// An end that was found before, on this clock. Unlike the time that was left of it, it
     /// does not move with a second reading.
     #[must_use]
-    pub fn from_engine(clock: Arc<dyn Clock>, end: Deadline) -> Self {
+    pub fn from_engine(clock: impl Into<crate::Shared<dyn Clock>>, end: Deadline) -> Self {
+        let clock = clock.into();
         end.check(clock.as_ref());
         Self { end, clock }
     }
@@ -155,7 +180,7 @@ impl Cutoff {
     /// Project a wait onto a transport clock. The source is sampled first, so
     /// a pause between readings can extend the wait. Independent clocks must
     /// advance at comparable rates. Only a shared time base preserves the instant.
-    pub fn project(&self, clock: &Arc<dyn Clock>) -> Self {
+    pub fn project(&self, clock: &crate::Shared<dyn Clock>) -> Self {
         let end = if let Deadline::At(at) = self.end
             && !same_time(&self.clock, clock)
         {
@@ -167,13 +192,13 @@ impl Cutoff {
             self.end
         };
         Self {
-            clock: std::sync::Arc::clone(clock),
+            clock: clock.clone(),
             end,
         }
     }
 
     #[must_use]
-    pub fn clock(&self) -> &Arc<dyn Clock> {
+    pub fn clock(&self) -> &crate::Shared<dyn Clock> {
         &self.clock
     }
 
@@ -210,7 +235,7 @@ impl Cutoff {
         (
             Self {
                 end: added,
-                clock: Arc::clone(&self.clock),
+                clock: self.clock.clone(),
             },
             end,
             source,
@@ -218,7 +243,7 @@ impl Cutoff {
     }
 
     fn cap_at(&self, timeout: Timeout) -> (Deadline, Self, CutoffSource) {
-        let added = Self::after(Arc::clone(&self.clock), timeout);
+        let added = Self::after(self.clock.clone(), timeout);
         if added.end <= self.end {
             (added.end, added, CutoffSource::Added)
         } else {
@@ -246,7 +271,7 @@ impl Cutoff {
     pub fn share_at(&self, reading: Reading, count: std::num::NonZeroU32) -> Option<Self> {
         Some(Self {
             end: self.end.share(reading, count)?,
-            clock: Arc::clone(&self.clock),
+            clock: self.clock.clone(),
         })
     }
 
@@ -344,7 +369,7 @@ impl Drop for Arm {
 impl Alarm {
     /// Start with no timer armed and retain the clock for future waits.
     #[must_use]
-    pub fn off(clock: Arc<dyn Clock>) -> Self {
+    pub fn off(clock: impl Into<crate::Shared<dyn Clock>>) -> Self {
         Cutoff::from_engine(clock, Deadline::Never).alarm()
     }
     /// A reading on the clock that drives this alarm.
@@ -508,12 +533,51 @@ mod tests {
         }
     }
 
+    const CHILD: straumr_test_wait::child::Case<'static> =
+        straumr_test_wait::child::Case::new("time::clock::tests::clock_unwinds", "");
+
+    #[test]
+    fn the_last_clock_reference_survives_a_panicking_sample() {
+        let mut command = CHILD.command();
+        command.ignored();
+        command.run();
+    }
+
+    #[test]
+    #[ignore = "a second panic would abort the process"]
+    fn clock_unwinds() {
+        let Some(entered) = CHILD.enter() else { return };
+        struct Broken {
+            _payload: straumr_test_wait::hostile::Payload,
+        }
+        impl Clock for Broken {
+            fn base(&self) -> TimeBase {
+                TimeBase::System
+            }
+            fn now(&self) -> Instant {
+                panic!("sample")
+            }
+            fn sleep_until(&self, _: Instant) -> Sleep {
+                unreachable!()
+            }
+        }
+        let (payload, drops) = straumr_test_wait::hostile::Payload::counted();
+        let panic = std::panic::catch_unwind(move || {
+            drop(Cutoff::after(Arc::new(Broken { _payload: payload }), HOUR));
+        })
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"sample"));
+        assert_eq!(drops.count(), 1);
+        entered.complete();
+    }
+
     #[test]
     fn equal_coordinates_require_projection_between_independent_clocks() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let at = Instant::now();
-        let make =
-            || -> Arc<dyn Clock> { Arc::new(Manual(crate::time::TimeSource::new(Mutex::new(at)))) };
+        let make = || -> crate::Shared<dyn Clock> {
+            Arc::new(Manual(crate::time::TimeSource::new(Mutex::new(at)))).into()
+        };
         let (one, two) = (make(), make());
         assert!(!same_time(&one, &two));
         let (a, b) = (now(one.as_ref()), now(two.as_ref()));
@@ -540,7 +604,7 @@ mod tests {
         let other = limit.project(&two);
         assert_eq!(other.left(), crate::time::Remaining::For(HOUR));
         assert_ne!(limit.end(), other.end());
-        let mut alarm = Alarm::off(Arc::clone(&two));
+        let mut alarm = Alarm::off(two.clone());
         assert!(catch_unwind(AssertUnwindSafe(|| alarm.set(limit.end()))).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| Cutoff::from_engine(two, limit.end()))).is_err());
         alarm.set(other.end());

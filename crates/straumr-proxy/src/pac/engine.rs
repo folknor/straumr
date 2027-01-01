@@ -7,7 +7,7 @@ use crate::pac::Pac;
 use crate::pac_source::{BoundSource, Dispatch};
 use crate::target::Target;
 use crate::work::{Allowance, Runner};
-use std::sync::Arc;
+
 use straumr_base::time::{Clock, Timeout};
 
 mod absent;
@@ -44,7 +44,7 @@ use absent as winhttp;
 pub(crate) struct Setup<'a> {
     pub timeout: Timeout,
     pub auto_logon: bool,
-    pub clock: Arc<dyn Clock>,
+    pub clock: straumr_base::Shared<dyn Clock>,
     pub helpers: &'a HelperEnvironment,
     pub network: &'a NetworkChanges,
     #[cfg(feature = "pac")]

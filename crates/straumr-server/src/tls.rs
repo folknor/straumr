@@ -492,7 +492,11 @@ impl Acceptor {
         socket: TcpStream,
         budget: impl Into<straumr_base::time::Timeout>,
     ) -> io::Result<Stream> {
-        self.accept_with_clock(socket, budget, Arc::new(straumr_host::SystemClock))
+        self.accept_with_clock(
+            socket,
+            budget,
+            straumr_base::Shared::new(Arc::new(straumr_host::SystemClock)),
+        )
     }
 
     /// Performs a blocking handshake using the caller's monotonic clock. The stream keeps to
@@ -504,7 +508,7 @@ impl Acceptor {
         &self,
         socket: TcpStream,
         budget: impl Into<straumr_base::time::Timeout>,
-        clock: Arc<dyn straumr_base::time::Clock>,
+        clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
     ) -> io::Result<Stream> {
         if !straumr_host::BlockingClock::supports(clock.as_ref()) {
             return Err(crate::InvalidSetting::BlockingClock.into());

@@ -198,7 +198,7 @@ pub(crate) struct Before {
 /// The registry of a server that serves, with its stop and its clock.
 pub(crate) struct Hall<D: Reaches> {
     state: RegistryLock<Registry<D::Holder>>,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     /// The same stop for the application, which it hears of without this registry. It has its
     /// mark whenever `state` says that the server stops, for whoever hears of it there may ask
     /// here next.
@@ -209,7 +209,12 @@ pub(crate) struct Hall<D: Reaches> {
 impl<D: Reaches> Hall<D> {
     /// How many connections there are is told to the counts. This asks no clock and runs no code
     /// of others.
-    pub fn new(driver: D, clock: Arc<dyn Clock>, admission: &Admission, before: Before) -> Self {
+    pub fn new(
+        driver: D,
+        clock: straumr_base::Shared<dyn Clock>,
+        admission: &Admission,
+        before: Before,
+    ) -> Self {
         let Before {
             counts,
             stop: source,
@@ -230,7 +235,7 @@ impl<D: Reaches> Hall<D> {
         }
     }
 
-    pub fn clock(&self) -> &Arc<dyn Clock> {
+    pub fn clock(&self) -> &straumr_base::Shared<dyn Clock> {
         &self.clock
     }
     pub fn now(&self) -> straumr_base::time::Reading {
@@ -465,7 +470,7 @@ impl<D: Reaches> Seat<D> {
     pub fn alone(
         driver: D,
         whose: ConnectionKey,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
         holder: D::Holder,
     ) -> Self {
         let admission = Admission::default();
@@ -614,7 +619,7 @@ impl<D: Reaches> Term<D> {
         report: DrainReport,
     ) -> std::io::Result<DrainReport> {
         let sink = self.sink.clone();
-        // With the clock, whose drop may panic as well. There is no news any more.
+        // Release the clock before reporting that the server drained.
         drop(self);
         sink.emit(ListenerEvent::Drained { report });
         match admission {

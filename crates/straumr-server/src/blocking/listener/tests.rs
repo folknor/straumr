@@ -54,7 +54,7 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     let clock = AskedClock::new(|| {
         HANDLE.with(|handle| assert!(!handle.get().unwrap().is_locked()));
     });
-    let stop = Hall::detached_on(clock);
+    let stop = Hall::detached_on(straumr_base::Shared::new(clock));
     HANDLE.with(|handle| assert!(handle.set(Arc::clone(&stop)).is_ok()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -222,7 +222,7 @@ fn the_application_hears_of_a_stop_after_the_server() {
         let token = source.token();
         let stop = Arc::new(Hall::new(
             Blocking::new(Arc::downgrade(&bell)),
-            Arc::new(straumr_host::SystemClock),
+            straumr_base::Shared::new(Arc::new(straumr_host::SystemClock)),
             &Admission::default(),
             Before {
                 stop: source,
@@ -391,7 +391,7 @@ fn a_handle_keeps_nothing_of_a_server_that_is_over() {
     let clock = AskedClock::new(|| {});
     let kept = Arc::downgrade(&clock);
     let mut config = Config::default();
-    config.transport.clocks.monotonic = Some(clock);
+    config.transport.clocks.monotonic = Some(straumr_base::Shared::new(clock));
     let (tx, events) = mpsc::sync_channel(8);
     let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
     let address = server.local_addr().unwrap();

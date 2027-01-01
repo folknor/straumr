@@ -23,16 +23,17 @@ impl Wanted {
         self.asked.set(asked).expect("one answer");
     }
 }
+#[derive(Clone)]
 struct Hook {
     wanted: Arc<Wanted>,
     login: Option<HeaderValue>,
 }
 impl ForwardRequest for Hook {
-    fn authorize(mut self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
+    fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
         self.login = self.wanted.now();
         Ok(PreparedForward {
             header: self.login.clone(),
-            exchange: self,
+            exchange: straumr_base::panics::Contained::new(Box::new(self.clone())),
         })
     }
 }
@@ -55,7 +56,7 @@ impl ForwardExchange for Hook {
         Ok(())
     }
     fn response(
-        self: Box<Self>,
+        &mut self,
         _: straumr_http_core::Status,
         _: &[&[u8]],
         asked: Dispatch,
@@ -73,7 +74,12 @@ fn waiting(login: &str, body: Body, expect: bool) -> (Arc<Wanted>, Pumped, Call)
         wanted: Arc::clone(&wanted),
         login: None,
     });
-    let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(forwards_one(hook))));
+    let (w, first) = wired(|cfg, _, _| {
+        http1::H1Engine::new(
+            cfg,
+            Some(straumr_base::panics::Contained::new(forwards_one(hook))),
+        )
+    });
     let call = queued_as(first, Deadline::Never, body, expect);
     let mut p = pump_of(w);
     p.script.0.lock().unwrap().room = 0;

@@ -280,7 +280,7 @@ async fn a_setter_panic_interrupts_a_checked_out_receiver() {
         stream,
         &[],
         Connection::server(),
-        Arc::clone(&clock) as Arc<dyn Clock>,
+        straumr_base::Shared::new(Arc::<Brittle>::clone(&clock)),
     )
     .split();
     let woken = Arc::new(Woken(AtomicBool::new(false)));
@@ -311,7 +311,7 @@ async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clo
         stream,
         &[],
         Connection::server(),
-        Arc::clone(&clock) as Arc<dyn Clock>,
+        straumr_base::Shared::new(Arc::<Brittle>::clone(&clock)),
     )
     .split();
     let mut cx = Context::from_waker(Waker::noop());

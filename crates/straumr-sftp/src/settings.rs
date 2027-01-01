@@ -3,7 +3,6 @@
 mod invalid;
 pub use invalid::{InvalidConfig, RequiredBy, Setting, SettingFault};
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use straumr_base::time::Clock;
@@ -140,7 +139,7 @@ pub struct SessionOptions {
     /// Tokio uses runtime timers to poll for child exit on every platform
     /// and to retry stderr reads on Windows. Pausing runtime time can delay
     /// those polls even while the session clock advances.
-    pub clock: Option<Arc<dyn Clock>>,
+    pub clock: Option<straumr_base::Shared<dyn Clock>>,
     /// Where the random part of a temporary name comes from, for an atomic upload.
     /// Defaults to the system's [`straumr_base::entropy::OsRng`].
     pub entropy: straumr_base::entropy::SharedEntropy,

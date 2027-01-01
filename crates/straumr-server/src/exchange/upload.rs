@@ -103,13 +103,13 @@ pub(crate) fn declared_length(framing: impl Into<straumr_http_core::BodySize>) -
 #[derive(Clone)]
 pub(crate) struct UploadTime {
     pub end: Deadline,
-    clock: std::sync::Arc<dyn straumr_base::time::Clock>,
+    clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
 }
 impl UploadTime {
-    pub fn new(end: Deadline, clock: &std::sync::Arc<dyn straumr_base::time::Clock>) -> Self {
+    pub fn new(end: Deadline, clock: &straumr_base::Shared<dyn straumr_base::time::Clock>) -> Self {
         Self {
             end,
-            clock: std::sync::Arc::clone(clock),
+            clock: clock.clone(),
         }
     }
     fn check(&self, now: straumr_base::time::Reading) -> Result<(), ReceiveError> {

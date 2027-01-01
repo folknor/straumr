@@ -161,7 +161,7 @@ pub(crate) fn why<T>(result: Result<T, straumr_proxy::ConnectError>) -> Error {
 }
 pub(crate) fn client(connector: HttpConnector) -> BlockingClient {
     BlockingClient::try_new(Config {
-        connector: Arc::new(connector),
+        connector: straumr_base::Shared::new(Arc::new(connector)),
         ..Config::default()
     })
     .unwrap()
@@ -381,9 +381,14 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
         let routes = Resolver::routes(routes.map(Route::Proxy).into());
         let log = Arc::default();
         let c = BlockingClient::try_new(Config {
-            connector: Arc::new(HttpConnector::new(ProxyConnector::new(routes))),
+            connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(
+                ProxyConnector::new(routes),
+            ))),
             dial: straumr_dial::DialOptions {
-                resolver: Some(Arc::new(Says(answer, Arc::clone(&log)))),
+                resolver: Some(straumr_base::Shared::new(Arc::new(Says(
+                    answer,
+                    Arc::clone(&log),
+                )))),
                 ..Default::default()
             },
             ..Config::default()

@@ -19,6 +19,24 @@ use crate::tuning::pool::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
 
+/// A route can own a connector's description with an arbitrary destructor.
+/// Release the lock first, even on an early return or during unwinding.
+struct Locked<'a> {
+    origins: RankedGuard<'a, Origins>,
+    retired: Vec<RouteKey>,
+}
+impl std::ops::Deref for Locked<'_> {
+    type Target = Origins;
+    fn deref(&self) -> &Origins {
+        &self.origins
+    }
+}
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Origins {
+        &mut self.origins
+    }
+}
+
 pub(super) struct Pool {
     origins: PoolLock<Origins>,
     /// Numbers checkouts and the connections that come in, under the lock, and
@@ -171,11 +189,20 @@ impl Origin {
         }
     }
 
-    fn waiting(&mut self, route: &RouteKey, turn: Duration) -> Arc<Waiting> {
+    fn waiting(
+        &mut self,
+        route: &RouteKey,
+        turn: Duration,
+        retired: &mut Vec<RouteKey>,
+    ) -> Arc<Waiting> {
         if let Some(w) = self.routes.get(route).and_then(Weak::upgrade) {
             return w;
         }
-        self.routes.retain(|_, w| w.strong_count() > 0);
+        retired.extend(
+            self.routes
+                .extract_if(|_, w| w.strong_count() == 0)
+                .map(|(key, _)| key),
+        );
         let waiting = Arc::new(Waiting::new(turn));
         self.routes.insert(route.clone(), Arc::downgrade(&waiting));
         waiting
@@ -220,11 +247,17 @@ impl Origin {
             .enumerate()
             .map(|(i, c)| (i, c.entry.eviction()))
     }
-    fn evict(&mut self, at: usize, reason: Retirement) {
-        self.connections.swap_remove(at).entry.retire(reason);
+    fn evict(&mut self, at: usize, reason: Retirement, retired: &mut Vec<RouteKey>) {
+        let gone = self.connections.swap_remove(at);
+        retired.push(gone.route);
+        gone.entry.retire(reason);
     }
-    fn prune(&mut self) {
-        self.connections.retain(|c| !c.entry.leaving());
+    fn prune(&mut self, retired: &mut Vec<RouteKey>) {
+        retired.extend(
+            self.connections
+                .extract_if(.., |c| c.entry.leaving())
+                .map(|c| c.route),
+        );
     }
 }
 /// Nobody waits here for a connection that is in use. Only the polls of its caller read the
@@ -332,7 +365,7 @@ impl DialTicket {
         self,
         transport: Transport,
         cfg: &Arc<Settings>,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) -> Result<Reservation> {
         let (slot, ticket) = self.split();
         ticket.ready(slot.grant()?).connected(transport, cfg, clock)
@@ -359,7 +392,7 @@ impl DialTicket<Granted> {
         self,
         transport: Transport,
         cfg: &Arc<Settings>,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) -> Result<Reservation> {
         // Dropped from the last to the first.
         let Self {
@@ -384,15 +417,15 @@ impl DialTicket<Granted> {
             handed_over,
             Arc::clone(&cfg.session),
             &home,
-            Arc::clone(clock),
+            clock.clone(),
         )?;
         let mut origins = pool.lock();
-        let Some(origin) = origins.get_mut(&key) else {
+        let Some(origin) = origins.origins.get_mut(&key) else {
             // It is reported.
             drop(origins);
             return Err(Error::invariant());
         };
-        let waiting = origin.waiting(&route, pool.turn);
+        let waiting = origin.waiting(&route, pool.turn, &mut origins.retired);
         let opened = entry.join(origin.idle_room.clone(), waiting, &pool.count);
         origin.connections.push(Connection {
             route,
@@ -476,12 +509,15 @@ impl Pool {
     /// one who panics and nobody else. A place, a slot and the count of a dial go back when
     /// the value is dropped that stands for them. No code of the caller's runs under it: the
     /// only wakes are those of a pump, which the executor of this client runs.
-    fn lock(&self) -> RankedGuard<'_, Origins> {
-        self.origins.lock()
+    fn lock(&self) -> Locked<'_> {
+        Locked {
+            origins: self.origins.lock(),
+            retired: Vec::new(),
+        }
     }
 
     /// The lock is held, so the order of the numbers is that of the events.
-    fn number(&self, _: &mut RankedGuard<'_, Origins>) -> Stamp {
+    fn number(&self, _: &mut Locked<'_>) -> Stamp {
         self.count.issue()
     }
 
@@ -540,11 +576,14 @@ impl Pool {
                     self.forget(last);
                 }
                 *evicted = Some(removed.connections.len());
+                origins.retired.extend(removed.routes.into_keys());
                 for connection in removed.connections {
+                    origins.retired.push(connection.route);
                     connection.entry.retire(Retirement::EvictedForOriginLimit);
                 }
             }
             let origin = origins
+                .origins
                 .entry(Arc::clone(key))
                 .or_insert_with(|| Origin::new(number, self.max_idle));
             origin.last_checkout = number;
@@ -553,7 +592,7 @@ impl Pool {
             if let (Some(asked), RoutePartition::Chosen(way)) = (asked, &route.key.0) {
                 self.learn(origin, asked, way, number, now);
             }
-            origin.prune();
+            origin.prune(&mut origins.retired);
             // Only a dial for HTTP/2 is worth waiting for: its connection can take the
             // requests of several callers.
             let shares =
@@ -567,7 +606,7 @@ impl Pool {
                 // and arm a timer for each.
                 let joined = waiter.insert(
                     origin
-                        .waiting(&route.key, self.turn)
+                        .waiting(&route.key, self.turn, &mut origins.retired)
                         .admit(route.after, network, &self.pending)
                         .ok_or_else(|| full(PoolLimit::PendingDials))?,
                 );
@@ -608,10 +647,10 @@ impl Pool {
         home: &Home,
         // The turn goes on after the last look for a place, and after any offer.
         waiter: Waiter,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) -> Result<Checkout> {
         let mut spot = Some(waiter);
-        let mut alarm = Alarm::off(Arc::clone(clock));
+        let mut alarm = Alarm::off(clock.clone());
         std::future::poll_fn(|cx| {
             loop {
                 let Some(own) = &spot else {
@@ -794,14 +833,14 @@ impl Pool {
         key: &Arc<url::Origin>,
         route: &Wanted,
         now: Reading,
-        mut origins: RankedGuard<'_, Origins>,
+        mut origins: Locked<'_>,
     ) -> Result<Decision> {
-        let Some(origin) = origins.get_mut(key) else {
+        let Some(origin) = origins.origins.get_mut(key) else {
             // It is reported.
             drop(origins);
             return Err(Error::invariant());
         };
-        origin.prune();
+        origin.prune(&mut origins.retired);
         if let Some(reservation) = origin.reserve(route, now, Claim::Any) {
             return Ok(Decision::Reused(reservation));
         }
@@ -814,7 +853,7 @@ impl Pool {
             Err(limit) => return Ok(Decision::Full(limit)),
         };
         if let Some(at) = victim {
-            origin.evict(at, Retirement::EvictedForHost);
+            origin.evict(at, Retirement::EvictedForHost, &mut origins.retired);
         }
         let pending = origin.begin_dial();
         // Every slot that is on its way back is good for one waiting caller.
@@ -833,9 +872,10 @@ impl Pool {
             };
             let key = Arc::clone(origin);
             origins
+                .origins
                 .get_mut(&key)
                 .expect("selected from locked inventory")
-                .evict(at, Retirement::EvictedForClient);
+                .evict(at, Retirement::EvictedForClient, &mut origins.retired);
         };
         Ok(Decision::Dial(pending, slot))
     }

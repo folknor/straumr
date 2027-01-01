@@ -51,11 +51,16 @@ impl std::fmt::Debug for Ways {
 }
 impl Ways {
     fn of(&self, routes: Vec<Route>) -> (RouteId, Arc<[Route]>) {
-        let mut ways = self.0.lock();
+        // Only upgrade the id we return. Even a temporary reference
+        // could become the last one while we hold the list lock.
         let mut found = None;
+        let mut ways = self.0.lock();
         ways.retain(|(id, known)| {
-            let Some(id) = id.upgrade() else { return false };
-            if let Some(list) = known.upgrade().filter(|list| **list == *routes) {
+            let Some(list) = known.upgrade() else {
+                return false;
+            };
+            if found.is_none() && *list == *routes {
+                let Some(id) = id.upgrade() else { return false };
                 found = Some((id, list));
             }
             true
@@ -94,7 +99,7 @@ impl HttpConnector {
     /// # fn main() -> std::io::Result<()> {
     /// let connector = Arc::new(HttpConnector::shared_system()?);
     /// let config = straumr_http::Config {
-    ///     connector: connector.clone(),
+    ///     connector: straumr_base::Shared::new(connector.clone()),
     ///     ..Default::default()
     /// };
     /// // The same for WebSockets: `Dialer::new().with_connector(connector.clone())`.

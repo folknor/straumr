@@ -55,7 +55,7 @@ fn told(count: usize, last: fn(&Event) -> bool) -> Vec<Event> {
 }
 fn client(connector: ProxyConnector) -> BlockingClient {
     BlockingClient::try_new(Config {
-        connector: Arc::new(HttpConnector::new(connector)),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(connector))),
         ..Config::default()
     })
     .unwrap()

@@ -427,7 +427,7 @@ struct Pipes {
 
 impl Pipes {
     /// Without threads or a process yet. Dropping it stops what was started.
-    fn new(clock: Arc<dyn Clock>, log: OutputLog) -> Self {
+    fn new(clock: straumr_base::Shared<dyn Clock>, log: OutputLog) -> Self {
         let session = log.session();
         let shared = Arc::new(Shared {
             session,
@@ -787,9 +787,9 @@ impl Transport for Pipes {
 
 /// The clock of a new session and the end of its connect timeout, from before
 /// anything else is done.
-fn begin(options: &SessionOptions) -> Result<(Arc<dyn Clock>, Deadline)> {
+fn begin(options: &SessionOptions) -> Result<(straumr_base::Shared<dyn Clock>, Deadline)> {
     let clock = options.clock.clone();
-    let clock = clock.unwrap_or_else(|| Arc::new(SystemClock));
+    let clock = clock.unwrap_or_else(|| Arc::new(SystemClock).into());
     if !straumr_host::BlockingClock::supports(clock.as_ref()) {
         let fault = crate::settings::SettingFault::BlockingClock;
         return Err(InvalidConfig::new(crate::settings::Setting::Clock, fault).into());
@@ -907,7 +907,7 @@ impl Sftp {
     fn resolve(
         config: &SshConfig,
         timeout: crate::settings::SessionTimeout,
-        _: &mut Arc<dyn Clock>,
+        _: &mut straumr_base::Shared<dyn Clock>,
         _: Deadline,
     ) -> Result<Launch> {
         Launch::resolve(config, timeout)
@@ -923,7 +923,7 @@ impl Sftp {
     fn from_process(
         launch: Launch,
         options: SessionOptions,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
         deadline: Deadline,
     ) -> Result<Self> {
         let (attempt, log) = Opening::new(deadline, options.connect_timeout);
@@ -935,7 +935,7 @@ impl Sftp {
     fn prepare_process(
         launch: Launch,
         options: &SessionOptions,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
         deadline: Deadline,
         log: OutputLog,
     ) -> Result<Pipes> {

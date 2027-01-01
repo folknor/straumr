@@ -79,7 +79,7 @@ fn a_blocking_refusal_arrives_in_front_of_unread_input() {
         let _held = stream.get_ref().try_clone().unwrap();
         let server = thread::spawn(move || {
             let deadline = straumr_base::time::Cutoff::after(
-                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                straumr_host::SystemClock::shared().clone(),
                 Duration::from_secs(60),
             );
             blocking::accept_until(
@@ -163,7 +163,7 @@ fn a_client_that_never_closes_is_let_go() {
         straumr_ws::ServerOpening::new(),
         &AcceptPolicy::new(),
         &straumr_base::time::Cutoff::after(
-            std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+            straumr_host::SystemClock::shared().clone(),
             straumr_base::time::Timeout::Off,
         ),
     )

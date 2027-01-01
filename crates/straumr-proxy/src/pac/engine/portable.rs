@@ -5,13 +5,12 @@ use crate::pac::{Pac, script::cache::Cache};
 use crate::pac_source::PortableSource;
 use crate::target::Target;
 use crate::work::{Allowance, Runner};
-use std::sync::Arc;
 
 pub(super) struct Engine(Cache);
 impl Engine {
     pub(super) fn new(setup: &Setup<'_>) -> Self {
         Self(Cache::new(
-            Arc::clone(&setup.clock),
+            setup.clock.clone(),
             setup.tuning.clone(),
             setup.helpers.clone(),
             setup.tls.clone(),

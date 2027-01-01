@@ -300,7 +300,7 @@ fn silence_is_not_absence() {
     // The time is up once the silent one was asked, and no sooner.
     let server = answering_and(replies, move || clock.advance(SCRIPT_TIME));
     let at = |path| format!("http://{}/{path}", server.address());
-    let within = || Cutoff::after(Arc::clone(&runtime.clock), SCRIPT_TIME);
+    let within = || Cutoff::after(runtime.clock.clone(), SCRIPT_TIME);
     let budget = within();
     let candidates = ["silent", "script"].map(|path| Ok(guess(at(path))));
     let judged = search(candidates, &budget, &runtime);
@@ -331,7 +331,7 @@ fn time_that_ends_after_the_last_candidate_changes_nothing() {
         clock: clock.handle(),
         ..Runtime::default()
     };
-    let budget = Cutoff::after(Arc::clone(&runtime.clock), SCRIPT_TIME);
+    let budget = Cutoff::after(runtime.clock.clone(), SCRIPT_TIME);
     let mut left = Some(format!("http://{}/404", server.address()));
     let candidates = std::iter::from_fn(|| {
         let next = left.take().map(|url| Ok(guess(url)));

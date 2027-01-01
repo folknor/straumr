@@ -464,7 +464,7 @@ lines.on("close",()=>process.exit(0))
         let mozilla = TlsPolicy::with_trust(
             straumr_tls::tls::Trust::roots(RootCertStore::mozilla()).unwrap(),
         );
-        cfg.connector = Arc::new(Direct(mozilla));
+        cfg.connector = straumr_base::Shared::new(Arc::new(Direct(mozilla)));
         let refused = BlockingClient::try_new(cfg.clone())
             .unwrap()
             .send(peer.get("/"));
@@ -473,7 +473,8 @@ lines.on("close",()=>process.exit(0))
             error.tls().unwrap().1.certificate().unwrap().alert()
         };
         assert_eq!(refused.err().map(alert), Some(AlertDescription::UnknownCa));
-        cfg.connector = Arc::new(Direct(TlsPolicy::with_trust(own.trust())));
+        cfg.connector =
+            straumr_base::Shared::new(Arc::new(Direct(TlsPolicy::with_trust(own.trust()))));
         let c = BlockingClient::try_new(cfg.clone()).unwrap();
         let wrong = c.send(Request::get("https://wrong.invalid/").build().unwrap());
         assert_eq!(

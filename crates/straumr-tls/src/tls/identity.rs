@@ -78,7 +78,7 @@ pub enum SigningKey {
     #[non_exhaustive]
     Device {
         schemes: Vec<SignatureScheme>,
-        signer: Arc<dyn HandshakeSigner>,
+        signer: straumr_base::Shared<dyn HandshakeSigner>,
     },
 }
 
@@ -104,12 +104,12 @@ impl straumr_base::QuotesNobody for ManualSigner {}
 pub(crate) enum Broker {
     Inline,
     Manual,
-    Device(Arc<dyn HandshakeSigner>),
+    Device(straumr_base::Shared<dyn HandshakeSigner>),
 }
 impl Broker {
     pub(crate) fn for_key(key: &SigningKey) -> Self {
         match key {
-            SigningKey::Device { signer, .. } => Self::Device(Arc::clone(signer)),
+            SigningKey::Device { signer, .. } => Self::Device(signer.clone()),
             SigningKey::External { .. } => Self::Manual,
             SigningKey::Rsa(_) | SigningKey::Ecdsa(_) | SigningKey::MlDsa(_) => Self::Inline,
         }
@@ -393,8 +393,10 @@ impl Identity {
     /// the same restrictions. One that cannot be read is [`IdentityError::SignerKey`].
     pub fn with_signer(
         chain: Vec<Vec<u8>>,
+        // shared: Wrap before asking the device anything.
         signer: Arc<dyn HandshakeSigner>,
     ) -> Result<Self, IdentityError> {
+        let signer = straumr_base::Shared::new(signer);
         let declared = signer.public_key().map_err(IdentityError::SignerKey)?;
         let key = SigningKey::Device {
             schemes: signer.schemes(),

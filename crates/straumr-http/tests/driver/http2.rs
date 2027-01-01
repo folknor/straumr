@@ -212,7 +212,7 @@ fn driver_h2_ping_timeout() {
     });
     let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        clock: Some(clock),
+        clock: Some(straumr_base::Shared::new(clock)),
         ping_timeout: straumr_base::time::Timeout::After(NonZeroDuration::new(T).unwrap()),
         ping_interval: straumr_base::time::Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..setup()

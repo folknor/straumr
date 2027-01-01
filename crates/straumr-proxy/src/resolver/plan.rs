@@ -37,7 +37,7 @@ pub(super) enum Settings {
 
 pub(super) enum Live {
     Desktop(DesktopReader),
-    Reader(Arc<SettingsReader>),
+    Reader(straumr_base::Shared<SettingsReader>),
 }
 impl Live {
     pub fn read(&self, end: &Cutoff) -> Result<Option<SystemSettings>> {

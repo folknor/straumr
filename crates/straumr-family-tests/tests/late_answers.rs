@@ -238,8 +238,8 @@ fn a_client_waits_for_a_late_refusal_through_tls_and_not_for_ever() {
                     .with_network(Arc::new(Network(address, output)))
                     .with_tls(TlsPolicy::with_trust(trust));
             let config = Config {
-                connector: Arc::new(HttpConnector::new(routes)),
-                clock: Some(clock),
+                connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(routes))),
+                clock: Some(straumr_base::Shared::new(clock)),
                 protocol: ProtocolPolicy::Http1,
                 ..Config::default()
             };

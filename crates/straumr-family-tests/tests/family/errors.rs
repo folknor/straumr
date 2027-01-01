@@ -37,7 +37,7 @@ fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
 /// The failure of a request, and that of a WebSocket to the same place.
 fn failures(connector: &Arc<dyn straumr_dial::Connector>, http: &str) -> (Error, ws::DialError) {
     let client = BlockingClient::try_new(Config {
-        connector: Arc::clone(connector),
+        connector: straumr_base::Shared::new(Arc::clone(connector)),
         total_timeout: straumr_base::time::Timeout::After(patience()),
         ..Config::default()
     })
@@ -577,7 +577,7 @@ fn a_printed_chain_has_every_cause() {
     let secret = || io::Error::other(SECRET);
     let policy = TlsPolicy::custom(move |_, _| Err(secret()));
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(Direct(policy)),
+        connector: straumr_base::Shared::new(Arc::new(Direct(policy))),
         ..Config::default()
     })
     .unwrap();
@@ -808,7 +808,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
         });
         let connector = Way::Tunnel.connector(TlsPolicy::default(), addr);
         let client = BlockingClient::try_new(Config {
-            connector,
+            connector: straumr_base::Shared::new(connector),
             total_timeout: straumr_base::time::Timeout::After(patience()),
             ..Config::default()
         })
@@ -850,7 +850,7 @@ fn a_proxy_that_wants_a_login() {
         let way = if forward { Way::Forward } else { Way::Tunnel };
         let connector = way.connector(TlsPolicy::default(), proxy);
         let client = BlockingClient::try_new(Config {
-            connector,
+            connector: straumr_base::Shared::new(connector),
             total_timeout: straumr_base::time::Timeout::After(patience()),
             ..Config::default()
         })
@@ -896,7 +896,7 @@ fn a_tls_policy_that_cannot_be_used() {
     for way in Way::ALL {
         let connector = way.connector(policy(), closed.address());
         let client = BlockingClient::try_new(Config {
-            connector: Arc::clone(&connector),
+            connector: straumr_base::Shared::new(Arc::clone(&connector)),
             ..Config::default()
         })
         .unwrap();

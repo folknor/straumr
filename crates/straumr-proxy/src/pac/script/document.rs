@@ -128,8 +128,10 @@ pub(super) fn fetch(
     // Give send_within the original cutoff and the client the same clock Arc. Restarting the
     // time left would add any delay before the request starts.
     let config = Config::pac_script(
-        Arc::new(DocumentConnector(straumr_dial::Direct(tls.clone()))),
-        Arc::clone(budget.clock()),
+        straumr_base::Shared::new(Arc::new(DocumentConnector(straumr_dial::Direct(
+            tls.clone(),
+        )))),
+        budget.clock().clone(),
         runtime.tuning.inputs.fetch.clone(),
         std::num::NonZeroUsize::new(limits::fetch::REDIRECTS).unwrap(),
         DecodedBytes(limits::SCRIPT_BYTES as u64),

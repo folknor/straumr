@@ -10,6 +10,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         Write,
         Response,
     }
+    #[derive(Clone)]
     struct Foreign(ConnectError, At);
     impl ForwardProxy for Foreign {
         fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
@@ -17,10 +18,10 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         }
     }
     impl ForwardRequest for Foreign {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
+        fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
-                exchange: self,
+                exchange: straumr_base::panics::Contained::new(Box::new(self.clone())),
             })
         }
     }
@@ -39,7 +40,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             }
         }
         fn response(
-            self: Box<Self>,
+            &mut self,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -88,10 +89,10 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             (url, Some(t))
         };
         let c = BlockingClient::try_new(Config {
-            connector: Arc::new(Foreign(
+            connector: straumr_base::Shared::new(Arc::new(Foreign(
                 ConnectError::new(ConnectReason::Proxy).with_source(refused.clone()),
                 at,
-            )),
+            ))),
             ..setup()
         })
         .unwrap();
@@ -212,7 +213,7 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
             let gate = Arc::new(Gate::default());
             let c = Client::try_tokio(Config {
                 protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-                connector: Arc::new(Shared(Arc::clone(&gate))),
+                connector: straumr_base::Shared::new(Arc::new(Shared(Arc::clone(&gate)))),
                 redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
                 ..setup()
             })

@@ -273,7 +273,8 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                     let exchange = &mut setup.config.exchange;
                     exchange.head_errors = errors;
                     exchange.limits = exchange.limits.with_max_body(BodyLimit(1000));
-                    setup.config.transport.clocks.wall = HandClock::dated(WALL);
+                    setup.config.transport.clocks.wall =
+                        straumr_base::Shared::new(HandClock::dated(WALL));
                 });
                 let mut client = server.client();
                 let mut refused = 0;

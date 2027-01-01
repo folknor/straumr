@@ -10,8 +10,8 @@ impl HandClock {
         let state = Mutex::new((Instant::now(), Vec::new()));
         Arc::new(Self(Arc::new(TimeSource::new(state))))
     }
-    fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
-        Arc::<Self>::clone(self)
+    fn handle(self: &Arc<Self>) -> straumr_base::Shared<dyn Clock> {
+        Arc::<Self>::clone(self).into()
     }
     fn time(&self) -> Reading {
         now(self)
@@ -228,7 +228,7 @@ fn only_its_own_time_can_be_waited_out() {
 }
 
 fn system() -> BlockingClock {
-    BlockingClock::require(Arc::clone(crate::SystemClock::shared()))
+    BlockingClock::require(crate::SystemClock::shared().clone())
 }
 
 fn stream<D: SelfDriven>(io: D) -> Blocking<D> {
@@ -449,7 +449,7 @@ fn a_loss_below_ends_one_read() {
 
 fn call<T>(
     poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
-    hand: &Arc<dyn Clock>,
+    hand: &straumr_base::Shared<dyn Clock>,
 ) -> io::Result<T> {
     let second = Timeout::After(Duration::from_secs(1));
     let wakes = Arc::default();
@@ -539,7 +539,7 @@ fn an_interrupted_write_is_not_made_again_past_the_bar() {
     let hand = HandClock::new();
     let clock = hand.handle();
     let bound = crate::stream::Bound {
-        cutoff: straumr_base::time::Cutoff::after(Arc::clone(&clock), Duration::from_secs(1)),
+        cutoff: straumr_base::time::Cutoff::after(clock.clone(), Duration::from_secs(1)),
         write: crate::stream::WritePolicy::HardStop,
         transport: crate::stream::TransportTimeout::Keep,
     };

@@ -116,7 +116,7 @@ impl Sessions {
         let stream = secured(socket, self.tls.as_ref());
         let handshake = ClientHandshake::template();
         let end = straumr_base::time::Cutoff::after(
-            std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+            straumr_host::SystemClock::shared().clone(),
             straumr_base::time::Timeout::Off,
         );
         blocking::connect_until(

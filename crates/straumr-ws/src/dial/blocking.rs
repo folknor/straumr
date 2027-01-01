@@ -56,7 +56,7 @@ pub fn dial(
 > {
     let opened = dialer.open_blocking(url, handshake)?;
     // The same one that was looked at before the dial.
-    let clock = BlockingClock::require(Arc::clone(&opened.clock));
+    let clock = BlockingClock::require(opened.clock.clone());
     let stream = Blocking::new(Dialled(opened.stream), clock);
     let ws = WebSocket::opened(stream, opened.driver, opened.clock);
     Ok((ws, opened.protocol))

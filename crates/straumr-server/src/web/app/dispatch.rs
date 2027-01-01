@@ -100,7 +100,7 @@ pub struct Next {
     pub(in crate::web) blocking: bool,
     /// That of the driver, whatever a layer has made of the request's.
     #[cfg(feature = "tokio")]
-    pub(in crate::web) clock: Arc<dyn straumr_base::time::Clock>,
+    pub(in crate::web) clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
     /// Where a synchronous body of the reply runs if somebody has to start it
     /// on a worker. It belongs to the chain for the same reason.
     pub(in crate::web) offload: sync::Offload,
@@ -110,7 +110,7 @@ impl Next {
         app: Layers,
         matched: Result<Matched, Miss>,
         leave: sync::Leave,
-        #[cfg(feature = "tokio")] clock: Arc<dyn straumr_base::time::Clock>,
+        #[cfg(feature = "tokio")] clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
         offload: sync::Offload,
         req: &mut Request,
     ) -> Self {

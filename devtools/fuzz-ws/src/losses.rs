@@ -1224,7 +1224,12 @@ fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
     } else {
         let clock_of = Arc::<Virtual>::clone(&clock);
         let conn = plan.connection();
-        let socket = ws::WebSocket::from_upgraded_with_clock(line.clone(), &[], conn, clock_of);
+        let socket = ws::WebSocket::from_upgraded_with_clock(
+            line.clone(),
+            &[],
+            conn,
+            straumr_base::Shared::new(clock_of),
+        );
         if plan.split {
             halves(&log, socket, plan, &clock);
         } else {

@@ -151,7 +151,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   graph. Without any root source, the default `TlsPolicy` fails every TLS
   connection with `ErrorKind::TlsSetup` before dialing. For a fixed trust store,
   build a `RootCertStore` of `straumr_http::straumr_dial::straumr_pki` and set `Config::connector` to
-  `Arc::new(Direct(TlsPolicy::with_trust(Trust::roots(roots)?)))`. Use
+  `straumr_base::Shared::new(Arc::new(Direct(TlsPolicy::with_trust(Trust::roots(roots)?))))`. Use
   `TlsPolicy::with_client_policy` (for example `ClientPolicy::private()`),
   another `straumr_tls::tls::Trust`, or `TlsPolicy::custom` for further control.
 - **Transports and proxies**: `Direct` handles TCP and TLS, `Tcp` handles plain

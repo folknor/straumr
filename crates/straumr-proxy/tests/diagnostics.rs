@@ -90,7 +90,7 @@ mod reentry {
         let script = PacScript::with_runtime(
             "function FindProxyForURL() { Date.now(); return 'DIRECT'; }",
             straumr_base::time::Timeout::After(Duration::from_secs(1)),
-            Arc::new(straumr_http::SystemClock),
+            straumr_base::Shared::new(Arc::new(straumr_http::SystemClock)),
             {
                 let mut tuning = PacScriptTuning::default();
                 tuning.inputs = straumr_proxy::PacInputs::default().dates(
@@ -196,7 +196,7 @@ fn run_failures_before_and_after_route_attempts() {
     });
     let client = |connector| {
         BlockingClient::try_new(Config {
-            connector: Arc::new(connector),
+            connector: straumr_base::Shared::new(Arc::new(connector)),
             ..Config::default()
         })
         .unwrap()
@@ -950,7 +950,9 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
     );
     for resolver in [desktop, file, script] {
         let config = Config {
-            connector: Arc::new(HttpConnector::new(ProxyConnector::new(resolver))),
+            connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(
+                ProxyConnector::new(resolver),
+            ))),
             ..Config::default()
         };
         let client = BlockingClient::try_new(config).unwrap();
@@ -1123,7 +1125,7 @@ fn the_scripts_of_a_process_share_their_places() {
             PacScript::with_runtime(
                 text,
                 straumr_base::time::Timeout::After(time),
-                clock,
+                straumr_base::Shared::new(clock),
                 PacScriptTuning::default(),
             )
         }

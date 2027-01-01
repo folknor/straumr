@@ -19,7 +19,7 @@ fn a_shorter_wait_keeps_the_driver_and_cannot_be_extended() {
         .capped(Remaining::For(ms(7)));
     assert_eq!(bounds.left(), Remaining::For(ms(3)));
     let (kept, limit) = bounds.driver().unwrap();
-    assert!(Arc::ptr_eq(kept, &source));
+    assert!(straumr_base::Shared::ptr_eq(kept, &source));
     assert_eq!(limit, end);
 }
 
@@ -1177,8 +1177,9 @@ async fn invalid_clock_precedes_address_resolution() {
         }
     }
     let mut config = Config::default();
-    config.transport.clocks.monotonic =
-        Some(Arc::new(straumr_host::TokioClock::try_current().unwrap()));
+    config.transport.clocks.monotonic = Some(straumr_base::Shared::new(std::sync::Arc::new(
+        straumr_host::TokioClock::try_current().unwrap(),
+    )));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     for error in [
         config.validate().unwrap_err().into(),

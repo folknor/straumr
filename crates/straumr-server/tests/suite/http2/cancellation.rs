@@ -201,7 +201,7 @@ fn ending(end: Ends, clock: &Arc<HandClock>) -> impl Fn(&mut Setup) {
         }
         Ends::Time => {
             setup.config.transport.connection_timeout = straumr_base::time::Timeout::After(MOMENT);
-            setup.config.transport.clocks.monotonic = Some(Arc::clone(&clock));
+            setup.config.transport.clocks.monotonic = Some(clock.clone());
         }
         Ends::Drain => setup.expire_after(MOMENT),
     }

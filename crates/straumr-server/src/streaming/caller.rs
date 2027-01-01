@@ -90,8 +90,8 @@ impl<S: Stream> Link<S> {
 }
 impl<S> Link<S> {
     /// See [`Sources::patience`].
-    pub(super) fn terms(&self) -> (Patience, Arc<dyn Clock>) {
-        (self.patience, Arc::clone(self.io.clock()))
+    pub(super) fn terms(&self) -> (Patience, straumr_base::Shared<dyn Clock>) {
+        (self.patience, self.io.clock().clone())
     }
     /// Read from an asynchronous source on this thread, for as long as it may
     /// be silent and the connection has time. `arrived` reads the stream without
@@ -102,14 +102,14 @@ impl<S> Link<S> {
         buf: &mut [u8],
         arrived: Glance<S>,
     ) -> Result<usize, Failed> {
-        let clock = Arc::clone(self.io.clock());
+        let clock = self.io.clock().clone();
         let mut quiet = self.patience.read(source, &clock);
         let silence = quiet.end();
         let left = |io: &Conn| {
             io.until(Wait(silence, Budget::Source))
                 .map_err(Failed::from)
         };
-        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(Arc::clone(&clock)));
+        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(clock.clone()));
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         loop {
@@ -231,9 +231,9 @@ impl<S: Stream> Wire for &mut Link<S> {
         mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(Arc::clone(
-            self.io.clock(),
-        )));
+        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(
+            self.io.clock().clone(),
+        ));
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         let mut work = std::pin::pin!(work);
@@ -280,7 +280,7 @@ impl<S: Stream> Sources for &mut Link<S> {
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         self.pull(r, b, glance)
     }
-    fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+    fn patience(&self) -> Option<(Patience, straumr_base::Shared<dyn Clock>)> {
         Some(self.terms())
     }
 }

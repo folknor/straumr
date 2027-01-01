@@ -33,12 +33,16 @@ impl Rig {
     fn new(limit: usize, timeout: impl Into<Timeout>) -> Self {
         Self::timed(system(), limit, timeout)
     }
-    fn timed(clock: Arc<dyn Clock>, limit: usize, timeout: impl Into<Timeout>) -> Self {
+    fn timed(
+        clock: straumr_base::Shared<dyn Clock>,
+        limit: usize,
+        timeout: impl Into<Timeout>,
+    ) -> Self {
         let retry = crate::tuning::streaming::DEFAULT_POLL_RETRY;
         Self::retrying(clock, limit, timeout, retry)
     }
     fn retrying(
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
         limit: usize,
         timeout: impl Into<Timeout>,
         retry: Duration,
@@ -67,7 +71,7 @@ impl Rig {
         socket.set_nonblocking(true).unwrap();
         let socket = Endpoint::Tcp(Arc::new(socket));
         let threads = Threads::default();
-        let (poller, watcher) = Poller::start(Arc::clone(&clock), threads.clone(), retry).unwrap();
+        let (poller, watcher) = Poller::start(clock.clone(), threads.clone(), retry).unwrap();
         let outbox = Outbox::new(
             (socket.clone(), crate::test_key(7, 0)),
             &poller,
@@ -875,7 +879,11 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
-            crate::life::Limits::listener(Hall::detached(), Deadline::Never, clock),
+            crate::life::Limits::listener(
+                Hall::detached(),
+                Deadline::Never,
+                straumr_base::Shared::new(clock),
+            ),
             (BLOCK, Timeout::After(SHORT * 2)),
         );
         *OUTBOX.lock().unwrap() = Some(Arc::downgrade(&outbox));

@@ -4,7 +4,7 @@ use straumr_base::time::Timeout;
 #[test]
 fn a_fixed_unix_socket_cannot_be_bypassed_by_loopback_tcp() {
     let mut cfg = Config {
-        connector: Arc::new(Unix::new("/daemon.sock").unwrap()),
+        connector: straumr_base::Shared::new(Arc::new(Unix::new("/daemon.sock").unwrap())),
         scheme_policy: SchemePolicy::HttpsOrLoopback,
         ..setup()
     };
@@ -52,8 +52,8 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         heads
     });
     let c = BlockingClient::try_new(Config {
-        connector: Arc::new(Unix::new(&path).unwrap()),
-        clock: Some(clock),
+        connector: straumr_base::Shared::new(Arc::new(Unix::new(&path).unwrap())),
+        clock: Some(straumr_base::Shared::new(clock)),
         ..setup()
     })
     .unwrap();
@@ -86,7 +86,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     // A path with nobody listening fails to connect.
     std::fs::remove_file(&path).unwrap();
     let c = BlockingClient::try_new(Config {
-        connector: Arc::new(Unix::new(&path).unwrap()),
+        connector: straumr_base::Shared::new(Arc::new(Unix::new(&path).unwrap())),
         ..setup()
     })
     .unwrap();
@@ -146,7 +146,7 @@ fn a_full_unix_listener_is_not_waited_for() {
         }
     }
     let config = || Config {
-        connector: Arc::new(Unix::new(&path).unwrap()),
+        connector: straumr_base::Shared::new(Arc::new(Unix::new(&path).unwrap())),
         ..setup()
     };
     let request = || Request::get("http://daemon/").build().unwrap();
@@ -194,7 +194,7 @@ fn unix_socket_on_tokio() {
         .unwrap();
     let body = runtime.block_on(async {
         let c = Client::try_tokio(Config {
-            connector: Arc::new(Unix::new(&path).unwrap()),
+            connector: straumr_base::Shared::new(Arc::new(Unix::new(&path).unwrap())),
             ..setup()
         })
         .unwrap();
@@ -254,7 +254,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
         });
         let error = straumr_test_wait::watched(straumr_test_wait::patience(), move || {
             let config = Config {
-                connector: Arc::new(Unix::new(&path).unwrap()),
+                connector: straumr_base::Shared::new(Arc::new(Unix::new(&path).unwrap())),
                 connect_timeout: Timeout::Off,
                 head_timeout: Timeout::Off,
                 idle_timeout: Timeout::Off,
@@ -311,9 +311,9 @@ fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
         });
         let (status, body) = straumr_test_wait::watched(patience(), move || {
             let config = Config {
-                connector: Arc::new(Unix::new(&path).unwrap()),
+                connector: straumr_base::Shared::new(Arc::new(Unix::new(&path).unwrap())),
                 // Its time stands still, so a slow machine changes nothing.
-                clock: Some(HandClock::new()),
+                clock: Some(straumr_base::Shared::new(HandClock::new())),
                 ..Config::default()
             };
             let request = Request::builder(Method::POST, "http://daemon/")

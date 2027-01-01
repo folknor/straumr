@@ -464,6 +464,11 @@ Pass `Timeout::Off` to remove it.
 Import the shared types from `straumr_base::time`. The system and Tokio clocks,
 blocking timers, waits and socket adapters live in `straumr_host`.
 
+For a clock field, wrap the reference with `straumr_base::Shared::new(Arc::new(clock))`.
+Clones refer to the same clock. The handle contains a panic when it drops the last
+reference, including during unwinding. Clock methods still have to meet their
+driver's requirements. The application remains responsible for any raw references it keeps.
+
 - **`Deadline`** is an optional monotonic end (`Deadline::At`, `Deadline::after`,
   `Deadline::Never`). A bare `Deadline` is meaningful only on one known clock.
   `Deadline::share` divides the remaining time and keeps `Deadline::Never`
@@ -481,7 +486,7 @@ blocking timers, waits and socket adapters live in `straumr_host`.
   and the part of it that has passed), or that it has none. `SystemClock` is one too. Without a time a certificate is refused, a server
   adds no `Date` to a response that has none, and the NTLM login of a proxy that sends no
   time of its own bears 1970.
-- **`Cutoff`** pairs a `Deadline` with its `Arc<dyn Clock>` so deadlines cross
+- **`Cutoff`** pairs a `Deadline` with its `straumr_base::Shared<dyn Clock>` so deadlines cross
   between crates and tasks without mixing clocks (`Cutoff::after`, `within`,
   `share`, `race`). Both HTTP `send_within` methods check that the cutoff and
   client read the same source. Separate readers of one Tokio runtime share

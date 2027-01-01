@@ -113,7 +113,7 @@ pub fn run(
     }
     let known = Arc::<Known>::default();
     if lookup == "custom" {
-        config.dial.resolver = Some(Arc::<Known>::clone(&known));
+        config.dial.resolver = Some(straumr_base::Shared::new(Arc::<Known>::clone(&known)));
     }
     let caller = Caller {
         driver,
@@ -199,7 +199,7 @@ pub fn create(
         .map_err(|e| e.to_string())?
         .require_extended_master_secret(false);
     let config = |policy: &TlsPolicy| Config {
-        connector: Arc::new(Direct(policy.clone())),
+        connector: straumr_base::Shared::new(Arc::new(Direct(policy.clone()))),
         ..Config::default()
     };
     if Agent::new(driver, config(&broken)).is_ok() {

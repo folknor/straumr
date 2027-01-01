@@ -2,7 +2,9 @@ use super::super::{Capacity, Event, PacScript, arm};
 use super::*;
 use crate::{LookupError as Error, LookupResult as Result, PacScriptTuning, ScriptFailure, Target};
 use futures_lite::future::block_on;
-use std::sync::{Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering::SeqCst, mpsc};
+use std::sync::{
+    Arc, Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering::SeqCst, mpsc,
+};
 #[cfg(test)]
 use std::time::Duration;
 use straumr_base::time::Timeout;
@@ -71,7 +73,7 @@ fn quick(resolver: impl Fn(&str) -> Found + Send + Sync + 'static) -> Runtime {
 }
 /// Arms a load or a call on the clock of the runtime that is set.
 fn arm_long(loading: bool) {
-    let clock = RUNTIME.with_borrow(|runtime| Arc::clone(&runtime.clock));
+    let clock = RUNTIME.with_borrow(|runtime| runtime.clock.clone());
     arm(Cutoff::after(clock, SCRIPT_TIME), loading);
 }
 struct Answered {
@@ -80,7 +82,7 @@ struct Answered {
 }
 fn ask(script: &PacScript) -> Answered {
     let target = Target::parse("http://a.x/").unwrap();
-    let budget = Cutoff::after(Arc::clone(&script.clock), SCRIPT_TIME);
+    let budget = Cutoff::after(script.clock.clone(), SCRIPT_TIME);
     let (answer, events) = gather(|| block_on(script.shared.worker.enter()).ask(&target, &budget));
     Answered { answer, events }
 }
@@ -276,9 +278,9 @@ fn what_failed_here_is_asked_for_again_at_once() {
     assert_eq!(resolve("office").unwrap(), [OFFICE]);
 
     // One that panics is no answer either, and nothing begins without time for it.
-    let clock = RUNTIME.with_borrow(|runtime| Arc::clone(&runtime.clock));
+    let clock = RUNTIME.with_borrow(|runtime| runtime.clock.clone());
     let mut panicking = quick(|_| panic!("the resolver"));
-    panicking.clock = Arc::clone(&clock);
+    panicking.clock = clock.clone();
     RUNTIME.set(panicking);
     arm_long(false);
     assert!(refused("other"));

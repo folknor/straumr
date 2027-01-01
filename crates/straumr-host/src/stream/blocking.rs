@@ -94,7 +94,7 @@ pub struct Blocking<D> {
 
 /// What its calls have in common, apart from the stream.
 struct Line {
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     write_timeout: Timeout,
     waits: TransportWaits,
     wakes: Arc<Wakes>,
@@ -330,7 +330,7 @@ impl Wake for Wakes {
 /// Waits for a wake of either direction, or for the time on the stream's clock, in an exchange.
 struct Woken {
     wakes: Arc<Wakes>,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
 }
 
 impl Watch for Woken {
@@ -344,7 +344,7 @@ impl Watch for Woken {
     }
 
     fn wait(&self, end: Deadline) -> io::Result<Woke> {
-        let mut alarm = Alarm::off(Arc::clone(&self.clock));
+        let mut alarm = Alarm::off(self.clock.clone());
         alarm.set(end);
         Ok(future::block_on(poll_fn(|cx| {
             if self.wakes.poll_new(cx).is_ready() {
@@ -367,18 +367,18 @@ struct Polled<'a, P> {
     /// That of the stream, which counts the wakes.
     waker: Waker,
     alarm: Alarm,
-    clock: &'a Arc<dyn Clock>,
+    clock: &'a straumr_base::Shared<dyn Clock>,
     /// How many wakes there were when the last poll began, which has made up for them.
     seen: u64,
     poll: P,
 }
 
 impl<'a, P> Polled<'a, P> {
-    fn new(wakes: &'a Arc<Wakes>, clock: &'a Arc<dyn Clock>, poll: P) -> Self {
+    fn new(wakes: &'a Arc<Wakes>, clock: &'a straumr_base::Shared<dyn Clock>, poll: P) -> Self {
         Self {
             waker: Waker::from(Arc::clone(wakes)),
             wakes,
-            alarm: Alarm::off(Arc::clone(clock)),
+            alarm: Alarm::off(clock.clone()),
             clock,
             seen: 0,
             poll,
@@ -424,7 +424,7 @@ impl<T, P: FnMut(&mut Context<'_>) -> Poll<io::Result<T>>> Attempts for Polled<'
         // budget: fixed: two handles in a box
         Box::new(Woken {
             wakes: Arc::clone(self.wakes),
-            clock: Arc::clone(self.clock),
+            clock: self.clock.clone(),
         })
     }
 }

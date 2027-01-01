@@ -161,9 +161,9 @@ fn resolver_endpoints_change_only_the_local_dial() {
     ];
     for connector in connectors {
         let client = BlockingClient::try_new(Config {
-            connector,
+            connector: straumr_base::Shared::new(connector),
             dial: DialOptions {
-                resolver: Some(Arc::new(Endpoint(address))),
+                resolver: Some(straumr_base::Shared::new(Arc::new(Endpoint(address)))),
                 ..Default::default()
             },
             total_timeout: straumr_base::time::Timeout::After(patience()),
@@ -193,7 +193,7 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                     .with_connector(connector)
                     .with_resolver(Arc::<Known>::clone(&known))
                     .with_attempt_delay(straumr_base::time::Timeout::After(DELAY))
-                    .with_clock(Arc::<Timers>::clone(&timers))
+                    .with_clock(straumr_base::Shared::new(Arc::<Timers>::clone(&timers)))
                     .with_timeout(straumr_base::time::Timeout::After(patience()));
                 let url = format!("ws://origin.test:{}/", address.port());
                 let request = ws::ClientHandshake::template();
@@ -206,12 +206,12 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                 &way.websocket
             } else {
                 let mut config = Config {
-                    connector,
+                    connector: straumr_base::Shared::new(connector),
                     dial: straumr_dial::DialOptions {
-                        resolver: Some(Arc::<Known>::clone(&known)),
+                        resolver: Some(straumr_base::Shared::new(Arc::<Known>::clone(&known))),
                         ..Default::default()
                     },
-                    clock: Some(Arc::<Timers>::clone(&timers)),
+                    clock: Some(straumr_base::Shared::new(Arc::<Timers>::clone(&timers))),
                     total_timeout: straumr_base::time::Timeout::After(patience()),
                     idle_pool: None,
                     ..Config::default()
@@ -337,7 +337,7 @@ fn every_connector_waits_for_the_clients_pool() {
             way.name
         );
         let mut config = Config {
-            connector: way.connector,
+            connector: straumr_base::Shared::new(way.connector),
             connect_timeout: straumr_base::time::Timeout::After(
                 straumr_http::NonZeroDuration::new(short).unwrap(),
             ),

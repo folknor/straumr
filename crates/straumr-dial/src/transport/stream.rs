@@ -65,11 +65,8 @@ pub trait ForwardRequest: Send {
     /// An implementation that cannot make the credentials it should send says so
     /// with an error: a [`header`](PreparedForward::header) of `None` lets the
     /// request go out without any.
-    fn authorize(
-        self: Box<Self>,
-        method: &http::Method,
-        uri: &str,
-    ) -> ConnectResult<PreparedForward>;
+    /// The driver calls this once and drops the request immediately afterwards.
+    fn authorize(&mut self, method: &http::Method, uri: &str) -> ConnectResult<PreparedForward>;
 }
 /// From [`ForwardRequest::authorize`]. Nothing of the request has been sent yet, nor is its
 /// head made.
@@ -78,7 +75,7 @@ pub struct PreparedForward {
     /// The `Proxy-Authorization` value. `None` if the request is meant to go
     /// without one.
     pub header: Option<HeaderValue>,
-    pub exchange: Box<dyn ForwardExchange>,
+    pub exchange: straumr_base::panics::Contained<Box<dyn ForwardExchange>>,
 }
 /// One exchange over a forward proxy, from the choice of its credentials to the
 /// head of the final response. If the request is given up before that, also because
@@ -118,8 +115,9 @@ pub trait ForwardExchange: Send {
     ///
     /// Gone is what [Duplex] took. What waits in a buffer in front of that has
     /// not gone.
+    /// This is the final call. The driver then drops the exchange.
     fn response(
-        self: Box<Self>,
+        &mut self,
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
         asked: Dispatch,
@@ -156,7 +154,7 @@ pub enum TransportRoute {
     /// A connector that puts a stream of its own around the `io` of another's `Transport`
     /// and keeps this may not take bytes there that the stream inside has not taken: how
     /// far the request came decides what an answer says about its credentials.
-    Forward(Box<dyn ForwardProxy>),
+    Forward(straumr_base::panics::Contained<Box<dyn ForwardProxy>>),
 }
 impl TransportRoute {
     pub const fn protocol(&self) -> HttpProtocol {
@@ -316,7 +314,7 @@ impl Transport {
     pub fn forward(io: impl Duplex + 'static, proxy: Box<dyn ForwardProxy>, hop: Hop) -> Self {
         Self(Some(TransportParts {
             io: Box::new(io),
-            route: TransportRoute::Forward(proxy),
+            route: TransportRoute::Forward(straumr_base::panics::Contained::new(proxy)),
             security: Security::Hop(hop),
         }))
     }

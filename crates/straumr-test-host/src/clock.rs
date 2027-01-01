@@ -16,8 +16,8 @@ impl<F: Fn() + Send + Sync + 'static> AskedClock<F> {
     }
 
     /// For whoever takes a clock.
-    pub fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
-        Arc::<Self>::clone(self)
+    pub fn handle(self: &Arc<Self>) -> straumr_base::Shared<dyn Clock> {
+        Arc::<Self>::clone(self).into()
     }
 }
 
@@ -46,8 +46,8 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
     }
 
     /// For whoever takes a clock.
-    pub fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
-        Arc::<Self>::clone(self)
+    pub fn handle(self: &Arc<Self>) -> straumr_base::Shared<dyn Clock> {
+        Arc::<Self>::clone(self).into()
     }
 }
 

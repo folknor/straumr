@@ -1621,8 +1621,11 @@ fn a_driver_with_no_runtime_can_only_use_a_configured_clock() {
         Err(straumr_host::TokioUnavailable::NoRuntime(_))
     ));
     let clock = crate::clock::system();
-    cfg.transport.clocks.monotonic = Some(Arc::clone(&clock));
-    assert!(Arc::ptr_eq(&own_clock(&mut cfg).unwrap(), &clock));
+    cfg.transport.clocks.monotonic = Some(clock.clone());
+    assert!(straumr_base::Shared::ptr_eq(
+        &own_clock(&mut cfg).unwrap(),
+        &clock
+    ));
 }
 
 #[cfg(unix)]

@@ -8,14 +8,14 @@ use straumr_base::time::Clock;
 /// Both lists keep the one clock they were made with. An attempt can be on
 /// any other, which nobody else could compare with.
 pub(super) struct ConnectorMemory {
-    pub clock: Arc<dyn Clock>,
+    pub clock: straumr_base::Shared<dyn Clock>,
     pub logins: Logins,
     down: PerNetwork<DownList>,
 }
 impl ConnectorMemory {
-    pub fn new(clock: Arc<dyn Clock>, network: NetworkChanges) -> Arc<Self> {
+    pub fn new(clock: straumr_base::Shared<dyn Clock>, network: NetworkChanges) -> Arc<Self> {
         Arc::new(Self {
-            logins: Logins::new(Arc::clone(&clock)),
+            logins: Logins::new(clock.clone()),
             down: PerNetwork::new(network),
             clock,
         })
@@ -24,6 +24,6 @@ impl ConnectorMemory {
     /// before the first until the last is over, so nothing that was seen on one network is
     /// held against a proxy, or forgiven it, on the next.
     pub fn down(&self) -> DownList {
-        self.down.get(|| DownList::new(Arc::clone(&self.clock)))
+        self.down.get(|| DownList::new(self.clock.clone()))
     }
 }

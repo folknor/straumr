@@ -185,7 +185,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
 fn driver_accepts_immediate_request_timeouts() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let client = BlockingClient::try_new(Config {
-        connector: Arc::<Never>::clone(&never),
+        connector: straumr_base::Shared::new(Arc::<Never>::clone(&never)),
         head_timeout: Timeout::After(Duration::ZERO),
         idle_timeout: Timeout::After(Duration::ZERO),
         total_timeout: Timeout::After(Duration::ZERO),
@@ -207,7 +207,7 @@ fn driver_accepts_immediate_request_timeouts() {
 fn driver_checks_combined_field_limits_before_dialing() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let mut cfg = Config {
-        connector: Arc::<Never>::clone(&never),
+        connector: straumr_base::Shared::new(Arc::<Never>::clone(&never)),
         decode: false,
         user_agent: Some(http::HeaderValue::from_static("agent")),
         ..setup()

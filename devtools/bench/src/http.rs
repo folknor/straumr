@@ -102,9 +102,9 @@ impl Connector for Dialer {
 fn config(wire: Wire, dialed: &Arc<AtomicU64>) -> Config {
     Config {
         protocol: wire.policy(straumr_bench::wire::Transport::Clear),
-        connector: Arc::new(Dialer {
+        connector: straumr_base::Shared::new(Arc::new(Dialer {
             dialed: Arc::clone(dialed),
-        }),
+        })),
         decode: false,
         ping_interval: straumr_base::time::Timeout::Off,
         ..Config::default()

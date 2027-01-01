@@ -23,7 +23,9 @@ fn silent(clock: &Arc<HandClock>, time: Duration) -> straumr_test_host::Server {
 
 fn config(resolver: Resolver, timeout: Duration) -> Config {
     Config {
-        connector: Arc::new(HttpConnector::new(ProxyConnector::new(resolver))),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(ProxyConnector::new(
+            resolver,
+        )))),
         connect_timeout: straumr_base::time::Timeout::After(
             straumr_http::NonZeroDuration::new(timeout).unwrap(),
         ),
@@ -90,7 +92,7 @@ fn a_deadline_of_the_client_is_reported_with_its_cause() {
         .on_failure(move |_, e| log.lock().unwrap().push(format!("{e:?}")));
     let c = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
-        connector: Arc::new(HttpConnector::new(routes)),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(routes))),
         ..config(Resolver::direct(), second)
     })
     .unwrap();
@@ -139,9 +141,9 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
         let routes = ProxyConnector::new(explicit(&format!("http://{silent}")));
         let c = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
-            connector: Arc::new(HttpConnector::new(
+            connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(
                 routes.with_timeout(straumr_base::time::Timeout::After(own)),
-            )),
+            ))),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             connect_timeout: straumr_base::time::Timeout::After(
                 straumr_http::NonZeroDuration::new(client).unwrap(),

@@ -592,7 +592,10 @@ fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
         sleeps: None,
     })));
     work.io = Contained::new(Box::new(script.clone()));
-    let pump = Box::pin(pump(work, Arc::new(script.clone())));
+    let pump = Box::pin(pump(
+        work,
+        straumr_base::Shared::new(Arc::new(script.clone())),
+    ));
     Pumped {
         entry,
         pump,

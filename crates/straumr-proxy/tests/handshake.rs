@@ -441,7 +441,7 @@ impl Exchange for Tokens {
     fn respond(&mut self, _: &[u8]) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
         self.initial()
     }
-    fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+    fn finish(&mut self, _: &[u8]) -> std::result::Result<(), LoginError> {
         Ok(())
     }
 }
@@ -536,7 +536,7 @@ impl Exchange for NtlmClient {
             proof: Proof::Complete,
         })
     }
-    fn finish(self: Box<Self>, token: &[u8]) -> std::result::Result<(), LoginError> {
+    fn finish(&mut self, token: &[u8]) -> std::result::Result<(), LoginError> {
         self.record(Some(token));
         Ok(())
     }

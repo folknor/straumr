@@ -189,7 +189,7 @@ mod tests {
             }
         }
         let cfg = || Config {
-            connector: Arc::new(Rejected),
+            connector: straumr_base::Shared::new(Arc::new(Rejected)),
             ..Config::default()
         };
         assert_eq!(
@@ -213,7 +213,7 @@ mod tests {
     #[tokio::test]
     async fn spent_outer_cutoff_preserves_dispatch() {
         let clock = Driver::Tokio.try_clock().unwrap();
-        let spent = Cutoff::after(Arc::clone(&clock), Duration::ZERO);
+        let spent = Cutoff::after(clock.clone(), Duration::ZERO);
         let client = Client::try_tokio(Config::default()).unwrap();
         let request = Request::get("http://127.0.0.1/").build().unwrap();
         let error = client.send_within(request, &spent).await.err().unwrap();

@@ -724,7 +724,7 @@ mod tests {
             ("proxy.test", 80),
             LookupPurpose::Dial,
             DialContext::new(straumr_dial::DialOptions {
-                resolver: Some(Arc::new(Unexpected)),
+                resolver: Some(straumr_base::Shared::new(Arc::new(Unexpected))),
                 ..Default::default()
             }),
             Cutoff::after(clock.handle(), delay),

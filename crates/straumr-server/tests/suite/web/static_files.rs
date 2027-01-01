@@ -10,7 +10,7 @@ fn at(
     conditional::Conditions::new(
         h,
         &straumr_server::Clocks {
-            wall,
+            wall: straumr_base::Shared::new(wall),
             ..Default::default()
         },
     )

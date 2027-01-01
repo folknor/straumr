@@ -140,7 +140,7 @@ fn every_blocking_handshake_gets_its_timeout() {
             straumr_ws::Destination::new("localhost", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::from_engine(
-                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                straumr_host::SystemClock::shared().clone(),
                 Deadline::after(straumr_base::time::Reading::system(), TIMEOUT),
             ),
         )
@@ -415,7 +415,7 @@ fn an_opening_over_tls_gets_its_deadline() {
                 straumr_ws::Destination::new("localhost", "/").unwrap(),
                 &handshake,
                 &straumr_base::time::Cutoff::from_engine(
-                    std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                    straumr_host::SystemClock::shared().clone(),
                     Deadline::At(straumr_base::time::TimeBase::System.reading(begun) + TIMEOUT),
                 ),
             );

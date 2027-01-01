@@ -11,7 +11,7 @@ pub(crate) use support::*;
 
 pub(crate) fn client(c: ProxyConnector) -> BlockingClient {
     BlockingClient::try_new(Config {
-        connector: Arc::new(HttpConnector::new(c)),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(c))),
         ..Config::default()
     })
     .unwrap()
@@ -196,9 +196,9 @@ fn origin_certificates_and_address_overrides() {
     // the name.
     proxy_log.lock().unwrap().clear();
     let c = BlockingClient::try_new(Config {
-        connector: Arc::new(HttpConnector::new(
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(
             ProxyConnector::new(explicit(&route)).with_origin_tls(policy),
-        )),
+        ))),
         addresses: [("localhost", https)].try_into().unwrap(),
         ..Config::default()
     })
@@ -244,7 +244,7 @@ fn http2_is_negotiated_with_the_origin() {
         ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(policy);
     let c = BlockingClient::try_new(Config {
         protocol: straumr_http::ProtocolPolicy::NegotiateHttp2OverTls,
-        connector: Arc::new(HttpConnector::new(connector)),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(connector))),
         ..Config::default()
     })
     .unwrap();
@@ -264,7 +264,7 @@ async fn the_tokio_client() {
     let connector =
         ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(policy);
     let c = straumr_http::Client::try_tokio(Config {
-        connector: Arc::new(HttpConnector::new(connector)),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(connector))),
         ..Config::default()
     })
     .unwrap();
@@ -275,7 +275,7 @@ async fn the_tokio_client() {
 
 pub(crate) fn forward(routes: ProxyConnector) -> BlockingClient {
     BlockingClient::try_new(Config {
-        connector: Arc::new(HttpConnector::new(routes).forward_http()),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(routes).forward_http())),
         ..Config::default()
     })
     .unwrap()
@@ -292,9 +292,9 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
     );
     let c = BlockingClient::try_new(Config {
         max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
-        connector: Arc::new(HttpConnector::new(ProxyConnector::new(
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(ProxyConnector::new(
             Resolver::pac_script(&script),
-        ))),
+        )))),
         ..Config::default()
     })
     .unwrap();
@@ -444,7 +444,9 @@ fn a_change_of_network_parts_the_dials_of_two_requests() {
     let address = listener.local_addr().unwrap();
     let resolver = explicit(&format!("http://{address}"));
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(HttpConnector::new(ProxyConnector::new(resolver.clone()))),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(ProxyConnector::new(
+            resolver.clone(),
+        )))),
         protocol: straumr_http::ProtocolPolicy::NegotiateHttp2OverTls,
         ..Config::default()
     })
@@ -559,7 +561,7 @@ fn public_https_through_local_tunnels() {
                 HttpConnector::new(ProxyConnector::new(explicit(&format!("{scheme}://{addr}"))))
                     .forward_http();
             let c = BlockingClient::try_new(Config {
-                connector: Arc::new(connector),
+                connector: straumr_base::Shared::new(Arc::new(connector)),
                 protocol: policy,
                 ..Config::default()
             })
@@ -676,7 +678,7 @@ fn a_dial_that_fails_is_named_as_without_a_proxy() {
         through(Some(format!("socks5://{}", closed.address()))),
     ] {
         let c = BlockingClient::try_new(Config {
-            connector,
+            connector: straumr_base::Shared::new(connector),
             ..Config::default()
         })
         .unwrap();
@@ -692,11 +694,11 @@ fn a_dial_that_fails_is_named_as_without_a_proxy() {
 fn plain_http_never_runs_out_of_time_in_tls() {
     use straumr_proxy::{ConnectFailure, ConnectStep};
     let c = BlockingClient::try_new(Config {
-        connector: Arc::new(HttpConnector::new(
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(
             ProxyConnector::new(explicit("http://127.0.0.1:9")).with_timeout(
                 straumr_base::time::Timeout::After(std::time::Duration::ZERO),
             ),
-        )),
+        ))),
         ..Config::default()
     })
     .unwrap();
@@ -737,7 +739,7 @@ fn a_response_has_the_handshake_of_its_origin() {
     ];
     for connector in connectors {
         let c = BlockingClient::try_new(Config {
-            connector,
+            connector: straumr_base::Shared::new(connector),
             ..Config::default()
         })
         .unwrap();

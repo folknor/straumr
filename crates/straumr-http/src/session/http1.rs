@@ -130,13 +130,16 @@ enum Forward {
 }
 /// A proxy that forwards, and what it has for one request after the other.
 struct Through {
-    proxy: Box<dyn ForwardProxy>,
+    proxy: straumr_base::panics::Contained<Box<dyn ForwardProxy>>,
     /// For the request with this number, which is still in the queue. It can hold the turn with
     /// a password, so it does not stay without that request.
-    next: Option<(JobId, Box<dyn ForwardRequest>)>,
+    next: Option<(
+        JobId,
+        straumr_base::panics::Contained<Box<dyn ForwardRequest>>,
+    )>,
     /// From when a request has its head, of which any part can have gone out, to when its final
     /// response has begun. The body of that can still be on the way.
-    exchange: Option<Box<dyn ForwardExchange>>,
+    exchange: Option<straumr_base::panics::Contained<Box<dyn ForwardExchange>>>,
 }
 
 pub(super) struct H1Engine {
@@ -156,7 +159,10 @@ pub(super) struct H1Engine {
 }
 
 impl H1Engine {
-    pub(super) fn new(cfg: &SessionConfig, forward: Option<Box<dyn ForwardProxy>>) -> Self {
+    pub(super) fn new(
+        cfg: &SessionConfig,
+        forward: Option<straumr_base::panics::Contained<Box<dyn ForwardProxy>>>,
+    ) -> Self {
         let mut conn = h1::ClientConn::with_limits(cfg.h1);
         conn.set_informational(straumr_http_core::h1::Informational::Report);
         Self {
@@ -179,7 +185,7 @@ impl H1Engine {
     }
     fn exchange(&mut self) -> Option<&mut Box<dyn ForwardExchange>> {
         match &mut self.forward {
-            Forward::To(through) => through.exchange.as_mut(),
+            Forward::To(through) => through.exchange.as_deref_mut(),
             Forward::Direct | Forward::Over => None,
         }
     }
@@ -189,7 +195,7 @@ impl Through {
     /// The header of the request that was made ready, and the exchange that it begins.
     fn authorize(&mut self, job: JobId, method: &Method, target: &str) -> Result<PreparedForward> {
         let next = self.next.take();
-        let Some((_, request)) =
+        let Some((_, mut request)) =
             next.filter(|(number, _)| *number == job && self.exchange.is_none())
         else {
             return Err(Error::invariant());
@@ -275,7 +281,7 @@ impl H1Engine {
         &mut self,
         cx: &mut Context<'_>,
         next: &Queued,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) -> Poll<()> {
         if self.prepared().is_some_and(|number| number != next.number) {
             self.forget();
@@ -284,8 +290,11 @@ impl H1Engine {
             return Poll::Ready(());
         };
         let (_, request) = through.next.get_or_insert_with(|| {
-            let deadline = Cutoff::from_engine(Arc::clone(clock), next.connect_end);
-            (next.number, through.proxy.request(&next.host, &deadline))
+            let deadline = Cutoff::from_engine(clock.clone(), next.connect_end);
+            (
+                next.number,
+                straumr_base::panics::Contained::new(through.proxy.request(&next.host, &deadline)),
+            )
         });
         request.poll_ready(cx)
     }
@@ -468,7 +477,7 @@ impl Engine for H1Engine {
             h1::ClientEvent::Response(r) => {
                 seen(());
                 if let Forward::To(through) = &mut self.forward
-                    && let Some(exchange) = through.exchange.take()
+                    && let Some(mut exchange) = through.exchange.take()
                 {
                     let challenges: Vec<&[u8]> = r
                         .headers()
@@ -629,16 +638,13 @@ mod tests {
     #[test]
     fn a_proxys_answer_is_held_against_the_head_that_was_out_when_it_began() {
         type Asked = Arc<std::sync::OnceLock<Dispatch>>;
+        #[derive(Clone)]
         struct Hook(Asked);
         impl ForwardRequest for Hook {
-            fn authorize(
-                self: Box<Self>,
-                _: &http::Method,
-                _: &str,
-            ) -> ConnectResult<PreparedForward> {
+            fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
                 Ok(PreparedForward {
                     header: None,
-                    exchange: self,
+                    exchange: straumr_base::panics::Contained::new(Box::new(self.clone())),
                 })
             }
         }
@@ -653,7 +659,7 @@ mod tests {
                 Ok(())
             }
             fn response(
-                self: Box<Self>,
+                &mut self,
                 _: straumr_http_core::Status,
                 _: &[&[u8]],
                 asked: Dispatch,
@@ -702,7 +708,8 @@ mod tests {
             let asked = Asked::default();
             let hook = forwards_one(Box::new(Hook(Arc::clone(&asked))));
             let settings = SessionConfig::from(&Config::default());
-            let mut wire = H1Engine::new(&settings, Some(hook));
+            let mut wire =
+                H1Engine::new(&settings, Some(straumr_base::panics::Contained::new(hook)));
             let request = Request::get("http://example.com/").build().unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             begin(&mut wire, &request, &host).unwrap();
@@ -754,22 +761,19 @@ mod tests {
             Waits,
             Answered,
         }
+        #[derive(Clone)]
         struct Hook {
             end: End,
             _held: Arc<()>,
         }
         impl ForwardRequest for Hook {
-            fn authorize(
-                self: Box<Self>,
-                _: &http::Method,
-                _: &str,
-            ) -> ConnectResult<PreparedForward> {
+            fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
                 if self.end == End::NoCredentials {
                     return Err(ConnectError::new(ConnectReason::Random));
                 }
                 Ok(PreparedForward {
                     header: Some(HeaderValue::from_static("Basic dTpw")),
-                    exchange: self,
+                    exchange: straumr_base::panics::Contained::new(Box::new(self.clone())),
                 })
             }
         }
@@ -784,7 +788,7 @@ mod tests {
                 Ok(())
             }
             fn response(
-                self: Box<Self>,
+                &mut self,
                 _: straumr_http_core::Status,
                 _: &[&[u8]],
                 _: Dispatch,
@@ -814,7 +818,8 @@ mod tests {
                 })
             });
             let settings = SessionConfig::from(&Config::default());
-            let mut wire = H1Engine::new(&settings, Some(hook));
+            let mut wire =
+                H1Engine::new(&settings, Some(straumr_base::panics::Contained::new(hook)));
             let mut request = Request::get("http://example.com/").build().unwrap();
             request.method = method;
             let host = OriginHost::from_url(request.url.clone()).unwrap();

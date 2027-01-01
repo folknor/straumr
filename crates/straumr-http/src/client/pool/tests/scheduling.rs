@@ -289,7 +289,14 @@ async fn who_finds_a_place_at_once_never_waits() {
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
     let route = RouteKey(Shared, home.id());
-    let waiting = pool.lock().get_mut(&a).unwrap().waiting(&route, pool.turn);
+    let waiting = {
+        let mut locked = pool.lock();
+        locked
+            .origins
+            .get_mut(&a)
+            .unwrap()
+            .waiting(&route, pool.turn, &mut locked.retired)
+    };
     let before = waiting.joined();
     assert!(matches!(checkout().await, Ok(Checkout::Reused(_))));
     assert_eq!(waiting.joined(), before);

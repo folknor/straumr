@@ -268,12 +268,13 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
     }
 
     /// Looks at what the caller could see while it runs.
+    #[derive(Clone)]
     struct Hook(Arc<std::sync::OnceLock<Arc<Pipe>>>);
     impl ForwardRequest for Hook {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
+        fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
-                exchange: self,
+                exchange: straumr_base::panics::Contained::new(Box::new(self.clone())),
             })
         }
     }
@@ -288,7 +289,7 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
             Ok(())
         }
         fn response(
-            self: Box<Self>,
+            &mut self,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -307,7 +308,12 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
         let pipe = Arc::default();
         let hook = Box::new(Hook(Arc::clone(&pipe)));
         let (mut w, first) = wired_with(
-            |cfg, _, _| http1::H1Engine::new(cfg, Some(forwards_one(hook))),
+            |cfg, _, _| {
+                http1::H1Engine::new(
+                    cfg,
+                    Some(straumr_base::panics::Contained::new(forwards_one(hook))),
+                )
+            },
             |cfg| {
                 cfg.limits.interim(crate::InterimCount(interim));
                 cfg.limits

@@ -735,7 +735,7 @@ impl<'a> Conn<'a> {
             stream,
             Arc::clone(&self.bell),
             Arc::clone(&state),
-            Arc::clone(clock),
+            clock.clone(),
             cfg.upload_timeout,
         );
         Box::new(Stream {

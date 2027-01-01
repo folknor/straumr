@@ -193,7 +193,8 @@ pub trait Exchange: Send {
     fn initial(&mut self) -> Result<LoginOutput, LoginError>;
     fn respond(&mut self, challenge: &[u8]) -> Result<LoginOutput, LoginError>;
     /// A final server token can only complete or fail this exchange.
-    fn finish(self: Box<Self>, token: &[u8]) -> Result<(), LoginError>;
+    /// The driver drops the exchange immediately after this call, even on error.
+    fn finish(&mut self, token: &[u8]) -> Result<(), LoginError>;
 }
 
 /// The proof is a property of the bytes just produced.

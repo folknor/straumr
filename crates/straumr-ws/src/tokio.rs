@@ -182,7 +182,7 @@ struct Core<S> {
     output_end: straumr_host::stream::OutputEnd,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: Option<crate::driver::DriverAborted>,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     start: crate::driver::epoch::Epoch,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
@@ -197,10 +197,8 @@ mod handshake;
 pub use handshake::{accept, accept_until, accept_with, connect, connect_until, connect_with};
 
 /// That of the runtime this is called in.
-fn own_clock() -> Result<Arc<dyn Clock>, Error> {
-    Ok(Arc::new(
-        TokioClock::try_current().map_err(|_| Error::Runtime)?,
-    ))
+fn own_clock() -> Result<straumr_base::Shared<dyn Clock>, Error> {
+    Ok(Arc::new(TokioClock::try_current().map_err(|_| Error::Runtime)?).into())
 }
 
 // ---------------------------------------------------------------------------

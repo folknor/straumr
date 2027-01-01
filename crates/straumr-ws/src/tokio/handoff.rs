@@ -10,7 +10,7 @@ use super::*;
 pub(super) struct Shared<S> {
     parked: ParkedLock<Parked<S>>,
     pub(super) wakers: Arc<Wakers>,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     start: crate::driver::epoch::Epoch,
     role: Role,
     limits: Limits,
@@ -209,7 +209,7 @@ impl<S> Shared<S> {
             .map_or(Admission::Vacant, Admission::Completed);
         let conn = &core.driver.phase.conn;
         Self {
-            clock: Arc::clone(&core.clock),
+            clock: core.clock.clone(),
             start: core.start,
             role: conn.role(),
             limits: *conn.limits(),

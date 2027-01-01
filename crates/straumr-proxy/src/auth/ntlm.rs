@@ -29,7 +29,7 @@ fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 16]> {
 #[derive(Clone)]
 pub struct Ntlm {
     entropy: straumr_base::entropy::SharedEntropy,
-    clock: std::sync::Arc<dyn WallClock>,
+    clock: straumr_base::Shared<dyn WallClock>,
     policy: LoginPolicy,
 }
 impl Ntlm {
@@ -38,8 +38,9 @@ impl Ntlm {
     pub fn with_sources(
         mut self,
         entropy: straumr_base::entropy::SharedEntropy,
-        clock: std::sync::Arc<dyn WallClock>,
+        clock: impl Into<straumr_base::Shared<dyn WallClock>>,
     ) -> Self {
+        let clock = clock.into();
         self.entropy = entropy;
         self.clock = clock;
         self
@@ -49,7 +50,7 @@ impl Ntlm {
         Self {
             policy,
             entropy: straumr_base::entropy::SharedEntropy::default(),
-            clock: std::sync::Arc::new(SystemClock),
+            clock: std::sync::Arc::new(SystemClock).into(),
         }
     }
 }
@@ -76,7 +77,7 @@ impl LoginProvider for Ntlm {
             (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::with_sources(
                 login,
                 self.entropy.clone(),
-                std::sync::Arc::clone(&self.clock),
+                self.clock.clone(),
             )?)),
             (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
             // Direct LoginProvider callers can request an unsupported scheme.
@@ -131,7 +132,7 @@ fn utf16_of(len: usize, chars: impl Iterator<Item = char>) -> Zeroizing<Vec<u8>>
 /// What the client keeps between its two messages.
 struct Client {
     entropy: straumr_base::entropy::SharedEntropy,
-    clock: std::sync::Arc<dyn WallClock>,
+    clock: straumr_base::Shared<dyn WallClock>,
     user: Zeroizing<Vec<u8>>,
     domain: Zeroizing<Vec<u8>>,
     /// NTOWFv2, the only thing kept that is derived from the password.
@@ -150,14 +151,14 @@ impl Client {
         Self::with_sources(
             login,
             straumr_base::entropy::SharedEntropy::default(),
-            std::sync::Arc::new(SystemClock),
+            std::sync::Arc::new(SystemClock).into(),
         )
     }
 
     fn with_sources(
         login: &Credentials,
         entropy: straumr_base::entropy::SharedEntropy,
-        clock: std::sync::Arc<dyn WallClock>,
+        clock: straumr_base::Shared<dyn WallClock>,
     ) -> Result<Self> {
         fn text(b: &[u8]) -> Result<&str> {
             std::str::from_utf8(b)
@@ -187,7 +188,7 @@ impl Exchange for Client {
             proof: Proof::None,
         })
     }
-    fn finish(self: Box<Self>, _: &[u8]) -> Result<()> {
+    fn finish(&mut self, _: &[u8]) -> Result<()> {
         Ok(())
     }
     fn respond(&mut self, challenge: &[u8]) -> Result<crate::auth::LoginOutput> {
@@ -498,6 +499,22 @@ fn authenticate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replacement_and_abandonment_contain_the_last_clock_drop() {
+        let (payload, drops) = straumr_test_wait::hostile::Payload::counted();
+        let clock = |payload| {
+            straumr_test_support::HandClock::asked(move |_| {
+                let _keep = &payload;
+            })
+        };
+        let login = Ntlm::new(LoginPolicy::new(["listed"]).unwrap())
+            .with_sources(Default::default(), clock(payload.another()));
+        let login = login.with_sources(Default::default(), clock(payload));
+        assert_eq!(drops.count(), 1);
+        drop(login);
+        assert_eq!(drops.count(), 2);
+    }
+
     #[test]
     fn recognize_generated_negotiate() {
         let message = negotiate();

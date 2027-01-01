@@ -32,7 +32,7 @@ use straumr_base::time::Clock;
 /// what it had seen here when it began.
 #[derive(Clone)]
 pub(crate) struct DownList {
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     known: Arc<DownLock<Known>>,
 }
 
@@ -255,7 +255,7 @@ impl DownList {
         now.on(now.base()).expect("the list clock")
     }
 
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    pub fn new(clock: straumr_base::Shared<dyn Clock>) -> Self {
         Self {
             clock,
             known: Arc::default(),

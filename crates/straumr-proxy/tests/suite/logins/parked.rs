@@ -405,7 +405,8 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     let mut third = forwarding(&connector, &proxied.clock);
     assert!(tunnel.run().is_none() && third.run().is_none());
     assert_eq!(proxied.asked(), (4, 0));
-    let get = |request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
+    let get =
+        |mut request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
     let mut prepared = get(turn).unwrap();
     assert!(prepared.header.is_some());
     prepared.exchange.before_write().unwrap();
@@ -464,7 +465,8 @@ fn a_turn_that_comes_too_late_is_not_taken() {
     assert!(late.run().is_none());
     clock.advance(SECOND);
     drop(first);
-    let get = |request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
+    let get =
+        |mut request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
     let error = get(late.run().expect("it waits")).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
     assert!(get(ready(next).run().expect("the turn is lost")).is_ok());
@@ -483,7 +485,8 @@ fn a_refusal_reaches_connections_that_wait_with_their_request() {
     let turn = ready(one).run().unwrap();
     let mut waiting = ready(other);
     assert!(waiting.run().is_none());
-    let get = |request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
+    let get =
+        |mut request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
     let refused = get(turn).unwrap().exchange.response(
         straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
         &[b"Basic realm=p"],

@@ -360,10 +360,7 @@ fn test_stream_options_draw_nonce_then_masks_each_time() {
 }
 
 fn cutoff(time: impl Into<straumr_base::time::Timeout>) -> straumr_ws::Cutoff {
-    straumr_ws::Cutoff::after(
-        std::sync::Arc::clone(straumr_host::SystemClock::shared()),
-        time,
-    )
+    straumr_ws::Cutoff::after(straumr_host::SystemClock::shared().clone(), time)
 }
 
 mod deadlines;

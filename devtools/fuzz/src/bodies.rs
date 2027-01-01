@@ -361,7 +361,7 @@ fn receive(script: &Script<'_>, answers: &[u8], size: usize) -> (Vec<u8>, Result
     let clock = straumr_test_support::HandClock::asked(|_| straumr_fuzz_engine::turn());
     let config = Config {
         clock: Some(clock.handle()),
-        connector: Arc::new(Single(Mutex::new(Some(peer)))),
+        connector: straumr_base::Shared::new(Arc::new(Single(Mutex::new(Some(peer))))),
         idle_pool: None,
         wire_limit: WireBytes(script.wire_limit),
         ..Config::default()

@@ -8,7 +8,6 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::Arc,
 };
 use straumr_base::time::Cutoff;
 use straumr_base::time::Reading;
@@ -356,7 +355,7 @@ fn ask(host: &str, deadline: &Cutoff, runtime: &Runtime) -> Result<Asked, Lack> 
     if !NAMES.with_borrow_mut(Names::make_room) {
         return Err(Lack::Means(Shortage::NameCapacity));
     }
-    let until = Cutoff::after(Arc::clone(deadline.clock()), runtime.tuning.dns_timeout);
+    let until = Cutoff::after(deadline.clock().clone(), runtime.tuning.dns_timeout);
     let places = &runtime.capacity.lookups;
     let (name, runtime) = (host.to_string(), runtime.clone());
     let lookup = begin(&until, places, move |_slot| {

@@ -229,7 +229,11 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
     let clock = HandClock::new();
     let mut cfg = Config {
         clock: Some(clock.handle()),
-        connector: Arc::new(Dial(dropping, Arc::new(Mutex::new(wait)), Arc::default())),
+        connector: straumr_base::Shared::new(Arc::new(Dial(
+            dropping,
+            Arc::new(Mutex::new(wait)),
+            Arc::default(),
+        ))),
         ..setup()
     };
     cfg.limits.connections = straumr_http::ConnectionCount::new(1).unwrap();
@@ -333,7 +337,7 @@ fn driver_shares_connections_between_paths_that_go_the_same_way() {
     });
     let ways = ByPath::default();
     let config = Config {
-        connector: Arc::new(ways.clone()),
+        connector: straumr_base::Shared::new(Arc::new(ways.clone())),
         ..setup()
     };
     let client = BlockingClient::try_new(config.clone()).unwrap();
@@ -461,7 +465,7 @@ fn a_redirect_does_not_depend_on_a_body_that_cannot_be_reused() {
         });
         // No grace can expire on this clock.
         let client = BlockingClient::try_new(Config {
-            clock: Some(HandClock::new()),
+            clock: Some(straumr_base::Shared::new(HandClock::new())),
             redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
             ..setup()
         })
@@ -491,7 +495,7 @@ fn a_blocking_dial_releases_the_only_slot_when_its_caller_times_out() {
     let clock = HandClock::new();
     let mut cfg = Config {
         clock: Some(clock.handle()),
-        connector: Arc::<FirstStalls>::clone(&connector),
+        connector: straumr_base::Shared::new(Arc::<FirstStalls>::clone(&connector)),
         ..setup()
     };
     cfg.limits.connections = ConnectionCount::new(1).unwrap();

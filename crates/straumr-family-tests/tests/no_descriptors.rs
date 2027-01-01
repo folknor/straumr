@@ -71,7 +71,7 @@ fn exercise() {
         .unwrap();
     let get = || Request::get(&format!("http://{NOBODY}/")).build().unwrap();
     let through = || Config {
-        connector: Arc::new(HttpConnector::new(proxied())),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(proxied()))),
         ..Config::default()
     };
     let target = Target::new("smtp", "o.test", 25).unwrap();

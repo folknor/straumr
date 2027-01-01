@@ -66,15 +66,20 @@ impl Client {
         let deadline = total.within(cfg.connect_timeout.get());
         let end = deadline.end();
         let preferred = cfg.protocol.preferred(host.scheme());
-        let (address, mut connector, source): (_, Arc<dyn Connector>, _) = match route {
-            Route::Configured(addr) => (
-                addr,
-                Arc::clone(&cfg.connector),
-                cfg.connector.routes(host.routing_origin()),
-            ),
-            Route::Localhost => (None, Arc::new(Tcp), None),
-            Route::Loopback(addr) => (Some(addr.socket()), Arc::new(Tcp), None),
-        };
+        let (address, mut connector, source): (_, straumr_base::Shared<dyn Connector>, _) =
+            match route {
+                Route::Configured(addr) => (
+                    addr,
+                    cfg.connector.clone(),
+                    cfg.connector.routes(host.routing_origin()),
+                ),
+                Route::Localhost => (None, straumr_base::Shared::new(Arc::new(Tcp)), None),
+                Route::Loopback(addr) => (
+                    Some(addr.socket()),
+                    straumr_base::Shared::new(Arc::new(Tcp)),
+                    None,
+                ),
+            };
         let changes = source.map(RouteSource::changes);
         let mut way = Way::Recorded(Arc::clone(&origin), home.clone(), RoutePartition::Shared);
         // The first checkout tells the pool what the connector said.
@@ -151,7 +156,7 @@ impl Client {
                     RouteRequirement::Http1
                 },
             };
-            let connector = Arc::clone(&connector);
+            let connector = connector.clone();
             let work = async move {
                 target
                     .connect(connector.as_ref())

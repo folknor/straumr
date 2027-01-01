@@ -239,7 +239,7 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
             straumr_ws::Destination::new("a.example", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::from_engine(
-                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                straumr_host::SystemClock::shared().clone(),
                 straumr_ws::Deadline::Never,
             ),
         )
@@ -438,7 +438,7 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
             straumr_ws::Destination::new("localhost", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::from_engine(
-                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                straumr_host::SystemClock::shared().clone(),
                 straumr_ws::Deadline::Never,
             ),
         )

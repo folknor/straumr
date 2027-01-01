@@ -60,7 +60,7 @@ impl Engine {
         .ready()?;
         // Dropped however this ends, once the listener has cut off whoever is left.
         let (poller, _watcher) = Poller::start(
-            Arc::clone(self.config.transport.clocks.clock()),
+            self.config.transport.clocks.clock().clone(),
             threads.clone(),
             self.poll_retry.get(),
         )?;

@@ -67,7 +67,7 @@ pub enum UreqRouting {
 #[derive(Clone)]
 pub struct TlsConnector {
     config: ClientConfig,
-    observer: Option<Arc<Observer>>,
+    observer: Option<straumr_base::Shared<Observer>>,
     proxy_resolver: Option<ProxyMarker>,
 }
 
@@ -232,7 +232,7 @@ impl TlsConnector {
     /// pooled connection makes no call, and one with redirects can make several. If
     /// this connector secures the connection to a proxy, it reports the proxy.
     pub fn on_handshake(mut self, observer: impl Fn(&Secured<'_>) + Send + Sync + 'static) -> Self {
-        self.observer = Some(Arc::new(observer));
+        self.observer = Some(straumr_base::Shared::new(Arc::new(observer)));
         self
     }
 }

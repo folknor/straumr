@@ -295,7 +295,8 @@ impl ShutdownHandle {
     /// The same by the system's time, whatever that of the server says.
     #[cfg(feature = "stub")]
     pub(crate) fn wait_really(&self, timeout: straumr_base::time::Timeout) -> usize {
-        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
+        let clock: straumr_base::Shared<dyn Clock> =
+            straumr_base::Shared::new(Arc::new(straumr_host::SystemClock));
         self.hall().map_or(0, |hall| hall.wait_on(&clock, timeout))
     }
 }
@@ -304,10 +305,12 @@ impl Hall<Blocking> {
     /// That of a server that listens nowhere.
     #[cfg(test)]
     pub(crate) fn detached() -> Arc<Self> {
-        Self::detached_on(Arc::new(straumr_host::SystemClock))
+        Self::detached_on(straumr_base::Shared::new(Arc::new(
+            straumr_host::SystemClock,
+        )))
     }
     #[cfg(test)]
-    pub(crate) fn detached_on(clock: Arc<dyn Clock>) -> Arc<Self> {
+    pub(crate) fn detached_on(clock: straumr_base::Shared<dyn Clock>) -> Arc<Self> {
         Arc::new(Self::new(
             Blocking::new(Weak::new()),
             clock,
@@ -336,7 +339,7 @@ impl Hall<Blocking> {
 
     fn wait_on(
         self: &Arc<Self>,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         timeout: straumr_base::time::Timeout,
     ) -> usize {
         let deadline = Deadline::after(straumr_base::time::now(clock.as_ref()), timeout);
@@ -356,10 +359,10 @@ impl Hall<Blocking> {
 
     /// For a thread that sleeps until something happens to the registry, or a time comes on
     /// `clock`.
-    pub(crate) fn sleeper(self: &Arc<Self>, clock: &Arc<dyn Clock>) -> Sleeper {
+    pub(crate) fn sleeper(self: &Arc<Self>, clock: &straumr_base::Shared<dyn Clock>) -> Sleeper {
         Sleeper::new(
             Registered(Arc::clone(self)),
-            straumr_host::BlockingClock::require(Arc::clone(clock)),
+            straumr_host::BlockingClock::require(clock.clone()),
         )
     }
 
@@ -433,7 +436,7 @@ impl Startup {
     fn begin(
         mut self,
         driver: Blocking,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
         admission: &Admission,
         sink: EventSink,
         listeners: Vec<crate::ListensOn>,
@@ -614,7 +617,11 @@ pub(crate) enum Fate {
 }
 #[cfg(all(test, feature = "tls"))]
 impl Slot {
-    pub fn register(inbound: &Inbound, registration: Registration, clock: Arc<dyn Clock>) -> Self {
+    pub fn register(
+        inbound: &Inbound,
+        registration: Registration,
+        clock: straumr_base::Shared<dyn Clock>,
+    ) -> Self {
         let hall = Hall::detached_on(clock);
         let entry = Entry::new(inbound, Whose::default());
         let seat = hall.enter(crate::test_key(1, 0), hall.now(), entry);
@@ -674,7 +681,11 @@ impl Unopened {
     }
     /// Without an accept loop.
     #[cfg(all(test, feature = "web", feature = "tls"))]
-    pub fn register(inbound: Inbound, registration: Registration, clock: Arc<dyn Clock>) -> Self {
+    pub fn register(
+        inbound: Inbound,
+        registration: Registration,
+        clock: straumr_base::Shared<dyn Clock>,
+    ) -> Self {
         let slot = Arc::new(Slot::register(&inbound, registration, clock));
         Self { inbound, slot }
     }
@@ -925,7 +936,7 @@ impl Ready {
         let run = Arc::new(run);
         let on = numbers.iter().zip(&sources);
         let on = on.map(|(source, bound)| bound.listens_on(source));
-        let clock = Arc::clone(transport.clocks.clock());
+        let clock = transport.clocks.clock().clone();
         let starter;
         let (hall, term) = startup.begin(driver, clock, &admission, sink.clone(), on.collect());
         starter = Starter {
@@ -991,7 +1002,7 @@ where
     ) -> io::Result<()> {
         let Self { hall, sink, .. } = self;
         let mut timer = Timer::new(
-            straumr_host::BlockingClock::require(Arc::clone(hall.clock())),
+            straumr_host::BlockingClock::require(hall.clock().clone()),
             wake.waker(),
         );
         let mut waits = Failing::default();

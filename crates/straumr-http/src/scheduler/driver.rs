@@ -440,7 +440,7 @@ impl Waiter {
             .filter_map(|p| p.waker.take())
             .collect()
     }
-    pub(crate) fn attend(&self, home: &Home, clock: &Arc<dyn Clock>) {
+    pub(crate) fn attend(&self, home: &Home, clock: &straumr_base::Shared<dyn Clock>) {
         home.attend(|| {
             let mut t = self.waiting.lock();
             if t.attended || t.plan.callers[&self.id].failed {
@@ -450,7 +450,7 @@ impl Waiter {
             drop(t);
             Some(Attendant {
                 gate: Arc::downgrade(&self.waiting),
-                alarm: Alarm::off(Arc::clone(clock)),
+                alarm: Alarm::off(clock.clone()),
                 over: false,
             })
         });

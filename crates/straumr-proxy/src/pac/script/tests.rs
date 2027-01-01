@@ -24,7 +24,7 @@ fn dns_releases_the_cache_before_calling_the_clock() {
     .handle();
     let found = IpAddr::from([192, 0, 2, 1]);
     RUNTIME.set(Runtime {
-        clock: Arc::clone(&clock),
+        clock: clock.clone(),
         tuning: crate::PacScriptTuning {
             inputs: crate::PacInputs::default().dns(move |host| {
                 assert_eq!(host, "office");
@@ -47,7 +47,8 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
     // Friday, 31 December 2021 at 17:59:59 UTC. Local time is Saturday.
     let now = Arc::new(Mutex::new(1_640_973_599_000_i64));
     let wall = Arc::clone(&now);
-    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(straumr_host::SystemClock);
+    let clock: straumr_base::Shared<dyn straumr_base::time::Clock> =
+        Arc::new(straumr_host::SystemClock).into();
     let tuning = crate::PacScriptTuning {
         inputs: crate::PacInputs::default().dates(
             move || *wall.lock().unwrap(),
@@ -71,7 +72,7 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
                    new Date().getTimezoneOffset(), new Date(1640973600000).getTimezoneOffset()].join(' ');
          }",
         Timeout::After(SCRIPT_TIME),
-        Arc::clone(&clock),
+        clock.clone(),
         tuning,
     )
     .unwrap();
@@ -253,7 +254,13 @@ fn script_limits_can_be_off_or_huge() {
         };
         let clock = Arc::new(straumr_host::SystemClock);
         let timeout = Duration::from_secs(1);
-        let script = PacScript::with_runtime(text, Timeout::After(timeout), clock, tuning).unwrap();
+        let script = PacScript::with_runtime(
+            text,
+            Timeout::After(timeout),
+            straumr_base::Shared::new(clock),
+            tuning,
+        )
+        .unwrap();
         // A worker that hangs. A script that loops can reach its iteration
         // limit first, and that is an answer.
         let (hung, _questions) = mpsc::channel();
@@ -336,10 +343,10 @@ fn host_function_budget() {
 fn no_host_function_begins_past_the_deadline() {
     // It stands still, so the cached name does not get old.
     let clock = straumr_test_support::HandClock::new().handle();
-    let time = |time| Cutoff::after(Arc::clone(&clock), time);
+    let time = |time| Cutoff::after(clock.clone(), time);
     let long = Duration::from_secs(60);
     RUNTIME.set(Runtime {
-        clock: Arc::clone(&clock),
+        clock: clock.clone(),
         ..Runtime::default()
     });
     NAMES.with_borrow_mut(|names| {

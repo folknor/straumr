@@ -511,7 +511,7 @@ mod tests {
             let start = Instant::now();
             let bound = crate::stream::Bound {
                 cutoff: straumr_base::time::Cutoff::from_engine(
-                    Arc::clone(SystemClock::shared()),
+                    SystemClock::shared().clone(),
                     Deadline::after(straumr_base::time::TimeBase::System.reading(start), MS * 30),
                 ),
                 write: crate::stream::WritePolicy::FinalAttempt,

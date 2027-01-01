@@ -31,10 +31,10 @@ fn request_deadline_uses_supplied_clock_and_wakeup() {
     let armed = Arc::new(Mutex::new(Vec::new()));
     let time = Instant::now();
     let cfg = Config {
-        clock: Some(Arc::new(TestClock {
+        clock: Some(straumr_base::Shared::new(Arc::new(TestClock {
             time: Arc::new(straumr_base::time::TimeSource::new(Mutex::new(time))),
             armed: Arc::clone(&armed),
-        })),
+        }))),
         total_timeout: Timeout::After(Duration::from_secs(2)),
         ..Config::default()
     };
@@ -168,7 +168,7 @@ fn a_request_within_a_cutoff_ends_with_it() {
     let asked = Arc::new(Asked(Mutex::default()));
     let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
-        connector: Arc::<Asked>::clone(&asked),
+        connector: straumr_base::Shared::new(Arc::<Asked>::clone(&asked)),
         connect_timeout: Timeout::Off,
         ..Config::default()
     })
@@ -193,7 +193,7 @@ fn a_request_within_a_cutoff_ends_with_it() {
 
     // Without a clock of its own the client is on its driver's.
     let client = BlockingClient::default();
-    assert!(Arc::ptr_eq(
+    assert!(straumr_base::Shared::ptr_eq(
         &Driver::Blocking.try_clock().unwrap(),
         straumr_host::SystemClock::shared()
     ));

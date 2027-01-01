@@ -193,7 +193,7 @@ impl Exchange for Client {
     fn respond(&mut self, token: &[u8]) -> Result<crate::auth::LoginOutput> {
         self.output(Some(token))
     }
-    fn finish(mut self: Box<Self>, token: &[u8]) -> Result<()> {
+    fn finish(&mut self, token: &[u8]) -> Result<()> {
         let reply = self.step(Some(token))?;
         if !self.done || reply.is_some() {
             return Err(Error::AuthenticationRejected);

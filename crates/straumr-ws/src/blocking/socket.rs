@@ -29,7 +29,7 @@ impl<S: BoundedIo> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
-        let clock = Arc::clone(SystemClock::shared());
+        let clock = SystemClock::shared().clone();
         Self::from_upgraded_with_clock(stream, leftover, connection, clock)
     }
 
@@ -44,7 +44,7 @@ impl<S: BoundedIo> WebSocket<S> {
         stream: S,
         leftover: &[u8],
         connection: Connection,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
     ) -> Self {
         assert!(
             straumr_host::BlockingClock::supports(clock.as_ref()),
@@ -52,7 +52,11 @@ impl<S: BoundedIo> WebSocket<S> {
         );
         Self::opened(stream, Session::new(connection, leftover), clock)
     }
-    pub(crate) fn opened(stream: S, driver: Session, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn opened(
+        stream: S,
+        driver: Session,
+        clock: straumr_base::Shared<dyn Clock>,
+    ) -> Self {
         Self {
             stream,
             start: crate::driver::epoch::Epoch::new(

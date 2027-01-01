@@ -206,9 +206,10 @@ impl Handshake {
         proxy: &Proxy,
         target: &Target,
         limits: Limits,
+        // shared: Take the reference into Shared on entry.
         provider: Option<Arc<dyn LoginProvider>>,
     ) -> Result<Self> {
-        let login = crate::auth::RouteLogin::select(proxy, provider);
+        let login = crate::auth::RouteLogin::select(proxy, provider.map(straumr_base::Shared::new));
         Self::selected(
             proxy,
             target,

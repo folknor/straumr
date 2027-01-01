@@ -161,7 +161,7 @@ fn an_https_server_selects_from_the_offer() {
                     .map_err(io::Error::other)
             });
             let client = BlockingClient::try_new(Config {
-                connector: Arc::new(Direct(tls)),
+                connector: straumr_base::Shared::new(Arc::new(Direct(tls))),
                 addresses: [("localhost", address)].try_into().unwrap(),
                 ..config(policy)
             })
@@ -225,7 +225,7 @@ fn one_client_changes_the_version_with_the_scheme() {
     let direct = Direct(TlsPolicy::with_trust(Trust::roots(roots).unwrap()));
     let asked = Arc::new(Asked(direct, Mutex::default()));
     let client = BlockingClient::try_new(Config {
-        connector: Arc::<Asked>::clone(&asked),
+        connector: straumr_base::Shared::new(Arc::<Asked>::clone(&asked)),
         addresses: [
             ("first.test", first_address),
             ("secure.test", tls_address),
@@ -296,7 +296,7 @@ fn requests_to_an_http_server_dial_at_once() {
         }
     });
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(Both(AtomicUsize::new(0))),
+        connector: straumr_base::Shared::new(Arc::new(Both(AtomicUsize::new(0)))),
         #[cfg(feature = "h2")]
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         ..config(ProtocolPolicy::Http1)

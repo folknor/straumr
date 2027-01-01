@@ -87,10 +87,10 @@ pub fn run(
     let pool_size = NonZeroUsize::new(opened_usize).ok_or("no connections")?;
     let base = config(wire, &dialed);
     let cfg = straumr_http::Config {
-        clock: Some(Arc::new(CountingClock::new(
+        clock: Some(straumr_base::Shared::new(Arc::new(CountingClock::new(
             straumr_http::SystemClock,
             &timers,
-        ))),
+        )))),
         idle_pool: Some(IdlePool {
             timeout: straumr_base::time::Timeout::After(pool_timeout),
             max_per_host: pool_size,

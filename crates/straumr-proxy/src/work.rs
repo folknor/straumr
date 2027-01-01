@@ -66,7 +66,7 @@ pub(crate) fn check_blocking(clock: &dyn Clock) -> crate::error::LookupResult<()
 /// a script's turn does not, so a busy process is not taken for a slow source.
 #[derive(Clone)]
 pub(crate) struct Allowance {
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     all: Remaining,
     left: Remaining,
 }
@@ -103,7 +103,7 @@ pub(crate) fn is_fresh(
 }
 
 impl Allowance {
-    pub(crate) fn new(clock: Arc<dyn Clock>, all: impl Into<Timeout>) -> Self {
+    pub(crate) fn new(clock: straumr_base::Shared<dyn Clock>, all: impl Into<Timeout>) -> Self {
         let all = all.into().budget();
         Self {
             clock,
@@ -124,7 +124,7 @@ impl Allowance {
         self.left.is_zero()
     }
     fn budget(&self) -> Cutoff {
-        Cutoff::after(Arc::clone(&self.clock), self.left.timeout())
+        Cutoff::after(self.clock.clone(), self.left.timeout())
     }
     fn charge(&mut self, spent: Duration) {
         self.left = self.left.spend(spent);
@@ -196,7 +196,7 @@ impl Allowance {
                 return Poll::Pending;
             }
             let timer = alarm.get_or_insert_with(|| {
-                Cutoff::after(Arc::clone(&self.clock), crate::tuning::ADMISSION_WAIT).alarm()
+                Cutoff::after(self.clock.clone(), crate::tuning::ADMISSION_WAIT).alarm()
             });
             timer.poll(cx).map(|_| Err(NotRun::NoPlace))
         })
@@ -794,7 +794,7 @@ mod tests {
         let (started_tx, started) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
         let hold = Arc::new(Mutex::new(hold));
-        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
+        let clock: straumr_base::Shared<dyn Clock> = Arc::new(straumr_host::SystemClock).into();
         let time = Allowance::new(clock, Timeout::Off);
         let work = || {
             let (runs, started, hold) = (Arc::clone(&runs), started_tx.clone(), Arc::clone(&hold));
@@ -836,7 +836,7 @@ mod tests {
     fn work_without_a_result_is_run_for_the_next() {
         let runner = Runner::apart();
         let free = places(&runner);
-        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
+        let clock: straumr_base::Shared<dyn Clock> = Arc::new(straumr_host::SystemClock).into();
         let time = Allowance::new(clock, Timeout::Off);
         let flight = Arc::new(Flight::default());
         block_on(async {
@@ -1286,7 +1286,7 @@ mod tests {
     fn work_on_a_callers_thread_takes_no_place() {
         let runner = Runner::apart();
         let free = places(&runner);
-        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
+        let clock: straumr_base::Shared<dyn Clock> = Arc::new(straumr_host::SystemClock).into();
         let time = Allowance::new(clock, Timeout::Off);
         let flight = Arc::new(Flight::default());
         let (started_tx, started) = mpsc::channel();

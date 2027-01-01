@@ -91,7 +91,9 @@ fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
         .unwrap();
     let client = Client::try_tokio(Config {
         dial: straumr_dial::DialOptions {
-            resolver: Some(Arc::new(Slow(([127, 0, 0, 1], port).into()))),
+            resolver: Some(straumr_base::Shared::new(Arc::new(Slow(
+                ([127, 0, 0, 1], port).into(),
+            )))),
             ..Default::default()
         },
         ..setup()
@@ -116,7 +118,7 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
         .unwrap();
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = Client::try_tokio(Config {
-        connector: std::sync::Arc::<Never>::clone(&never),
+        connector: straumr_base::Shared::new(std::sync::Arc::<Never>::clone(&never)),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
         ..setup()

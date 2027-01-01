@@ -521,7 +521,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     let mut peer = Client::connect(listener.local_addr().unwrap(), patience());
     let (events, failures) = std::sync::mpsc::sync_channel(8);
     let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
-    server.config.transport.clocks.monotonic = Some(clock);
+    server.config.transport.clocks.monotonic = Some(straumr_base::Shared::new(clock));
     let stop = server.shutdown_handle();
     let serving = std::thread::spawn(move || server.serve());
     std::io::Write::write_all(&mut peer, UPLOAD).unwrap();

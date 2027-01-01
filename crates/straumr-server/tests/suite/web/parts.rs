@@ -195,11 +195,12 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
         "x\r\n--abc--".into(),
     ];
     let mut server = blocking::Server::new(app);
-    server.config.transport.clocks.monotonic = Some(AskedClock::new(move || {
-        if READING.replace(false) {
-            blocking.send(()).unwrap();
-        }
-    }));
+    server.config.transport.clocks.monotonic =
+        Some(straumr_base::Shared::new(AskedClock::new(move || {
+            if READING.replace(false) {
+                blocking.send(()).unwrap();
+            }
+        })));
     let running = Running::start(server);
     let mut peer = running.connect();
     let length: usize = pieces.iter().map(String::len).sum();

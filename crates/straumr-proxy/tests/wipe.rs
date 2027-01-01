@@ -519,7 +519,7 @@ fn forwarded(partial: bool, basic: bool) {
         }),
     );
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(HttpConnector::new(routes).forward_http()),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(routes).forward_http())),
         ..Config::default()
     })
     .unwrap();

@@ -195,9 +195,8 @@ fn supervise(
         Unread::TooLong => Failure::OutputLimit,
         Unread::Failed(error) => Failure::ReadOutput(error),
     })?;
-    let mut sleeper = straumr_host::Sleeper::alone(straumr_host::BlockingClock::require(
-        Arc::clone(end.clock()),
-    ));
+    let mut sleeper =
+        straumr_host::Sleeper::alone(straumr_host::BlockingClock::require(end.clock().clone()));
     let ended = child.wait(cancel, |pause| {
         sleeper.begin();
         // real-time: only the fallback probe follows system time.

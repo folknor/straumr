@@ -77,7 +77,9 @@ fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
         let routes = ProxyConnector::new(explicit(&format!("http://{addr}")));
         let c = BlockingClient::try_new(Config {
             protocol: policy,
-            connector: Arc::new(HttpConnector::new(routes).forward_http()),
+            connector: straumr_base::Shared::new(Arc::new(
+                HttpConnector::new(routes).forward_http(),
+            )),
             ..Config::default()
         })
         .unwrap();
@@ -501,7 +503,7 @@ fn a_forwarded_407_can_be_the_response() {
         );
         let connector = HttpConnector::new(routes).forward_http();
         let c = BlockingClient::try_new(Config {
-            connector: Arc::new(connector.refusals_as_responses()),
+            connector: straumr_base::Shared::new(Arc::new(connector.refusals_as_responses())),
             ..Config::default()
         })
         .unwrap();
@@ -547,7 +549,7 @@ fn forwarded_requests_use_their_connection_again() {
     let routes = ProxyConnector::new(explicit(&format!("http://u:p@{addr}")));
     let connector = HttpConnector::new(routes).forward_http();
     let c = BlockingClient::try_new(Config {
-        connector: Arc::new(connector.refusals_as_responses()),
+        connector: straumr_base::Shared::new(Arc::new(connector.refusals_as_responses())),
         ..Config::default()
     })
     .unwrap();

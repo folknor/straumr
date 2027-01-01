@@ -3,7 +3,7 @@
 use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Driver, Socket};
 use super::{DialWaitObserver, Resolver};
 use crate::{ClientConnection, ClientPurpose, Cutoff};
-use std::{fmt, sync::Arc};
+use std::fmt;
 use straumr_base::time::Timeout;
 
 /// How names are looked up and sockets are opened. A connector is given these with its
@@ -12,7 +12,7 @@ use straumr_base::time::Timeout;
 pub struct DialOptions {
     /// Asked in place of the system.
     /// Default: none.
-    pub resolver: Option<Arc<dyn Resolver>>,
+    pub resolver: Option<straumr_base::Shared<dyn Resolver>>,
     /// Whose permits a lookup by the system takes.
     /// Default: the 16 that are shared.
     pub dns: DnsPool,

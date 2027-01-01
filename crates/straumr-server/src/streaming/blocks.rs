@@ -302,7 +302,7 @@ mod tests {
         tuning::streaming::{JOINED_READS, JOINING},
     };
     use futures_lite::future::block_on;
-    use std::{collections::VecDeque, sync::Arc, task::Context};
+    use std::{collections::VecDeque, task::Context};
     use straumr_base::time::Clock;
 
     /// Must not be asked for more than it has.
@@ -434,10 +434,10 @@ mod tests {
     fn blocks(
         length: Option<usize>,
         last: LastBlock,
-        clock: Option<(Patience, Arc<dyn Clock>)>,
+        clock: Option<(Patience, straumr_base::Shared<dyn Clock>)>,
         source: impl AsyncRead + Unpin + Send + 'static,
     ) -> Vec<Result<Block, io::ErrorKind>> {
-        struct Plain(Option<(Patience, Arc<dyn Clock>)>);
+        struct Plain(Option<(Patience, straumr_base::Shared<dyn Clock>)>);
         impl Runs for Plain {
             fn alive(&self) -> Result<(), crate::streaming::drive::Gone> {
                 Ok(())
@@ -445,7 +445,7 @@ mod tests {
         }
         impl crate::streaming::drive::Sources for Plain {
             type Inline = std::convert::Infallible;
-            fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+            fn patience(&self) -> Option<(Patience, straumr_base::Shared<dyn Clock>)> {
                 self.0.clone()
             }
         }

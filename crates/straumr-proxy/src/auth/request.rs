@@ -264,10 +264,12 @@ impl LoginAction {
         };
         Ok(match self {
             Self::Start(selected, scheme) => PreparedStep::Started(Active {
-                exchange: selected
-                    .provider
-                    .start(scheme, proxy)
-                    .map_err(|e| news.provider(selected.identity(), Proof::None, e))?,
+                exchange: straumr_base::panics::Contained::new(
+                    selected
+                        .provider
+                        .start(scheme, proxy)
+                        .map_err(|e| news.provider(selected.identity(), Proof::None, e))?,
+                ),
                 scheme,
                 identity: selected.identity(),
                 proof: Proof::None,

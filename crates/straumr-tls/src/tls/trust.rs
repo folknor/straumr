@@ -50,7 +50,7 @@ pub struct Trust(Arc<ServerAuth>);
 
 pub(crate) use straumr_pki::NameCheck;
 
-type Check = Arc<dyn CertificateVerifier>;
+type Check = straumr_base::Shared<dyn CertificateVerifier>;
 
 #[derive(Clone)]
 pub(crate) enum ServerAuth {
@@ -202,8 +202,9 @@ macro_rules! anchored_settings {
             /// Installs a [`CertificateVerifier`] that can refuse the peer's certificate with
             /// an alert of its choosing, after the built-in checks passed.
             #[must_use = "it returns the changed trust"]
+            // shared: Take the reference into Shared on entry.
             pub fn certificate_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
-                self.anchored.verifier = Some(verifier);
+                self.anchored.verifier = Some(Check::new(verifier));
                 self
             }
 
@@ -339,9 +340,10 @@ pub struct SoleVerifier {
 
 impl SoleVerifier {
     /// Leave servers to `verifier` alone.
+    // shared: Take the reference into Shared on entry.
     pub fn dangerously_trust(verifier: Arc<dyn CertificateVerifier>) -> Self {
         Self {
-            verifier,
+            verifier: Check::new(verifier),
             request_stapled_crl: false,
             time: None,
         }
@@ -463,9 +465,10 @@ impl Trust {
     /// rule for issuers that refuses anything and a policy that permits less on
     /// certificates than the public profile are [`crate::tls::ConfigError::PlatformVerifierConflict`]
     /// when the configuration is built.
+    // shared: Take the reference into Shared on entry.
     pub fn platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
         Self::of(ServerAuth::Opaque {
-            verifier,
+            verifier: Check::new(verifier),
             names: NameCheck::Required,
         })
     }

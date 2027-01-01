@@ -12,8 +12,9 @@ see [timeouts and errors](timeouts-and-errors.md).
 
 The HTTP client and WebSocket dialer connect directly by default. With the
 default `http-connector` feature of `straumr-proxy`, assign
-`Arc::new(HttpConnector::shared())` to the `connector` field of
-`straumr_http::Config` or pass it to `straumr_ws::Dialer::with_connector`.
+`straumr_base::Shared::new(Arc::new(HttpConnector::shared()))` to the `connector`
+field of `straumr_http::Config`. For WebSocket pass `Arc::new(HttpConnector::shared())`
+to `straumr_ws::Dialer::with_connector`.
 The [`ureq` agent](#ureq-reads-the-variables-by-its-own-rule)
 has its own defaults.
 

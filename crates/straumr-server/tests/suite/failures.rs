@@ -1276,7 +1276,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     let mut server = web::blocking::Server::new(app)
         .tcp(listener)
         .with_events(tx);
-    server.config.transport.clocks.monotonic = Some(clock);
+    server.config.transport.clocks.monotonic = Some(straumr_base::Shared::new(clock));
     let stop = server.shutdown_handle();
     let serving = thread::spawn(move || {
         LISTENS.set(true);

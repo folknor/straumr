@@ -194,7 +194,7 @@ impl Exchange for Steps {
             proof: self.proof,
         })
     }
-    fn finish(self: Box<Self>, token: &[u8]) -> std::result::Result<(), LoginError> {
+    fn finish(&mut self, token: &[u8]) -> std::result::Result<(), LoginError> {
         note(&self.log, Event::Step(Some(token.to_vec())));
         Ok(())
     }

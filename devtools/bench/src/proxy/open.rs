@@ -122,7 +122,7 @@ impl Lab {
         };
         client(Config {
             dial: DialOptions {
-                resolver,
+                resolver: resolver.map(straumr_base::Shared::new),
                 ..self.dial.clone()
             },
             ..base

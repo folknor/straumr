@@ -288,7 +288,7 @@ mod tests {
             }
         }
         let context = DialContext::new(DialOptions {
-            resolver: Some(Arc::new(Zero)),
+            resolver: Some(straumr_base::Shared::new(Arc::new(Zero))),
             ..Default::default()
         });
         for (host, port) in [("zero.test", 80), ("localhost", 0)] {
@@ -314,7 +314,7 @@ mod tests {
             }
         }
         let context = DialContext::new(DialOptions {
-            resolver: Some(Arc::new(Empty)),
+            resolver: Some(straumr_base::Shared::new(Arc::new(Empty))),
             ..Default::default()
         });
         let error = futures_lite::future::block_on(context.resolve(
@@ -337,7 +337,7 @@ mod tests {
             }
         }
         let options = DialOptions {
-            resolver: Some(Arc::new(Elsewhere)),
+            resolver: Some(straumr_base::Shared::new(Arc::new(Elsewhere))),
             ..DialOptions::default()
         };
         let loopback: Vec<SocketAddr> =

@@ -149,7 +149,9 @@ impl Opener {
                 .map_err(|e| format!("clock runtime: {e}"))?;
             let timers = Arc::new(Timers::default());
             let clock = TokioClock::try_new(runtime.handle().clone()).map_err(say)?;
-            self.options.clock = Some(Arc::new(CountingClock::new(clock, &timers)));
+            self.options.clock = Some(straumr_base::Shared::new(Arc::new(CountingClock::new(
+                clock, &timers,
+            ))));
             self.clock = Some(SharedClock {
                 timers,
                 _runtime: runtime,

@@ -212,7 +212,7 @@ fn digest_on_forwarded_requests() {
             connect_timeout: straumr_base::time::Timeout::After(
                 straumr_http::NonZeroDuration::new(2 * patience()).unwrap(),
             ),
-            connector: Arc::new(HttpConnector::new(c).forward_http()),
+            connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(c).forward_http())),
             ..Config::default()
         })
         .unwrap()
@@ -279,7 +279,7 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
         connect_timeout: straumr_base::time::Timeout::After(
             straumr_http::NonZeroDuration::new(2 * patience()).unwrap(),
         ),
-        connector: Arc::new(HttpConnector::new(routes).forward_http()),
+        connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(routes).forward_http())),
         ..Config::default()
     })
     .unwrap();

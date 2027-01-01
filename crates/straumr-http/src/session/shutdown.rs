@@ -16,7 +16,7 @@ impl Shutdown {
         io: &mut Box<dyn Duplex>,
         slot: &slots::Serving,
         buf: &mut [u8],
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) {
         let (farewell, outcome) = match self {
             Self::Skip => return,
@@ -58,9 +58,9 @@ async fn goodbye(
     slot: &slots::Serving,
     cap: &Capacity,
     hurry: bool,
-    clock: &Arc<dyn Clock>,
+    clock: &straumr_base::Shared<dyn Clock>,
 ) -> Outcome {
-    let mut alarm = Cutoff::after(Arc::clone(clock), FAREWELL_TIME).alarm();
+    let mut alarm = Cutoff::after(clock.clone(), FAREWELL_TIME).alarm();
     let mut tried = false;
     std::future::poll_fn(|cx| {
         // Before the look at the queue: who comes to wait there wakes this.
@@ -99,10 +99,10 @@ async fn farewell<E: Engine>(
     wire: &mut E,
     io: &mut Box<dyn Duplex>,
     buf: &mut [u8],
-    clock: &Arc<dyn Clock>,
+    clock: &straumr_base::Shared<dyn Clock>,
     mut left: usize,
 ) -> Outcome {
-    let mut alarm = Cutoff::after(Arc::clone(clock), FAREWELL_TIME).alarm();
+    let mut alarm = Cutoff::after(clock.clone(), FAREWELL_TIME).alarm();
     let (mut writing, mut flushed, mut reading) = (true, false, true);
     std::future::poll_fn(|cx| {
         for _ in 0..SHUTDOWN_STEPS {

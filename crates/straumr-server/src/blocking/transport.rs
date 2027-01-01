@@ -91,7 +91,7 @@ impl Conn {
         self.budget().map(|(_, end)| end)
     }
 
-    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+    pub(crate) fn clock(&self) -> &straumr_base::Shared<dyn Clock> {
         self.life.limits().clock()
     }
 
@@ -592,7 +592,7 @@ impl Transport {
             Some(slot),
             end.earlier(conn.life.limits().total())
                 .expect("one connection clock"),
-            Arc::clone(conn.clock()),
+            conn.clock().clone(),
         );
         let stream = stream.map_err(Failed::from);
         // Name the connection's own budget if that is what ran out, but not

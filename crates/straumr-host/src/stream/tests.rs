@@ -105,14 +105,14 @@ impl<F: Fn() -> Reading + Send + Sync> Clock for Asked<F> {
 pub(super) fn asked(
     start: Reading,
     now: impl Fn() -> Reading + Send + Sync + 'static,
-) -> Arc<dyn Clock> {
-    Arc::new(Asked(now, start.base()))
+) -> straumr_base::Shared<dyn Clock> {
+    Arc::new(Asked(now, start.base())).into()
 }
 /// A clock that is set.
-fn other(now: impl Fn() -> Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
-    Arc::new(Asked(now, TimeSource::new(()).base()))
+fn other(now: impl Fn() -> Reading + Send + Sync + 'static) -> straumr_base::Shared<dyn Clock> {
+    Arc::new(Asked(now, TimeSource::new(()).base())).into()
 }
-pub(super) fn hand(now: Reading) -> (Arc<Mutex<Reading>>, Arc<dyn Clock>) {
+pub(super) fn hand(now: Reading) -> (Arc<Mutex<Reading>>, straumr_base::Shared<dyn Clock>) {
     let hand = Arc::new(Mutex::new(now));
     let time = Arc::clone(&hand);
     (hand, asked(now, move || *time.lock().unwrap()))
@@ -430,10 +430,15 @@ fn bound(left: Duration) -> Bound {
 }
 
 const HARD: bool = false;
-fn bounded(end: Reading, clock: &Arc<dyn Clock>, last_look: bool, alone: bool) -> Bound {
+fn bounded(
+    end: Reading,
+    clock: &straumr_base::Shared<dyn Clock>,
+    last_look: bool,
+    alone: bool,
+) -> Bound {
     Bound {
         cutoff: Cutoff::from_engine(
-            Arc::clone(clock),
+            clock.clone(),
             Deadline::At(clock.base().reading(end.on(end.base()).unwrap())),
         ),
         write: if last_look {
@@ -456,10 +461,10 @@ fn a_bound_on_the_same_clock_keeps_its_end() {
     let (waits, start) = (TransportWaits::default(), start_time());
     let end = start + PACE * 5;
     let silent = other(|| panic!("there is nothing to work out"));
-    let system: Arc<dyn Clock> = Arc::new(crate::SystemClock);
+    let system: straumr_base::Shared<dyn Clock> = Arc::new(crate::SystemClock).into();
     for (driver, transport) in [
-        (Arc::clone(&silent), silent),
-        (system, Arc::clone(crate::SystemClock::shared())),
+        (silent.clone(), silent),
+        (system, crate::SystemClock::shared().clone()),
     ] {
         let mut read = Operation::default();
         let until = read
@@ -565,7 +570,7 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
     let clock = asked(start, move || start);
     let at = |n: u32| start + PACE * n;
     let never = || Bound {
-        cutoff: Cutoff::after(std::sync::Arc::clone(&clock), Timeout::Off),
+        cutoff: Cutoff::after(clock.clone(), Timeout::Off),
         ..bounded(start, &clock, true, true)
     };
     let set = |end: u32| waits.until(Way::Write, Deadline::At(at(end)), &clock);
@@ -1030,7 +1035,7 @@ fn a_teardown_call_is_bounded_or_refused_before_work() {
         let (waits, mut operation) = (TransportWaits::default(), Operation::default());
         let error = operation
             .within(Some(bound(Duration::ZERO)), || {
-                let clock: Arc<dyn Clock> = Arc::new(crate::SystemClock);
+                let clock: straumr_base::Shared<dyn Clock> = Arc::new(crate::SystemClock).into();
                 waits.nothing_by(&waits.until(Way::Read, Deadline::Never, &clock))
             })
             .unwrap();

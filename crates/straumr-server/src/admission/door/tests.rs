@@ -102,7 +102,7 @@ type Doors = Door<Closes, &'static str, Nobody>;
 
 /// Two seconds in the queue, and one of grace. The first listener is number 7.
 fn server(
-    clock: Arc<dyn straumr_base::time::Clock>,
+    clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
     listeners: u32,
     limits: (usize, usize),
 ) -> (Server, Doors) {

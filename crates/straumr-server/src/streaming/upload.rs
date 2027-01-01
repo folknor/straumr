@@ -73,7 +73,7 @@ impl UploadState {
     pub fn wire(
         framing: impl Into<straumr_http_core::BodySize>,
         total: Deadline,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) -> Self {
         let framing = framing.into();
         Self {
@@ -104,7 +104,7 @@ impl UploadState {
     pub fn duplex(
         framing: impl Into<straumr_http_core::BodySize>,
         total: Deadline,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) -> Self {
         Self {
             duplex: true,

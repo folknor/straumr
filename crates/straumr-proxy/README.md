@@ -26,7 +26,7 @@ use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::HttpConnector;
 
 let client = BlockingClient::try_new(Config {
-    connector: Arc::new(HttpConnector::shared()),
+    connector: straumr_base::Shared::new(Arc::new(HttpConnector::shared())),
     ..Config::default()
 })?;
 let _page = client.send(Request::get("https://example.com/").build()?)?.text()?;

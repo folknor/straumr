@@ -20,6 +20,7 @@ mod lock;
 mod locks;
 #[doc(hidden)]
 pub mod panics;
+pub use panics::Shared;
 mod peer;
 mod shown;
 #[doc(hidden)]

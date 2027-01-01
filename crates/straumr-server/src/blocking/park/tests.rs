@@ -503,7 +503,10 @@ fn a_waker_gives_a_connection_an_idle_thread() {
 /// the application's clock takes as well.
 #[test]
 fn the_clock_does_not_go_with_a_waker() {
-    struct Told(Arc<dyn Clock>, mpsc::Sender<thread::ThreadId>);
+    struct Told(
+        straumr_base::Shared<dyn Clock>,
+        mpsc::Sender<thread::ThreadId>,
+    );
     // own clock: says where it is dropped, which `HandClock` cannot.
     impl Clock for Told {
         fn base(&self) -> straumr_base::time::TimeBase {
@@ -523,8 +526,12 @@ fn the_clock_does_not_go_with_a_waker() {
     }
     let (tx, rx) = mpsc::channel();
     let clock = Arc::new(Told(system(), tx));
-    let (poller, watcher) =
-        Poller::start(clock, Threads::default(), Duration::from_secs(60)).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_base::Shared::new(clock),
+        Threads::default(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     drop(watcher);
     let ran = rx.recv_timeout(patience()).unwrap();
     assert_ne!(ran, thread::current().id());
@@ -609,7 +616,7 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
         let (closed, closing) = mpsc::channel();
         let watching = Arc::clone(&poller);
         let watched = Arc::clone(&clock);
-        thread::spawn(move || watching.run(watched, closed));
+        thread::spawn(move || watching.run(straumr_base::Shared::new(watched), closed));
         let watcher = Watcher {
             poller: Arc::clone(&poller),
             closing,
@@ -682,8 +689,12 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
     let (events, heard) = mpsc::sync_channel(16);
     let sink = crate::EventSink::new(events);
     let threads = Threads::of_server(Timeout::After(Duration::ZERO), sink.weak());
-    let (poller, watcher) =
-        Poller::start(clock, threads, crate::tuning::streaming::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_base::Shared::new(clock),
+        threads,
+        crate::tuning::streaming::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     let (mut client, socket) = pair();
     for panics in 1..=3 {

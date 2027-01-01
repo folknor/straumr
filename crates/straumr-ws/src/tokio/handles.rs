@@ -82,11 +82,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         stream: S,
         leftover: &[u8],
         connection: Connection,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
     ) -> Self {
         Self::opened(stream, Session::new(connection, leftover), clock)
     }
-    pub(crate) fn opened(stream: S, driver: Session, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn opened(
+        stream: S,
+        driver: Session,
+        clock: straumr_base::Shared<dyn Clock>,
+    ) -> Self {
         Self {
             core: Box::new(Core {
                 stream,

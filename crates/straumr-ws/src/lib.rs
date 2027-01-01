@@ -33,7 +33,7 @@
 //!     .with_limits(Limits::new().with_max_message(1 << 30))
 //!     .with_write_timeout(Duration::from_secs(30));
 //! let handshake = ClientHandshake::template().with_connection(options);
-//! let deadline = Cutoff::after(std::sync::Arc::clone(straumr_host::SystemClock::shared()), Duration::from_secs(10));
+//! let deadline = Cutoff::after(straumr_host::SystemClock::shared().clone(), Duration::from_secs(10));
 //! // The socket runs no TLS, and a `wss` URL would be refused here.
 //! let destination = url.over(Transport::Plain)?;
 //! let (mut ws, _protocol) = blocking::connect_until(stream, destination, &handshake, &deadline)?;

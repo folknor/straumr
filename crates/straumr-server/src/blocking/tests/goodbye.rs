@@ -167,7 +167,9 @@ fn only_its_own_time_ends_a_connection_that_discards() {
             transport: crate::TransportConfig {
                 connection_timeout: total,
                 clocks: crate::Clocks {
-                    monotonic: Some(std::sync::Arc::<Later>::clone(&clock)),
+                    monotonic: Some(straumr_base::Shared::new(std::sync::Arc::<Later>::clone(
+                        &clock,
+                    ))),
                     ..Default::default()
                 },
                 ..Default::default()

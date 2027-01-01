@@ -92,7 +92,7 @@ impl Served {
 
 const FIRST: usize = 4;
 
-fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Served {
+fn start(kind: Kind, acceptor: Acceptor, clock: Option<straumr_base::Shared<dyn Clock>>) -> Served {
     type Answer = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
     let (secure, on_secure) = support::loopback();
     let (plain, on_plain) = support::loopback();

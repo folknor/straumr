@@ -149,7 +149,7 @@ fn silence_until_the_clients_deadline_counts() {
         });
         let routes = through(&["http://a.test", "http://b.test"], &fake);
         let c = BlockingClient::try_new(Config {
-            connector: Arc::new(HttpConnector::new(routes)),
+            connector: straumr_base::Shared::new(Arc::new(HttpConnector::new(routes))),
             clock: Some(clock.handle()),
             connect_timeout: straumr_base::time::Timeout::After(
                 straumr_http::NonZeroDuration::new(share * 2).unwrap(),

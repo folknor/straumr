@@ -8,7 +8,7 @@
 use super::endpoint::{Endpoint, READABLE, SAMPLE};
 use crate::time::{Deadline, Transfer, for_application};
 use rustix::event::PollFlags;
-use std::{io, sync::Arc, thread, time::Duration};
+use std::{io, thread, time::Duration};
 use straumr_base::time::Clock;
 use straumr_base::time::Timeout;
 use straumr_host::stream::transport::{
@@ -54,7 +54,7 @@ impl ReadNow {
 pub(crate) struct Taken<'a> {
     pub waits: &'a TransportWaits,
     pub socket: Endpoint,
-    pub clock: Arc<dyn Clock>,
+    pub clock: straumr_base::Shared<dyn Clock>,
     /// How long to wait at most before the server and the clock are looked at again.
     pub slice: Duration,
 }
@@ -186,7 +186,7 @@ where
     fn watch(&self, outer: Deadline) -> Box<dyn Watch> {
         Box::new(BothWays {
             socket: self.call.socket.clone(),
-            clock: Arc::clone(&self.call.clock),
+            clock: self.call.clock.clone(),
             slice: self.call.slice,
             outer,
         })
@@ -196,7 +196,7 @@ where
 /// For an exchange, whose steps ask the server themselves. So this comes back for that.
 struct BothWays {
     socket: Endpoint,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     slice: Duration,
     /// The end of the connection. The step behind it says so.
     outer: Deadline,
@@ -231,6 +231,7 @@ mod tests {
     use super::*;
     use crate::tuning::PAUSE;
     use crate::{Cancelled, clock::system};
+    use std::sync::Arc;
     use std::{
         cell::Cell,
         io::ErrorKind,

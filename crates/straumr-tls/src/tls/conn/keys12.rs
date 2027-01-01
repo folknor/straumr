@@ -13,7 +13,6 @@ use crate::tls::crypto::prf::{
 use crate::tls::crypto::{MasterSecret, Suite12, Transcript};
 use crate::tls::keylog::KeyLog;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// What the two hellos settle, set together: a suite never exists without
@@ -50,7 +49,7 @@ impl Keys12 {
         hello: Hello12,
         premaster: Premaster,
         transcript: &Transcript,
-        key_log: Option<&Arc<dyn KeyLog>>,
+        key_log: Option<&straumr_base::Shared<dyn KeyLog>>,
     ) -> (Box<Self>, Pair12) {
         let (hash, aead) = (hello.suite.hash, hello.suite.aead);
         let randoms = hello.randoms();

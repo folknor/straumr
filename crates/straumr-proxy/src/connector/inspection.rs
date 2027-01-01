@@ -44,7 +44,7 @@ impl ProxyConnector {
             .config
             .clock
             .clone()
-            .unwrap_or_else(|| std::sync::Arc::clone(straumr_host::SystemClock::shared()));
+            .unwrap_or_else(|| straumr_host::SystemClock::shared().clone());
         let end = Cutoff::after(clock, self.config.timeout);
         self.check_routes(target, None, Mode::Tunnel, end, TimeLimit::Connector)
             .await

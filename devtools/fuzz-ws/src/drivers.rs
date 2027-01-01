@@ -309,7 +309,7 @@ fn local(host: &str, line: Option<Line>, opens: bool) -> straumr_ws::Dialer {
 
 /// To [`URL`], with a nonce and masks of zeros.
 pub fn dialer(line: Line, opens: bool, clock: Arc<dyn Clock>) -> straumr_ws::Dialer {
-    local("peer.invalid", Some(line), opens).with_clock(clock)
+    local("peer.invalid", Some(line), opens).with_clock(straumr_base::Shared::new(clock))
 }
 
 pub const URL: &str = "ws://peer.invalid/";
@@ -328,7 +328,10 @@ pub fn open(
 
 pub fn route(url: &str, host: &str) -> Result<(), straumr_ws::UrlError> {
     // That of the system keeps its timers on a thread, and a target has only its own.
-    let dialer = local(host, None, true).with_clock(Virtual::new(true, straumr_fuzz_engine::turn));
+    let dialer = local(host, None, true).with_clock(straumr_base::Shared::new(Virtual::new(
+        true,
+        straumr_fuzz_engine::turn,
+    )));
     match blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer) {
         Err(e) => match e.reason {
             straumr_ws::DialError::Url(error) => Err(error),

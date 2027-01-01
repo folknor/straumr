@@ -274,7 +274,9 @@ fn a_fixed_time_is_not_the_business_of_a_clock() {
                 .build()
                 .unwrap();
             let imposed = Arc::<Counting>::clone(&clock);
-            let made = made.with_runtime(None, None, Some(imposed)).unwrap();
+            let made = made
+                .with_runtime(None, None, Some(straumr_base::Shared::new(imposed)))
+                .unwrap();
             let server = server_builder(v, v, vec![leaf.clone()], key.clone());
             assert_eq!(both(made.to_builder(), server).0, expected, "{trust:?}");
             assert_eq!(clock.0.load(Ordering::Relaxed), readings, "{trust:?}");

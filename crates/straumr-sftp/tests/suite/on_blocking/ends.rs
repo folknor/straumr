@@ -262,7 +262,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
         gate: Mutex::new(None),
     });
     let options = SessionOptions {
-        clock: Some(Arc::<Gated>::clone(&clock)),
+        clock: Some(straumr_base::Shared::new(Arc::<Gated>::clone(&clock))),
         chunk_size: straumr_sftp::ChunkSize::new(2).unwrap(),
         ..quick()
     };

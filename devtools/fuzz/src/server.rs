@@ -211,7 +211,7 @@ impl Setup {
     fn config(&self, clock: &Arc<HandClock>) -> Config {
         let mut config = Config::default();
         config.transport.clocks.monotonic = Some(clock.handle());
-        config.transport.clocks.wall = Arc::<HandClock>::clone(clock);
+        config.transport.clocks.wall = straumr_base::Shared::new(Arc::<HandClock>::clone(clock));
         let limits = config.exchange.limits;
         config.exchange.limits = limits.with_max_body(BodyLimit(MAX_BODY));
         if self.flag(3) {

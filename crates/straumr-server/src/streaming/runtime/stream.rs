@@ -142,7 +142,7 @@ impl Stream {
     ) -> Self {
         self.1 = Some(Box::new(Output {
             pace: crate::pace::Pace::new(cfg.write_timeout),
-            alarm: straumr_base::time::Alarm::off(std::sync::Arc::clone(cfg.clocks.clock())),
+            alarm: straumr_base::time::Alarm::off(cfg.clocks.clock().clone()),
             flushed: true,
             beside,
             options: cfg.tcp,

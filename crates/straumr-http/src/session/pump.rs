@@ -9,7 +9,7 @@ pub(crate) fn spawn(
     handed_over: bool,
     cfg: Arc<SessionConfig>,
     home: &Home,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
 ) -> Result<(Entry, Reservation)> {
     let single = cfg.idle_pool.is_none().then_some(Retirement::ReuseDisabled);
     let transport = transport.into_parts();
@@ -54,7 +54,7 @@ fn launch<E: Engine>(
     laid: Laid,
     cfg: Arc<SessionConfig>,
     home: &Home,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
     let (entry, reservation, line) = Entry::opened(
@@ -134,7 +134,7 @@ impl<E: Engine> Drop for Pump<E> {
 }
 
 /// `clock` is that of every request it is given, whose ends it judges.
-pub(super) async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
+pub(super) async fn pump<E: Engine>(mut work: Pump<E>, clock: straumr_base::Shared<dyn Clock>) {
     work.line.starting_thread = false;
     let Pump {
         line,
@@ -144,7 +144,7 @@ pub(super) async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         bin,
     } = &mut work;
     let io = &mut **io;
-    let mut alarm = straumr_base::time::Alarm::off(Arc::clone(&clock));
+    let mut alarm = straumr_base::time::Alarm::off(clock.clone());
     let mut buf = vec![0; READ_BLOCK];
     let time = || straumr_base::time::now(clock.as_ref());
     let result: Result<()> = std::future::poll_fn(|cx| {

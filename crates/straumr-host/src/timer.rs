@@ -1,7 +1,6 @@
 //! How a thread that sleeps on something of its own hears that a time is up.
 use std::{
     fmt,
-    sync::Arc,
     task::{Context, Waker},
     time::{Duration, Instant},
 };
@@ -11,7 +10,7 @@ use straumr_base::time::{Alarm, Clock, Deadline, Reading, TimeBase, wait_step};
 /// A clock whose timers progress independently of the thread being blocked.
 /// Clocks that depend on a runtime making progress cannot be used here.
 #[derive(Clone)]
-pub struct BlockingClock(Arc<dyn Clock>);
+pub struct BlockingClock(straumr_base::Shared<dyn Clock>);
 impl BlockingClock {
     /// Whether this clock can advance while the calling thread is blocked.
     #[must_use]
@@ -19,19 +18,20 @@ impl BlockingClock {
         !TimeBase::of(clock).needs_runtime()
     }
     #[must_use]
-    pub fn new(clock: Arc<dyn Clock>) -> Option<Self> {
+    pub fn new(clock: impl Into<straumr_base::Shared<dyn Clock>>) -> Option<Self> {
+        let clock = clock.into();
         Self::supports(clock.as_ref()).then_some(Self(clock))
     }
     /// The clock itself, for what takes any.
     #[must_use]
-    pub fn into_inner(self) -> Arc<dyn Clock> {
+    pub fn into_inner(self) -> straumr_base::Shared<dyn Clock> {
         self.0
     }
     /// # Panics
     /// If the clock requires a runtime to advance. Use [new](Self::new)
     /// to validate an application-supplied clock before starting work.
     #[track_caller]
-    pub fn require(clock: Arc<dyn Clock>) -> Self {
+    pub fn require(clock: impl Into<straumr_base::Shared<dyn Clock>>) -> Self {
         Self::new(clock).expect("a runtime-dependent clock cannot drive a blocking wait")
     }
 }
@@ -179,6 +179,7 @@ impl fmt::Debug for Timer {
 mod tests {
     use super::*;
     use crate::SystemClock;
+    use std::sync::Arc;
     use std::{
         sync::{
             Mutex,

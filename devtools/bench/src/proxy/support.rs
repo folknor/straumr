@@ -53,7 +53,7 @@ pub fn through(url: &str) -> Result<Route, Failure> {
 /// nothing, and a decoder's setup is not what is measured.
 pub fn config(connector: impl Connector + 'static) -> Config {
     Config {
-        connector: Arc::new(connector),
+        connector: straumr_base::Shared::new(Arc::new(connector)),
         decode: false,
         ..Config::default()
     }

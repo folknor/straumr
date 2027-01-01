@@ -14,7 +14,9 @@ async fn admitted(logins: &Logins, proxy: &Proxy) -> Admitted {
     admitted.await.unwrap()
 }
 fn system() -> Logins {
-    Logins::new(Arc::new(straumr_host::SystemClock))
+    Logins::new(straumr_base::Shared::new(Arc::new(
+        straumr_host::SystemClock,
+    )))
 }
 
 fn first(request: &mut Forwarded) -> Result<Option<http::HeaderValue>> {

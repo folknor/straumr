@@ -73,7 +73,7 @@ impl Capacity {
 
 #[derive(Clone)]
 struct Runtime {
-    clock: Arc<dyn straumr_base::time::Clock>,
+    clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
     tuning: crate::tuning::PacScriptTuning,
     /// Also of the thread that a script gets after another one.
     capacity: &'static Capacity,
@@ -81,7 +81,7 @@ struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self {
-            clock: Arc::new(straumr_host::SystemClock),
+            clock: straumr_base::Shared::new(Arc::new(straumr_host::SystemClock)),
             tuning: crate::tuning::PacScriptTuning::default(),
             capacity: Capacity::of_runtime(),
         }
@@ -90,7 +90,7 @@ impl Default for Runtime {
 
 impl Runtime {
     fn configured(
-        clock: Arc<dyn straumr_base::time::Clock>,
+        clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
         tuning: crate::tuning::PacScriptTuning,
     ) -> Self {
         Self {
@@ -134,7 +134,7 @@ use worker::Worker;
 pub struct PacScript {
     callers: crate::work::Callers,
     timeout: straumr_base::time::Timeout,
-    clock: Arc<dyn straumr_base::time::Clock>,
+    clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
     shared: Shared,
 }
 struct Shared {
@@ -162,7 +162,7 @@ impl PacScript {
     pub fn with_runtime(
         text: &str,
         timeout: straumr_base::time::Timeout,
-        clock: Arc<dyn straumr_base::time::Clock>,
+        clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
         tuning: crate::tuning::PacScriptTuning,
     ) -> Result<Self> {
         if tuning.inputs.host.is_some() || tuning.inputs.fetch.is_some() {
@@ -180,9 +180,9 @@ impl PacScript {
             crate::pac_source::ScriptText::checked(text, crate::pac_source::Backend::Portable)
                 .ok_or(Error::Script(crate::error::ScriptFailure::TooLong))?;
         crate::work::check_blocking(runtime.clock.as_ref())?;
-        let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
+        let budget = Cutoff::after(runtime.clock.clone(), timeout);
         Ok(Self {
-            clock: Arc::clone(&runtime.clock),
+            clock: runtime.clock.clone(),
             callers: Default::default(),
             timeout,
             shared: Shared::load(&text, &budget, runtime)?,
@@ -195,7 +195,7 @@ impl PacScript {
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
         straumr_diagnostics::told_after(|| {
             let _caller = self.callers.enter()?;
-            let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
+            let budget = Cutoff::after(self.clock.clone(), self.timeout);
             // Those calls have as much time each, and more can get in between.
             let turn = async { Ok(self.shared.worker.enter().await) };
             let late = Error::Script(crate::error::ScriptFailure::BudgetSpent);

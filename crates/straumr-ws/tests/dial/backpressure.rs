@@ -56,7 +56,7 @@ fn choked(addr: SocketAddr, full: io::ErrorKind) -> blocking::WebSocket<TlsStrea
         straumr_ws::Destination::new("localhost", "/").unwrap(),
         &hs,
         &straumr_base::time::Cutoff::from_engine(
-            std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+            straumr_host::SystemClock::shared().clone(),
             never,
         ),
     )

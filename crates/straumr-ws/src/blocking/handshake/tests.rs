@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use straumr_base::time::Deadline;
 
@@ -408,7 +409,7 @@ fn an_opening_that_ends_late_has_timed_out() {
         ServerOpening::new(),
         &AcceptPolicy::new(),
         &Cutoff::from_engine(
-            Arc::clone(SystemClock::shared()),
+            SystemClock::shared().clone(),
             Deadline::At(straumr_base::time::TimeBase::System.reading(soon)),
         ),
         TransportTimeout::Keep,

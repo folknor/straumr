@@ -27,7 +27,7 @@ fn what_came_before_a_known_end_is_looked_at() {
         (&[], false, false),
     ] {
         let (mut session, log) = opened();
-        let mut pipes = Pipes::new(Arc::new(SystemClock), log);
+        let mut pipes = Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), log);
         let mut state = pipes.shared.lock();
         let arrival = state.arrival();
         state.append(rest, arrival);
@@ -262,7 +262,7 @@ fn an_interrupted_call_is_not_repeated_after_the_end() {
 /// The first worker can be preempted before taking the lock.
 #[test]
 fn pipe_failures_count_in_observation_order() {
-    let mut pipes = Pipes::new(Arc::new(SystemClock), log());
+    let mut pipes = Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), log());
     let read = PipeFailure::untold(PipeOp::ReadOutput, io::ErrorKind::ConnectionReset.into());
     let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
     pipes.shared.fail(Some(write), |_| {});
@@ -314,7 +314,7 @@ fn a_failed_write_is_known_before_its_observer_runs() {
 fn a_failure_is_not_handed_out_before_its_observer_returns() {
     for panics in [false, true] {
         watch_driver(move || {
-            let pipes = Pipes::new(Arc::new(SystemClock), log());
+            let pipes = Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), log());
             let shared = Arc::clone(&pipes.shared);
             let (called, call) = mpsc::channel();
             let (go, wait) = mpsc::channel::<()>();
@@ -453,7 +453,7 @@ fn a_writer_that_claims_too_much_may_have_taken_all() {
     }
     for (surplus, expected) in [(1, Delivery::MaybeSent), (0, Delivery::NotSent)] {
         let (mut session, log) = opened();
-        let pipes = Pipes::new(Arc::new(SystemClock), log);
+        let pipes = Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), log);
         let path = crate::model::RemotePath::new("p").unwrap();
         let ticket = session
             .request(crate::session::calls::remove(&path))
@@ -470,7 +470,7 @@ fn final_input_precedes_a_failed_writer_in_every_driver_entry() {
     use crate::driver::VERSION;
     for mode in [Drive::Pump, Drive::Inspect, Drive::Step] {
         let (mut session, log) = opened();
-        let mut pipes = Pipes::new(Arc::new(SystemClock), log);
+        let mut pipes = Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), log);
         let mut state = pipes.shared.lock();
         let arrival = state.arrival();
         state.writer_has_failed();

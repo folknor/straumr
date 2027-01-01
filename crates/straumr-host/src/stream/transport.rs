@@ -15,7 +15,6 @@ pub use call::{Attempt, Attempts, Pacing};
 use std::{
     fmt,
     io::{self, ErrorKind},
-    sync::Arc,
     thread,
     time::Duration,
 };
@@ -178,7 +177,7 @@ impl TransportWaits {
     /// [`read`](Self::read) and [`write`](Self::write) do all of it. This and the methods below are
     /// for a transport that cannot be put into [`Attempts`].
     #[must_use]
-    pub fn until(&self, way: Way, own: Deadline, clock: &Arc<dyn Clock>) -> Until {
+    pub fn until(&self, way: Way, own: Deadline, clock: &straumr_base::Shared<dyn Clock>) -> Until {
         self.until_by(way, Own::set(own), clock)
     }
 
@@ -188,7 +187,7 @@ impl TransportWaits {
     pub(crate) fn read_until<A: Attempts>(
         &self,
         given: Deadline,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         steps: A,
     ) -> io::Result<A::Done> {
         self.read_by(Own::given(given), clock, steps)
@@ -200,13 +199,18 @@ impl TransportWaits {
     pub(crate) fn write_until<A: Attempts>(
         &self,
         given: Deadline,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         steps: A,
     ) -> io::Result<A::Done> {
         self.write_by(Own::given(given), clock, steps)
     }
 
-    pub(super) fn until_by(&self, way: Way, own: Own, clock: &Arc<dyn Clock>) -> Until {
+    pub(super) fn until_by(
+        &self,
+        way: Way,
+        own: Own,
+        clock: &straumr_base::Shared<dyn Clock>,
+    ) -> Until {
         own.end().check(clock.as_ref());
         let mut until = Until {
             transport: self.0,

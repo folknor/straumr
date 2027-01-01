@@ -108,7 +108,7 @@ impl Dialer {
                 tls_peer,
                 handshake: security.origin_handshake(),
             },
-            clock: Arc::clone(deadline.clock()),
+            clock: deadline.clock().clone(),
             driver,
             protocol,
         })

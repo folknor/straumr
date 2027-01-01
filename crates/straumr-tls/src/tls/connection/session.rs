@@ -55,8 +55,9 @@ impl Live {
         }
     }
 
-    /// The operation goes before the signer that it may still ask to take down a prompt. If one of
-    /// these panics, the others go all the same, and the first panic goes on.
+    /// The operation goes before the signer that it may still ask to take down a prompt.
+    /// Shared callbacks contain their own drops. A panic from the operation can still go
+    /// on after all the remaining state has been released.
     fn let_go(self) {
         let Self {
             engine,

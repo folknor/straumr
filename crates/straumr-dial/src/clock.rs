@@ -1,5 +1,6 @@
 //! The clocks the drivers run on when they are given none.
 use crate::Driver;
+#[cfg(feature = "tokio")]
 use std::sync::Arc;
 use straumr_base::time::Clock;
 
@@ -34,13 +35,13 @@ impl Driver {
     /// The system clock for blocking calls, or the clock of the current
     /// Tokio runtime. Tokio needs live timers. Socket registration also
     /// needs I/O. With aborting panics enable both before use.
-    pub fn try_clock(self) -> Result<Arc<dyn Clock>, ClockError> {
+    pub fn try_clock(self) -> Result<straumr_base::Shared<dyn Clock>, ClockError> {
         Ok(match self {
             #[cfg(feature = "blocking")]
-            Self::Blocking => Arc::clone(straumr_host::SystemClock::shared()),
+            Self::Blocking => straumr_host::SystemClock::shared().clone(),
             #[cfg(feature = "tokio")]
             Self::Tokio => {
-                Arc::new(straumr_host::TokioClock::try_current().map_err(ClockError::Tokio)?)
+                Arc::new(straumr_host::TokioClock::try_current().map_err(ClockError::Tokio)?).into()
             }
         })
     }

@@ -12,7 +12,7 @@ fn resolver_failure_keeps_its_cause_and_origin() {
 
     let client = BlockingClient::try_new(Config {
         dial: straumr_dial::DialOptions {
-            resolver: Some(Arc::new(Missing)),
+            resolver: Some(straumr_base::Shared::new(Arc::new(Missing))),
             ..Default::default()
         },
         ..setup()
@@ -83,7 +83,7 @@ fn a_resolver_says_whose_failure_it_was() {
     ] {
         let client = BlockingClient::try_new(Config {
             dial: straumr_dial::DialOptions {
-                resolver: Some(Arc::new(Fixed(answer))),
+                resolver: Some(straumr_base::Shared::new(Arc::new(Fixed(answer)))),
                 ..Default::default()
             },
             ..setup()
@@ -108,7 +108,7 @@ fn a_resolver_says_whose_failure_it_was() {
 fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let mut cfg = Config {
-        connector: std::sync::Arc::<Never>::clone(&never),
+        connector: straumr_base::Shared::new(std::sync::Arc::<Never>::clone(&never)),
         scheme_policy: SchemePolicy::HttpsOrLoopback,
         addresses: [("localhost", "192.0.2.1:80".parse().unwrap())]
             .try_into()

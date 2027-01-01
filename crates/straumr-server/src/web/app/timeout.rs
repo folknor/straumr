@@ -1,7 +1,7 @@
 //! The time that an application gives its requests.
 use super::App;
 use crate::{Deadline, streaming::runtime::within};
-use std::{io, sync::Arc};
+use std::io;
 
 impl App {
     /// Add a deadline for inner middleware, upload and handler work. Register
@@ -27,7 +27,7 @@ impl App {
             if next.blocking {
                 return io::Error::from(crate::InvalidSetting::RequestTimeoutWithoutTokio).into();
             }
-            let clock = Arc::clone(&next.clock);
+            let clock = next.clock.clone();
             let deadline = Deadline::after(straumr_base::time::now(clock.as_ref()), budget);
             let connection = next.offload.whose.connection();
             let stream = next.offload.whose.stream;

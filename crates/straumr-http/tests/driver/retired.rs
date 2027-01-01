@@ -259,7 +259,7 @@ fn a_failed_write_that_nobody_waits_for() {
     let wire = Wire::default();
     wire.say(&frame(4, 0, 0, &[]));
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(wire.clone()),
+        connector: straumr_base::Shared::new(Arc::new(wire.clone())),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         total_timeout: Timeout::After(patience()),
         ..Config::default()

@@ -3,7 +3,6 @@ use super::{Own, TransportWaits, Until, Vain, Watch, Way, Woke};
 use crate::stream::Budget;
 use std::{
     io::{self, ErrorKind},
-    sync::Arc,
     time::Duration,
 };
 use straumr_base::time::{Clock, Deadline, Reading, Remaining, Timeout, now};
@@ -90,7 +89,7 @@ pub trait Attempts {
     }
 }
 
-fn until(timeout: Timeout, clock: &Arc<dyn Clock>) -> Deadline {
+fn until(timeout: Timeout, clock: &straumr_base::Shared<dyn Clock>) -> Deadline {
     match timeout {
         Timeout::Off => Deadline::Never,
         Timeout::After(_) => Deadline::after(now(clock.as_ref()), timeout),
@@ -168,7 +167,7 @@ impl TransportWaits {
     /// }
     ///
     /// let (sender, bytes) = mpsc::channel();
-    /// let (waits, clock): (_, Arc<dyn Clock>) = (TransportWaits::default(), Arc::new(SystemClock));
+    /// let (waits, clock): (_, straumr_base::Shared<dyn Clock>) = (TransportWaits::default(), Arc::new(SystemClock).into());
     /// let read = || {
     ///     let timeout = Timeout::After(Duration::from_millis(5));
     ///     waits.read(timeout, &clock, Bytes(&bytes, None))
@@ -180,7 +179,7 @@ impl TransportWaits {
     pub fn read<A: Attempts>(
         &self,
         timeout: Timeout,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         steps: A,
     ) -> io::Result<A::Done> {
         self.read_by(Own::set(until(timeout, clock)), clock, steps)
@@ -192,7 +191,7 @@ impl TransportWaits {
     pub fn write<A: Attempts>(
         &self,
         timeout: Timeout,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         steps: A,
     ) -> io::Result<A::Done> {
         // A call that does not wait has no use for it, and asks no clock.
@@ -207,7 +206,7 @@ impl TransportWaits {
     pub(in crate::stream) fn read_by<A: Attempts>(
         &self,
         own: Own,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         mut steps: A,
     ) -> io::Result<A::Done> {
         let until = self.until_by(Way::Read, own, clock);
@@ -229,7 +228,7 @@ impl TransportWaits {
     pub(in crate::stream) fn write_by<A: Attempts>(
         &self,
         own: Own,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         mut steps: A,
     ) -> io::Result<A::Done> {
         own.end().check(clock.as_ref());
@@ -257,7 +256,7 @@ impl TransportWaits {
 /// `news` is asked for behind each attempt that came to nothing, for an error that is to end the call.
 fn complete<A: Attempts>(
     steps: &mut A,
-    clock: &Arc<dyn Clock>,
+    clock: &straumr_base::Shared<dyn Clock>,
     limits: &Limits,
     news: impl Fn() -> Option<io::Error>,
 ) -> io::Result<Ended<A::Done>> {

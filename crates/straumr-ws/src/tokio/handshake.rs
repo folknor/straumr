@@ -140,7 +140,7 @@ where
     )
     .await?;
     Ok((
-        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        WebSocket::opened(stream, driver, deadline.clock().clone()),
         request,
     ))
 }
@@ -224,7 +224,7 @@ where
     )
     .await?;
     Ok((
-        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        WebSocket::opened(stream, driver, deadline.clock().clone()),
         protocol,
     ))
 }

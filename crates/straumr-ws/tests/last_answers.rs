@@ -249,7 +249,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
             straumr_ws::Destination::new("a.example", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::after(
-                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                straumr_host::SystemClock::shared().clone(),
                 straumr_base::time::Timeout::Off,
             ),
         )

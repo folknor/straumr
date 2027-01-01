@@ -173,7 +173,7 @@ async fn no_request_begins_behind_a_goodbye_whose_answer_is_stuck() {
             });
             let client = Client::try_tokio(Config {
                 protocol: ProtocolPolicy::Http1,
-                connector: Arc::<Connector>::clone(&connector),
+                connector: straumr_base::Shared::new(Arc::<Connector>::clone(&connector)),
                 ..Config::default()
             })
             .unwrap();

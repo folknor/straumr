@@ -58,7 +58,7 @@ fn inherited_paths_are_untouched_by_root_changes() {
 /// What a client that is made for this request alone gets.
 fn get(connector: HttpConnector, url: &str) -> straumr_http::Result<String> {
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(connector),
+        connector: straumr_base::Shared::new(Arc::new(connector)),
         ..Config::default()
     })?;
     client.send(Request::get(url).build()?)?.text()

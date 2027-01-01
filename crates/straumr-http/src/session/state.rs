@@ -153,7 +153,7 @@ impl<E: Engine> Session<E> {
     pub(super) fn poll_next(
         &mut self,
         cx: &mut Context<'_>,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
     ) -> (Ready, Deadline) {
         let Some((_, wire)) = self.wire.serial() else {
             return (Ready::Anybody, Deadline::Never);
@@ -534,7 +534,7 @@ impl<E: Engine> Session<E> {
         round: cycle::Round,
         source: cycle::Source,
         cx: &mut Context<'_>,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         time: &dyn Fn() -> Reading,
     ) -> Result<Action> {
         Ok(match source {

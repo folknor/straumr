@@ -159,8 +159,19 @@ pub type Routing<'a> = Pin<Box<dyn Future<Output = ConnectResult<Routed>> + Send
 /// A connector that finds the same way again gives a clone of the id that it gave before, for
 /// as long as there is one: a client keeps those of its connections. It finds them again by a
 /// [`WeakRouteId`], which does not keep them.
-#[derive(Clone, Debug, Default)]
-pub struct RouteId(Arc<RouteLifetime>);
+#[derive(Clone)]
+pub struct RouteId(straumr_base::panics::Contained<Arc<RouteLifetime>>);
+
+impl Default for RouteId {
+    fn default() -> Self {
+        Self(straumr_base::panics::Contained::new(Arc::default()))
+    }
+}
+impl std::fmt::Debug for RouteId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteId")
+    }
+}
 
 #[derive(Default)]
 struct RouteLifetime {
@@ -178,9 +189,11 @@ impl RouteId {
     }
     /// Keep the connector's route description alive while any clone of this id exists.
     pub fn holding(owner: impl Send + Sync + 'static) -> Self {
-        Self(Arc::new(RouteLifetime {
-            _owner: Some(Box::new(owner)),
-        }))
+        Self(straumr_base::panics::Contained::new(Arc::new(
+            RouteLifetime {
+                _owner: Some(Box::new(owner)),
+            },
+        )))
     }
     pub fn downgrade(&self) -> WeakRouteId {
         WeakRouteId(Arc::downgrade(&self.0))
@@ -202,7 +215,10 @@ pub struct WeakRouteId(std::sync::Weak<RouteLifetime>);
 impl WeakRouteId {
     /// The id, if anybody still has it.
     pub fn upgrade(&self) -> Option<RouteId> {
-        self.0.upgrade().map(RouteId)
+        self.0
+            .upgrade()
+            .map(straumr_base::panics::Contained::new)
+            .map(RouteId)
     }
 }
 
@@ -370,9 +386,9 @@ impl<'a> RouteSource<'a> {
 #[derive(Clone)]
 pub struct Routed {
     route: RouteId,
-    connector: Arc<dyn Connector>,
+    connector: straumr_base::Shared<dyn Connector>,
 }
-struct Selected(Arc<dyn Connector>);
+struct Selected(straumr_base::Shared<dyn Connector>);
 impl Connector for Selected {
     fn allows_loopback_bypass(&self) -> bool {
         self.0.allows_loopback_bypass()
@@ -383,17 +399,23 @@ impl Connector for Selected {
     }
 }
 impl Routed {
-    pub fn into_parts(self) -> (RouteId, Arc<dyn Connector>) {
+    pub fn into_parts(self) -> (RouteId, straumr_base::Shared<dyn Connector>) {
         (self.route, self.connector)
     }
+    // shared: Take the reference into Shared on entry.
     pub fn new(route: RouteId, connector: Arc<dyn Connector>) -> Self {
+        let selected = Selected(straumr_base::Shared::new(connector));
         Self {
             route,
-            connector: Arc::new(Selected(connector)),
+            connector: straumr_base::Shared::new(Arc::new(selected)),
         }
     }
     /// Apply a connector's stream adapter without changing the route identity.
-    pub fn wrap(self, wrap: impl FnOnce(Arc<dyn Connector>) -> Arc<dyn Connector>) -> Self {
+    pub fn wrap(
+        self,
+        // shared: The returned connector goes straight to Self::new.
+        wrap: impl FnOnce(straumr_base::Shared<dyn Connector>) -> Arc<dyn Connector>,
+    ) -> Self {
         Self::new(self.route, wrap(self.connector))
     }
 }

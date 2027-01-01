@@ -86,7 +86,7 @@ fn driver_resume_pins_size_and_representation() {
 fn zero_length_and_mutated_resume_are_checked_before_dial() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = BlockingClient::try_new(Config {
-        connector: std::sync::Arc::<Never>::clone(&never),
+        connector: straumr_base::Shared::new(std::sync::Arc::<Never>::clone(&never)),
         ..setup()
     })
     .unwrap();

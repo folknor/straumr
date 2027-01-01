@@ -724,7 +724,9 @@ fn conditions<'a>(
     straumr_server::web::conditional::Conditions::new(
         *head,
         &straumr_server::Clocks {
-            wall: straumr_test_support::HandClock::dated(UnixSecond::new(NOW.cast_signed())),
+            wall: straumr_base::Shared::new(straumr_test_support::HandClock::dated(
+                UnixSecond::new(NOW.cast_signed()),
+            )),
             ..Default::default()
         },
     )

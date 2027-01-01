@@ -433,9 +433,9 @@ fn system_read_failure_is_shared_and_expires() {
     let own = clock.handle();
     let resolver = Resolver::builder()
         .environment([("", ""); 0])
-        .clock(Arc::clone(&own))
+        .clock(own.clone())
         .settings(SettingsSource::reader(move |end| {
-            assert!(Arc::ptr_eq(end.clock(), &own));
+            assert!(straumr_base::Shared::ptr_eq(end.clock(), &own));
             let result = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 ready.send(()).unwrap();
                 proceed.lock().unwrap().recv().unwrap();
@@ -564,7 +564,7 @@ fn no_thread_is_blocked_by_the_clock_of_a_runtime() {
     let builder = || {
         Resolver::builder()
             .environment([("", ""); 0])
-            .clock(Arc::clone(&clock))
+            .clock(straumr_base::Shared::new(Arc::clone(&clock)))
     };
     let target = Target::parse("http://o.example/").unwrap();
     let live = builder()

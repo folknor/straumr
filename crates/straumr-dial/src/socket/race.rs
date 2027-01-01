@@ -144,7 +144,7 @@ pub(super) async fn race<T>(
                 }
                 // Nothing to start after the last one, so nothing to wake for.
                 if starts == 0 && waiting.len() > 0 {
-                    let clock = std::sync::Arc::clone(cutoff.clock());
+                    let clock = cutoff.clock().clone();
                     stagger = Some(Cutoff::after(clock, delay).alarm());
                 }
             } else {

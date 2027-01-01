@@ -56,8 +56,9 @@ impl SystemClock {
 
     /// One handle for everybody.
     #[must_use]
-    pub fn shared() -> &'static Arc<dyn Clock> {
-        static SHARED: LazyLock<Arc<dyn Clock>> = LazyLock::new(|| Arc::new(SystemClock));
+    pub fn shared() -> &'static straumr_base::Shared<dyn Clock> {
+        static SHARED: LazyLock<straumr_base::Shared<dyn Clock>> =
+            LazyLock::new(|| Arc::new(SystemClock).into());
         &SHARED
     }
 }

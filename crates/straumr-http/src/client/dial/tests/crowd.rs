@@ -117,7 +117,7 @@ fn crowd(streams: u32, per_host: usize, most: usize) {
         peers: std::sync::Mutex::default(),
     });
     let mut cfg = Config {
-        connector: Arc::<Peers>::clone(&peers),
+        connector: straumr_base::Shared::new(Arc::<Peers>::clone(&peers)),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         max_connections_per_host: crate::ConnectionsPerHost::new(per_host).unwrap(),
         connect_timeout: Timeout::Off,

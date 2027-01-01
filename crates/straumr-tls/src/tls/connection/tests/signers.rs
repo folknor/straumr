@@ -71,7 +71,7 @@ impl HandshakeSigner for Device {
             Does::PanicsOnStart => panic!("start"),
             Does::Refuses(error) => Err(error.clone()),
             Does::PanicsOnDrop => Ok(Box::new(Brittle)),
-            Does::PanicsAs(name) => Ok(Box::new(Named(name, Arc::clone(&self.asked)))),
+            Does::PanicsAs(name) => Ok(Box::new(Named(name, Arc::clone(&self.asked), None))),
             Does::PanicsOnResumeAndDrop => Ok(Box::new(Hopeless(Brittle))),
             does => Ok(Box::new(Op(does.clone()))),
         }
@@ -433,8 +433,37 @@ impl Drop for Brittle {
     }
 }
 
-impl crate::tls::KeyLog for Brittle {
-    fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
+#[test]
+fn rejected_and_abandoned_identities_contain_the_device_drop() {
+    struct Device {
+        _payload: straumr_test_wait::hostile::Payload,
+    }
+    impl HandshakeSigner for Device {
+        fn schemes(&self) -> Vec<SignatureScheme> {
+            vec![SCHEME]
+        }
+        fn start_sign(
+            &self,
+            _: SignatureScheme,
+            _: &[u8],
+            _: &dyn EntropySource,
+        ) -> Result<Box<dyn SignOp>, SignerFailure> {
+            panic!("no handshake")
+        }
+    }
+    let (payload, drops) = straumr_test_wait::hostile::Payload::counted();
+    let rejected = Device {
+        _payload: payload.another(),
+    };
+    assert!(Identity::with_signer(vec![], Arc::new(rejected)).is_err());
+    assert_eq!(drops.count(), 1);
+    let device = Device { _payload: payload };
+    let identity = Identity::with_signer(vec![leaf()], Arc::new(device)).unwrap();
+    let copy = identity.clone();
+    drop(identity);
+    assert_eq!(drops.count(), 1);
+    drop(copy);
+    assert_eq!(drops.count(), 2);
 }
 
 /// It panics when it is asked, and once more as it goes.
@@ -446,10 +475,16 @@ impl SignOp for Hopeless {
 }
 
 /// It counts that it goes, and panics there with its name.
-struct Named(&'static str, Arc<AtomicUsize>);
+struct Named(&'static str, Arc<AtomicUsize>, Option<Arc<AtomicUsize>>);
 impl Drop for Named {
     fn drop(&mut self) {
-        self.1.fetch_add(1, Ordering::Relaxed);
+        // Record the operation count seen when the log goes. An assertion
+        // inside the log destructor would be contained as well.
+        let count = self
+            .2
+            .as_ref()
+            .map_or(1, |asked| asked.load(Ordering::Relaxed));
+        self.1.fetch_add(count, Ordering::Relaxed);
         std::panic::panic_any(self.0);
     }
 }
@@ -477,15 +512,15 @@ fn of_several_panics_of_the_application_the_first_goes_on() {
         assert!(!conn.session.is_live());
     }
 
-    // The engine has the key log, whose panic comes before that of the operation.
+    // The engine drops the key log first. Only the operation can propagate a panic.
     for dropped in [false, true] {
         let (identity, asked) = device(Does::PanicsAs("the operation"));
         let logs = Arc::new(AtomicUsize::new(0));
-        let log = Named("the key log", Arc::clone(&logs));
+        let log = Named("the key log", Arc::clone(&logs), Some(Arc::clone(&asked)));
         let (_, mut server) = greeted_logged(identity, true, Some(Arc::new(log)));
         assert!(matches!(server.drive(), Ok(Step::WantSigner(None))));
         let first = |end: std::thread::Result<()>| {
-            assert_eq!(end.unwrap_err().downcast_ref(), Some(&"the key log"));
+            assert_eq!(end.unwrap_err().downcast_ref(), Some(&"the operation"));
             // The device was asked once, and its operation went once.
             assert_eq!(asked.load(Ordering::Relaxed), 2);
             assert_eq!(logs.load(Ordering::Relaxed), 1);
@@ -561,23 +596,22 @@ fn an_operation_goes_before_its_signer() {
     }
 }
 
-/// The other way round: no operation is left in a connection whose engine panics as it goes.
+/// A panicking log is dropped exactly once and leaves no operation behind.
 #[test]
-fn an_engine_that_panics_on_drop_leaves_no_operation() {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+fn the_key_logs_drop_cannot_interrupt_teardown() {
     for forgets in [true, false] {
         let (identity, _) = device(Does::Waits);
-        let (_, mut server) = greeted_logged(identity, true, Some(Arc::new(Brittle)));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let log = Named("the key log", Arc::clone(&drops), None);
+        let (_, mut server) = greeted_logged(identity, true, Some(Arc::new(log)));
         assert!(matches!(server.drive(), Ok(Step::WantSigner(None))));
         assert!(server.session.signing_active());
-        let end = AssertUnwindSafe(|| {
-            if forgets {
-                server.forget();
-            } else {
-                server.abort(AlertDescription::InternalError);
-            }
-        });
-        catch_unwind(end).unwrap_err();
+        if forgets {
+            server.forget();
+        } else {
+            server.abort(AlertDescription::InternalError);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
         assert!(!server.session.signing_active() && !server.session.is_live());
     }
 }

@@ -18,7 +18,7 @@ use straumr_base::time::{Clock, Deadline, Reading};
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Bounds>);
 struct Bounds {
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     total: Deadline,
     drain: Drain,
     ended: std::sync::OnceLock<Cancelled>,
@@ -30,7 +30,7 @@ enum Drain {
     Task(Arc<Hall<Tokio>>),
 }
 impl Limits {
-    fn new(clock: Arc<dyn Clock>, total: Deadline, drain: Drain) -> Self {
+    fn new(clock: straumr_base::Shared<dyn Clock>, total: Deadline, drain: Drain) -> Self {
         Self(Arc::new(Bounds {
             clock,
             total,
@@ -46,10 +46,14 @@ impl Limits {
         hall
     }
     #[cfg(all(test, feature = "web"))]
-    pub fn listener(hall: Arc<Hall<Blocking>>, total: Deadline, clock: Arc<dyn Clock>) -> Self {
+    pub fn listener(
+        hall: Arc<Hall<Blocking>>,
+        total: Deadline,
+        clock: straumr_base::Shared<dyn Clock>,
+    ) -> Self {
         Self::new(clock, total, Drain::Listener(hall))
     }
-    pub fn clock(&self) -> &Arc<dyn Clock> {
+    pub fn clock(&self) -> &straumr_base::Shared<dyn Clock> {
         &self.0.clock
     }
     #[cfg(any(feature = "web", feature = "tls"))]
@@ -206,7 +210,7 @@ impl Life {
             Tenure::Task { seat, .. } => Drain::Task(Arc::clone(&seat.hall)),
         };
         let limits = Limits::new(
-            Arc::clone(cfg.clocks.clock()),
+            cfg.clocks.clock().clone(),
             Deadline::after(start, cfg.connection_timeout),
             drain,
         );

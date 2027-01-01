@@ -22,7 +22,13 @@ impl Brittle {
 
     fn split(&self, stream: &Eager, conn: Connection) -> (RecvHalf<Eager>, SendHalf<Eager>) {
         let clock = Arc::new(self.clone());
-        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock).split()
+        WebSocket::from_upgraded_with_clock(
+            stream.clone(),
+            &[],
+            conn,
+            straumr_base::Shared::new(clock),
+        )
+        .split()
     }
 }
 

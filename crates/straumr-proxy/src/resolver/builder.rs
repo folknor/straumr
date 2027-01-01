@@ -27,7 +27,7 @@ pub(super) struct Options {
     pub(super) refresh: Option<straumr_base::time::Timeout>,
     pub(super) failure_ttl: Option<straumr_base::time::Timeout>,
     pub(super) failure: Option<PacFailure>,
-    pub(super) clock: Option<Arc<dyn straumr_base::time::Clock>>,
+    pub(super) clock: Option<straumr_base::Shared<dyn straumr_base::time::Clock>>,
     pub(super) lookup_timeout: Option<straumr_base::time::Timeout>,
     pub(super) auto_logon: Option<bool>,
     pub(super) helpers: HelperEnvironment,
@@ -57,12 +57,12 @@ impl Options {
         if !plan.helpers() {
             self.helpers.discard();
         }
-        let system = || Arc::clone(straumr_host::SystemClock::shared());
+        let system = || straumr_host::SystemClock::shared().clone();
         let clock = self.clock.clone().unwrap_or_else(system);
         let network = NetworkChanges::default();
         let engine = plan.runs().then(|| {
             Arc::new(self.engine(
-                Arc::clone(&clock),
+                clock.clone(),
                 #[cfg(feature = "pac")]
                 straumr_dial::TlsPolicy::default(),
                 &network,
@@ -89,7 +89,7 @@ impl Options {
     }
     pub(super) fn engine(
         &self,
-        clock: Arc<dyn straumr_base::time::Clock>,
+        clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
         #[cfg(feature = "pac")] tls: straumr_dial::TlsPolicy,
         network: &NetworkChanges,
     ) -> Engine {
@@ -114,7 +114,7 @@ pub enum SettingsSource {
     Desktop,
     Disabled,
     Fixed(SystemSettings),
-    Reader(Arc<SettingsReader>),
+    Reader(straumr_base::Shared<SettingsReader>),
 }
 impl From<SystemSettings> for SettingsSource {
     fn from(settings: SystemSettings) -> Self {
@@ -141,7 +141,7 @@ impl SettingsSource {
     pub fn reader(
         read: impl Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
     ) -> Self {
-        Self::Reader(Arc::new(read))
+        Self::Reader(straumr_base::Shared::new(Arc::new(read)))
     }
     pub(super) fn name(&self) -> &'static str {
         match self {
@@ -186,7 +186,7 @@ impl ResolverBuilder {
     /// reads settings or runs a script fails then with
     /// [`UnsupportedFeature::BlockingClock`](crate::UnsupportedFeature::BlockingClock), and so
     /// does every call that blocks.
-    pub fn clock(mut self, clock: Arc<dyn straumr_base::time::Clock>) -> Self {
+    pub fn clock(mut self, clock: straumr_base::Shared<dyn straumr_base::time::Clock>) -> Self {
         self.options.clock = Some(clock);
         self
     }

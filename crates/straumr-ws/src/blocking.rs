@@ -155,7 +155,6 @@
 use std::{
     fmt, io,
     io::{Read, Write},
-    sync::Arc,
 };
 
 use straumr_base::time::Clock;
@@ -195,7 +194,7 @@ pub struct WebSocket<S: BoundedIo> {
     stream: S,
     driver: Session,
     start: crate::driver::epoch::Epoch,
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
 }
 
 /// The reads and the writes of one call.
@@ -216,7 +215,7 @@ impl<S: BoundedIo> WebSocket<S> {
         let limit = limit?;
         Some(Bound {
             cutoff: straumr_base::time::Cutoff::from_engine(
-                Arc::clone(&self.clock),
+                self.clock.clone(),
                 self.start.deadline(limit.at),
             ),
             write: limit.write,

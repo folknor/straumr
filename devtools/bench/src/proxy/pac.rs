@@ -61,7 +61,7 @@ impl Loaded {
         let script = PacScript::with_runtime(
             text,
             straumr_base::time::Timeout::After(crate::process::Step::Reply.limit()),
-            Arc::new(Watched(tx)),
+            straumr_base::Shared::new(Arc::new(Watched(tx))),
             PacScriptTuning::default(),
         )
         .map_err(|e| format!("loading the script: {}", WithCauses(&e)))?;

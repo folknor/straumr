@@ -33,7 +33,7 @@ pub(in crate::pac) struct Cache {
 }
 impl Cache {
     pub fn new(
-        clock: Arc<dyn straumr_base::time::Clock>,
+        clock: straumr_base::Shared<dyn straumr_base::time::Clock>,
         tuning: crate::tuning::PacTuning,
         helpers: HelperEnvironment,
         tls: TlsPolicy,
@@ -152,10 +152,7 @@ impl Cache {
     #[cfg(all(test, not(any(windows, target_os = "macos"))))]
     pub fn searched(&self, failure: Option<Cause>) {
         let entry = self.entry(&Source::Detect).unwrap();
-        let mut time = Allowance::new(
-            Arc::clone(&self.runtime.clock),
-            straumr_base::time::Timeout::Off,
-        );
+        let mut time = Allowance::new(self.runtime.clock.clone(), straumr_base::time::Timeout::Off);
         let loaded = move |_: &Cutoff| Judged {
             generation: Default::default(),
             discovery: crate::error::PacDiscovery::Wpad(None),

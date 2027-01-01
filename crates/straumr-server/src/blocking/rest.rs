@@ -34,20 +34,20 @@ pub(super) struct Beside<'a> {
 }
 
 impl<'a> Rest<'a> {
-    pub fn alone(clock: &Arc<dyn Clock>) -> Self {
+    pub fn alone(clock: &straumr_base::Shared<dyn Clock>) -> Self {
         Self::Alone(Sleeper::alone(straumr_host::BlockingClock::require(
-            Arc::clone(clock),
+            clock.clone(),
         )))
     }
     /// Alone if the system has no descriptor for it.
-    pub fn beside(slot: &'a Slot, clock: &Arc<dyn Clock>) -> Self {
+    pub fn beside(slot: &'a Slot, clock: &straumr_base::Shared<dyn Clock>) -> Self {
         let home = (&slot.hall().driver, &slot.sink);
         let Some(bell) = Borrowed::open(home, Bell::new) else {
             return Self::alone(clock);
         };
         Self::Beside(Beside {
             timer: Timer::new(
-                straumr_host::BlockingClock::require(Arc::clone(clock)),
+                straumr_host::BlockingClock::require(clock.clone()),
                 bell.bell.waker(),
             ),
             bell,

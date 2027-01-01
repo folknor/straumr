@@ -691,10 +691,12 @@ impl Row {
 fn transport(row: &Row) -> TransportConfig {
     TransportConfig {
         clocks: Clocks {
-            wall: HandClock::dated(straumr_base::time::UnixSecond::EPOCH),
-            monotonic: Some(SkewedClock::new(|| {
+            wall: straumr_base::Shared::new(HandClock::dated(
+                straumr_base::time::UnixSecond::EPOCH,
+            )),
+            monotonic: Some(straumr_base::Shared::new(SkewedClock::new(|| {
                 Duration::from_secs(SKEW.load(Ordering::SeqCst))
-            })),
+            }))),
         },
         write_timeout: row.budgets.unwrap_or(row.write_timeout),
         connection_timeout: row.budgets.unwrap_or(straumr_base::time::Timeout::Off),

@@ -32,7 +32,7 @@ fn serve(f: impl FnOnce(Peer) + Send + 'static) -> (SocketAddr, thread::JoinHand
 }
 fn config(connector: impl Connector + 'static, address: SocketAddr) -> Config {
     Config {
-        connector: Arc::new(connector),
+        connector: straumr_base::Shared::new(Arc::new(connector)),
         addresses: [("localhost", address)].try_into().unwrap(),
         total_timeout: straumr_base::time::Timeout::After(patience()),
         ..Config::default()

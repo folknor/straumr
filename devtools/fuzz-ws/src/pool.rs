@@ -449,8 +449,8 @@ fn pool(data: &[u8], marks: &mut Marks) {
     }));
     let clock = Virtual::new(false, straumr_fuzz_engine::turn);
     let config = Config {
-        clock: Some(Arc::<Virtual>::clone(&clock)),
-        connector: Arc::new(Dialer(Arc::clone(&world))),
+        clock: Some(straumr_base::Shared::new(Arc::<Virtual>::clone(&clock))),
+        connector: straumr_base::Shared::new(Arc::new(Dialer(Arc::clone(&world)))),
         idle_pool: Some(IdlePool {
             timeout: straumr_base::time::Timeout::After(NonZeroDuration::new(ms(IDLE)).unwrap()),
             max_per_host: NonZeroUsize::new(LIMIT).unwrap(),

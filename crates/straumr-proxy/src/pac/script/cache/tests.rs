@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 use straumr_base::time::Timeout;
 use straumr_test_support::HandClock;
-fn cache(clock: Arc<dyn straumr_base::time::Clock>) -> Cache {
+fn cache(clock: straumr_base::Shared<dyn straumr_base::time::Clock>) -> Cache {
     Cache::new(
         clock,
         crate::PacTuning::default(),
@@ -108,11 +108,13 @@ fn a_foreign_error_is_dropped_without_the_lock() {
 
 #[test]
 fn script_cache_distinguishes_sources_and_bounds_entries() {
-    let cache = cache(Arc::new(straumr_host::SystemClock));
+    let cache = cache(straumr_base::Shared::new(Arc::new(
+        straumr_host::SystemClock,
+    )));
     let target = Target::parse("https://example.test/").unwrap();
     let timeout = SCRIPT_TIME;
     let ask = |source: &Source| {
-        let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
+        let mut time = Allowance::new(cache.runtime.clock.clone(), timeout);
         block_on(cache.evaluate(source, &target, &Runner::Caller, &mut time))
     };
     // Malformed locations are refused before admission. Prime the cache
@@ -120,7 +122,7 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
     let url = |i| format!("http://pac.test/{i}");
     for i in 0..2 * limits::CACHED_SCRIPTS {
         let key = Source::Location(url(i).as_str().into());
-        let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
+        let mut time = Allowance::new(cache.runtime.clock.clone(), timeout);
         let entry = cache.entry(&key).unwrap();
         block_on(
             cache.join(&entry, &Runner::Caller, &mut time, move |_: &Cutoff| {
@@ -149,11 +151,12 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
 /// other scripts out.
 #[test]
 fn abandoned_loads_do_not_fill_the_cache() {
-    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(straumr_host::SystemClock);
-    let cache = cache(Arc::clone(&clock));
+    let clock: straumr_base::Shared<dyn straumr_base::time::Clock> =
+        Arc::new(straumr_host::SystemClock).into();
+    let cache = cache(clock.clone());
     let target = Target::parse("https://example.test/").unwrap();
     let none = Runner::with_places(0);
-    let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
+    let time = || Allowance::new(clock.clone(), Duration::from_secs(5));
     let text = |i| {
         Source::Text(
             format!("function FindProxyForURL(u, h) {{ return 'DIRECT'; }} // {i}")
@@ -183,8 +186,9 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
         plain("200 OK", "", "function FindProxyForURL() { throw 1; }"),
     )]);
     let url = format!("http://{}/script", server.address());
-    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(straumr_host::SystemClock);
-    let cache = cache(Arc::clone(&clock));
+    let clock: straumr_base::Shared<dyn straumr_base::time::Clock> =
+        Arc::new(straumr_host::SystemClock).into();
+    let cache = cache(clock.clone());
     let target = Target::parse("https://example.test/").unwrap();
     let at = WpadCandidate::Guess {
         index: crate::model::CandidateIndex::new(2),
@@ -198,11 +202,11 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
             &TlsPolicy::default(),
         )
     };
-    let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
+    let mut time = Allowance::new(clock.clone(), SCRIPT_TIME);
     let entry = cache.entry(&Source::Detect).unwrap();
     block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
     for _ in 0..2 {
-        let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
+        let mut time = Allowance::new(clock.clone(), SCRIPT_TIME);
         let ask = cache.evaluate(&Source::Detect, &target, &Runner::Caller, &mut time);
         let Err(error) = block_on(ask) else {
             panic!("the script throws");
@@ -247,7 +251,8 @@ fn a_failure_in_a_hurry_is_not_kept() {
         assert_eq!(time.available(), Budget::Whole);
         let ask = cache.evaluate(&source, &target, &Runner::Caller, &mut time);
         assert_eq!(block_on(ask).is_err(), kept);
-        cache.entries.lock().clear();
+        let retired = std::mem::take(&mut *cache.entries.lock());
+        drop(retired);
     }
     use crate::{SettingsProgramFailure as Program, WpadFailure};
     use std::io::{Error as Io, ErrorKind as Kind};

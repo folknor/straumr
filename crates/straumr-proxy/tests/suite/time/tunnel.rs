@@ -442,7 +442,9 @@ fn a_timeout_can_be_off_or_huge() {
             let proxy = proxy.address();
             let c = through(&[&routes[0], &format!("http://{proxy}")]).with_timeout(timeout);
             let client = BlockingClient::try_new(Config {
-                connector: Arc::new(straumr_proxy::HttpConnector::new(c)),
+                connector: straumr_base::Shared::new(Arc::new(straumr_proxy::HttpConnector::new(
+                    c,
+                ))),
                 connect_timeout: match timeout {
                     straumr_base::time::Timeout::After(span) => {
                         straumr_http::NonZeroDuration::new(span).unwrap().into()

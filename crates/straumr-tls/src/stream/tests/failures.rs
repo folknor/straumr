@@ -13,15 +13,12 @@ fn a_panicking_log_cannot_take_the_openings_alert() {
             .unwrap();
         let mut server = Connection::server(&config);
         drop(config);
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if malformed {
-                // An empty ClientHello reaches selection and fails to decode.
-                server.feed(&[22, 3, 3, 0, 4, 1, 0, 0, 0]).unwrap_err();
-            } else {
-                server.abort_with_alert(AlertDescription::InternalError);
-            }
-        }));
-        assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"the key log"));
+        if malformed {
+            // An empty ClientHello reaches selection and fails to decode.
+            server.feed(&[22, 3, 3, 0, 4, 1, 0, 0, 0]).unwrap_err();
+        } else {
+            server.abort_with_alert(AlertDescription::InternalError);
+        }
         assert_eq!(drops.load(Ordering::Relaxed), 1);
         let AlertOutcome::Queued(alert) = server.fatal_alert_outcome() else {
             panic!("lost the fatal alert");

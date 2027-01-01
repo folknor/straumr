@@ -57,7 +57,7 @@ pub use writer::{KeyLogStatus, WriterKeyLog};
 /// `Mutex<impl Write>` is fine.
 ///
 /// `Send + Sync` because the same configuration (and therefore the same
-/// `Arc<dyn KeyLog>`) can back multiple concurrent connections.
+/// `straumr_base::Shared<dyn KeyLog>`) can back multiple concurrent connections.
 pub trait KeyLog: Send + Sync {
     /// Record one borrowed secret. Do not retain copies beyond their intended use.
     fn log(&self, record: KeyLogRecord<'_>);

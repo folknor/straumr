@@ -70,8 +70,9 @@ fn stop_before_the_final_clock_accepts_nobody() {
     let mut server = Server::new(App::default()).tcp(listener);
     let stop = server.shutdown_handle();
     stop.shutdown();
-    server.config.transport.clocks.monotonic =
-        Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
+    server.config.transport.clocks.monotonic = Some(straumr_base::Shared::new(HandClock::at(
+        Instant::now() + Duration::from_secs(3600),
+    )));
     server.admission.drain_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
     assert_eq!(server.serve().unwrap().survivors(), 0);
     assert_eq!(stop.stats().connections().open, 0);
@@ -981,9 +982,9 @@ fn an_immediate_upload_probe_keeps_its_body_deadline() {
 fn an_abandoned_request_reports_the_recorded_deadline_without_reading_time() {
     let (slot, events, _peer) = admitted();
     let mut cfg = crate::TransportConfig::default();
-    cfg.clocks.monotonic = Some(straumr_test_host::AskedClock::new(|| {
-        panic!("clock during drop")
-    }));
+    cfg.clocks.monotonic = Some(straumr_base::Shared::new(
+        straumr_test_host::AskedClock::new(|| panic!("clock during drop")),
+    ));
     cfg.connection_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
     let start = straumr_base::time::Reading::system();
     let life = Life::attached(&cfg, start, &slot);

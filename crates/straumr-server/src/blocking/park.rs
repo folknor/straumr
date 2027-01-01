@@ -415,7 +415,7 @@ impl Poller {
 
     /// Start the poller's thread. It ends once the [`Watcher`] is dropped.
     pub fn start(
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
         threads: Threads,
         retry: Duration,
     ) -> io::Result<(Arc<Self>, Watcher)> {
@@ -823,7 +823,7 @@ impl Poller {
 
     /// The poller's thread. The clock may panic, which is a fault of the
     /// application's. It costs the others a pause, and nobody the watcher.
-    fn run(self: &Arc<Self>, clock: Arc<dyn Clock>, closed: mpsc::Sender<()>) {
+    fn run(self: &Arc<Self>, clock: straumr_base::Shared<dyn Clock>, closed: mpsc::Sender<()>) {
         // Out here, since a streak goes on whatever has panicked.
         let (mut keys, mut waits) = (Vec::new(), Failing::default());
         let mut panics = Failing::default();
@@ -840,7 +840,7 @@ impl Poller {
         }
         self.close(closed);
         // Whoever ends the server waits no more, which this may wait for in turn.
-        contain(|| drop(clock));
+        drop(clock);
     }
 
     /// Not to panic again and again. Only the end cuts it short, for a clock may
@@ -904,16 +904,13 @@ impl Poller {
     /// system names each only once. The sleep of the clock is not: it may be what has panicked.
     fn watch(
         self: &Arc<Self>,
-        clock: &Arc<dyn Clock>,
+        clock: &straumr_base::Shared<dyn Clock>,
         keys: &mut Vec<WatchToken>,
         waits: &mut Failing,
         panics: &mut Failing,
     ) {
         let waker = Waker::from(Arc::new(Stir(Arc::downgrade(self))));
-        let mut timer = Timer::new(
-            straumr_host::BlockingClock::require(Arc::clone(clock)),
-            waker,
-        );
+        let mut timer = Timer::new(straumr_host::BlockingClock::require(clock.clone()), waker);
         let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();
         while let Some(next) = self.plan(false) {
             // Retry the batch left by a panic before asking the system again.

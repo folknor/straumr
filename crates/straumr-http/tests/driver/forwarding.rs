@@ -1,6 +1,7 @@
 use super::*;
 #[test]
 fn forwarding_checks_credentials_only_while_writing_the_head() {
+    #[derive(Clone)]
     struct Route(Arc<std::sync::atomic::AtomicBool>);
     impl ForwardProxy for Route {
         fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
@@ -8,10 +9,10 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
         }
     }
     impl ForwardRequest for Route {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
+        fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
-                exchange: self,
+                exchange: straumr_base::panics::Contained::new(Box::new(self.clone())),
             })
         }
     }
@@ -30,7 +31,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
             }
         }
         fn response(
-            self: Box<Self>,
+            &mut self,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -50,7 +51,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     }
     let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let c = BlockingClient::try_new(Config {
-        connector: Arc::new(Route(std::sync::Arc::<_>::clone(&revoked))),
+        connector: straumr_base::Shared::new(Arc::new(Route(std::sync::Arc::<_>::clone(&revoked)))),
         ..setup()
     })
     .unwrap();
@@ -77,6 +78,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
 
 #[test]
 fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
+    #[derive(Clone)]
     struct Route(ConnectError);
     impl Connector for Route {
         fn connect(&self, target: Target) -> Connect<'_> {
@@ -117,7 +119,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
             stream.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
         let client = BlockingClient::try_new(Config {
-            connector: Arc::new(Route(failure)),
+            connector: straumr_base::Shared::new(Arc::new(Route(failure))),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
         })
@@ -161,13 +163,13 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         }
     }
     impl ForwardRequest for Fail {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
+        fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             if matches!(*self, Self::Authorization) {
                 return Err(ConnectError::new(ConnectReason::Random));
             }
             Ok(PreparedForward {
                 header: None,
-                exchange: self,
+                exchange: straumr_base::panics::Contained::new(Box::new(*self)),
             })
         }
     }
@@ -189,7 +191,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             Err(ConnectError::new(ConnectReason::AuthenticationRejected))
         }
         fn response(
-            self: Box<Self>,
+            &mut self,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -246,7 +248,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             s.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
         let client = BlockingClient::try_new(Config {
-            connector: Arc::new(fail),
+            connector: straumr_base::Shared::new(Arc::new(fail)),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
         })

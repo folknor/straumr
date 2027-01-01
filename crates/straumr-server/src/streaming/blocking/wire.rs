@@ -279,7 +279,12 @@ impl Sources for Direct<'_> {
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         self.link.pull(r, b, arrived)
     }
-    fn patience(&self) -> Option<(crate::streaming::quiet::Patience, Arc<dyn Clock>)> {
+    fn patience(
+        &self,
+    ) -> Option<(
+        crate::streaming::quiet::Patience,
+        straumr_base::Shared<dyn Clock>,
+    )> {
         Some(self.link.terms())
     }
     fn inline(&self) -> Option<InPlace> {

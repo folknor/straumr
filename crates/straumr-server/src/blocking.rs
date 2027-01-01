@@ -131,7 +131,7 @@ pub use listener::{Server, ShutdownHandle};
 use std::cell::Cell;
 use std::io;
 use std::net::{Shutdown, TcpStream};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use straumr_base::time::Clock;
 use transport::{Conn, Transport};
@@ -196,7 +196,7 @@ use straumr_base::time::Remaining;
 #[derive(Clone, Copy)]
 pub struct Bounds<'a> {
     left: Remaining,
-    driver: Option<(&'a Arc<dyn Clock>, Deadline)>,
+    driver: Option<(&'a straumr_base::Shared<dyn Clock>, Deadline)>,
 }
 impl From<Remaining> for Bounds<'_> {
     fn from(left: Remaining) -> Self {
@@ -204,7 +204,11 @@ impl From<Remaining> for Bounds<'_> {
     }
 }
 impl<'a> Bounds<'a> {
-    pub(crate) fn new(clock: &'a Arc<dyn Clock>, end: Deadline, left: Remaining) -> Self {
+    pub(crate) fn new(
+        clock: &'a straumr_base::Shared<dyn Clock>,
+        end: Deadline,
+        left: Remaining,
+    ) -> Self {
         Self {
             left,
             driver: Some((clock, end)),
@@ -213,7 +217,7 @@ impl<'a> Bounds<'a> {
     pub fn left(self) -> Remaining {
         self.left
     }
-    pub fn driver(self) -> Option<(&'a Arc<dyn Clock>, Deadline)> {
+    pub fn driver(self) -> Option<(&'a straumr_base::Shared<dyn Clock>, Deadline)> {
         self.driver
     }
     /// Shorten a wait without losing the absolute end or changing clocks.
@@ -270,7 +274,7 @@ pub trait Stream {
     /// handlers. A stream that wraps a `tls::Stream` passes on what that says. `None` if there was
     /// none, or if nothing is known of it.
     #[cfg(feature = "tls")]
-    fn tls(&self) -> Option<&Arc<crate::tls::Info>> {
+    fn tls(&self) -> Option<&std::sync::Arc<crate::tls::Info>> {
         None
     }
     /// Checked for each write, since a stream may become queued.

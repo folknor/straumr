@@ -301,20 +301,25 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
     struct Hook {
         socket: Socket,
         /// Whether the pump still had the socket when this was dropped.
-        dropped: Arc<std::sync::OnceLock<bool>>,
+        dropped: Option<Arc<std::sync::OnceLock<bool>>>,
     }
     impl Drop for Hook {
         fn drop(&mut self) {
             // The test has one, and so does the clock while the pump runs.
             let socket = self.socket.get().unwrap().strong_count() > 1;
-            self.dropped.set(socket).unwrap();
+            if let Some(dropped) = &self.dropped {
+                dropped.set(socket).unwrap();
+            }
         }
     }
     impl ForwardRequest for Hook {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
+        fn authorize(&mut self, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
-                exchange: self,
+                exchange: straumr_base::panics::Contained::new(Box::new(Self {
+                    socket: Arc::clone(&self.socket),
+                    dropped: self.dropped.take(),
+                })),
             })
         }
     }
@@ -329,7 +334,7 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
             Ok(())
         }
         fn response(
-            self: Box<Self>,
+            &mut self,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
@@ -349,9 +354,14 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
         let (socket, dropped) = (Socket::default(), Arc::default());
         let hook = Box::new(Hook {
             socket: Arc::clone(&socket),
-            dropped: Arc::clone(&dropped),
+            dropped: Some(Arc::clone(&dropped)),
         });
-        let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(forwards_one(hook))));
+        let (w, first) = wired(|cfg, _, _| {
+            http1::H1Engine::new(
+                cfg,
+                Some(straumr_base::panics::Contained::new(forwards_one(hook))),
+            )
+        });
         let mut p = pump_of(w);
         assert!(socket.set(Arc::downgrade(&p.script.0)).is_ok());
         {

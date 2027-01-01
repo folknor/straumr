@@ -244,7 +244,7 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
     let c = BlockingClient::try_new(Config {
         redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
         dial: straumr_dial::DialOptions {
-            resolver: Some(Arc::new(Missing)),
+            resolver: Some(straumr_base::Shared::new(Arc::new(Missing))),
             ..Default::default()
         },
         ..setup()

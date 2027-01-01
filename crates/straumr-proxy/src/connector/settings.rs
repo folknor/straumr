@@ -65,7 +65,7 @@ impl ProxyConnector {
     /// One with a memory of its own. Make it once, and hand out clones: see
     /// [`ProxyConnector`]. On the clock that the resolver was given, if any.
     pub fn new(resolver: Resolver) -> Self {
-        let lists = Arc::clone(resolver.clock());
+        let lists = resolver.clock().clone();
         let own = resolver.given_clock().cloned();
         Self::on(resolver, lists, own)
     }
@@ -77,11 +77,15 @@ impl ProxyConnector {
     /// Through an `HttpConnector` a connection runs on
     /// the clock of the HTTP client or the WebSocket dialer that asks for it,
     /// this connector's own time limit included.
-    pub fn new_with_clock(resolver: Resolver, clock: Arc<dyn Clock>) -> Self {
-        Self::on(resolver, Arc::clone(&clock), Some(clock))
+    pub fn new_with_clock(resolver: Resolver, clock: straumr_base::Shared<dyn Clock>) -> Self {
+        Self::on(resolver, clock.clone(), Some(clock))
     }
 
-    fn on(resolver: Resolver, lists: Arc<dyn Clock>, clock: Option<Arc<dyn Clock>>) -> Self {
+    fn on(
+        resolver: Resolver,
+        lists: straumr_base::Shared<dyn Clock>,
+        clock: Option<straumr_base::Shared<dyn Clock>>,
+    ) -> Self {
         let memory = ConnectorMemory::new(lists, resolver.network().clone());
         Self {
             config: Arc::new(super::Config {
@@ -107,7 +111,7 @@ impl ProxyConnector {
                 origin_tls: TlsPolicy::default(),
                 provider: None,
                 observer: None,
-                network: Arc::new(SystemNetwork),
+                network: straumr_base::Shared::new(Arc::new(SystemNetwork)),
                 memory,
                 overrides: Overrides::default(),
             }),
@@ -119,12 +123,14 @@ impl ProxyConnector {
     /// since it was found out on another network. The resolver stays the same.
     ///
     /// Under [`Self::connect_blocking`] only the sockets of [`SystemNetwork`] will do.
+    // shared: Take the reference into Shared on entry.
     pub fn with_network(mut self, network: Arc<dyn Network>) -> Self {
+        let network = straumr_base::Shared::new(network);
         let config = Arc::make_mut(&mut self.config);
         config.overrides.network = true;
         config.network = network;
         config.memory = ConnectorMemory::new(
-            Arc::clone(&config.memory.clock),
+            config.memory.clock.clone(),
             config.resolver.network().clone(),
         );
         self
@@ -228,7 +234,9 @@ impl ProxyConnector {
         self
     }
     /// Negotiate and NTLM logins.
+    // shared: Take the reference into Shared on entry.
     pub fn with_login(mut self, provider: Arc<dyn LoginProvider>) -> Self {
+        let provider = straumr_base::Shared::new(provider);
         Arc::make_mut(&mut self.config).provider = Some(provider);
         self
     }
@@ -249,7 +257,8 @@ impl ProxyConnector {
         mut self,
         observer: impl Fn(&Target, &ConnectError) + Send + Sync + 'static,
     ) -> Self {
-        Arc::make_mut(&mut self.config).observer = Some(Arc::new(observer));
+        Arc::make_mut(&mut self.config).observer =
+            Some(straumr_base::Shared::new(Arc::new(observer)));
         self
     }
     pub fn resolver(&self) -> &Resolver {

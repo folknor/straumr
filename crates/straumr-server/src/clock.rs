@@ -35,19 +35,20 @@ pub struct Clocks {
     /// one that reads every [`read_slice`](crate::TransportConfig::read_slice), and one that
     /// writes at least every tenth of a second. A [`Stream`](crate::blocking::Stream) of your
     /// own gets the full write budget unless it chooses sliced writes.
-    pub monotonic: Option<Arc<dyn Clock>>,
+    pub monotonic: Option<straumr_base::Shared<dyn Clock>>,
     /// Wall time for the HTTP Date field. A server whose clock knows no time adds none, as
     /// RFC 9110 has it (section 6.6.1), and one of the application's goes out as it is. The certificates of TLS clients are judged by the
     /// clock of the TLS configuration, so give the same one to both.
-    pub wall: Arc<dyn WallClock>,
+    pub wall: straumr_base::Shared<dyn WallClock>,
 }
 impl Default for Clocks {
     fn default() -> Self {
         // Every request has one of these before its driver gives it its own.
-        static WALL: LazyLock<Arc<dyn WallClock>> = LazyLock::new(|| Arc::new(SystemClock));
+        static WALL: LazyLock<straumr_base::Shared<dyn WallClock>> =
+            LazyLock::new(|| Arc::new(SystemClock).into());
         Self {
             monotonic: None,
-            wall: Arc::clone(&WALL),
+            wall: WALL.clone(),
         }
     }
 }
@@ -74,7 +75,7 @@ impl Clocks {
 
     /// The monotonic clock, or the system's if there is none.
     #[must_use]
-    pub fn clock(&self) -> &Arc<dyn Clock> {
+    pub fn clock(&self) -> &straumr_base::Shared<dyn Clock> {
         self.monotonic
             .as_ref()
             .unwrap_or_else(|| SystemClock::shared())
@@ -114,8 +115,8 @@ pub(crate) fn look(clock: &dyn Clock) -> straumr_base::time::Remaining {
 }
 
 #[cfg(test)]
-pub(crate) fn system() -> Arc<dyn Clock> {
-    Arc::new(SystemClock)
+pub(crate) fn system() -> straumr_base::Shared<dyn Clock> {
+    Arc::new(SystemClock).into()
 }
 
 /// Host recovery and worker lifetime always advance independently of the
@@ -161,8 +162,8 @@ pub(crate) mod hand {
     pub fn source() -> Arc<HandClock> {
         HAND.with(Arc::clone)
     }
-    pub fn clock() -> Arc<dyn Clock> {
-        source()
+    pub fn clock() -> straumr_base::Shared<dyn Clock> {
+        source().into()
     }
     pub fn clocks() -> Clocks {
         Clocks {

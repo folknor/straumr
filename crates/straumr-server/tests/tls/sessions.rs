@@ -8,7 +8,7 @@ fn websocket<S: Read + Write>(
 ) -> straumr_ws::blocking::WebSocket<straumr_ws::blocking::Untimed<S>> {
     let handshake = straumr_ws::ClientHandshake::template();
     let end = straumr_base::time::Cutoff::after(
-        std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+        straumr_host::SystemClock::shared().clone(),
         straumr_base::time::Timeout::Off,
     );
     straumr_ws::blocking::connect_until(

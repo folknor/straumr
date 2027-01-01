@@ -154,7 +154,7 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
         now: straumr_base::time::TimeSource::new(Mutex::new(Instant::now())),
         leaping: AtomicBool::new(false),
     });
-    let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
+    let dialer = Dialer::new().with_clock(straumr_base::Shared::new(Arc::<Leap>::clone(&clock)));
     let (mut ws, _) = blocking::dial(&url, &request, &dialer).unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
     clock.leaping.store(true, Ordering::SeqCst);
@@ -255,7 +255,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
     let dialer = Dialer::new()
         .with_connector(Arc::new(Jump(Arc::clone(&clock))))
         .with_timeout(Timeout::After(DIAL_TIME))
-        .with_clock(clock);
+        .with_clock(straumr_base::Shared::new(clock));
     // The client abandons the connection as soon as it reads the upgrade.
     let server = serve(|s| {
         let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();

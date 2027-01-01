@@ -358,7 +358,7 @@ fn a_failure_before_writing_is_reported_once() {
         .unwrap();
     let mut ready = prepare(&mut one.route);
     ready.before_write().unwrap();
-    let refused = prepare(&mut other.route);
+    let mut refused = prepare(&mut other.route);
     let error = refused
         .response(PROXY_AUTHENTICATION_REQUIRED, &[], Dispatch::Sent)
         .unwrap_err();
@@ -514,7 +514,7 @@ fn each_request_of_a_connection_has_a_doubt_of_its_own() {
         assert!(matches!(written, Poll::Ready(Ok(1))));
     };
     for _ in 0..2 {
-        let first = authorize(request(&mut route, &clock)).unwrap();
+        let mut first = authorize(request(&mut route, &clock)).unwrap();
         write();
         let status = straumr_http_core::status::BAD_GATEWAY;
         first
@@ -670,7 +670,7 @@ fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
             |route: &mut TransportRoute| ask(route).response(REQUIRED, &stale, Dispatch::Sent);
         assert_eq!(challenge(&mut a.route).is_ok(), responses);
         ask(&mut a.route).response(OK, &[], Dispatch::Sent).unwrap();
-        let pending = ask(&mut b.route);
+        let mut pending = ask(&mut b.route);
         // Even a proven login cannot register two heads on the same stream.
         assert!(authorize(request(&mut b.route, &clock)).is_err());
         assert_eq!(challenge(&mut a.route).is_ok(), responses);

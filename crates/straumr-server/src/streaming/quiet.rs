@@ -7,7 +7,6 @@ use std::time::Duration;
 use std::{
     io,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 use straumr_base::time::Clock;
@@ -21,11 +20,11 @@ pub(crate) struct Patience {
     heartbeat: straumr_base::time::Timeout,
 }
 
-pub(crate) type Terms = Option<(Patience, Arc<dyn Clock>)>;
+pub(crate) type Terms = Option<(Patience, straumr_base::Shared<dyn Clock>)>;
 impl Patience {
     #[cfg(any(all(test, feature = "h2"), feature = "tokio"))]
-    pub fn terms(cfg: &Config) -> (Self, Arc<dyn Clock>) {
-        (Self::of(cfg), Arc::clone(cfg.transport.clocks.clock()))
+    pub fn terms(cfg: &Config) -> (Self, straumr_base::Shared<dyn Clock>) {
+        (Self::of(cfg), cfg.transport.clocks.clock().clone())
     }
 
     /// The silence goes on until there is a heartbeat, so that has to come well before.
@@ -44,7 +43,11 @@ impl Patience {
         self.heartbeat
     }
     /// For one read of `reader`, whose time begins now.
-    pub fn read<'a>(self, reader: &'a mut Reader, clock: &'a Arc<dyn Clock>) -> Quiet<'a> {
+    pub fn read<'a>(
+        self,
+        reader: &'a mut Reader,
+        clock: &'a straumr_base::Shared<dyn Clock>,
+    ) -> Quiet<'a> {
         let now = straumr_base::time::now(clock.as_ref());
         let every = if reader.beats() {
             self.heartbeat
@@ -154,7 +157,7 @@ pub(crate) enum Wait {
 /// [wait](Self::wait).
 pub(crate) struct Quiet<'a> {
     reader: &'a mut Reader,
-    clock: &'a Arc<dyn Clock>,
+    clock: &'a straumr_base::Shared<dyn Clock>,
     end: Deadline,
     every: straumr_base::time::Timeout,
     tick: Deadline,

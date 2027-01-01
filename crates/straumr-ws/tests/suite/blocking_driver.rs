@@ -232,7 +232,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
         straumr_ws::Destination::new(url.authority(), url.target()).unwrap(),
         &hs,
         &straumr_base::time::Cutoff::from_engine(
-            std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+            straumr_host::SystemClock::shared().clone(),
             straumr_ws::Deadline::Never,
         ),
     )
@@ -688,7 +688,7 @@ fn test_blocking_client_head_cut_anywhere() {
             straumr_ws::Destination::new("a", "/").unwrap(),
             &hs,
             &straumr_base::time::Cutoff::from_engine(
-                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                straumr_host::SystemClock::shared().clone(),
                 straumr_ws::Deadline::Never,
             ),
         )
@@ -699,7 +699,7 @@ fn test_blocking_client_head_cut_anywhere() {
     }
     let script = Script::reads([b"HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n".to_vec()]);
     assert!(matches!(
-        blocking::connect_until(script, straumr_ws::Destination::new("a", "/").unwrap(), &hs, &straumr_base::time::Cutoff::from_engine(std::sync::Arc::clone(straumr_host::SystemClock::shared()),straumr_ws::Deadline::Never)),
+        blocking::connect_until(script, straumr_ws::Destination::new("a", "/").unwrap(), &hs, &straumr_base::time::Cutoff::from_engine(straumr_host::SystemClock::shared().clone(),straumr_ws::Deadline::Never)),
         Err(Error::Refused(ref reply)) if reply.status() == 503
     ));
 }

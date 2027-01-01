@@ -37,7 +37,7 @@ struct Wire {
     /// shares the reason with the caller. Never infer it from a TLS error payload.
     opening: Option<Arc<std::sync::OnceLock<Halt<()>>>>,
 
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     socket: Arc<TcpStream>,
     /// The connection's registration.
     slot: Option<Arc<Slot>>,
@@ -375,7 +375,7 @@ impl Stream {
         offered: Offered,
         socket: Arc<TcpStream>,
         end: Deadline,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
     ) -> io::Result<Self> {
         Ok(Self {
             channel: Channel::accept(offered, socket, None, end, clock)
@@ -419,7 +419,7 @@ impl Stream {
 
     /// Nobody but the caller ends such a connection, so there is no server to look at.
     fn call(&mut self) -> (Taken<'_>, &mut Channel) {
-        let clock = Arc::clone(&self.channel.tls.get_ref().clock);
+        let clock = self.channel.tls.get_ref().clock.clone();
         let call = Taken {
             waits: &self.waits,
             // It is only waited for.
@@ -446,9 +446,9 @@ impl Channel {
         socket: Arc<TcpStream>,
         slot: Option<Arc<Slot>>,
         end: Deadline,
-        clock: Arc<dyn Clock>,
+        clock: straumr_base::Shared<dyn Clock>,
     ) -> Transfer<Self> {
-        let signer_clock = Arc::clone(&clock);
+        let signer_clock = clock.clone();
         let opening = Arc::new(std::sync::OnceLock::new());
         let wire = Wire {
             opening: Some(Arc::clone(&opening)),
@@ -593,7 +593,7 @@ impl Channel {
         let wire = self.tls.get_mut();
         let end = if let Some((clock, end)) = bounds.driver() {
             if !straumr_base::time::same_time(clock, &wire.clock) {
-                wire.clock = Arc::clone(clock);
+                wire.clock = clock.clone();
             }
             end
         } else {

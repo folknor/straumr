@@ -14,7 +14,7 @@ fn a_body_is_read_in_other_parts_than_it_comes() {
         StreamId::new(1).unwrap(),
         Arc::default(),
         state,
-        Arc::clone(&clock),
+        clock.clone(),
         straumr_base::time::Timeout::Off,
     );
     let mut body = Incoming(Arc::clone(&mail));
@@ -77,7 +77,7 @@ fn a_body_that_is_let_go_of_gives_back_the_rest() {
             StreamId::new(1).unwrap(),
             Arc::default(),
             state,
-            Arc::clone(&clock),
+            clock.clone(),
             straumr_base::time::Timeout::Off,
         );
         let mut body = Incoming(Arc::clone(&mail));
@@ -136,7 +136,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
         StreamId::new(1).unwrap(),
         Arc::default(),
         state,
-        Arc::clone(&clock),
+        clock.clone(),
         straumr_base::time::Timeout::Off,
     );
     let mut body = Incoming(Arc::clone(&mail));
@@ -167,7 +167,7 @@ fn an_upload_must_make_progress_before_its_deadline() {
             StreamId::new(1).unwrap(),
             Arc::default(),
             state,
-            Arc::clone(&clock),
+            clock.clone(),
             straumr_base::time::Timeout::After(pace),
         );
         let mut body = Incoming(Arc::clone(&mail));
@@ -215,7 +215,7 @@ fn short_reads_return_shared_credit_without_another_poll() {
             straumr_http_core::h2::frame::StreamId::new(number).unwrap(),
             Arc::clone(&bell),
             state,
-            Arc::clone(&clock),
+            clock.clone(),
             straumr_base::time::Timeout::Off,
         );
         assert!(mail.deliver(&buf, false));
@@ -246,7 +246,7 @@ fn a_body_that_has_failed_holds_no_shared_credit() {
         StreamId::new(1).unwrap(),
         Arc::default(),
         state,
-        Arc::clone(&clock),
+        clock.clone(),
         straumr_base::time::Timeout::Off,
     );
     let _kept = Incoming(Arc::clone(&mail));
@@ -365,7 +365,7 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
             StreamId::new(1).unwrap(),
             Arc::default(),
             Arc::clone(&state),
-            Arc::clone(&clock),
+            clock.clone(),
             straumr_base::time::Timeout::Off,
         );
         let mut body = Incoming(Arc::clone(&mail));

@@ -174,7 +174,7 @@ impl Sources for Page<'_> {
         })
         .await
     }
-    fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+    fn patience(&self) -> Option<(Patience, straumr_base::Shared<dyn Clock>)> {
         self.terms.clone()
     }
 }

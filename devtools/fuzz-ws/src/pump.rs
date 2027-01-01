@@ -827,11 +827,11 @@ fn pump(data: &[u8], marks: &mut Marks) {
         limits.h1_read_ahead = straumr_http::ReadAheadBytes::new(READ_AHEAD).unwrap();
     }
     let config = Config {
-        clock: Some(shared()),
-        connector: Arc::new(Lines {
+        clock: Some(straumr_base::Shared::new(shared())),
+        connector: straumr_base::Shared::new(Arc::new(Lines {
             lines: Mutex::new([line.clone(), other.clone()].into()),
             protocol,
-        }),
+        })),
         protocol: policy,
         head_timeout: straumr_base::time::Timeout::After(ms(HEAD)),
         idle_timeout: straumr_base::time::Timeout::After(ms(IDLE)),

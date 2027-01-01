@@ -13,10 +13,10 @@ pub(crate) type HostName = dyn Fn(&Cutoff) -> std::io::Result<Option<String>> + 
 #[derive(Clone, Default)]
 pub struct PacInputs {
     pub(crate) dates: Option<Arc<DateSources>>,
-    pub(crate) dns: Option<Arc<Resolve>>,
-    pub(crate) probe: Option<Arc<Probe>>,
-    pub(crate) host: Option<Arc<HostName>>,
-    pub(crate) fetch: Option<Arc<dyn straumr_dial::Resolver>>,
+    pub(crate) dns: Option<straumr_base::Shared<Resolve>>,
+    pub(crate) probe: Option<straumr_base::Shared<Probe>>,
+    pub(crate) host: Option<straumr_base::Shared<HostName>>,
+    pub(crate) fetch: Option<straumr_base::Shared<dyn straumr_dial::Resolver>>,
 }
 impl std::fmt::Debug for PacInputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -42,8 +42,8 @@ impl PacInputs {
         offset: impl Fn(i64) -> i32 + Send + Sync + 'static,
     ) -> Self {
         self.dates = Some(Arc::new(DateSources {
-            millis: Box::new(millis),
-            offset: Box::new(offset),
+            millis: straumr_base::panics::Contained::new(Box::new(millis)),
+            offset: straumr_base::panics::Contained::new(Box::new(offset)),
         }));
         self
     }
@@ -51,7 +51,7 @@ impl PacInputs {
         mut self,
         lookup: impl Fn(&str) -> Result<Vec<IpAddr>, PacNameFailure> + Send + Sync + 'static,
     ) -> Self {
-        self.dns = Some(Arc::new(lookup));
+        self.dns = Some(straumr_base::Shared::new(Arc::new(lookup)));
         self
     }
     /// Choose the source for the supplied probe destination, without sending traffic.
@@ -59,7 +59,7 @@ impl PacInputs {
         mut self,
         probe: impl Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync + 'static,
     ) -> Self {
-        self.probe = Some(Arc::new(probe));
+        self.probe = Some(straumr_base::Shared::new(Arc::new(probe)));
         self
     }
     /// Qualified local name for domain discovery after the lease search.
@@ -67,16 +67,17 @@ impl PacInputs {
         mut self,
         host: impl Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync + 'static,
     ) -> Self {
-        self.host = Some(Arc::new(host));
+        self.host = Some(straumr_base::Shared::new(Arc::new(host)));
         self
     }
+    // shared: Take the reference into Shared on entry.
     pub fn fetch_resolver(mut self, resolver: Arc<dyn straumr_dial::Resolver>) -> Self {
-        self.fetch = Some(resolver);
+        self.fetch = Some(straumr_base::Shared::new(resolver));
         self
     }
 }
 
 pub(crate) struct DateSources {
-    pub(crate) millis: Box<dyn Fn() -> i64 + Send + Sync>,
-    pub(crate) offset: Box<dyn Fn(i64) -> i32 + Send + Sync>,
+    pub(crate) millis: straumr_base::panics::Contained<Box<dyn Fn() -> i64 + Send + Sync>>,
+    pub(crate) offset: straumr_base::panics::Contained<Box<dyn Fn(i64) -> i32 + Send + Sync>>,
 }

@@ -351,7 +351,7 @@ mod tests {
             &proxy,
             &Target::parse("https://o/").unwrap(),
             Limits::default(),
-            RouteLogin::select(&proxy, provider),
+            RouteLogin::select(&proxy, provider.map(straumr_base::Shared::new)),
             straumr_base::entropy::SharedEntropy::default(),
             Arc::clone(nonces),
         )
@@ -635,7 +635,10 @@ mod tests {
                 &proxy,
                 &Target::parse("https://o/").unwrap(),
                 Limits::new(once).unwrap(),
-                RouteLogin::select(&proxy, Some(Arc::new(Negotiates))),
+                RouteLogin::select(
+                    &proxy,
+                    Some(straumr_base::Shared::new(Arc::new(Negotiates))),
+                ),
                 straumr_base::entropy::SharedEntropy::default(),
                 Arc::clone(&nonces),
             )

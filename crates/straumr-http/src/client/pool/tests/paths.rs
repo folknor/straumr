@@ -24,6 +24,10 @@ impl Ways {
             changes: RouteChanges::new(),
         }
     }
+    fn clear_connections(&self) {
+        let gone = std::mem::take(&mut self.pool.lock().get_mut(&self.key).unwrap().connections);
+        drop(gone);
+    }
     fn question(&self, path: &str) -> Question<'_> {
         Question {
             path: path.into(),
@@ -168,12 +172,7 @@ async fn a_path_goes_the_way_that_was_found_for_it() {
         "in use"
     );
     drop(held);
-    ways.pool
-        .lock()
-        .get_mut(&ways.key)
-        .unwrap()
-        .connections
-        .clear();
+    ways.clear_connections();
     // Its pump has it too, and the pool until the next connection.
     for _ in 0..4 {
         tokio::task::yield_now().await;
@@ -411,12 +410,7 @@ async fn a_route_from_a_clock_that_is_gone_is_asked_for_again() {
     ways.open(&way).await;
     ways.learn(asked, &way);
     assert!(ways.is_known("/a"));
-    ways.pool
-        .lock()
-        .get_mut(&ways.key)
-        .unwrap()
-        .connections
-        .clear();
+    ways.clear_connections();
     ways.clock = straumr_test_support::HandClock::new();
     ways.end = Cutoff::after(ways.clock.handle(), straumr_base::time::Timeout::Off);
     let asked = ways.ask("/a");
@@ -480,4 +474,65 @@ async fn settings_path_budget_counts_both_homes() {
     ways.home = home();
     assert!(ways.known_way("/same").is_none());
     assert_eq!(ways.pool.lock()[&ways.key].paths.len(), KNOWN_PATHS);
+}
+
+/// A route can own code that comes back to the pool, even when an old
+/// connection and its waiting list are all that remember it.
+#[tokio::test]
+async fn retired_routes_release_their_owners_after_unlocking() {
+    struct Owner {
+        pool: Weak<Pool>,
+        released: Arc<std::sync::OnceLock<bool>>,
+        _payload: straumr_test_wait::hostile::Payload,
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let pool = self.pool.upgrade().unwrap();
+            self.released
+                .set(pool.origins.try_lock().is_some())
+                .unwrap();
+        }
+    }
+
+    for evict_origin in [false, true] {
+        let mut cfg = Config::default();
+        cfg.limits.origins = crate::OriginCount::new(1).unwrap();
+        cfg.max_connections_per_host = crate::ConnectionsPerHost::new(1).unwrap();
+        let ways = Ways::new(cfg);
+        let released = Arc::default();
+        let (payload, drops) = straumr_test_wait::hostile::Payload::counted();
+        let id = RouteId::holding(Owner {
+            pool: Arc::downgrade(&ways.pool),
+            released: Arc::clone(&released),
+            _payload: payload,
+        });
+        let asked = ways.ask("/old");
+        ways.open(&id).await;
+        ways.learn(asked, &id);
+        drop(id);
+        assert!(ways.is_known("/old"));
+        if evict_origin {
+            drop(
+                ways.pool
+                    .test_checkout(
+                        &key("other.test"),
+                        HttpProtocol::Http1,
+                        Shared,
+                        &ways.home,
+                        None,
+                        &ways.end,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        } else {
+            straumr_test_wait::eventually_async("idle EOF", async || {
+                ways.pool.lock()[&ways.key].connections[0].entry.leaving()
+            })
+            .await;
+            ways.open(&RouteId::new()).await;
+        }
+        assert_eq!(released.get(), Some(&true));
+        assert_eq!(drops.count(), 1);
+    }
 }

@@ -19,12 +19,12 @@ fn file_size_is_checked_before_latin1_decoding() {
     std::fs::write(&path, &bytes).unwrap();
     let Loaded::Script(script) = load_from(
         &source,
-        &Cutoff::after(Arc::clone(&runtime.clock), timeout),
+        &Cutoff::after(runtime.clock.clone(), timeout),
         &runtime,
     ) else {
         panic!("a Latin-1 PAC file at the byte limit should load");
     };
-    let mut allowance = Allowance::new(Arc::clone(&runtime.clock), timeout);
+    let mut allowance = Allowance::new(runtime.clock.clone(), timeout);
     assert_eq!(
         block_on(script.find_on(&target, &Runner::Caller, &mut allowance)).unwrap(),
         "DIRECT"
@@ -34,7 +34,7 @@ fn file_size_is_checked_before_latin1_decoding() {
     std::fs::write(&path, &bytes).unwrap();
     let loaded = load_from(
         &source,
-        &Cutoff::after(Arc::clone(&runtime.clock), timeout),
+        &Cutoff::after(runtime.clock.clone(), timeout),
         &runtime,
     );
     assert_eq!(verdict(&loaded), "Fetch(File(TooLong))");
@@ -42,7 +42,7 @@ fn file_size_is_checked_before_latin1_decoding() {
     std::fs::remove_file(&path).unwrap();
     let loaded = load_from(
         &source,
-        &Cutoff::after(Arc::clone(&runtime.clock), timeout),
+        &Cutoff::after(runtime.clock.clone(), timeout),
         &runtime,
     );
     let Loaded::Failed(why) = loaded else {
@@ -110,10 +110,10 @@ fn a_fetch_held_up_past_its_end_is_out_of_time() {
     let address = server.address();
     let load = |path: &str, at| {
         let runtime = Runtime {
-            clock: crate::testing::Late::after(at),
+            clock: straumr_base::Shared::new(crate::testing::Late::after(at)),
             ..Runtime::default()
         };
-        let budget = Cutoff::after(Arc::clone(&runtime.clock), Duration::from_secs(5));
+        let budget = Cutoff::after(runtime.clock.clone(), Duration::from_secs(5));
         load_from(
             &Source::Location(crate::ScriptLocation::from(
                 format!("http://{address}/{path}").as_str(),
@@ -154,7 +154,7 @@ fn a_timeout_with_the_failure_of_a_worker_behind_it_is_one() {
     for worker in [TlsWorker::Lost, TlsWorker::SignerWaits] {
         let clock = HandClock::new();
         let client = straumr_http::BlockingClient::try_new(straumr_http::Config {
-            connector: Arc::new(Late(Arc::clone(&clock), worker)),
+            connector: straumr_base::Shared::new(Arc::new(Late(Arc::clone(&clock), worker))),
             clock: Some(clock.handle()),
             total_timeout: Timeout::After(SCRIPT_TIME),
             ..straumr_http::Config::default()

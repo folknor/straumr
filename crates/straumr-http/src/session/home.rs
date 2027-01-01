@@ -47,13 +47,13 @@ impl Home {
     }
 
     /// The driver's own clock, that of this runtime.
-    pub(crate) fn clock(&self) -> crate::Result<Arc<dyn Clock>> {
+    pub(crate) fn clock(&self) -> crate::Result<straumr_base::Shared<dyn Clock>> {
         match self {
             #[cfg(feature = "blocking")]
-            Self::Thread => Ok(Arc::clone(straumr_host::SystemClock::shared())),
+            Self::Thread => Ok(straumr_host::SystemClock::shared().clone()),
             #[cfg(feature = "tokio")]
             Self::Runtime(runtime) => straumr_host::TokioClock::try_new(runtime.clone())
-                .map(|clock| Arc::new(clock) as Arc<dyn Clock>)
+                .map(|clock| Arc::new(clock).into())
                 .map_err(|_| crate::Error::context(crate::ContextError::Runtime)),
         }
     }

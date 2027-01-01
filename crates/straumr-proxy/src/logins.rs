@@ -160,11 +160,11 @@ impl Entry {
 pub(crate) struct Logins {
     /// Times every backoff. Each is made by one attempt and waited for by
     /// another, whose own clocks may differ.
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     list: LoginsLock<Vec<(Key, Arc<Entry>)>>,
 }
 impl Logins {
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    pub fn new(clock: straumr_base::Shared<dyn Clock>) -> Self {
         Self {
             clock,
             list: LoginsLock::default(),
@@ -262,7 +262,7 @@ impl Logins {
                 };
                 Permit {
                     route,
-                    clock: Arc::clone(&self.clock),
+                    clock: self.clock.clone(),
                     max_backoff,
                     entry: Arc::clone(&entry),
                     holder,
@@ -303,7 +303,7 @@ impl Logins {
             Until(Deadline),
         }
         let mut watch = entry.login.watch();
-        let mut pause = straumr_base::time::Alarm::off(Arc::clone(&self.clock));
+        let mut pause = straumr_base::time::Alarm::off(self.clock.clone());
         std::future::poll_fn(|cx| {
             let mut helped = false;
             loop {
@@ -358,7 +358,7 @@ pub(crate) struct Permit {
     route: crate::model::ProxyRoute,
     /// That of the list. The permit of a forwarded request ends in the task
     /// of its connection.
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     max_backoff: straumr_base::time::Timeout,
     entry: Arc<Entry>,
     /// The number of the turn, while nobody else may try this password.
@@ -525,7 +525,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     fn system() -> Logins {
-        Logins::new(Arc::new(straumr_host::SystemClock))
+        Logins::new(straumr_base::Shared::new(Arc::new(
+            straumr_host::SystemClock,
+        )))
     }
     impl Logins {
         fn refusal(&self, proxy: &Proxy) -> Option<Error> {

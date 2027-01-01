@@ -90,7 +90,7 @@ pub trait EntropySource: Send + Sync {
 /// A panic from the last reference's destructor is contained, including
 /// during unwinding. Draws and their diagnostics remain the caller's business.
 #[derive(Clone)]
-pub struct SharedEntropy(crate::panics::Contained<Arc<dyn EntropySource>>);
+pub struct SharedEntropy(crate::Shared<dyn EntropySource>);
 
 impl SharedEntropy {
     /// Share a new generator.
@@ -100,7 +100,7 @@ impl SharedEntropy {
 
     /// Take an existing shared reference.
     pub fn from_arc(source: Arc<dyn EntropySource>) -> Self {
-        Self(crate::panics::Contained::new(source))
+        Self(crate::Shared::new(source))
     }
 }
 
@@ -112,7 +112,7 @@ impl Default for SharedEntropy {
 
 impl PartialEq for SharedEntropy {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        crate::Shared::ptr_eq(&self.0, &other.0)
     }
 }
 impl Eq for SharedEntropy {}

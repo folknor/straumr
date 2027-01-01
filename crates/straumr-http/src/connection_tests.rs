@@ -108,7 +108,7 @@ fn construction_checks_policy_before_loading_roots() {
         .unwrap()
         .require_extended_master_secret(false);
     let config = Config {
-        connector: Arc::new(Direct(policy)),
+        connector: straumr_base::Shared::new(Arc::new(Direct(policy))),
         ..Config::default()
     };
     assert_eq!(config.validate().unwrap_err().kind(), ErrorKind::TlsSetup);
@@ -153,7 +153,7 @@ fn a_refused_login_is_told_also_when_the_total_time_is_over() {
             let clock = straumr_test_support::HandClock::new();
             let client = BlockingClient::try_new(Config {
                 clock: Some(clock.handle()),
-                connector: Arc::new(Refusing(clock, took, rejected)),
+                connector: straumr_base::Shared::new(Arc::new(Refusing(clock, took, rejected))),
                 total_timeout: TOTAL.into(),
                 ..Config::default()
             })
@@ -200,7 +200,7 @@ fn queued_lookup_timeout_has_a_local_cause() {
     let clock = straumr_test_support::HandClock::new();
     let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
-        connector: Arc::new(Queued(clock)),
+        connector: straumr_base::Shared::new(Arc::new(Queued(clock))),
         connect_timeout: Timeout::After(crate::NonZeroDuration::new(LIMIT).unwrap()),
         ..Config::default()
     })

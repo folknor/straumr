@@ -510,8 +510,10 @@ async fn launch_step<T: Send + 'static, E: Into<Error> + Send + 'static>(
 /// anything else is done.
 fn begin(options: &SessionOptions) -> Result<(Alarm, Deadline)> {
     let clock = match &options.clock {
-        Some(clock) => Arc::clone(clock),
-        None => Arc::new(TokioClock::try_current().map_err(|e| PipeStage::Launch.error(e.into()))?),
+        Some(clock) => clock.clone(),
+        None => straumr_base::Shared::<dyn straumr_base::time::Clock>::new(Arc::new(
+            TokioClock::try_current().map_err(|e| PipeStage::Launch.error(e.into()))?,
+        )),
     };
     let timer = Alarm::off(clock);
     let deadline = Deadline::after(timer.reading(), options.connect_timeout.get());
@@ -670,7 +672,7 @@ impl Sftp {
         deadline: Deadline,
         session: crate::session::SessionId,
     ) -> Result<(ChildStdout, ChildStdin, Process)> {
-        let clock = Arc::clone(timer.cutoff().clock());
+        let clock = timer.cutoff().clock().clone();
         let interested = Arc::new(());
         let caller = Arc::downgrade(&interested);
         let spawn = move || {

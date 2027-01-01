@@ -66,6 +66,8 @@ impl Pool {
             return Err(Error::timeout(ConnectStage::Pool, deadline.end()));
         }
         let path = (home.id(), path);
+        // The reference upgraded below can be the last one.
+        let route;
         let mut origins = self.lock();
         let number = self.number(&mut origins);
         // A plain count, and no code of the connector.
@@ -94,11 +96,11 @@ impl Pool {
             self.idle_time
                 .is_some_and(|time| straumr_base::time::Timeout::After(idle) < time)
         });
-        let Some(route) = known.and_then(|known| known.route.upgrade()) else {
+        let Some(id) = known.and_then(|known| known.route.upgrade()) else {
             return ask(path, epoch);
         };
-        let route = Wanted {
-            key: RouteKey(RoutePartition::Chosen(route), home.id()),
+        route = Wanted {
+            key: RouteKey(RoutePartition::Chosen(id), home.id()),
             preferred,
             after,
         };

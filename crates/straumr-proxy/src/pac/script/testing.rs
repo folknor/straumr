@@ -6,7 +6,7 @@ use super::{
 use crate::error::{PacFailureCause as Cause, PacFetchFailure as Fetch};
 use crate::helpers::HelperEnvironment;
 use crate::pac_source::PortableSource as Source;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use straumr_base::time::Cutoff;
 use straumr_dial::TlsPolicy;
 use straumr_test_host::Server;
@@ -79,6 +79,6 @@ pub(super) fn load_from(source: &Source, budget: &Cutoff, runtime: &Runtime) -> 
 
 pub(super) fn within(time: Duration) -> (Cutoff, Runtime) {
     let runtime = Runtime::default();
-    (Cutoff::after(Arc::clone(&runtime.clock), time), runtime)
+    (Cutoff::after(runtime.clock.clone(), time), runtime)
 }
 pub(super) const SCRIPT_TIME: Duration = Duration::from_secs(20);

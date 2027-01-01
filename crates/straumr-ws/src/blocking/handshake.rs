@@ -29,7 +29,7 @@ fn run<S: BoundedIo, P: OpeningPhase>(
             Err(result) => return result,
         };
         let limit = Some(Bound {
-            cutoff: Cutoff::from_engine(Arc::clone(clock), request.deadline()),
+            cutoff: Cutoff::from_engine(clock.clone(), request.deadline()),
             write: WritePolicy::HardStop,
             transport: if bounded {
                 transport
@@ -118,7 +118,7 @@ pub fn accept_with<S: Punctual>(
 
 fn by_default() -> Cutoff {
     Cutoff::after(
-        Arc::clone(SystemClock::shared()),
+        SystemClock::shared().clone(),
         crate::driver::opening::OPENING_TIMEOUT,
     )
 }
@@ -149,7 +149,7 @@ fn by_default() -> Cutoff {
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let _silent = TcpStream::connect(listener.local_addr()?)?;
 /// let socket = TimedSocket::new(listener.accept()?.0)?;
-/// let deadline = Cutoff::after(std::sync::Arc::clone(straumr_host::SystemClock::shared()), Duration::from_millis(10));
+/// let deadline = Cutoff::after(straumr_host::SystemClock::shared().clone(), Duration::from_millis(10));
 /// let accepted = blocking::accept_until(socket, ServerOpening::new(), &AcceptPolicy::new(), &deadline);
 /// assert!(accepted.unwrap_err().is_timeout());
 /// # Ok::<(), std::io::Error>(())
@@ -198,7 +198,7 @@ fn accept_by<S: Punctual>(
         },
     )?;
     Ok((
-        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        WebSocket::opened(stream, driver, deadline.clock().clone()),
         request,
     ))
 }
@@ -327,7 +327,7 @@ fn connect_by<S: BoundedIo>(
         },
     )?;
     Ok((
-        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        WebSocket::opened(stream, driver, deadline.clock().clone()),
         protocol,
     ))
 }

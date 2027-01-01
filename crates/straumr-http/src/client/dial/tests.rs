@@ -79,7 +79,7 @@ impl futures_lite::AsyncWrite for Io {
 struct Prepared;
 impl crate::ForwardRequest for Prepared {
     fn authorize(
-        self: Box<Self>,
+        &mut self,
         _: &http::Method,
         _: &str,
     ) -> crate::ConnectResult<crate::PreparedForward> {
@@ -169,7 +169,7 @@ impl Scene {
             changes: straumr_dial::RouteChanges::new(),
         });
         let mut cfg = Config {
-            connector: Arc::<Steps>::clone(&steps),
+            connector: straumr_base::Shared::new(Arc::<Steps>::clone(&steps)),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
             connect_timeout: Timeout::After(NonZeroDuration::new(Duration::from_secs(10)).unwrap()),

@@ -437,7 +437,7 @@ async fn http_goes_on() {
                 HttpProtocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
                 _ => unreachable!("{protocol:?}"),
             },
-            connector: Arc::new(Connector(protocol, open)),
+            connector: straumr_base::Shared::new(Arc::new(Connector(protocol, open))),
             ..Config::default()
         })
         .unwrap()
@@ -635,14 +635,14 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
             with_peers(async |peers| {
                 let client = Client::try_tokio(Config {
                     protocol: ProtocolPolicy::Http1,
-                    connector: Arc::new(Layered {
+                    connector: straumr_base::Shared::new(Arc::new(Layered {
                         layers,
                         bare,
                         hold: Arc::clone(&hold),
                         held: Arc::clone(&held),
                         peers: peers.clone(),
                         stray: std::sync::Mutex::new(Some(stray.clone())),
-                    }),
+                    })),
                     ..Config::default()
                 })
                 .unwrap();

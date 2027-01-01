@@ -156,8 +156,8 @@ impl HandClock {
     }
 
     /// For whoever takes a clock.
-    pub fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
-        Arc::<Self>::clone(self)
+    pub fn handle(self: &Arc<Self>) -> straumr_base::Shared<dyn Clock> {
+        Arc::<Self>::clone(self).into()
     }
 
     /// Set the calendar, or take it away.

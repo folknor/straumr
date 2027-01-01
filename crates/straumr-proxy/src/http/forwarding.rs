@@ -59,6 +59,7 @@ struct Ready {
     pub(super) call: Call,
 }
 enum Turn {
+    Used,
     /// No request target exists for the observer. The connection's original
     /// target may belong to a different request and must never stand in for it.
     InvalidTarget(crate::error::LookupError),
@@ -122,17 +123,21 @@ impl ForwardRequest for Ready {
         Poll::Ready(())
     }
     fn authorize(
-        self: Box<Self>,
+        &mut self,
         method: &http::Method,
         uri: &str,
     ) -> straumr_dial::ConnectResult<PreparedForward> {
-        let Self { turn, limit, call } = *self;
+        let turn = std::mem::replace(&mut self.turn, Turn::Used);
+        let limit = self.limit;
+        let call = self.call.clone();
         let admitted = match turn {
             Turn::InvalidTarget(error) => {
                 return Err(connector_error(ConnectError::lookup(error), limit));
             }
             Turn::Over(admitted) => admitted,
-            Turn::Waits(_) => Err(Error::Misuse(crate::error::Misuse::NotReady).into()),
+            Turn::Used | Turn::Waits(_) => {
+                Err(Error::Misuse(crate::error::Misuse::NotReady).into())
+            }
         };
         // On a new connection it would have been a failure to connect if it had been found
         // before the dial. It is the same for one that is used again.
@@ -142,10 +147,10 @@ impl ForwardRequest for Ready {
         let (header, login) = call.report(authorized).map_err(unstaged_error)?;
         Ok(PreparedForward {
             header,
-            exchange: Box::new(Prepared {
+            exchange: straumr_base::panics::Contained::new(Box::new(Prepared {
                 login: Some(login),
                 call,
-            }),
+            })),
         })
     }
 }
@@ -177,12 +182,13 @@ impl ForwardExchange for Prepared {
         self.approve(None).map(drop)
     }
     fn response(
-        self: Box<Self>,
+        &mut self,
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
         asked: Dispatch,
     ) -> straumr_dial::ConnectResult<()> {
-        let Self { login, call } = *self;
+        let call = &self.call;
+        let login = self.login.take();
         let login = login.ok_or_else(|| call.ended())?;
         // The turn is over before the observer is called.
         let Assessment::Challenged { dispatch, error } = login.response(status, challenges, asked)

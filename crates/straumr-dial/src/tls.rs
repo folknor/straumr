@@ -38,7 +38,7 @@ enum Source {
     Configured(Arc<roots::Configured>, ClientPolicy),
     Trust(Trust, ClientPolicy),
     /// All of it is the caller's.
-    Factory(Arc<Make>),
+    Factory(straumr_base::Shared<Make>),
     /// There is to be no TLS.
     Disabled,
 }
@@ -64,7 +64,7 @@ struct Overrides {
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
     entropy: Option<straumr_base::entropy::SharedEntropy>,
-    clock: Option<Arc<dyn straumr_base::time::WallClock>>,
+    clock: Option<straumr_base::Shared<dyn straumr_base::time::WallClock>>,
 }
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -213,7 +213,7 @@ impl TlsPolicy {
     pub fn custom(
         make: impl Fn(&ReferenceName, &AlpnOffer) -> io::Result<ClientConfig> + Send + Sync + 'static,
     ) -> Self {
-        Self::of(Source::Factory(Arc::new(make)))
+        Self::of(Source::Factory(straumr_base::Shared::new(Arc::new(make))))
     }
     /// Which versions, groups, suites and signatures to permit, in place of
     /// [`ClientPolicy::public`]: [`ClientPolicy::private`] for a server of our own, or either
@@ -250,7 +250,10 @@ impl TlsPolicy {
     /// The time by the calendar that certificates are judged by, for any trust policy, also for
     /// the configurations of a factory. Trust that
     /// [fixes a time](straumr_tls::tls::RootTrust::verification_time) of its own keeps that.
-    pub fn with_clock(self, clock: Arc<dyn straumr_base::time::WallClock>) -> Self {
+    pub fn with_clock(
+        self,
+        clock: straumr_base::Shared<dyn straumr_base::time::WallClock>,
+    ) -> Self {
         self.override_settings(|settings| settings.clock = Some(clock))
     }
 
@@ -367,7 +370,7 @@ impl TlsPolicy {
             builder = builder.rng(entropy.clone());
         }
         if let Some(clock) = clock {
-            builder = builder.clock(Arc::clone(clock));
+            builder = builder.clock(clock.clone());
         }
         builder
     }
@@ -1142,7 +1145,9 @@ mod tests {
             .clone()
             .require_extended_master_secret(false)
             .with_entropy(straumr_base::entropy::SharedEntropy::default())
-            .with_clock(Arc::new(straumr_host::SystemClock));
+            .with_clock(straumr_base::Shared::new(Arc::new(
+                straumr_host::SystemClock,
+            )));
         let cases = [
             (refuse(&given), true),
             (given, false),

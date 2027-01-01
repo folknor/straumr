@@ -70,11 +70,11 @@ fn fails(route: &Route, forward: bool, origin: TlsPolicy, url: &str) -> straumr_
         .with_origin_tls(origin);
     let connector = HttpConnector::new(routes);
     let client = BlockingClient::try_new(Config {
-        connector: Arc::new(if forward {
+        connector: straumr_base::Shared::new(Arc::new(if forward {
             connector.forward_http()
         } else {
             connector
-        }),
+        })),
         ..Config::default()
     })
     .unwrap();

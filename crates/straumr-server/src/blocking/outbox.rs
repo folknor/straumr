@@ -298,7 +298,7 @@ impl Outbox {
     }
 
     /// Whether an instant of this clock is one of its own.
-    pub fn keeps(&self, clock: &Arc<dyn Clock>) -> bool {
+    pub fn keeps(&self, clock: &straumr_base::Shared<dyn Clock>) -> bool {
         straumr_base::time::same_time(clock, self.limits.clock())
     }
     /// See [`Clocks::look`](crate::Clocks::look).
@@ -472,7 +472,7 @@ impl Outbox {
             let sleeper = sleeper.get_or_insert_with(|| {
                 Sleeper::new(
                     Arc::clone(self),
-                    straumr_host::BlockingClock::require(Arc::clone(self.limits.clock())),
+                    straumr_host::BlockingClock::require(self.limits.clock().clone()),
                 )
             });
             // real-time: a stop can cut the time short, and tells nobody here.

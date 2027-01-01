@@ -4,7 +4,7 @@ use straumr_base::time::Timeout;
 /// Advance between peer actions, while arming the driver's own timers
 /// for the requested durations. These timers are all off or days away.
 struct Recorder {
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     offset: straumr_base::time::TimeSource<AtomicU32>,
     armed: std::sync::Mutex<Vec<Duration>>,
 }
@@ -53,7 +53,7 @@ fn patient(protocol: HttpProtocol, timeout: Timeout, clock: &Arc<Recorder>) -> C
         Timeout::After(t) => Timeout::After(NonZeroDuration::new(t).unwrap()),
     };
     let mut cfg = Config {
-        clock: Some(Arc::<Recorder>::clone(clock)),
+        clock: Some(straumr_base::Shared::new(Arc::<Recorder>::clone(clock))),
         protocol: spoken(protocol),
         connect_timeout: positive,
         head_timeout: timeout,
@@ -212,7 +212,7 @@ fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
     let clock = HandClock::new();
     let c = BlockingClient::try_new(Config {
         protocol,
-        connector: Arc::<Never>::clone(&never),
+        connector: straumr_base::Shared::new(Arc::<Never>::clone(&never)),
         connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
         clock: Some(clock.handle()),
         ..setup()
@@ -281,7 +281,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
         let clock = HandClock::new();
         let c = BlockingClient::try_new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-            connector: Arc::<Slow>::clone(&slow),
+            connector: straumr_base::Shared::new(Arc::<Slow>::clone(&slow)),
             connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
             clock: Some(clock.handle()),
             ..setup()
@@ -356,7 +356,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
     });
     let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        connector: Arc::<Refused>::clone(&route),
+        connector: straumr_base::Shared::new(Arc::<Refused>::clone(&route)),
         connect_timeout: Timeout::Off,
         clock: Some(clock.handle()),
         ..setup()
@@ -410,7 +410,7 @@ fn driver_a_total_timeout_says_what_it_ended() {
     let clock = HandClock::new();
     let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        connector: Arc::<Never>::clone(&never),
+        connector: straumr_base::Shared::new(Arc::<Never>::clone(&never)),
         connect_timeout: Timeout::Off,
         clock: Some(clock.handle()),
         ..setup()
@@ -492,7 +492,7 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
     });
     let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
-        connector: Arc::<Asked>::clone(&route),
+        connector: straumr_base::Shared::new(Arc::<Asked>::clone(&route)),
         addresses: [("a.test", address)].try_into().unwrap(),
         connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..setup()
@@ -596,7 +596,7 @@ fn driver_deadlines() {
     assert_eq!(
         exchange(
             Config {
-                clock: Some(clock),
+                clock: Some(straumr_base::Shared::new(clock)),
                 head_timeout: Timeout::After(T),
                 ..setup()
             },
@@ -619,7 +619,7 @@ fn driver_head_and_idle_are_separate() {
     let timer = Arc::clone(&clock);
     let result = exchange(
         Config {
-            clock: Some(clock),
+            clock: Some(straumr_base::Shared::new(clock)),
             idle_timeout: Timeout::After(T),
             head_timeout: Timeout::After(T * 6),
             ..setup()
@@ -645,7 +645,7 @@ fn driver_head_and_idle_are_separate() {
         .build()
         .unwrap();
     let client = BlockingClient::try_new(Config {
-        clock: Some(clock),
+        clock: Some(straumr_base::Shared::new(clock)),
         ..setup()
     })
     .unwrap();
@@ -674,8 +674,8 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     }
     let clock = HandClock::new();
     let c = BlockingClient::try_new(Config {
-        connector: Arc::new(Slow(Arc::clone(&clock))),
-        clock: Some(clock),
+        connector: straumr_base::Shared::new(Arc::new(Slow(Arc::clone(&clock)))),
+        clock: Some(straumr_base::Shared::new(clock)),
         connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..setup()
     })
