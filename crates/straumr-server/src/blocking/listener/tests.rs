@@ -15,6 +15,54 @@ fn a_listener_changes_mode_only_when_ready() {
 }
 
 #[test]
+fn poll_refusals_grow_until_a_success() {
+    for target in [WaitsFor::Listeners, WaitsFor::Connections] {
+        let mut waits = PollRetry::default();
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            for ms in [300, 600, 1000, 1000] {
+                let delay = waits.failed(
+                    Duration::from_millis(300),
+                    target,
+                    io::ErrorKind::OutOfMemory.into(),
+                    |event| events.push(event),
+                );
+                assert_eq!(delay, Duration::from_millis(ms));
+            }
+            assert!(
+                matches!(events.as_slice(), [ListenerEvent::PollWaitFailed { waits_for, error }]
+                if *waits_for == target && error.kind() == io::ErrorKind::OutOfMemory)
+            );
+            events.clear();
+            assert!(
+                matches!(waits.succeeded(target), Some(ListenerEvent::Recovered {
+                from: crate::Streak::Wait(which), .. }) if which == target)
+            );
+        }
+    }
+}
+
+#[test]
+fn shutdown_interrupts_a_listener_pause_with_a_frozen_clock() {
+    let clock = straumr_test_support::HandClock::new();
+    let hall = Hall::detached_on(clock.handle());
+    let sleeper = Arc::clone(&hall);
+    let hour = Duration::from_secs(3600);
+    let end = Deadline::At(clock.time() + hour);
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        sleeper.pause(end, Instant::now() + hour);
+        tx.send(()).unwrap();
+    });
+    straumr_test_wait::eventually("listener pause", || {
+        clock.waiting(straumr_test_support::Wait::One(hour))
+    });
+    hall.shutdown();
+    rx.recv_timeout(patience()).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
 fn wait_resource_pressure_and_listener_context() {
     assert!(straumr_host::failure::poll_shortage(
         &io::ErrorKind::OutOfMemory.into()

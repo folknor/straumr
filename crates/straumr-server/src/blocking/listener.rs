@@ -11,12 +11,12 @@ use super::*;
 use crate::goodbye::Disposition;
 use crate::locks::{BellsLock, PublicationLock};
 use crate::{
-    Admission, DrainReport, ListenerError, ListenerEvent, Reported, ServerStats, Streak, WaitsFor,
+    Admission, DrainReport, ListenerError, ListenerEvent, ServerStats, WaitsFor,
     admission::{
         Admitted, Arrival, Before, Change, Door, Drain, Hall, Pending, Reaches, Registry, Seat,
         Step, Term, Why,
     },
-    events::{Counts, Failing},
+    events::Counts,
     threads::Threads,
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
@@ -1007,7 +1007,7 @@ where
     ) -> io::Result<()> {
         let Self { hall, sink, .. } = self;
         let mut timer = Timer::new(hall.driver.clock.clone(), wake.waker());
-        let mut waits = Failing::default();
+        let mut waits = PollRetry::default();
         loop {
             let wait = match door.next() {
                 Step::Admit(admitted) => {
@@ -1044,8 +1044,7 @@ where
             // real-time: on a clock of another time, the timer rings the bell.
             match poll(&mut fds, Some(&limit)) {
                 Ok(_) => {
-                    let waited = Streak::Wait(WaitsFor::Listeners);
-                    if let Some(event) = waits.succeeded(waited) {
+                    if let Some(event) = waits.succeeded(WaitsFor::Listeners) {
                         sink.emit(event);
                     }
                 }
@@ -1054,26 +1053,27 @@ where
                 Err(error) => {
                     let error = io::Error::from(error);
                     if !straumr_host::failure::poll_shortage(&error) {
-                        let kind = error.kind();
-                        sink.emit(ListenerEvent::PollWaitFatal { kind });
+                        sink.emit(ListenerEvent::PollWaitFatal {
+                            kind: (&error).into(),
+                        });
                         return Err(error);
                     }
-                    if waits.failed() {
-                        sink.emit(ListenerEvent::PollWaitFailed {
-                            waits_for: WaitsFor::Listeners,
-                            error: Reported::new(error),
-                        });
-                    }
+                    let pause = waits.failed(
+                        self.retries.listener_poll_retry.get(),
+                        WaitsFor::Listeners,
+                        error,
+                        |event| sink.emit(event),
+                    );
                     // Without a wait nobody is accepted either, whatever a listener's own
                     // pause says.
-                    hall.pause(wait.until, self.retry_at(self.retries.listener_poll_retry));
+                    hall.pause(wait.until, self.host.host_time() + pause);
                     continue;
                 }
             }
             if !wake.drain() {
                 // Nobody could stop this any more, nor would a clock end its waits.
                 let kind = io::ErrorKind::BrokenPipe;
-                sink.emit(ListenerEvent::PollWaitFatal { kind });
+                sink.emit(ListenerEvent::PollWaitFatal { kind: kind.into() });
                 return Err(kind.into());
             }
         }

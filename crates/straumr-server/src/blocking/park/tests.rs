@@ -653,12 +653,12 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
             rx.recv_timeout(patience()).unwrap();
         }
         // Whether or not the watcher has come to any of it.
-        for failed in [false, true] {
+        for failed in [None, Some(poller.retry_at())] {
             assert!(poller.plan(failed).is_some());
         }
         poller.run_due(Now::by(&*clock));
         drop(watcher);
-        assert!(poller.plan(true).is_none());
+        assert!(poller.plan(Some(poller.retry_at())).is_none());
         done.send(()).unwrap();
     });
     waits
@@ -683,7 +683,7 @@ fn a_repeated_clock_panic_does_not_grow_the_saved_batch() {
         || crate::blocking::park::Recheck::Keep,
     );
     let mut keys = vec![WatchToken::new(7).unwrap()];
-    let mut waits = Failing::default();
+    let mut waits = PollRetry::default();
     for _ in 0..3 {
         contain(|| {
             poller.watch(&clock, &mut keys, &mut waits, &mut Failing::default());
@@ -1113,9 +1113,11 @@ fn run_poller_diagnostics_reach_the_observer() {
         key: crate::test_key(42, 5),
         error: io::Error::from(kind).into(),
     });
-    let mut waits = Failing::default();
+    let mut waits = PollRetry::default();
     for _ in 0..2 {
-        poller.wait_failed(&mut waits, kind.into());
+        waits.failed(poller.retry, WaitsFor::Connections, kind.into(), |event| {
+            events.emit(event);
+        });
     }
     let server = None;
     let connection = |id, listener| crate::model::ServerConnection {
@@ -1126,12 +1128,12 @@ fn run_poller_diagnostics_reach_the_observer() {
     let expected = [
         Event::ServerPollRegistrationFailed {
             connection: connection(Some(crate::test_id(42)), 5),
-            kind,
+            kind: kind.into(),
         },
         Event::ServerPollWaitFailed {
             server,
             waits_for: WaitsFor::Connections,
-            kind,
+            kind: kind.into(),
         },
     ];
     EVENTS.with(|events| assert_eq!(*events.borrow(), expected));

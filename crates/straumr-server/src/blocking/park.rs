@@ -14,7 +14,7 @@
     clippy::unreachable,
     clippy::unwrap_used
 )]
-use super::{bell::Bell, endpoint::Endpoint};
+use super::{PollRetry, bell::Bell, endpoint::Endpoint};
 use crate::{
     ListenerEvent, Reported, Streak, WaitsFor,
     events::{Failing, Hold, WeakSink},
@@ -796,11 +796,11 @@ impl Poller {
         None
     }
 
-    /// Until when the watcher may wait now, a retry at most if it has `failed`
+    /// Until when the watcher may wait now, a retry at most if it has failed
     /// to. None once the poller has finished. A change to the table before this
     /// counts here, and one after it rings. Whoever parks next compares its times with
     /// this, so the wait must really end then, also when nobody waits yet.
-    fn plan(&self, failed: bool) -> Option<Until> {
+    fn plan(&self, cap: Option<SystemWake>) -> Option<Until> {
         self.rung.clear();
         let mut table = self.table();
         if table.done {
@@ -814,7 +814,6 @@ impl Poller {
             table.list(Due::Deferred(serial), deferred.times);
             table.backlog.insert(serial, deferred);
         }
-        let cap = failed.then(|| self.retry_at());
         // real-time: for whoever is called for right now.
         let next = table.due(SystemWake::at(Instant::now()), cap);
         table.next = Some(next);
@@ -825,7 +824,7 @@ impl Poller {
     /// application's. It costs the others a pause, and nobody the watcher.
     fn run(self: &Arc<Self>, clock: straumr_host::BlockingClock, closed: mpsc::Sender<()>) {
         // Out here, since a streak goes on whatever has panicked.
-        let (mut keys, mut waits) = (Vec::new(), Failing::default());
+        let (mut keys, mut waits) = (Vec::new(), PollRetry::default());
         let mut panics = Failing::default();
         while !self.table().done {
             let mut returned = false;
@@ -906,13 +905,13 @@ impl Poller {
         self: &Arc<Self>,
         clock: &straumr_host::BlockingClock,
         keys: &mut Vec<WatchToken>,
-        waits: &mut Failing,
+        waits: &mut PollRetry,
         panics: &mut Failing,
     ) {
         let waker = Waker::from(Arc::new(Stir(Arc::downgrade(self))));
         let mut timer = Timer::new(clock.clone(), waker);
         let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();
-        while let Some(next) = self.plan(false) {
+        while let Some(next) = self.plan(None) {
             // Retry the batch left by a panic before asking the system again.
             // In particular, poll reports the same ready sockets on every try,
             // so appending to the batch while the clock fails would grow it without bound.
@@ -924,15 +923,16 @@ impl Poller {
             let timeout = left(next);
             match self.sys.wait(keys, timeout) {
                 Ok(()) => {
-                    let waited = Streak::Wait(WaitsFor::Connections);
-                    if let Some(event) = waits.succeeded(waited) {
+                    if let Some(event) = waits.succeeded(WaitsFor::Connections) {
                         self.events().emit(event);
                     }
                 }
                 // It says nothing of the next wait. Whatever is due is due all the same.
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    self.wait_failed(waits, error);
+                    let pause = waits.failed(self.retry, WaitsFor::Connections, error, |event| {
+                        self.events().emit(event);
+                    });
                     // Those that it has found all the same do not wait for the next try. If that
                     // finds nobody, it pauses.
                     if !keys.is_empty() {
@@ -942,7 +942,7 @@ impl Poller {
                     // Even a permanent wait failure must leave this worker serving
                     // deadlines and notifications for already parked connections.
                     // Back off to avoid spinning while readiness is unavailable.
-                    let Some(next) = self.plan(true) else {
+                    let Some(next) = self.plan(Some(SystemWake::after(pause))) else {
                         return;
                     };
                     self.rung.wait(left(next));
@@ -968,15 +968,6 @@ impl Poller {
             self.ready(key, now);
         }
         self.run_due(now);
-    }
-
-    fn wait_failed(&self, waits: &mut Failing, error: io::Error) {
-        if waits.failed() {
-            self.events().emit(ListenerEvent::PollWaitFailed {
-                waits_for: WaitsFor::Connections,
-                error: Reported::new(error),
-            });
-        }
     }
 
     /// A notification may have claimed the registration since the system
@@ -1086,9 +1077,9 @@ impl Drop for Watcher {
     }
 }
 
-struct WatchError {
+pub(crate) struct WatchError {
     operation: &'static str,
-    source: io::Error,
+    pub(crate) source: io::Error,
 }
 impl std::fmt::Debug for WatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

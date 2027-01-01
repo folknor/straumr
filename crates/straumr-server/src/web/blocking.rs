@@ -108,7 +108,9 @@ pub struct Server {
     /// One setting for every thread the server runs work on: connections the
     /// poller hands over and offloaded synchronous work alike.
     pub worker_idle_timeout: straumr_base::time::Timeout,
-    /// Delay before retrying poll failures or deferred worker dispatch, and
+    /// First pause after a failed poll. Doubles until a poll succeeds, capped
+    /// at one second or the first pause if longer. Also the fixed delay
+    /// before retrying deferred worker dispatch, and
     /// between two looks at a connection the poller cannot watch. A deferred
     /// dispatch is tried sooner if a time of the connection's own comes first.
     /// A day at most.

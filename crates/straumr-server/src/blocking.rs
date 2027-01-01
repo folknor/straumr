@@ -346,11 +346,41 @@ pub enum Decision<F = fn(Result<Vec<u8>, ReceiveError>) -> Response> {
     ReadBody(F),
 }
 
+/// A successful wait ends both the diagnostic streak and the growing pause.
+/// An interrupted wait counts as neither a refusal nor a success.
+#[derive(Default)]
+struct PollRetry {
+    failures: crate::events::Failing,
+    delays: crate::admission::Retry,
+}
+impl PollRetry {
+    fn failed(
+        &mut self,
+        first: Duration,
+        waits_for: crate::WaitsFor,
+        error: io::Error,
+        emit: impl FnOnce(crate::ListenerEvent),
+    ) -> Duration {
+        if self.failures.failed() {
+            emit(crate::ListenerEvent::PollWaitFailed {
+                waits_for,
+                error: crate::Reported::new(error),
+            });
+        }
+        self.delays.pause(first)
+    }
+    fn succeeded(&mut self, waited: crate::WaitsFor) -> Option<crate::ListenerEvent> {
+        self.delays = Default::default();
+        self.failures.succeeded(crate::Streak::Wait(waited))
+    }
+}
+
 /// Server-wide pauses of a blocking listener. Per-listener accept failures
 /// use Admission::accept_retry on every runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostRetries {
-    /// After a failed poll of the listening sockets.
+    /// First pause after a failed poll of the listening sockets. Doubles until
+    /// a poll succeeds, capped at one second or the first pause if longer.
     pub listener_poll_retry: crate::NonZeroDuration,
     /// After a worker could not be reserved.
     pub worker_retry: crate::NonZeroDuration,

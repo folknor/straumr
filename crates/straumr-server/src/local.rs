@@ -88,7 +88,7 @@ impl PathLock {
                 straumr_diagnostics::report!(crate::telemetry::Event::ServerPathLockUnavailable {
                     binding,
                     operation,
-                    kind: error.kind()
+                    kind: crate::events::io_code(error)
                 });
             })
             .ok()
@@ -96,6 +96,8 @@ impl PathLock {
 
     /// Fails if the file cannot be made or the file system has no locks, and
     /// with `WouldBlock` if somebody keeps it for longer than `patience`.
+    /// Production waits on other processes in system time. Tests can drive
+    /// both elapsed time and each pause through `take_with`.
     fn take(socket: &Path, patience: Duration) -> io::Result<Self> {
         // real-time: it waits for other processes.
         let start = Instant::now();
@@ -229,6 +231,8 @@ pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListene
     let path = std::path::absolute(path)?;
     check_parent(&path)?;
     let binding = straumr_base::ids::BindingId::next();
+    // Without serialization the kernel can still claim a free name. Only
+    // a locked binder may probe and remove a stale one, including on restart.
     let lock = PathLock::take_or_report(&path, binding, crate::model::PathOperation::Bind);
     if let Some(guard) = &lock {
         prepare(&path, guard)?;
@@ -316,7 +320,7 @@ pub(super) fn cleanup_failed(binding: straumr_base::ids::BindingId, error: &io::
     // diagnostics only: this is for a path, whether or not a server has served it.
     straumr_diagnostics::report!(crate::telemetry::Event::ServerSocketCleanupFailed {
         binding,
-        kind: error.kind()
+        kind: crate::events::io_code(error)
     });
 }
 
@@ -706,10 +710,33 @@ mod tests {
         );
         assert!(path.exists());
         fs::remove_file(&path).unwrap();
-        drop(bind(path.clone()).unwrap());
+        use crate::{model::PathOperation, telemetry::Event};
+        let (binding, reports) = straumr_diagnostics::gather(|| {
+            let (listener, file) = bind(path.clone()).unwrap();
+            let binding = file.binding;
+            drop(listener);
+            drop(file);
+            binding
+        });
         assert!(path.exists());
-        fs::remove_file(&path).unwrap();
+        assert_eq!(reports.len(), 2);
+        for (report, expected) in reports
+            .iter()
+            .zip([PathOperation::Bind, PathOperation::Cleanup])
+        {
+            assert!(matches!(report.get::<Event>(),
+                Some(Event::ServerPathLockUnavailable { binding: id, operation, .. })
+                if id == binding && operation == expected));
+        }
+        assert_eq!(
+            bind(path.clone()).err().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(path.exists());
         fs::remove_dir(&name).unwrap();
+        // Once the lock is available a restart can reclaim the stale socket.
+        drop(bind(path.clone()).unwrap());
+        assert!(only_lock(scratch.path()));
 
         // Nor is it waited for without end.
         let held = PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap();

@@ -14,7 +14,7 @@ fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
         let job: Job = Box::new(move || tx.send(id).unwrap());
         assert!(poller.submit(times, job).is_none());
     }
-    poller.plan(false);
+    poller.plan(None);
     poller.threads.set_barren(false);
     for second in [1, 4, 9, 10] {
         // The first looks at the system's time alone, a little after the start.
@@ -52,7 +52,7 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     };
     poller.attempt(times, Box::new(|| {}), now, None);
     assert_eq!(poller.threads.owed(), 1);
-    poller.plan(false);
+    poller.plan(None);
     let left = |poller: &Poller| {
         let table = poller.table();
         let (_, deferred) = table.backlog.first_key_value().unwrap();
@@ -74,7 +74,7 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     poller.run_due(later);
     // It is the same debt.
     assert_eq!(poller.threads.owed(), 1);
-    poller.plan(false);
+    poller.plan(None);
     let times = left(&poller);
     assert_eq!((times.wake, times.end), (Deadline::Never, Deadline::Never));
     assert!(times.look.unwrap() > SystemWake::at(now.system.instant() + HOUR));

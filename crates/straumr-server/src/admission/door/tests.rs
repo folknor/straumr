@@ -303,6 +303,60 @@ fn a_limit_of_zero_refuses_what_it_limits() {
 }
 
 #[test]
+fn descriptor_refusal_backs_off_until_accept_and_never_delays_shutdown() {
+    thread_local! {
+        static NOW: Cell<Instant> = Cell::new(Instant::now());
+    }
+    #[cfg(unix)]
+    let code = rustix::io::Errno::MFILE.raw_os_error();
+    #[cfg(windows)]
+    let code = 10024; // WSAEMFILE
+    let shortage = || io::Error::from_raw_os_error(code);
+    assert!(straumr_host::failure::exhausted(&shortage()));
+    let (server, mut door) = server(HandClock::new().handle(), 2, (2, 0));
+    door.host.sample = Some(|| NOW.get());
+    door.accept_retry = Admission::default().accept_retry;
+    let listener = crate::ListenerId(7);
+    let ((), reports) = straumr_diagnostics::gather(|| {
+        for ms in [25, 50, 100, 200, 400, 800, 1000, 1000, 1000] {
+            assert!(door.accepted(Position(0), Err(shortage())).is_none());
+            let end = NOW.get() + Duration::from_millis(ms);
+            NOW.set(end - Duration::from_nanos(1));
+            let paused = wait(&mut door);
+            assert_eq!(paused.retry, Some(end));
+            assert_eq!(open(&door, &paused), [1]);
+            NOW.set(end);
+            let ready = wait(&mut door);
+            assert_eq!(open(&door, &ready), [1, 0]);
+        }
+    });
+    assert_eq!(reports.len(), 1);
+    assert!(matches!(reports[0].get::<crate::telemetry::Event>(),
+        Some(crate::telemetry::Event::ServerAcceptRetry { listener: id, kind, .. })
+        if id == listener && kind.kind == shortage().kind() && kind.raw == Some(code)));
+    assert!(
+        matches!(server.events.try_recv(), Ok(ListenerEvent::AcceptRetry { error, .. })
+        if error.raw_os_error() == Some(code))
+    );
+    let _seat = door.accepted(Position(0), Ok(("ready", PEER))).unwrap();
+    assert!(
+        matches!(server.events.try_recv(), Ok(ListenerEvent::Recovered {
+        from: Streak::Accept {listener: id}, .. }) if id == listener)
+    );
+    assert!(door.accepted(Position(0), Err(shortage())).is_none());
+    assert_eq!(
+        wait(&mut door).retry,
+        Some(NOW.get() + Duration::from_millis(25))
+    );
+    assert!(matches!(
+        server.events.try_recv(),
+        Ok(ListenerEvent::AcceptRetry { .. })
+    ));
+    server.hall.shutdown();
+    assert!(matches!(door.next(), Step::Close));
+}
+
+#[test]
 fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     let clock = HandClock::new();
     let (server, mut door) = server(clock.handle(), 3, (9, 0));
