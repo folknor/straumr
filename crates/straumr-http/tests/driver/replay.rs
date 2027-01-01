@@ -398,7 +398,7 @@ fn a_redirect_can_be_made_again_too() {
 }
 
 #[cfg(feature = "h2")]
-mod peer;
+use super::peer;
 #[cfg(feature = "h2")]
 use peer::frame;
 #[cfg(feature = "h2")]

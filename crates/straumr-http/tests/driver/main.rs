@@ -17,47 +17,31 @@ use straumr_test_host::{Peer, read_head};
 use straumr_test_support::HandClock;
 use straumr_test_wait::patience;
 
-#[path = "driver/bodies.rs"]
 mod bodies;
-#[path = "driver/deadlines.rs"]
 mod deadlines;
-#[path = "driver/downloads.rs"]
 mod downloads;
 #[cfg(feature = "h2")]
-#[path = "driver/http2.rs"]
 mod http2;
-#[path = "driver/pool.rs"]
 mod pool;
-#[path = "driver/redirects.rs"]
 mod redirects;
 #[cfg(feature = "tokio")]
-#[path = "driver/runtimes.rs"]
 mod runtimes;
-#[path = "driver/settings.rs"]
 mod settings;
 #[cfg(unix)]
-#[path = "driver/unix.rs"]
 mod unix;
 
 #[cfg(feature = "h2")]
-#[path = "driver/evidence.rs"]
 mod evidence;
-#[path = "driver/forwarding.rs"]
 mod forwarding;
-#[path = "driver/requests.rs"]
 mod requests;
-#[path = "driver/sockets.rs"]
 mod sockets;
 // Process observers live in separate child processes even in this binary.
 // A gathering scope delivers too late to wake a peer waiting for retirement.
 // The Tokio dial tests run separately because they also run without blocking.
-#[path = "driver/diagnostics.rs"]
 mod diagnostics;
 #[cfg(feature = "h2")]
-#[path = "driver/established.rs"]
 mod established;
 #[cfg(feature = "h2")]
-#[path = "driver/retired.rs"]
 mod retired;
 const PROTOCOLS: &[HttpProtocol] = &[
     HttpProtocol::Http1,
@@ -197,3 +181,8 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     }
     result
 }
+
+#[cfg(feature = "h2")]
+mod interop;
+mod protocols;
+mod replay;

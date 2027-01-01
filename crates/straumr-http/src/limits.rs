@@ -194,7 +194,7 @@ pub struct ClientLimits {
     pub pending_dials: PendingDialCount,
 }
 impl ClientLimits {
-    // Public settings are also discovered by the rustdoc check. Account for
+    // The default value test covers the public settings. Account for
     // private backing fields here so a new group cannot bypass the inventory.
     #[cfg(all(test, feature = "h2"))]
     pub(crate) fn check_inventory(&self) {

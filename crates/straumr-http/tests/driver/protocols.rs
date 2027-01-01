@@ -35,7 +35,7 @@ fn secure(name: &str, alpn: &[&[u8]]) -> (ServerConfig, RootCertStore) {
     (config, own.roots())
 }
 #[cfg(feature = "h2")]
-mod peer;
+use super::peer;
 #[cfg(feature = "h2")]
 use peer::frame;
 /// Answers the first request over HTTP/2 with this header block and no body.
@@ -312,4 +312,95 @@ fn requests_to_an_http_server_dial_at_once() {
         }
     });
     straumr_test_wait::joined("the peer", patience(), peer);
+}
+
+/// Same trust, name and negotiated body checks as the live Node HTTPS case.
+#[cfg(feature = "h2")]
+#[test]
+fn https_identity_and_body() {
+    use straumr_tls::tls::AlertDescription;
+    for (protocol, known) in [
+        (HttpProtocol::Http1, &OFFER[1..]),
+        (HttpProtocol::Http2, &OFFER[..1]),
+    ] {
+        let (server, roots) = secure("localhost", known);
+        let (listener, address) = listen();
+        let peer = thread::spawn(move || {
+            let accept = || {
+                TlsStream::new(
+                    Peer::accept(&listener, patience()),
+                    Connection::server(&server),
+                )
+            };
+            assert!(accept().is_err());
+            assert!(accept().is_err());
+            for _ in 0..=usize::from(cfg!(feature = "tokio")) {
+                let mut stream = accept().unwrap();
+                if protocol == HttpProtocol::Http2 {
+                    peer::preface(&mut stream);
+                    assert_eq!(peer::request(&mut stream), 1);
+                    stream
+                        .write_all(
+                            &[
+                                frame(4, 0, 0, &[]),
+                                frame(1, 4, 1, b"\x88"),
+                                frame(0, 1, 1, b"hello"),
+                            ]
+                            .concat(),
+                        )
+                        .unwrap();
+                } else {
+                    assert!(head(&mut stream).unwrap().starts_with("GET / HTTP/1.1\r\n"));
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                        .unwrap();
+                }
+                stream.flush().unwrap();
+                drop(io::copy(&mut stream, &mut io::sink()));
+            }
+        });
+        let cfg = |roots| Config {
+            connector: straumr_base::Shared::new(Arc::new(Direct(TlsPolicy::with_trust(
+                Trust::roots(roots).unwrap(),
+            )))),
+            addresses: [("localhost", address), ("wrong.invalid", address)]
+                .try_into()
+                .unwrap(),
+            ..config(ProtocolPolicy::NegotiateHttp2OverTls)
+        };
+        let request = || Request::get("https://localhost/").build().unwrap();
+        let alert = |error: Error| {
+            assert_eq!(error.kind(), straumr_http::ErrorKind::OriginCertificate);
+            error.tls().unwrap().1.certificate().unwrap().alert()
+        };
+        let refused = BlockingClient::try_new(cfg(RootCertStore::mozilla()))
+            .unwrap()
+            .send(request());
+        assert_eq!(refused.err().map(alert), Some(AlertDescription::UnknownCa));
+        let client = BlockingClient::try_new(cfg(roots.clone())).unwrap();
+        let wrong = client.send(Request::get("https://wrong.invalid/").build().unwrap());
+        assert_eq!(
+            wrong.err().map(alert),
+            Some(AlertDescription::BadCertificate)
+        );
+        let r = client.send(request()).unwrap();
+        assert_eq!(r.protocol, protocol);
+        assert_eq!(r.text().unwrap(), "hello");
+        drop(client);
+        #[cfg(feature = "tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let r = Client::try_tokio(cfg(roots))
+                    .unwrap()
+                    .send(request())
+                    .await
+                    .unwrap();
+                assert_eq!(r.protocol, protocol);
+                assert_eq!(r.text().await.unwrap(), "hello");
+            });
+        straumr_test_wait::joined("HTTPS", patience(), peer);
+    }
 }

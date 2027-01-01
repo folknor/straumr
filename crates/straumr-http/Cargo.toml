@@ -82,14 +82,6 @@ name = "interop"
 required-features = ["h2", "blocking"]
 
 [[test]]
-name = "protocols"
-required-features = ["blocking"]
-
-[[test]]
-name = "replay"
-required-features = ["blocking"]
-
-[[test]]
 name = "send_depth"
 required-features = ["tokio"]
 
