@@ -95,10 +95,11 @@ cannot establish those counters or current peer acceptance.
 ### SSH service recordings
 
 On Unix with /usr/sbin/sshd from OpenSSH 10.6p2, run these by hand from the
-checkout root. Each case starts two successive inetd-mode peers over private
+checkout root. Each case starts three successive inetd-mode peers over private
 socket pairs with a disposable host key from straumr-ssh. The first exercises
-the blocking client with a timed socket, system time and OS entropy. The
-second records the deterministic fixture. No port is opened. Each peer
+the blocking client with a timed socket and system time. The second uses
+a nonblocking Unix socket and the Tokio runtime clock. Both use OS entropy.
+The third records the deterministic fixture. No port is opened. Each peer
 uses an empty configuration and a forced host signature and cipher. The
 client closes after encrypted acceptance of ssh-userauth, before login.
 The peer reports pre-authentication EOF (exit 255).
@@ -112,6 +113,6 @@ brokkr run straumr-live -- record ssh.openssh.p384 devtools/live/testdata/sshp38
 The first two force RSA-SHA-512 and RSA-SHA-256 respectively. The third
 uses P-384 and AES-128-GCM. Review each new recording before replacing
 the corresponding .wire file. The ssh_exchange tests replay all three
-offline through both the core and the blocking client with read and write
+offline through the core and both clients with read and write
 fragments of one, seven and up to 8192 bytes. Only the core replay checks
-the fixture clock schedule. The driver's in-memory transport never waits.
+the fixture clock schedule. The drivers share an in-memory transport that never waits.

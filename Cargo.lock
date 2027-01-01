@@ -1326,6 +1326,7 @@ dependencies = [
  "straumr-host",
  "straumr-test-crypto",
  "straumr-test-support",
+ "tokio",
 ]
 
 [[package]]

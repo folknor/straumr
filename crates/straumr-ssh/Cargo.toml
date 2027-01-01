@@ -8,7 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+tokio = ["dep:tokio", "straumr-host/tokio"]
+
 [dependencies]
+tokio = { workspace = true, optional = true, features = ["io-util"] }
 straumr-crypto.workspace = true
 straumr-base.workspace = true
 straumr-host = { workspace = true, features = ["socket"] }
