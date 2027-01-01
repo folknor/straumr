@@ -33,15 +33,6 @@ side is `ErrorKind::Local`, and names these as the exception. No `LocalKind` fit
 `Says::Full`, and a cause of its own in `ProxyLookupFailure`. `Says::Here` as a whole must not become `Local`: a PAC server whose
 name could not be looked up says that too.
 
-## BUG-141 - Errors that may be shown in full are listed by hand
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-Too deep for a wave. Each crate has a `known` that lists its types and then the crates below, choosing by `cfg` which of them
-already visits which. A type that is forgotten only loses text, so nothing catches it. The types that the hunt found missing are
-listed now. Wanted: a trait that the type itself implements, `trait QuotesNobody: Error`, and a mark that can be found through
-`dyn Error`, so that `Shown::new` takes no recogniser and a new error type is vouched for where it is defined.
-
 ## BUG-403 - A probe test fails on a target without accelerated kernels
 
 *Read, not run.*
@@ -65,3 +56,37 @@ unmasked), in `conn/send.rs` and `frame.rs` (the frame header), in `server/accep
 delivers a payload as empty or not unmasked, and nobody hears of it. `straumr-http-core` panics there instead. Wanted:
 index the range, and give the text rule `http-core-no-range-fallback` in `brokkr.toml` the paths of these crates too,
 under a more general name.
+
+## BUG-405 - The entropy source of a multipart form can panic as it is dropped
+
+*Paths relative to `crates/straumr-http/src/`. Read, not run.*
+
+`Multipart` in `body.rs` holds the application's `Arc<dyn EntropySource>`, set with `Multipart::with_entropy`, as it is.
+The other things of the application's in that file are in a `Contained`, which stops a panic of their destructor. If
+the form has the last reference to a source whose destructor panics, the panic goes on in the caller of `with_entropy`,
+of `Request::multipart`, or of the drop of an unfinished form. If `try_fill` of the same source panics first, the
+destructor runs while the thread unwinds, and the second panic ends the process. It never reaches the task of a
+connection, since the form is finished before there is a request to send.
+
+The class: an `Arc<dyn EntropySource>` is held bare in other places too, in the proxy's logins and handshakes, the
+configuration of straumr-tls, the WebSocket openings and dialer and the options of straumr-sftp. Which of those can
+drop the last reference where a panic matters is not examined. A type for a held source that contains it would decide
+it once.
+
+## BUG-407 - A Close that can no longer be valid UTF-8 is waited for to its end
+
+*Paths relative to `crates/straumr-ws/src/`. Read, not run.*
+
+`check_close_prefix` in `conn/recv.rs` judges a Close frame that has only partly arrived. It knows the declared length
+and uses it only for the length one. With a declared payload of four bytes and `03 e8 f0` here, one more byte is to
+come and the sequence needs three, so the reason is certainly invalid, yet the connection waits for the last byte
+before it fails with 1007. Nothing wrong is accepted: the whole frame is checked when it is complete, and a peer that
+stops is ended by the message timeout. A fix compares the bytes that are missing from the last sequence with those that
+the declared length still allows. CON-139 is about the same function.
+
+## BUG-408 - The doc of `ClientConn` describes a forward-proxy driver that is gone
+
+`crates/straumr-http-core/src/client.rs` says of `ClientConn` that "the high-level forward-proxy driver also requests
+close and retires the connection independently of these response fields". The driver keeps such a connection and sends
+no `Connection: close`: `a_forwarding_connection_takes_one_request_after_the_other` in
+`crates/straumr-http/src/session/tests/shutdown.rs` asserts it. It takes a change of that sentence alone.

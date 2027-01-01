@@ -125,7 +125,7 @@ Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen
 
 A session of `Reply::takeover` has a thread, and a blocking WebSocket spends most of its life there in a read. That read
 waits for the socket for no longer than `TransportConfig::read_slice` at a time, 100 ms by default (`Stream::call` in
-`streaming/blocking.rs`, `Taken::complete` in `blocking/taken.rs`). The look is how it hears of a stop of the server while it
+`streaming/blocking.rs`, `step` in `blocking/taken.rs`). The look is how it hears of a stop of the server while it
 can still say goodbye, since a stop leaves the socket of a session open. So each quiet session wakes 10 times a second.
 On the callback server about that rate cost 139 clock ticks in 10 s for 1000 connections (run 735a32e3), some 14% of one core.
 Sessions of `Reply::session` are parked and do not pay this, nor do connections between requests.
@@ -224,19 +224,14 @@ The router allocates for every route in the table on every request.
 
 `Search::begin` removes the first element of a Vec on every launch and `failed` can put it back at the front. A deque fits both operations. `DownList::order` also constructs owned proxy addresses during repeated health comparisons and `prefer_winners` scans rivals under the shared lock. Compute candidate keys and health ranks once per ordering pass. These are source-level costs only, with no timing claim.
 
-## PERF-196 - The settings of a system are cloned for each lookup, with the script in them
+## PERF-196 - An inline script is hashed and compared whole for each lookup
 
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
+*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`. Read, not measured.*
 
-Live settings are cloned for each lookup and again for the previous reading in News. Inline text is also a String cache key and `Cache::evaluate` clones Source before joining even an already completed flight. A shared immutable reading and shared redacted script text would avoid copying whole scripts and unrelated proxy data on warm requests. Make manual matching accept the explicit bypass policy so it need not mutate a cloned reading.
-
-*Second design hunt, scope `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`settings_with` clones the whole `Snapshot` for every
-lookup: the settings, the script text (twice, in `settings.pac` and `named`), all
-proxies with their logins, and the bypass list. `Cache::evaluate` then clones the
-`Source` again and hashes it as map key. With an inline script of up to 1 MiB that is
-several megabytes copied for each connection.
+The portable engine keys its cache of scripts by `pac::Source`, and `Source::Text` hashes and compares
+the whole text. `Cache::entry` in `pac/script/cache.rs` does both under the lock of the cache for each
+lookup, so with an inline script of up to 1 MiB every connection reads all of it there. A digest or an
+identity made once, when the text is taken in, would avoid that.
 
 ## PERF-197 - One board wakes every waiting lookup and script
 

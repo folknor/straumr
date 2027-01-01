@@ -623,13 +623,13 @@ cause, so any caller of `write_refusal(426)` gets it. That should be a property 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
 `FrameHeader::decode` and `FrameHeader::encode_to_slice` list the same rules (final control frames, 125 bytes, 2^63 - 1) with two sets of errors. The documentation promises that they are the same. With STR-234 the encoder cannot
-be given an illegal header, and only the decoder decides. The 125 is applied in `ControlRef::new`, `decode`, `encode_to_slice` and, less two, in `CloseFrame::new` and an `assert!` in `queue_close`.
+be given an illegal header, and only the decoder decides. The 125 is applied in `ControlRef::new`, `decode`, `encode_to_slice` and, less two as `MAX_CLOSE_REASON`, in `CloseFrame::new`.
 
 ## CON-139 - Is this Close payload valid? Two parsers
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
-`check_close_prefix` and `parse_close` in `conn/recv.rs` each decide on a one-byte payload and on UTF-8, sharing only `close_status`. The early path also repeats the counting (`frames_in`, `closes_in`, `frame_generation`) that the whole-frame path and
+`check_close_prefix` and `parse_close` in `conn/recv.rs` each decide on a one-byte payload and on UTF-8, sharing only `close_status`. The early path also repeats the counting (`frames_in`, `closes_in`) that the whole-frame path and
 `Controls::receive` do. They agree now. One incremental `ClosePayload::push(bytes, declared, complete)` over the same UTF-8 stream that text uses would serve both. More generally, "a frame was received" is recorded at three places in
 `poll_inner`, each time as a pair of statements that must not be separated.
 
@@ -649,53 +649,6 @@ The result of the negotiation has six shapes: `Selection { span, token }`, `Nego
 
 `with_origin` and `with_header` in `client/request.rs` add `name.len() + 4 + value.len()` by hand. http-core owns that as `wire::field_line_len` (`pub(crate)`). `with_protocols` in the same file shows the better way: set the value, then call `minimum_size()`.
 
-## CON-143 - How long, and how often, is an unfinished blocking call attempted?
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-Three complete implementations:
-
-- `complete` in `straumr-host/src/socket.rs`
-- `Taken::{read, write, complete}` in `straumr-server/src/blocking/taken.rs`
-- `wait` and `attempt` in `dial/blocking.rs`
-
-Each decides: one more look after the end; no write past the bar; no wait while suspended; when to register `no_input`; when to say `news_of_loss`; `nothing_by` or a bare timeout. `Opportunity` is shared, the sequence is not. They already differ:
-
-- A read timeout of the stream itself is `WouldBlock` from `TimedSocket` and `TimedOut` from the other two.
-- `TimedSocket` and `Taken` pace a stream that lies about readiness with `Vain`. The dialled stream has nothing.
-- `Wakes`, `Woken` and `room_awaited` exist only in the dialled one.
-
-Owner: `straumr-host`, as one loop over a small `Steps` trait (attempt, wait, now, pause, look). A private trait of that name and nearly that shape is already in `socket.rs`.
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-Three loops implement the same protocol: attempt until something happens, one last look after the
-end, nothing after the bar, a pause when readiness leads nowhere, an end to interruptions:
-
-- `complete` in `straumr-host/src/socket.rs`, over the trait `Steps`;
-- `Taken::complete` in `straumr-server/src/blocking/taken.rs`;
-- `wait` with `attempt` in `straumr-ws/src/dial/blocking.rs`.
-
-`exchange` in `waits/exchange.rs` is a fourth relative. They share `Opportunity` and partly `Vain`,
-and answer the rest separately:
-
-| Question | time | server | ws dial |
-|---|---|---|---|
-| interruptions past the end | 64, then `deferred` | bounded below, in `at_once` | `TURN` = 64, its own constant |
-| pause after vain readiness | `PACE`, 10 ms | `PAUSE`, 1 ms | none |
-| the end passed, nothing found | `WouldBlock` | `None`, then `Expired` or `nothing_by` | `None`, then `TimedOut` or `nothing_by` |
-| a poll of the system that fails | final at the first refusal (`poll_failure`) | `for_application` | not applicable |
-
-`Steps` is already the abstraction, with a scripted test (`socket/traces.rs`) that none of the other
-two has. It lacks a `look()` before each attempt (server) and "what to wait for" as a result of the
-attempt (server, TLS). Make it public to the family, let the policy be a value
-`{ pause, misses, cuts }`, and keep one loop. The constant 64 then exists once, not as
-`tuning::ATTEMPTS` and `straumr-ws` `tuning::TURN`.
-
-How often an *interrupted* call is repeated has yet more owners: without limit in
-`uninterrupted` (`straumr-tls/src/stream/blocking.rs`) and in `straumr-proxy/src/drive.rs`, under a
-budget of 32 reads (`READS`) in the asynchronous TLS driver, 16 (`READS`) in `straumr-http/src/socket/unix.rs`, zero in `poll_again`.
-
 ## CON-146 - How long does a reader wait for the last answer, as the fuzz oracles see it?
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
@@ -713,8 +666,9 @@ restatement would be a deliberate independent expectation. Three in one crate is
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
 
-`Resolver::network_changed` is the one place that is told of a change, and everything that is
-kept goes by it. Only the application can call it. Discovery polls by age: GSettings, System
+`Resolver::network_changed` is the one place that is told of a change, and everything that the
+resolver keeps goes by it. The routes that the HTTP client remembers by path do not, see CON-218.
+Only the application can call it. Discovery polls by age: GSettings, System
 Configuration and the KDE files are never subscribed to, nor are changes of addresses or
 routes (netlink, `NotifyIpInterfaceChange`, `SCDynamicStore` with a callback). So a program
 that does not watch for itself goes by settings that are up to a minute old, and by a script
@@ -1007,3 +961,29 @@ connections refuses such a count with a `BadCount`. A driver that reports more b
 after a writer that returns too large a count, has the engine take output for sent that was not. The drivers of
 `straumr-http` and `straumr-server` call it, so a `Result` reaches both. Tests of the server pass `usize::MAX` to mean all
 of it, and need another way to say that.
+
+## CON-218 - Who hears of a change of network?
+
+*Paths relative to `crates/`. Read, not run.*
+
+`Resolver::network_changed` in straumr-proxy makes the resolver forget what it knew. The HTTP client has a memory of
+routes of its own, which the call does not reach: `straumr-http/src/client/pool/memory.rs` remembers the route of the
+paths of a plain HTTP origin where a PAC script could tell the paths apart, `Pool::recall` uses a remembered route while
+a connection that goes that way has room, and each use renews it. So a path with a steady flow of requests keeps its old
+route after the call, for as long as connections of that route live. New connections do ask the resolver. "Pooled
+connections" in `docs/proxy-discovery.md` describes the memory, so nothing documented is false.
+
+It takes a PAC script or live settings, `http://` URLs, a proxy that is still reachable on the new network, and requests
+to one path at intervals below `IdlePool::timeout`.
+
+*Proposal.* The `Router` of straumr-dial says when its answers have become void, for instance by a count that the pool
+keeps with each path.
+
+## CON-219 - What is the enum of HTTP protocols called?
+
+*Paths relative to `crates/`.*
+
+`straumr_dial::Protocol` is `straumr_http_core::HttpProtocol` under another name (`straumr-dial/src/lib.rs`). The server
+exports the type as `HttpProtocol`, so one type has two names within the family. straumr-http, straumr-proxy and
+straumr-dial use the second one. Nothing behaves wrongly. A fix exports it from straumr-dial as `HttpProtocol`, or lets
+users take it from `straumr_dial::straumr_http_core`, renames every use, and changes the README of straumr-dial.

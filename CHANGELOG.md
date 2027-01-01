@@ -35,6 +35,9 @@ compiler comes first. After that each crate has what replaces what, and what els
   the stream, with `ConnectionAborted`. It passed for a timeout to go on from.
 - **straumr-host**: `after_read` and `after_write` say what an error of a blocking stream lets its caller do. They replace
   `is_recalled` and `is_news_of_loss`. `conclude` makes an error final, and `poll_stream` does that with a deferral too.
+- **straumr-server**, **straumr-ws**: **A read that runs out of time is `WouldBlock` on the stream of a takeover, that of `tls::Acceptor::accept` and the
+  one that `blocking::dial` returns.** An ordinary read whose own timeout had passed was `TimedOut`. Writes, and `TimedSocket`, said `WouldBlock` before.
+  Code that matches `TimedOut` still compiles and takes the timeout for a failure. `TimedOut` is left to the one read that a server ends as it stops.
 - **straumr-tls**: A read past lost output that the transport recalls ends the input no more, and `read_immediate` returns
   a recall before it sends anything. Both have it as `Needs::Recalled`.
 - **straumr-ws**: The opening tells of a recall also behind its deadline or a failed write. A wait of a transport that fails ends the
@@ -110,6 +113,8 @@ compiler comes first. After that each crate has what replaces what, and what els
 - **straumr-proxy**: Plain HTTP that is forwarded uses its connection to the proxy again. It dialled for each request.
 - **straumr-proxy**: A forwarded request whose head waits for its socket goes out with Digest if the proxy has asked another one for that. It
   failed with `ErrorKind::ProxyAuthenticationRequired`. Neither it nor a tunnel begins with a nonce any more that was replaced while it waited.
+- **straumr-proxy**: A tunnel answers the Digest challenge of its own connection. Of tunnels that were challenged at the same time, all
+  answered one challenge, which a proxy that binds its nonces to connections takes for a wrong password. That was remembered, and blocked a password that works.
 - **straumr-proxy**: A lookup that finds no place at any of its steps is `ErrorKind::Local` with `LocalKind::ProxyCapacity` under an HTTP
   client. It was `ErrorKind::Proxy` unless the lookup itself had found none. A failure that came through the shared read of the system settings
   has the kind that it has without that. The diagnostics call a name with too many addresses a failure of this host and not a wrong setting.
@@ -167,6 +172,8 @@ compiler comes first. After that each crate has what replaces what, and what els
   stage and cause, in place of `ProxyDiscoveryEngineMissing`, `ProxyDiscoveryUnavailable`, `ProxyWpadCandidateFailed` and `ProxyPacFallback`.
 - `ServerRequestTimeout` has a `connection`. `TlsKeyLogFailed` has a `failure`. `HttpRetirement::ForwardProxy` is gone.
 - The rejection of a certificate tells `NotYetValid` and `OutsideValidity` from `Expired`. `RejectedIssuer` is gone: such a certificate has its own fault there.
+- `TransportWaits::read` and `TransportWaits::write` make a whole call of a blocking transport from its steps, an `Attempts`: the last look, interruptions, pauses and
+  the error. `Opportunity` is no longer public.
 - `ReportsOmitted` says how many debug reports, warnings and errors a full queue has dropped. A full queue keeps the most severe ones and the last failure.
 - New events: `ProcessCapacity` for a child process that was not started for want of a place, `SftpKeyExchangeWarned` if `ssh` has warned of a key exchange that is not
   post-quantum, `DialRootJoinRefused`, `TlsSignerWaitLimitReached`, and `PollPanicked` and `PollRemovalFailed` of a server's poller. The owner of a helper process
@@ -252,8 +259,8 @@ These have changed as well:
 - Memory is wiped by a fill that the compiler cannot leave out, once and not twice. In 0.0.2 the wiping made sending WebSocket messages of 1 MiB almost three times as slow. More
   secrets are wiped where they lie.
 - `Digest` has `finalize_secret` and `digest_secret` for a digest that is a secret, and `finalize_into` for a place of your own.
-- `prepared()` of `mldsa::PublicKey` and `AnyPublicKey` is new. A key that verifies many ML-DSA signatures keeps its expanded matrix with it, 16 to 56 KiB, where
-  each verification expands it again. ML-DSA samples several polynomials at once on CPUs with AVX2 or AVX-512, as ML-KEM did.
+- `for_reuse()` of `mldsa::PublicKey` and `AnyPublicKey` is new. A key that verifies many ML-DSA signatures keeps its expanded matrix from the first one that is right,
+  16 to 56 KiB, where each verification expands it again. The roots of a `RootCertStore` do so. ML-DSA samples several polynomials at once on CPUs with AVX2 or AVX-512, as ML-KEM did.
 - `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
 
 ### straumr-pki
