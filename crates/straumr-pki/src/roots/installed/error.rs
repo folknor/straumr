@@ -29,6 +29,13 @@ pub enum LoadStop {
         ordinal: RootSourceIndex,
     },
     Resolve(Arc<std::io::Error>),
+    /// The host ran out of descriptors, buffers or memory. A file in a named
+    /// directory identifies that directory. Usual locations and resolution
+    /// of the plan as a whole have no single named source.
+    Exhausted {
+        named: Option<(RootSetting, RootSourceIndex)>,
+        source: Arc<std::io::Error>,
+    },
     Unreadable {
         setting: RootSetting,
         ordinal: RootSourceIndex,
@@ -45,6 +52,14 @@ pub enum RootLimit {
 }
 
 impl InstalledRootsError {
+    /// The system error that stopped the load for lack of resources.
+    pub fn shortage(&self) -> Option<&std::io::Error> {
+        match self.reason() {
+            InstalledRootsReason::Stopped(LoadStop::Exhausted { source, .. }) => Some(source),
+            _ => None,
+        }
+    }
+
     /// Of the failure to read a source, `NotFound` without a source, and `InvalidData` for
     /// one that has no usable root.
     pub fn kind(&self) -> ErrorKind {
@@ -102,7 +117,9 @@ impl LoadStop {
     /// The I/O error behind it, if there is one.
     fn cause(&self) -> Option<&std::io::Error> {
         match self {
-            Self::Resolve(source) | Self::Unreadable { source, .. } => Some(source),
+            Self::Resolve(source)
+            | Self::Exhausted { source, .. }
+            | Self::Unreadable { source, .. } => Some(source),
             Self::Limit(_) | Self::Required { .. } => None,
         }
     }
@@ -116,6 +133,11 @@ impl core::fmt::Debug for LoadStop {
                 .debug_tuple("Required")
                 .field(setting)
                 .field(ordinal)
+                .finish(),
+            Self::Exhausted { named, source } => f
+                .debug_struct("Exhausted")
+                .field("named", named)
+                .field("source", &Shown::new(&**source))
                 .finish(),
             Self::Resolve(source) => f
                 .debug_tuple("Resolve")
@@ -164,6 +186,13 @@ impl core::fmt::Display for LoadStop {
                 "required root source {setting:?} at index {} had no usable roots",
                 ordinal.0
             ),
+            Self::Exhausted { named, .. } => {
+                f.write_str("this host ran out of resources while loading installed roots")?;
+                if let Some((setting, ordinal)) = named {
+                    write!(f, " from {setting:?} at index {}", ordinal.0)?;
+                }
+                Ok(())
+            }
             Self::Resolve(_) => f.write_str("cannot resolve root source paths"),
         }
     }

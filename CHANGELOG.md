@@ -11,8 +11,10 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 ### Behaviour to look at first
 
-- A root load that reports an operating system resource shortage now gives a
-  local TLS failure. A failed TLS wait or earlier driver panic on a known TLS
+- A shortage of descriptors, buffers or memory now stops the whole load of
+  installed roots, even if a bundle was usable or Mozilla roots were compiled in.
+  This can fail `SystemTrust::new()` on systems that read installed roots.
+  Dial reports a local TLS failure. A failed TLS wait or earlier driver panic on a known TLS
   stream also counts as local during HTTP and WebSocket opening exchanges.
   HTTP does not replay the affected request for either failure.
 - `StreamFailure::PeerClosed` means a TLS 1.2 peer ended our write side.

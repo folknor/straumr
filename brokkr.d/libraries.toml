@@ -22,6 +22,14 @@ no_default_features = true
 features = ["entropy"]
 
 [[lint_sweep]]
+name = "library-feature-shortage"
+resolve = "alone"
+when = "off"
+packages = ["straumr-base"]
+no_default_features = true
+features = ["shortage"]
+
+[[lint_sweep]]
 name = "library-feature-legacy-digests"
 resolve = "alone"
 when = "off"

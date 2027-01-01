@@ -92,7 +92,8 @@ impl core::fmt::Debug for SystemTrust {
 
 impl SystemTrust {
     /// Trust what the machine trusts. With the built-in verifier, this fails if the
-    /// installed roots cannot be loaded or none of them is usable.
+    /// installed roots cannot be loaded or none of them is usable. A shortage
+    /// of descriptors, buffers or memory stops even a partly successful load.
     pub fn new() -> Result<Self, InstalledRootsError> {
         Self::from_extras(Extras::default())
     }

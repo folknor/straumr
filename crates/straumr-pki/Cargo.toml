@@ -26,10 +26,10 @@ public-suffix = []
 webpki-roots = ["dep:webpki-root-certs"]
 # Add the system's root bundle to RootCertStore::configured. Outside Unix only
 # what SSL_CERT_FILE or SSL_CERT_DIR names is added.
-native-roots = []
+native-roots = ["straumr-base/shortage"]
 # SystemTrust: CryptoAPI on Windows, Security.framework on macOS, the installed
 # root bundle elsewhere.
-system-trust = ["windows-sys/Win32_Networking_WinHttp", "windows-sys/Win32_Security_Cryptography"]
+system-trust = ["straumr-base/shortage", "windows-sys/Win32_Networking_WinHttp", "windows-sys/Win32_Security_Cryptography"]
 # For the tests of the family alone, with certificates and verdicts that nothing here would give out.
 # No published crate may turn it on, which the `workspace` script checks.
 test-support = []

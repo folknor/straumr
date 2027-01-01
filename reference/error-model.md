@@ -461,10 +461,12 @@ owns its local shutdown and its wait callback. The ureq connector gives
 wait, and `Connection` for a write cut off by the peer's close_notify.
 
 Before a dial, `TlsSetupError::fault` distinguishes failures of this host from policy
-and factory failures. A root load fails locally if its selected I/O cause reports
-resource exhaustion. Only that cause counts, which for an unusable store is the
-first read failure even if a later skip reports a shortage. Other root source
-failures belong to the policy. Only a refusal from the queue for a root load establishes capacity.
+and factory failures. A shortage of descriptors, buffers or memory stops the
+installed root load immediately, even after a usable root or an earlier read
+failure. The loader keeps the system error in `LoadStop::Exhausted` and dial
+recognises that local failure through `RootsError::shortage`. Only a load that
+reaches the end without usable roots can select the first read failure as its
+reason. Other root source failures belong to the policy. Only a refusal from the queue for a root load establishes capacity.
 An operating system error starting that worker can have the same I/O kind. A failure creating
 the session retains the intended peer and TLS error.
 A timeout can carry the same evidence without changing its kind.

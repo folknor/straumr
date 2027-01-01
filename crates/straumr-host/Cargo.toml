@@ -13,7 +13,7 @@ categories = ["os", "network-programming"]
 all-features = true
 
 [features]
-failure = ["dep:rustix"]
+failure = ["dep:rustix", "straumr-base/shortage"]
 process = ["failure", "rustix/event", "rustix/fs", "rustix/process", "dep:windows-sys"]
 tokio = ["dep:tokio"]
 tokio-process = ["process", "tokio", "tokio/signal", "tokio/net", "tokio/io-util"]

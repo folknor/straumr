@@ -4,11 +4,16 @@ pub use socket::{OptionName, SocketError, SocketFailure, SocketOperation};
 use std::io;
 
 /// Look through our operation labels only, always along the primary cause.
-pub fn raw_os_error(mut error: &io::Error) -> Option<i32> {
+fn primary(mut error: &io::Error) -> &io::Error {
     while let Some(step) = SocketError::of(error) {
         error = &step.cause;
     }
-    error.raw_os_error()
+    error
+}
+
+/// The system code of the primary cause beneath any socket operation labels.
+pub fn raw_os_error(error: &io::Error) -> Option<i32> {
+    primary(error).raw_os_error()
 }
 
 /// Whether the error says that the peer has left, or that nobody is connected.
@@ -22,29 +27,12 @@ pub fn departed(error: &io::Error) -> bool {
         || (error.kind() == ConnectionAborted && raw_os_error(error).is_some())
 }
 
-#[cfg(all(unix, feature = "failure"))]
-const EXHAUSTED: &[i32] = &[
-    rustix::io::Errno::MFILE.raw_os_error(),
-    rustix::io::Errno::NFILE.raw_os_error(),
-    rustix::io::Errno::NOBUFS.raw_os_error(),
-];
-/// Windows has one set of codes for files and processes and another one for sockets.
-#[cfg(all(windows, feature = "failure"))]
-const EXHAUSTED: &[i32] = &[
-    4,     // ERROR_TOO_MANY_OPEN_FILES
-    1450,  // ERROR_NO_SYSTEM_RESOURCES
-    1455,  // ERROR_COMMITMENT_LIMIT
-    10024, // WSAEMFILE
-    10055, // WSAENOBUFS
-];
-
 /// A shortage of descriptors, buffers or memory on this host, whatever was asked of the system:
 /// a socket, a file, a name or a process.
 #[cfg(feature = "failure")]
 #[must_use]
 pub fn exhausted(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::OutOfMemory
-        || raw_os_error(error).is_some_and(|code| EXHAUSTED.contains(&code))
+    straumr_base::shortage::exhausted(primary(error))
 }
 
 #[cfg(all(unix, feature = "failure"))]
@@ -90,6 +78,16 @@ pub fn no_family(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, feature = "failure"))]
+    const EXHAUSTED: &[i32] = &[
+        rustix::io::Errno::MFILE.raw_os_error(),
+        rustix::io::Errno::NFILE.raw_os_error(),
+        rustix::io::Errno::NOBUFS.raw_os_error(),
+        rustix::io::Errno::NOMEM.raw_os_error(),
+    ];
+    #[cfg(all(windows, feature = "failure"))]
+    const EXHAUSTED: &[i32] = &[4, 1450, 1455, 10024, 10055];
 
     #[cfg(feature = "failure")]
     #[test]

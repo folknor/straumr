@@ -243,7 +243,11 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ordinal: RootSourceIndex(0),
         source: shared(),
     };
-    for stop in [unreadable, LoadStop::Resolve(shared())] {
+    let exhausted = LoadStop::Exhausted {
+        named: Some((RootSetting::Dirs, RootSourceIndex(1))),
+        source: shared(),
+    };
+    for stop in [unreadable, exhausted, LoadStop::Resolve(shared())] {
         all.extend([format!("{stop:?}"), format!("{stop:#?}")].map(|shown| ("stop", shown)));
     }
     for (name, error) in errors {

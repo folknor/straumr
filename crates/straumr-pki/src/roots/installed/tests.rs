@@ -19,6 +19,7 @@ fn read_with(
 ) -> Result<Vec<u8>, SkipReason> {
     read(path, limit, &mut Budget::default(), open).map_err(|failure| match failure {
         Failure::Entry(reason) => reason,
+        Failure::Exhausted(error) => panic!("unexpected shortage: {error}"),
         Failure::Stop(_) => panic!("test exceeds aggregate limit"),
     })
 }
@@ -113,7 +114,8 @@ fn an_event_tells_of_skips_and_of_stops() {
         ..Budget::default()
     };
     let store = &mut RootCertStore::new();
-    let (result, events) = observed(|| run(store, &named, RootRequirement::Aggregate, none));
+    let (result, events) =
+        observed(|| run(store, &named, RootRequirement::Aggregate, none, open_root));
     assert!(matches!(
         stop(&result.unwrap_err()),
         LoadStop::Limit(RootLimit::Certificates)
@@ -919,7 +921,14 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
         ),
     ] {
         let mut store = RootCertStore::new();
-        let error = run(&mut store, &plan, RootRequirement::Aggregate, budget).unwrap_err();
+        let error = run(
+            &mut store,
+            &plan,
+            RootRequirement::Aggregate,
+            budget,
+            open_root,
+        )
+        .unwrap_err();
         assert!(matches!(stop(&error), LoadStop::Limit(got) if *got == limit));
         assert!(store.is_empty());
         assert_eq!(error.report().usable(), 1);
@@ -929,6 +938,7 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
         &plan,
         RootRequirement::EachNamed,
         exact,
+        open_root,
     )
     .unwrap();
     assert_eq!(out.loaded(), 1);
@@ -1004,4 +1014,136 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     };
     let error = usual.load(&mut RootCertStore::new()).unwrap_err();
     assert_eq!(error.report().sources().len(), 1);
+}
+
+#[test]
+fn a_shortage_ends_the_bundle_search_even_after_the_sample_is_full() {
+    let scratch = straumr_test_base::Scratch::new("bundle-shortage");
+    let bundle = scratch.path().join("bundle.pem");
+    std::fs::write(&bundle, pem()).unwrap();
+    let sample = crate::roots::limits::ROOT_LOAD_DETAILS;
+    let plan = RootPlan {
+        files: Selection::Usual(alloc::vec![bundle; sample + 2]),
+        dirs: Selection::Disabled,
+    };
+    let mut calls = 0;
+    let error = run(
+        &mut RootCertStore::new(),
+        &plan,
+        RootRequirement::Aggregate,
+        Budget::default(),
+        |_| {
+            calls += 1;
+            if calls <= sample {
+                Err(ErrorKind::PermissionDenied.into())
+            } else {
+                Err(ErrorKind::OutOfMemory.into())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, sample + 1);
+    assert_eq!(error.report().skipped_count(), calls);
+    assert_eq!(error.report().skipped().len(), sample);
+    assert!(matches!(
+        stop(&error),
+        LoadStop::Exhausted { named: None, .. }
+    ));
+    assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+    let roots = crate::RootsError::from(error);
+    let cause = roots.shortage().unwrap();
+    assert_eq!(cause.kind(), ErrorKind::OutOfMemory);
+    assert!(core::ptr::eq(
+        cause,
+        core::error::Error::source(&roots)
+            .unwrap()
+            .downcast_ref()
+            .unwrap()
+    ));
+}
+
+#[test]
+fn a_shortage_in_a_hash_directory_rolls_back_the_bundle() {
+    use crate::telemetry::Event::PkiInstalledRootsSkipped;
+    use straumr_test_events::observed;
+
+    let scratch = straumr_test_base::Scratch::new("member-shortage");
+    let dir = scratch.path();
+    let empty = dir.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let bundle = dir.join("bundle.pem");
+    let member = dir.join("aaaaaaaa.0");
+    std::fs::write(&bundle, pem()).unwrap();
+    std::fs::write(&member, pem()).unwrap();
+    let dirs = alloc::vec![empty, dir.to_path_buf()];
+    for (selection, named) in [
+        (Selection::Usual(dirs.clone()), None),
+        (
+            Selection::Environment(dirs),
+            Some((RootSetting::EnvDirs, RootSourceIndex(1))),
+        ),
+    ] {
+        let plan = RootPlan {
+            files: Selection::Supplied(bundle.clone()),
+            dirs: selection,
+        };
+        let mut store = RootCertStore::new();
+        store.add_pem(&pem()).unwrap();
+        let (result, events) = observed(|| {
+            run(
+                &mut store,
+                &plan,
+                RootRequirement::Aggregate,
+                Budget::default(),
+                |path| {
+                    if path == member {
+                        Err(ErrorKind::OutOfMemory.into())
+                    } else {
+                        open_root(path)
+                    }
+                },
+            )
+        });
+        let error = result.unwrap_err();
+        assert!(matches!(stop(&error), LoadStop::Exhausted { named: got, .. } if *got == named));
+        let report = error.report();
+        assert_eq!(report.usable(), 1);
+        assert_eq!(report.skipped_count(), 1 + usize::from(named.is_some()));
+        let last = report.skipped().last().unwrap();
+        assert_eq!(last.path, member);
+        assert!(
+            matches!(&last.reason, SkipReason::Io(e) if core::ptr::eq(&**e, error.shortage().unwrap()))
+        );
+        assert_eq!(
+            events,
+            [PkiInstalledRootsSkipped {
+                load: report.summary(),
+                aborted: true
+            }]
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(plan.load(&mut store).unwrap().loaded(), 2);
+        assert_eq!(store.len(), 3);
+    }
+}
+
+#[test]
+fn resolution_and_reads_agree_on_shortages() {
+    use super::load::resolve_error;
+    assert!(matches!(
+        resolve_error(ErrorKind::OutOfMemory.into()),
+        LoadStop::Exhausted { named: None, .. }
+    ));
+    for kind in [
+        ErrorKind::NotFound,
+        ErrorKind::PermissionDenied,
+        ErrorKind::WouldBlock,
+        ErrorKind::QuotaExceeded,
+    ] {
+        assert!(matches!(resolve_error(kind.into()), LoadStop::Resolve(_)));
+        assert!(matches!(
+            Failure::from(std::io::Error::from(kind)),
+            Failure::Entry(SkipReason::Io(_))
+        ));
+    }
 }

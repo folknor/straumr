@@ -406,26 +406,11 @@ impl TlsSetupFault {
         }
     }
 }
-// The loader chooses the cause. RootsError forwards either the I/O error
-// itself or a skip with that error as its source. Installed roots can be
-// enabled by another crate even when dial did not request them.
-fn root_shortage(error: &straumr_pki::RootsError) -> bool {
-    use std::error::Error;
-    error
-        .source()
-        .and_then(|cause| {
-            cause
-                .downcast_ref::<io::Error>()
-                .or_else(|| cause.source()?.downcast_ref())
-        })
-        .is_some_and(straumr_host::failure::exhausted)
-}
-
 impl TlsSetupError {
     pub fn fault(&self) -> TlsSetupFault {
         use straumr_tls::TlsWorkerFault;
         match self {
-            Self::Roots(error) if root_shortage(error) => TlsSetupFault::Local,
+            Self::Roots(error) if error.shortage().is_some() => TlsSetupFault::Local,
             Self::Worker(error) => TlsSetupFault::Worker(if crate::offload::refused(error) {
                 TlsWorkerFault::Capacity
             } else {

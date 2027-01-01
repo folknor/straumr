@@ -32,7 +32,8 @@ impl RootCertStore {
     ///
     /// With `native-roots` it is an error, whatever else is enabled, if the
     /// installed bundle and certificate directories give no usable root or a
-    /// named one cannot be read. Only Unix systems have known places for them:
+    /// named one cannot be read. A resource shortage anywhere in the load
+    /// also fails the union. Only Unix systems have known places for them:
     /// elsewhere, as on Windows, the feature adds nothing unless
     /// `SSL_CERT_FILE` or `SSL_CERT_DIR` names a source. A union without any
     /// root is an error too.

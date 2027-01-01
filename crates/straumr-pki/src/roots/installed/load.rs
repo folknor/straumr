@@ -16,6 +16,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+use straumr_base::shortage::exhausted;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootRequirement {
@@ -41,6 +42,10 @@ impl RootPlan {
     ///
     /// Bundles must be regular files of at most 16 MiB and hashed files
     /// regular files of at most 1 MiB.
+    /// A shortage of descriptors, buffers or memory stops the whole load, even
+    /// at a usual location or a single file in a directory. Otherwise the
+    /// following rules apply.
+    ///
     /// A certificate found twice is added once. A file that cannot be read
     /// and each occurrence of a certificate that does not parse or is refused
     /// as an anchor are skipped. The report counts all and lists the first 64. A missing PEM footer
@@ -73,7 +78,7 @@ impl RootPlan {
         store: &mut RootCertStore,
         requirement: RootRequirement,
     ) -> Result<NativeRoots, InstalledRootsError> {
-        run(store, self, requirement, Budget::default())
+        run(store, self, requirement, Budget::default(), open_root)
     }
 
     /// [`load`](Self::load), where a system without any place to look has nothing to add
@@ -140,12 +145,14 @@ pub(super) fn run(
     plan: &RootPlan,
     requirement: RootRequirement,
     left: Budget,
+    open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
 ) -> Result<NativeRoots, InstalledRootsError> {
     let mut load = Load {
         staged: store.clone(),
         recorder: Recorder::new(),
         requirement,
         left,
+        open,
     };
     let completion = load.sources(plan);
     let result = load.recorder.finish(completion);
@@ -172,14 +179,53 @@ pub(super) fn run(
 pub(super) enum Failure {
     /// It is left out by itself.
     Entry(SkipReason),
+    /// Ends the load once we know which source was being read.
+    Exhausted(Arc<std::io::Error>),
     /// It ends the load.
     Stop(LoadStop),
 }
-impl From<SkipReason> for Failure {
-    fn from(reason: SkipReason) -> Self {
-        Self::Entry(reason)
+impl From<std::io::Error> for Failure {
+    fn from(error: std::io::Error) -> Self {
+        if exhausted(&error) {
+            Self::Exhausted(Arc::new(error))
+        } else {
+            Self::Entry(SkipReason::Io(Arc::new(error)))
+        }
     }
 }
+
+impl Failure {
+    /// Count a shortage even if the sample is full. Ordinary failures still
+    /// depend on whether this was a source or a file in a directory.
+    fn at(
+        self,
+        recorder: &mut Recorder,
+        path: &Path,
+        named: Named,
+    ) -> Result<SkipReason, LoadStop> {
+        match self {
+            Self::Entry(reason) => Ok(reason),
+            Self::Stop(stop) => Err(stop),
+            Self::Exhausted(source) => {
+                recorder.skip(path, None, SkipReason::Io(Arc::clone(&source)));
+                Err(LoadStop::Exhausted { named, source })
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_error(error: std::io::Error) -> LoadStop {
+    let source = Arc::new(error);
+    if exhausted(&source) {
+        LoadStop::Exhausted {
+            named: None,
+            source,
+        }
+    } else {
+        LoadStop::Resolve(source)
+    }
+}
+
 impl From<LoadStop> for Failure {
     fn from(reason: LoadStop) -> Self {
         Self::Stop(reason)
@@ -190,21 +236,22 @@ impl From<LoadStop> for Failure {
 type Named = Option<(RootSetting, RootSourceIndex)>;
 
 /// One load under way.
-struct Load {
+struct Load<F> {
+    open: F,
     staged: RootCertStore,
     recorder: Recorder,
     requirement: RootRequirement,
     left: Budget,
 }
 
-impl Load {
+impl<F: FnMut(&Path) -> std::io::Result<std::fs::File>> Load<F> {
     fn sources(&mut self, plan: &RootPlan) -> Result<(), LoadStop> {
         self.left
             .take_entries(plan.files().len().saturating_add(plan.directories().len()))?;
-        let plan = plan.pinned().map_err(|e| LoadStop::Resolve(Arc::new(e)))?;
+        let plan = plan.pinned().map_err(resolve_error)?;
         let named = plan.file_setting().map(|s| (s, RootSourceIndex(0)));
         for path in plan.files() {
-            match read(path, ROOT_BUNDLE_BYTES, &mut self.left, open_root) {
+            match read(path, ROOT_BUNDLE_BYTES, &mut self.left, &mut self.open) {
                 Ok(bytes) => {
                     let before = self.recorder.usable();
                     self.recorder.opened(path);
@@ -234,10 +281,12 @@ impl Load {
             self.recorder.skip(dir, None, SkipReason::NoHashedFiles);
         }
         for path in files {
-            match read(&path, HASHED_ROOT_BYTES, &mut self.left, open_root) {
+            match read(&path, HASHED_ROOT_BYTES, &mut self.left, &mut self.open) {
                 Ok(bytes) => self.decode(Place::Directory, &path, &bytes)?,
-                Err(Failure::Stop(reason)) => return Err(reason),
-                Err(Failure::Entry(reason)) => self.recorder.skip(&path, None, reason),
+                Err(failure) => {
+                    let reason = failure.at(&mut self.recorder, &path, named)?;
+                    self.recorder.skip(&path, None, reason);
+                }
             }
         }
         self.require(named, before)
@@ -246,10 +295,7 @@ impl Load {
     /// A source that cannot be read ends the load if it was named. A usual place need not
     /// exist, but if it does and cannot be read, that is reported.
     fn unavailable(&mut self, path: &Path, named: Named, failure: Failure) -> Result<(), LoadStop> {
-        let reason = match failure {
-            Failure::Stop(reason) => return Err(reason),
-            Failure::Entry(reason) => reason,
-        };
+        let reason = failure.at(&mut self.recorder, path, named)?;
         let Some((setting, ordinal)) = named else {
             if !matches!(&reason, SkipReason::Io(e) if e.kind() == ErrorKind::NotFound) {
                 self.recorder.skip(path, None, reason);
@@ -358,11 +404,10 @@ fn is_der(bytes: &[u8]) -> bool {
 /// The files in a directory with names of `c_rehash`, sorted. Every entry counts against the
 /// budget, whatever its name.
 fn hashed_files(dir: &Path, left: &mut Budget) -> Result<Vec<PathBuf>, Failure> {
-    let io = |e| SkipReason::Io(Arc::new(e));
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(io)? {
+    for entry in std::fs::read_dir(dir)? {
         left.take_entries(1)?;
-        let entry = entry.map_err(io)?;
+        let entry = entry?;
         if entry.file_name().to_str().is_some_and(hashed) {
             files.push(entry.path());
         }
@@ -404,21 +449,19 @@ pub(super) fn read(
     open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
 ) -> Result<Vec<u8>, Failure> {
     use std::io::Read;
-    let io = |e| SkipReason::Io(Arc::new(e));
-    if !std::fs::metadata(path).map_err(io)?.is_file() {
-        return Err(SkipReason::NotAFile.into());
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(Failure::Entry(SkipReason::NotAFile));
     }
-    let file = open(path).map_err(io)?;
-    let metadata = file.metadata().map_err(io)?;
+    let file = open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(SkipReason::NotAFile.into());
+        return Err(Failure::Entry(SkipReason::NotAFile));
     }
     if metadata.len() > limit {
-        return Err(SkipReason::TooLarge {
+        return Err(Failure::Entry(SkipReason::TooLarge {
             limit,
             observed: metadata.len(),
-        }
-        .into());
+        }));
     }
     if metadata.len() > left.bytes {
         return Err(LoadStop::Limit(RootLimit::Bytes).into());
@@ -427,13 +470,12 @@ pub(super) fn read(
     let result = file.take(limit.min(left.bytes) + 1).read_to_end(&mut bytes);
     // What was read counts, also if the rest could not be.
     left.take_bytes(bytes.len() as u64)?;
-    result.map_err(io)?;
+    result?;
     if bytes.len() as u64 > limit {
-        return Err(SkipReason::TooLarge {
+        return Err(Failure::Entry(SkipReason::TooLarge {
             limit,
             observed: bytes.len() as u64,
-        }
-        .into());
+        }));
     }
     Ok(bytes)
 }

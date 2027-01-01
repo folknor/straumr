@@ -15,6 +15,9 @@ Use this crate directly for deadlines, randomness and wiping, to mark errors fro
 as described below, to let your own errors be shown within those of straumr, or to name the types of the numbers in diagnostic events, which are in `ids`.
 Every crate of the family with errors exports `OperatorError` and `WithCauses` at its root.
 
+The optional `shortage` feature lets the host and installed root loader recognise the same
+system errors for exhausted descriptors, buffers and memory. It uses `rustix` on Unix.
+
 ## Try-only limits
 
 `Capacity::take` returns a borrowed permit or `Full { limit }` immediately.

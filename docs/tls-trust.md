@@ -117,6 +117,13 @@ Duplicates across sources are added once. Unparseable or unsupported entries
 the report. An unreadable path named explicitly by
 `SSL_CERT_FILE` or `SSL_CERT_DIR` aborts loading.
 
+If the system reports a shortage of descriptors, buffers or memory, the load stops
+with `LoadStop::Exhausted`, even at a usual location or a single file in a hash
+directory. This takes precedence over earlier read failures and usable roots.
+A file in a named directory keeps the setting and index of that directory.
+Both `InstalledRootsError::shortage()` and `RootsError::shortage()` give the original
+I/O error even when the sample is full.
+
 An explicitly selected directory with no hash names counts as one skipped entry, with
 `SkipReason::NoHashedFiles`, even when a separate bundle loads successfully.
 
@@ -375,8 +382,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 - **`straumr-http`:** `TlsPolicy::default()` captures the configured root locations at
   construction. It reads them lazily on the first TLS connection. If the source fails,
   `TlsSetupError::Roots` carries the `RootsError`. The kind is `ErrorKind::TlsSetup`
-  unless the cause selected by the loader reports a shortage of descriptors, buffers
-  or memory on this host. Then it is `ErrorKind::Local(LocalKind::Tls)`.
+  unless `RootsError::shortage()` reports a shortage on this host. Then it is `ErrorKind::Local(LocalKind::Tls)`.
   If no worker can load them or return a result, the kind is `ErrorKind::Local(LocalKind::TlsWorker(why))`.
   Clones share the roots once they are loaded. Connections that wait for the same
   load share its failure too. The next connection after that loads again, without a pause: a

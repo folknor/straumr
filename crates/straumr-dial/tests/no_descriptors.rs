@@ -32,16 +32,38 @@ straumr_test_wait::isolated_test!(a_root_file_needs_a_descriptor_too, roots);
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 fn roots() {
     use straumr_dial::tls::{TlsSetupError, TlsSetupFault};
-    use straumr_pki::{RootCertStore, RootPlan};
+    use straumr_pki::{
+        InstalledRootsReason, LoadStop, RootCertStore, RootPlan, RootSetting, RootSourceIndex,
+    };
     let file = std::env::current_exe().unwrap();
-    let plan = RootPlan::with_overrides(Some(&file), Some(&[]));
-    let error = without_descriptors(|| plan.load(&mut RootCertStore::new())).unwrap_err();
-    let error = TlsSetupError::Roots(error.into());
-    assert_eq!(error.fault(), TlsSetupFault::Local);
-    assert_eq!(
-        straumr_dial::ConnectError::setup(error).kind(),
-        straumr_dial::ErrorKind::Local(straumr_dial::LocalKind::Tls)
-    );
+    let dir = file.parent().unwrap().to_path_buf();
+    for (plan, setting) in [
+        (
+            RootPlan::with_overrides(Some(&file), Some(&[])),
+            RootSetting::File,
+        ),
+        (
+            RootPlan::with_overrides(None, Some(&[dir])).without_bundle(),
+            RootSetting::Dirs,
+        ),
+    ] {
+        let error = without_descriptors(|| plan.load(&mut RootCertStore::new())).unwrap_err();
+        assert!(
+            matches!(error.reason(), InstalledRootsReason::Stopped(LoadStop::Exhausted {
+        named: Some((got, RootSourceIndex(0))), ..
+    }) if *got == setting)
+        );
+        assert_eq!(
+            error.shortage().unwrap().raw_os_error(),
+            Some(rustix::io::Errno::MFILE.raw_os_error())
+        );
+        let error = TlsSetupError::Roots(error.into());
+        assert_eq!(error.fault(), TlsSetupFault::Local);
+        assert_eq!(
+            straumr_dial::ConnectError::setup(error).kind(),
+            straumr_dial::ErrorKind::Local(straumr_dial::LocalKind::Tls)
+        );
+    }
     let missing = RootPlan::with_overrides(Some(&file.join("missing")), Some(&[]));
     let error = missing.load(&mut RootCertStore::new()).unwrap_err();
     assert_eq!(

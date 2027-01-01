@@ -1482,6 +1482,7 @@ dependencies = [
  "base64",
  "futures-lite",
  "getrandom",
+ "rustix",
  "straumr-test-wait",
 ]
 

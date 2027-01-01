@@ -22,6 +22,9 @@ mod locks;
 pub mod panics;
 pub use panics::Shared;
 mod peer;
+#[cfg(feature = "shortage")]
+#[doc(hidden)]
+pub mod shortage;
 mod shown;
 #[doc(hidden)]
 pub mod wakers;

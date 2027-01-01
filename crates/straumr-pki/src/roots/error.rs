@@ -25,6 +25,15 @@ impl From<InstalledRootsError> for RootsError {
 }
 
 impl RootsError {
+    /// The system error that stopped the load for lack of resources.
+    pub fn shortage(&self) -> Option<&std::io::Error> {
+        match self {
+            Self::NoSource => None,
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+            Self::Installed(error) => error.shortage(),
+        }
+    }
+
     /// `NotFound` without a source, and otherwise that of the failed load.
     pub fn kind(&self) -> std::io::ErrorKind {
         match self {

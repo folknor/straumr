@@ -14,6 +14,10 @@ all-features = true
 
 [features]
 entropy = ["dep:getrandom"]
+shortage = ["dep:rustix"]
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [dependencies]
 getrandom = { workspace = true, optional = true }
