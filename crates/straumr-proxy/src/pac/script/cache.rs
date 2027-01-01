@@ -186,7 +186,10 @@ impl Cache {
         let load = move |budget: &Cutoff| load_source(&named, budget, &runtime, &helpers, &tls);
         let joined = self.join(&entry, runner, time, load).await;
         let judged = joined.map_err(|error| {
-            error.into_error(|e| source.failure(Cause::Evaluate(ScriptFailure::WorkerStart(e))))
+            error.into_error(|e| {
+                let why = crate::WorkerFailure::Start(e);
+                source.failure(Cause::Evaluate(ScriptFailure::Worker(why)))
+            })
         })?;
         match &judged.loaded {
             Loaded::Script(script) => script

@@ -269,8 +269,9 @@ impl Session {
         let mut resolver = ptr::null_mut();
         // SAFETY: the session is open and `resolver` is valid for writes.
         let code = unsafe { WinHttpCreateProxyResolver(self.handle.0, &mut resolver) };
+        // It has been told neither the script nor the target yet.
         if code != 0 || resolver.is_null() {
-            return Err(source.native_failure(crate::NativePacFailure::WinHttp(code)));
+            return Err(source.native_failure(crate::NativePacFailure::WinHttpStart(code)));
         }
         let resolver = Handle(resolver);
         let flags =

@@ -396,11 +396,11 @@ its place after the caller gives up.
   place back and then tells its [events](#events-of-a-lookup), so a logger that is slow or hangs keeps
   a thread for each. A thread that the system refuses fails that lookup alone and is not
   remembered: with `LookupError::SettingsThread` for a read of settings, and for a script with
-  `ScriptFailure::WorkerStart` or `NativePacFailure::Worker`.
+  `ScriptFailure::Worker` or `NativePacFailure::Worker`.
 - Helper programs, KDE settings, WPAD host files, local PAC files and native OS
   settings have separate pools of 64 readers each where supported. A full
   pool fails that operation with `Worker(WorkerFailure::Capacity)`, which `FileFailure`,
-  `SettingsProgramFailure` and `NativeSettingsFailure` have alike, as they have a thread that the system
+  `SettingsProgramFailure`, `NativeSettingsFailure`, `NativePacFailure` and `ScriptFailure` have alike, as they have a thread that the system
   refused (`Start`) and one that is gone without a result (`Stopped`). A helper program that does not end when
   it is killed keeps its place for as long as it can be waited for, and no lookup waits
   for that. The events
@@ -408,7 +408,7 @@ its place after the caller gives up.
   256 concurrent CFNetwork evaluations is separate (`NativePacFailure::Worker`).
 - Boa has 64 script workers with 16 MiB of stack each and
   16 DNS workers. Without a script worker the load fails with
-  `ScriptFailure::WorkerCapacity`. A shortage of DNS workers raises an
+  `ScriptFailure::Worker(WorkerFailure::Capacity)`. A shortage of DNS workers raises an
   exception the script can catch.
   The `NameCapacity` diagnostic can also mean that the script's own name
   cache has no room.
@@ -660,8 +660,9 @@ Windows included, it requires `pac`. Without it the lookup fails with
 
 Boa bounds execution time, loop iterations (20,000,000), recursion depth (400),
 `shExpMatch` glob work, and DNS lookups per call (32), and quarantines
-timed-out script workers (`PacScriptTuning::quarantine`, default 30 seconds). A panic of
-the engine ends one question with `ScriptFailure::Engine`, and the next one gets a new worker at once. **Boa
+timed-out script workers (`PacScriptTuning::quarantine`, default 30 seconds). A panic on the thread of a
+script, in the engine or in a clock of yours, ends one question with `ScriptFailure::Worker(WorkerFailure::Stopped)`,
+and the next one gets a new worker at once. A failure that the engine reports itself is `ScriptFailure::Engine`. **Boa
 has no memory limit**, and scripts run inside your process. With WPAD enabled,
 anyone who answers DHCP or `http://wpad.<domain>/wpad.dat` (without TLS)
 supplies that script. Leave `pac` or WPAD discovery disabled on untrusted
@@ -704,9 +705,10 @@ returned too many addresses, or this host had no route to the server.
 It also retries if a load failed because the host lacked
 a reader, worker, thread, descriptor or memory, the TLS policy could not be
 used, or the load timed out after earlier work spent part of its allowance.
-The same applies to a host function shortage during loading
-(`ScriptFailure::Limit`). Hitting Boa's execution limits during loading, such
-as the loop count, produces `ScriptFailure::ExecutionLimit` and the failure
+The same applies if a host function could not do its part during loading, whether its
+exception ended the load (`ScriptFailure::Shortage`, with the cause) or the script did not load
+after it in another way (`ScriptFailure::Inconclusive`). Hitting Boa's execution limits during loading, such
+as the loop count, without such a shortage before it, produces `ScriptFailure::ExecutionLimit` and the failure
 TTL applies.
 
 ### Names that a script asks for
@@ -735,7 +737,7 @@ say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the pro
 - With a failure for want of something on this host, such as too many open files, too many lookups
   under way, no thread for one, or more than 32 new lookups in one call, the function throws. That says
   nothing of the name, and a script that took it for a missing one would go past the proxy. If the script
-  does not catch it, the lookup fails with `ScriptFailure::Limit`, which is not remembered. If it does,
+  does not catch it, the lookup fails with `ScriptFailure::Shortage` and the cause that the event has, which is not remembered. If it does,
   it gets the same for that name until its call is over, and the next call asks again.
   A failed lookup has the cause `NameLookup` in the event. On Unix the resolver itself often says of
   one only that there is no such name. It counts as one of these if this host was seen to be
@@ -1184,13 +1186,20 @@ neither the proxy nor its settings are at fault:
 - `LocalKind::LoginProvider`: a `LoginProvider` failed for a reason of its own (`HandshakeError::LoginProvider`).
 - `LocalKind::ProxyCapacity`: there was no place for another login or lookup, or the count of a Digest
   nonce is used up (`HandshakeError::LoginCapacity`, `LookupError::LookupCapacity`, `HandshakeError::DigestCountExhausted`).
-  That includes a step of the lookup that found no place: `WorkerFailure::Capacity`,
-  `ScriptFailure::WorkerCapacity` and `ScriptFailure::CacheCapacity`, also within `LookupError::SystemRead`.
+  That includes a step of the lookup that found no place, such as with `WorkerFailure::Capacity`,
+  `ScriptFailure::CacheCapacity` or `ProxyPacShortage::NameCapacity`, also within `LookupError::SystemRead`.
+- `LocalKind::ProxyLookup`: this host could not do its part of a lookup, at whichever step. The system refused a thread,
+  or one ended without a result (`LookupError::SettingsThread`, `WorkerFailure::Start` and `Stopped`). It was
+  out of descriptors or memory. The request for a PAC script failed with an `ErrorKind::Local` of its own, or for
+  want of a thread for its TLS. The exception that a script got for a name that could not be looked up for such a reason ended it. Or
+  an engine failed by itself: `ScriptFailure::Engine`, a WinHTTP that did not start, or the callback of WinHTTP or CFNetwork
+  that was lost. These are examples, and the source has the failure.
 
-A thread that the system refused for a lookup, or that ended without a result, is still
-`ErrorKind::Proxy`.
+No lookup that failed in one of the last two ways is remembered, and the next one tries again. `ProxyLookupFailed` has the
+causes `Capacity` and `Host` for them, at `Warn`. What is not known to be a failure of this host stays
+`ErrorKind::Proxy`, such as one that got no conclusive answer for the name of the PAC server, and `ScriptFailure::Inconclusive`.
 
-The source of either is the `ConnectError`.
+The source of each is the `ConnectError`.
 
 ## Logins
 

@@ -12,9 +12,11 @@ impl LookupError {
     /// The one judgement of a failed lookup. The HTTP client goes by it as well.
     pub(crate) fn cause(&self) -> Lookup {
         let this = self.unshared();
-        // Whichever of its steps found no place: nothing is wrong with what it wanted to read.
-        if this.says().is_full() {
-            return Lookup::Capacity;
+        // Whichever of its steps it was: nothing is known to be wrong with what it wanted to read.
+        match this.says() {
+            Says::Full => return Lookup::Capacity,
+            Says::Host => return Lookup::Host,
+            Says::Source | Says::Time | Says::Here => {}
         }
         match this {
             Self::Invalid(InvalidInput::EmptyRouteList) => Lookup::EmptyRoutes,
@@ -102,9 +104,8 @@ fn of_program(cause: &SettingsProgramFailure) -> Failure {
         Program::Vanished { code, .. } => Failure::Exit(Some(*code)),
         Program::Spawn(e) => Failure::Spawn(e.kind()),
         Program::Worker(why) => of_worker(why),
-        Program::ReadOutput(None) => Failure::Stopped,
         Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe),
-        Program::ReadOutput(Some(e)) | Program::Wait(e) => Failure::Io(e.kind()),
+        Program::ReadOutput(e) | Program::Wait(e) => Failure::Io(e.kind()),
         Program::Reaped(e) => Failure::Reaped(e.kind()),
         Program::Deadline => Failure::Deadline,
         Program::OutputLimit => Failure::TooLong,

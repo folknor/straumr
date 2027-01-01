@@ -134,20 +134,21 @@ pub enum ScriptFailure {
     /// stopped by itself.
     NoAnswer,
     LoadTimeout,
-    WorkerCapacity,
+    /// That of a thread: of the script, or of one that would have loaded or asked it. It is
+    /// [`WorkerFailure::Stopped`] also after a panic in it, be that of the engine or of a clock
+    /// of yours. The next question begins the script anew then.
+    Worker(WorkerFailure),
     /// A standalone inline script was given discovery or download callbacks.
     DiscoveryInputs,
-    /// The system refused a thread: that of the script, or one that would have loaded or
-    /// asked it.
-    WorkerStart(io::Error),
-    /// The script went over a host function limit, or this host could not do what a
-    /// function was asked for, such as looking up a name. While it is loaded any
-    /// failure after that counts as one, since whether the script works is not known.
-    /// The event `ProxyPacShortage` of straumr-diagnostics says what it was.
-    Limit,
+    /// An exception that a function of this host threw ended the load or the question. The script
+    /// went over what one of them may ask for, or this host could not do what it asked for, such
+    /// as looking up a name.
+    Shortage(crate::model::ProxyPacShortage),
+    /// While it was loaded the script had to do without something, and then it did not load.
+    /// Whether that is why, and whether it works, is not known. The event `ProxyPacShortage` says what it was.
+    Inconclusive,
     ExecutionLimit,
-    /// The engine failed, or its thread ended in a panic, which can also be that of a clock of
-    /// yours. After a panic the next question begins the script anew.
+    /// The engine failed, and says so itself.
     Engine,
     DoesNotLoad {
         /// Where in the script, as [`Self::Threw`] has it, or where the engine stopped
@@ -168,7 +169,7 @@ pub enum ScriptFailure {
 impl ScriptFailure {
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::WorkerStart(error) => Some(error),
+            Self::Worker(why) => why.source(),
             _ => None,
         }
     }
@@ -176,12 +177,8 @@ impl ScriptFailure {
 impl fmt::Debug for ScriptFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::WorkerStart(e) => {
-                return f
-                    .debug_tuple("WorkerStart")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
-            }
+            Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
+            Self::Shortage(cause) => return f.debug_tuple("Shortage").field(cause).finish(),
             Self::DoesNotLoad { at } => {
                 return f.debug_struct("DoesNotLoad").field("at", at).finish();
             }
@@ -192,8 +189,7 @@ impl fmt::Debug for ScriptFailure {
             Self::NoAnswer => "NoAnswer",
             Self::LoadTimeout => "LoadTimeout",
             Self::DiscoveryInputs => "DiscoveryInputs",
-            Self::WorkerCapacity => "WorkerCapacity",
-            Self::Limit => "Limit",
+            Self::Inconclusive => "Inconclusive",
             Self::ExecutionLimit => "ExecutionLimit",
             Self::Engine => "Engine",
             Self::NotText => "NotText",
@@ -214,9 +210,12 @@ impl fmt::Display for ScriptFailure {
                 "hostname and fetch_resolver require resolver-managed PAC discovery or fetching",
                 None,
             ),
-            Self::WorkerCapacity => ("script worker capacity exhausted", None),
-            Self::WorkerStart(_) => ("there was no thread for the script", None),
-            Self::Limit => ("the script ran into a limit of this host", None),
+            Self::Worker(why) => return write!(f, "the script {why}"),
+            Self::Shortage(crate::model::ProxyPacShortage::WorkLimit) => {
+                ("the script asked this host for too much", None)
+            }
+            Self::Shortage(_) => ("this host could not do what the script asked for", None),
+            Self::Inconclusive => ("the script did not load without what it lacked", None),
             Self::ExecutionLimit => ("the script exceeded an engine execution limit", None),
             Self::Engine => ("the script engine failed", None),
             Self::DoesNotLoad { at } => ("the script does not load", at.as_ref()),
@@ -394,6 +393,8 @@ pub enum NativePacFailure {
     WinHttpCallbackLost,
     /// CFNetwork did not start, or gave neither an answer nor an error.
     NoCfNetworkAnswer,
+    /// CFNetwork was asked, and what would have brought its answer is gone.
+    CfNetworkCallbackLost,
     /// CFNetwork reported this error. Some of its codes do not say whether the
     /// script could not be loaded or failed when it ran.
     CfNetwork {
@@ -411,7 +412,9 @@ impl NativePacFailure {
         match self {
             Self::Worker(why) => why.says(),
             Self::WinHttpWait | Self::CfNetworkWait => Says::Time,
-            Self::WinHttpStart(_) | Self::WinHttpCallbackLost => Says::Here,
+            Self::WinHttpStart(_) | Self::WinHttpCallbackLost | Self::CfNetworkCallbackLost => {
+                Says::Host
+            }
             Self::ScriptLocation
             | Self::WinHttp(_)
             | Self::CfNetwork { .. }
@@ -441,6 +444,7 @@ impl fmt::Debug for NativePacFailure {
             Self::WinHttpWait => "WinHttpWait",
             Self::WinHttpCallbackLost => "WinHttpCallbackLost",
             Self::NoCfNetworkAnswer => "NoCfNetworkAnswer",
+            Self::CfNetworkCallbackLost => "CfNetworkCallbackLost",
             Self::CfNetworkWait => "CfNetworkWait",
             Self::ScriptLocation => "ScriptLocation",
         })
@@ -466,6 +470,7 @@ impl fmt::Display for NativePacFailure {
             Self::WinHttpWait => f.write_str("WinHTTP evaluation timed out"),
             Self::WinHttpCallbackLost => f.write_str("WinHTTP evaluation callback disconnected"),
             Self::NoCfNetworkAnswer => f.write_str("no answer from CFNetwork"),
+            Self::CfNetworkCallbackLost => f.write_str("the answer of CFNetwork was lost"),
             Self::CfNetwork { domain, code } => write!(
                 f,
                 "CFNetwork could not run the script ({domain:?} error {code})"

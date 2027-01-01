@@ -290,6 +290,9 @@ impl ProxyLimit {
 #[non_exhaustive]
 pub enum ProxyLookupFailure {
     Capacity,
+    /// This host could not do its part, at whichever step. It had no thread for it or lost one,
+    /// was out of descriptors or memory, or an engine here failed by itself, for example.
+    Host,
     InvalidEnvironment,
     InvalidSettings,
     SettingsRead,

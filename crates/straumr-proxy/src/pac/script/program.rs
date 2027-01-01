@@ -28,25 +28,29 @@ pub(super) fn load(text: &str) -> std::result::Result<Program, ScriptFailure> {
     let Err(error) = loaded else {
         return Ok(Program { context, places });
     };
-    // First: what a host function throws can be caught, and lead to another
-    // failure further on.
-    let short = BUDGET.with_borrow(|budget| {
-        let budget = budget.as_ref()?;
-        if budget.late.get() {
-            Some(ScriptFailure::LoadTimeout)
-        } else {
-            (!budget.short.is_empty()).then_some(ScriptFailure::Limit)
-        }
+    let (late, short) = BUDGET.with_borrow(|budget| {
+        let budget = budget.as_ref();
+        budget.map_or((false, false), |b| (b.late.get(), !b.short.is_empty()))
     });
-    Err(short
-        .or_else(|| of_engine(&error))
-        .unwrap_or_else(|| ScriptFailure::DoesNotLoad {
-            at: if is_script {
-                places.of_error(error, &mut context)
-            } else {
-                place::of_syntax(text)
-            },
-        }))
+    if late {
+        return Err(ScriptFailure::LoadTimeout);
+    }
+    if let Some(Refused::Short(cause)) = Refused::of(&error) {
+        return Err(ScriptFailure::Shortage(cause));
+    }
+    let engine = of_engine(&error);
+    // What a host function throws can be caught, and lead to another failure further on, also to
+    // a loop without an end. That of the engine itself is none of the script's.
+    if short && !matches!(engine, Some(ScriptFailure::Engine)) {
+        return Err(ScriptFailure::Inconclusive);
+    }
+    Err(engine.unwrap_or_else(|| ScriptFailure::DoesNotLoad {
+        at: if is_script {
+            places.of_error(error, &mut context)
+        } else {
+            place::of_syntax(text)
+        },
+    }))
 }
 
 /// `None` if the script failed and the engine did not.
@@ -77,9 +81,9 @@ impl Program {
                 .ok_or(ScriptFailure::NotText),
             Err(error) => Err(of_engine(&error)
                 .or_else(|| {
-                    Refused::of(&error).map(|refused| match refused.late {
-                        true => ScriptFailure::NoAnswer,
-                        false => ScriptFailure::Limit,
+                    Refused::of(&error).map(|refused| match refused {
+                        Refused::Late => ScriptFailure::NoAnswer,
+                        Refused::Short(cause) => ScriptFailure::Shortage(cause),
                     })
                 })
                 // What a script throws can quote the URL, so it is not passed on. Where

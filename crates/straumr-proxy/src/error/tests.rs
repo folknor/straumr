@@ -140,9 +140,9 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         Error::MacOsSettings(NativeSettingsFailure::Worker(WorkerFailure::Start(
             foreign(),
         ))),
-        Error::Script(ScriptFailure::WorkerStart(foreign())),
-        lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
-            foreign(),
+        Error::Script(ScriptFailure::Worker(WorkerFailure::Start(foreign()))),
+        lookup(PacFailureCause::Evaluate(ScriptFailure::Worker(
+            WorkerFailure::Start(foreign()),
         ))),
         lookup(PacFailureCause::Native(NativePacFailure::Worker(
             WorkerFailure::Start(foreign()),
@@ -225,10 +225,8 @@ fn a_refused_thread_keeps_its_cause() {
             program: SettingsHelper::Gsettings,
             cause: SettingsProgramFailure::Worker(worker()),
         },
-        Error::Script(ScriptFailure::WorkerStart(refused())),
-        lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
-            refused(),
-        ))),
+        Error::Script(ScriptFailure::Worker(worker())),
+        lookup(PacFailureCause::Evaluate(ScriptFailure::Worker(worker()))),
         lookup(PacFailureCause::Native(native())),
     ] {
         let mut last: &(dyn std::error::Error + 'static) = &error;
@@ -316,7 +314,9 @@ fn a_message_does_not_repeat_its_source() {
         ))),
         Error::Io(io::ErrorKind::BrokenPipe.into()),
         Error::SettingsThread(io::ErrorKind::WouldBlock.into()),
-        Error::Script(ScriptFailure::WorkerStart(io::ErrorKind::WouldBlock.into())),
+        Error::Script(ScriptFailure::Worker(WorkerFailure::Start(
+            io::ErrorKind::WouldBlock.into(),
+        ))),
         lookup(PacFailureCause::Native(NativePacFailure::Worker(
             WorkerFailure::Start(io::ErrorKind::WouldBlock.into()),
         ))),

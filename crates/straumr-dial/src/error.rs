@@ -23,6 +23,11 @@ pub enum LocalKind {
     /// A connector for proxies has used up what it has: places for logins or for lookups of a
     /// route, or the count of a Digest nonce. Neither the proxy nor its settings are at fault.
     ProxyCapacity,
+    /// This host could not do its part of looking up a route. It got no thread for that or lost
+    /// one before it had a result, or was out of something that it needed to read the settings or
+    /// to fetch and run a PAC script, or the engine for scripts failed by itself. Nothing says that
+    /// the proxy or its settings are at fault.
+    ProxyLookup,
     /// What makes the logins for a proxy failed by itself. The proxy has refused nothing.
     LoginProvider,
 }
@@ -109,6 +114,7 @@ impl fmt::Display for ErrorKind {
             Self::Local(LocalKind::ProxyCapacity) => {
                 "the connector for proxies has used up its capacity"
             }
+            Self::Local(LocalKind::ProxyLookup) => "this host could not look up the proxy",
             Self::Local(LocalKind::Invariant) => "the connector broke an invariant of its own",
             Self::TlsSetup => "the TLS policy cannot be used",
             Self::Connect => "no connection could be made",
@@ -320,6 +326,8 @@ pub enum ConnectReason {
     Socket,
     Invariant,
     Capacity,
+    /// This host could not do its part of looking up a route.
+    ProxyLookup,
     LoginProvider,
     Proxy,
     AuthenticationRequired,
@@ -367,6 +375,7 @@ impl ConnectReason {
             Self::Random => K::Local(LocalKind::Random),
             Self::Invariant => K::Local(LocalKind::Invariant),
             Self::Capacity => K::Local(LocalKind::ProxyCapacity),
+            Self::ProxyLookup => K::Local(LocalKind::ProxyLookup),
             Self::LoginProvider => K::Local(LocalKind::LoginProvider),
             Self::Proxy => K::Proxy,
             Self::AuthenticationRequired => K::ProxyAuthenticationRequired,

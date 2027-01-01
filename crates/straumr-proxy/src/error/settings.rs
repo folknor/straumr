@@ -45,8 +45,7 @@ pub enum SettingsProgramFailure {
     /// also programs whose output is not over yet.
     Worker(WorkerFailure),
     MissingOutput,
-    /// None if the output thread disappeared before reporting a result.
-    ReadOutput(Option<io::Error>),
+    ReadOutput(io::Error),
     Wait(io::Error),
     /// It has ended and nobody can say how, so what it printed is not used. An application
     /// that ignores `SIGCHLD` never learns it, and one that reaps every child can be faster
@@ -63,14 +62,13 @@ impl SettingsProgramFailure {
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Spawn(error)
-            | Self::ReadOutput(Some(error))
+            | Self::ReadOutput(error)
             | Self::Wait(error)
             | Self::Reaped(error) => Some(error),
             Self::Worker(why) => why.source(),
             Self::Environment(_)
             | Self::Vanished { .. }
             | Self::MissingOutput
-            | Self::ReadOutput(None)
             | Self::Deadline
             | Self::OutputLimit
             | Self::InvalidUtf8
@@ -80,14 +78,13 @@ impl SettingsProgramFailure {
 
     pub(crate) fn says(&self) -> Says {
         match self {
-            // The thread that read the output is gone, which says nothing of the program.
             Self::Worker(why) => why.says(),
-            Self::Environment(_) | Self::ReadOutput(None) => Says::Here,
-            Self::Spawn(e) | Self::ReadOutput(Some(e)) if exhausted(e) => Says::Here,
+            Self::Environment(_) => Says::Here,
+            Self::Spawn(e) | Self::ReadOutput(e) | Self::Wait(e) if exhausted(e) => Says::Host,
             Self::Deadline => Says::Time,
             Self::Spawn(_)
             | Self::MissingOutput
-            | Self::ReadOutput(Some(_))
+            | Self::ReadOutput(_)
             | Self::Wait(_)
             // It is a matter of the application, which mostly does the same to the next one.
             | Self::Reaped(_)
@@ -115,13 +112,12 @@ impl fmt::Debug for SettingsProgramFailure {
             Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
             Self::MissingOutput => "MissingOutput",
-            Self::ReadOutput(Some(e)) => {
+            Self::ReadOutput(e) => {
                 return f
                     .debug_tuple("ReadOutput")
                     .field(&straumr_base::Shown::new(e))
                     .finish();
             }
-            Self::ReadOutput(None) => "ReadOutput(None)",
             Self::Wait(e) => {
                 return f
                     .debug_tuple("Wait")

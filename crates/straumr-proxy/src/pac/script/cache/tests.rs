@@ -469,7 +469,7 @@ const SCRIPT_TIME: Duration = Duration::from_secs(20);
 /// long a server takes, so only those who shared it get its failure.
 #[test]
 fn a_failure_in_a_hurry_is_not_kept() {
-    use crate::WorkerFailure as Worker;
+    use crate::{WorkerFailure as Worker, model::ProxyPacShortage as Shortage};
     let server = answering(vec![("/script".into(), plain("200 OK", "", PAC))]);
     let clock = HandClock::new();
     let cache = cache(clock.handle());
@@ -506,6 +506,20 @@ fn a_failure_in_a_hurry_is_not_kept() {
     let domain = |cause| Cause::Discovery(WpadFailure::Domain { file: None, cause });
     let lease = |why| Cause::Discovery(WpadFailure::Lease(why));
     let file = |why| Cause::Fetch(Fetch::File(why));
+    use straumr_dial::socket::{DialError, InvalidAddress};
+    use straumr_tls::{
+        model::TlsWorkerFailure as TlsWorker,
+        tls::{Error as Tls, VerifierUnavailable},
+    };
+    let handshake = |error: Tls| {
+        let peer = straumr_dial::TlsPeer::Origin;
+        http(Connection::from_tls(peer, Io::other(error)).into())
+    };
+    let dialled = |error| {
+        let end = straumr_base::time::Deadline::Never;
+        let stage = straumr_dial::ConnectorStage::Dial;
+        http(Connection::from_dial(stage, error, end).into())
+    };
     let io = || Io::from(Kind::PermissionDenied);
     let short = || Io::from(Kind::OutOfMemory);
     for (why, says) in [
@@ -520,32 +534,99 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (file(FileFailure::Worker(Worker::Capacity)), Says::Full),
         (domain(FileFailure::Worker(Worker::Capacity)), Says::Full),
         (lease(Program::Worker(Worker::Capacity)), Says::Full),
-        (domain(FileFailure::Worker(Worker::Start(io()))), Says::Here),
-        (lease(Program::Worker(Worker::Start(io()))), Says::Here),
-        (file(FileFailure::Worker(Worker::Start(io()))), Says::Here),
-        (file(FileFailure::Worker(Worker::Stopped)), Says::Here),
-        (Cause::Evaluate(ScriptFailure::WorkerCapacity), Says::Full),
-        (Cause::Evaluate(ScriptFailure::Engine), Says::Here),
+        (domain(FileFailure::Worker(Worker::Start(io()))), Says::Host),
+        (lease(Program::Worker(Worker::Start(io()))), Says::Host),
+        (file(FileFailure::Worker(Worker::Start(io()))), Says::Host),
+        (file(FileFailure::Worker(Worker::Stopped)), Says::Host),
+        (
+            Cause::Evaluate(ScriptFailure::Worker(Worker::Capacity)),
+            Says::Full,
+        ),
+        (Cause::Evaluate(ScriptFailure::Engine), Says::Host),
         (Cause::Evaluate(ScriptFailure::ExecutionLimit), Says::Source),
         (
-            Cause::Evaluate(ScriptFailure::WorkerStart(io())),
-            Says::Here,
+            Cause::Evaluate(ScriptFailure::Worker(Worker::Start(io()))),
+            Says::Host,
+        ),
+        (
+            Cause::Evaluate(ScriptFailure::Worker(Worker::Stopped)),
+            Says::Host,
+        ),
+        (
+            Cause::Native(crate::NativePacFailure::WinHttpStart(8)),
+            Says::Host,
+        ),
+        (
+            Cause::Native(crate::NativePacFailure::WinHttpCallbackLost),
+            Says::Host,
+        ),
+        (
+            Cause::Native(crate::NativePacFailure::CfNetworkCallbackLost),
+            Says::Host,
         ),
         // Nor does a host that is out of something, or a TLS policy that cannot be used.
-        (file(FileFailure::Open(short())), Says::Here),
-        (domain(FileFailure::Read(short())), Says::Here),
-        (Cause::Discovery(WpadFailure::Hostname(short())), Says::Here),
-        (lease(Program::Spawn(short())), Says::Here),
-        (lease(Program::ReadOutput(Some(short()))), Says::Here),
-        (lease(Program::ReadOutput(None)), Says::Here),
+        (file(FileFailure::Open(short())), Says::Host),
+        (domain(FileFailure::Read(short())), Says::Host),
+        (Cause::Discovery(WpadFailure::Hostname(short())), Says::Host),
+        (lease(Program::Spawn(short())), Says::Host),
+        (lease(Program::ReadOutput(short())), Says::Host),
+        (lease(Program::Wait(short())), Says::Host),
+        (lease(Program::Worker(Worker::Stopped)), Says::Host),
         (
             http(Connection::setup(straumr_dial::TlsSetupError::TlsDisabled).into()),
             Says::Here,
         ),
         (
             http(Connection::new(ConnectReason::Socket).into()),
+            Says::Host,
+        ),
+        // What loads its roots got no thread. The kind is that of a wrong policy.
+        (
+            http(Connection::setup(straumr_dial::TlsSetupError::Worker(io())).into()),
+            Says::Host,
+        ),
+        // Nor do the threads of a handshake, whose failure has the kind of its peer.
+        (handshake(Tls::Worker(TlsWorker::Lost)), Says::Host),
+        (
+            handshake(Tls::Worker(TlsWorker::Start {
+                kind: Kind::QuotaExceeded,
+                code: None,
+            })),
+            Says::Host,
+        ),
+        (handshake(Tls::Worker(TlsWorker::SignerWaits)), Says::Full),
+        (
+            handshake(Tls::VerifierUnavailable(VerifierUnavailable::new(
+                straumr_tls::VerifierLimit::AtOnce,
+            ))),
+            Says::Full,
+        ),
+        (
+            http(Http::new(Reason::PoolFull(
+                straumr_http::PoolLimit::Origins,
+            ))),
+            Says::Full,
+        ),
+        // What a verifier of the application lacked is not known.
+        (
+            handshake(Tls::VerifierUnavailable(VerifierUnavailable::new(io()))),
+            Says::Source,
+        ),
+        (dialled(DialError::Local(io())), Says::Host),
+        (
+            dialled(DialError::Invalid(InvalidAddress::TooMany)),
+            Says::Host,
+        ),
+        (
+            dialled(DialError::Invalid(InvalidAddress::Missing)),
             Says::Here,
         ),
+        (
+            dialled(DialError::UnknownName(Kind::TimedOut.into())),
+            Says::Here,
+        ),
+        (dialled(DialError::NoRoute(io())), Says::Here),
+        (dialled(DialError::Silent(io())), Says::Time),
         (
             http(
                 Connection::from_tls(
@@ -558,8 +639,24 @@ fn a_failure_in_a_hurry_is_not_kept() {
             ),
             Says::Source,
         ),
-        (lease(Program::ReadOutput(Some(io()))), Says::Source),
-        (Cause::Evaluate(ScriptFailure::Limit), Says::Here),
+        (lease(Program::ReadOutput(io())), Says::Source),
+        (Cause::Evaluate(ScriptFailure::Inconclusive), Says::Here),
+        (
+            Cause::Evaluate(ScriptFailure::Shortage(Shortage::WorkLimit)),
+            Says::Here,
+        ),
+        (
+            Cause::Evaluate(ScriptFailure::Shortage(Shortage::NameThread)),
+            Says::Host,
+        ),
+        (
+            Cause::Evaluate(ScriptFailure::Shortage(Shortage::NameLookup)),
+            Says::Host,
+        ),
+        (
+            Cause::Evaluate(ScriptFailure::Shortage(Shortage::NameCapacity)),
+            Says::Full,
+        ),
         // What is no matter of time is kept in any case.
         (
             Cause::Evaluate(ScriptFailure::DoesNotLoad { at: None }),
@@ -581,6 +678,37 @@ fn a_failure_in_a_hurry_is_not_kept() {
             kept(Budget::Whole),
             matches!(says, Says::Source | Says::Time)
         );
+    }
+}
+/// The client has judged that it was the time. What it found out of TLS by then is evidence.
+#[test]
+fn a_timeout_with_the_failure_of_a_worker_behind_it_is_one() {
+    use straumr_dial::{Connect, ConnectError as Connection, Connector, TlsPeer};
+    use straumr_tls::{model::TlsWorkerFailure as TlsWorker, tls::Error as Tls};
+    struct Late(Arc<HandClock>, TlsWorker);
+    impl Connector for Late {
+        fn connect(&self, _: straumr_dial::Target) -> Connect<'_> {
+            Box::pin(async {
+                self.0.advance(SCRIPT_TIME);
+                let error = std::io::Error::other(Tls::Worker(self.1));
+                Err(Connection::from_tls(TlsPeer::Origin, error))
+            })
+        }
+    }
+    for worker in [TlsWorker::Lost, TlsWorker::SignerWaits] {
+        let clock = HandClock::new();
+        let client = straumr_http::BlockingClient::try_new(straumr_http::Config {
+            connector: Arc::new(Late(Arc::clone(&clock), worker)),
+            clock: Some(clock.handle()),
+            total_timeout: Timeout::After(SCRIPT_TIME),
+            ..straumr_http::Config::default()
+        })
+        .unwrap();
+        let request = straumr_http::Request::get("https://pac.test/").unwrap();
+        let error = client.send(request).err().unwrap();
+        assert_eq!(error.kind(), straumr_http::ErrorKind::TotalTimeout);
+        assert!(matches!(error.tls(), Some((_, Tls::Worker(_)))));
+        assert_eq!(Cause::Fetch(Fetch::Http(error)).says(), Says::Time);
     }
 }
 /// As the read of the settings does it.
@@ -720,7 +848,14 @@ fn a_panic_ends_one_question() {
         assert!(events.is_empty(), "no quarantine");
         answer
     };
-    let is_gone = |answer| matches!(answer, Err(Error::Script(ScriptFailure::Engine)));
+    let is_gone = |answer| {
+        matches!(
+            answer,
+            Err(Error::Script(ScriptFailure::Worker(
+                crate::WorkerFailure::Stopped
+            )))
+        )
+    };
     assert_eq!(ask("a.x").unwrap(), "n1");
     for _ in 0..2 {
         assert_eq!(ask("a.x").unwrap(), "n2");
@@ -729,6 +864,15 @@ fn a_panic_ends_one_question() {
         *broken.lock().unwrap() = false;
         assert_eq!(ask("a.x").unwrap(), "n1");
     }
+    let loads = PacScript::with_date_sources(
+        "Date.now(); function FindProxyForURL() { return 'DIRECT'; }",
+        Timeout::After(SCRIPT_TIME),
+        Arc::new(straumr_host::SystemClock),
+        crate::PacScriptTuning::default(),
+        || panic!("a clock of a test"),
+        |_| 0,
+    );
+    assert!(is_gone(loads.map(|_| String::new())));
     // One that ended before it got the question.
     block_on(script.shared.worker.enter()).state = State::Running(mpsc::channel().0);
     assert!(is_gone(ask("a.x")));

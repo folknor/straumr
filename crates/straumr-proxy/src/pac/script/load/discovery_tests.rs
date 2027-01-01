@@ -35,7 +35,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
     const TRUNCATED: &str = "Http(Truncated)";
     const CODING: &str = "Fetch(ContentCoding)";
     const BROKEN: &str = "Evaluate(DoesNotLoad)";
-    const LIMIT: &str = "Evaluate(Limit)";
+    const LIMIT: &str = "Evaluate(Shortage(WorkLimit))";
     const PAC_TYPE: &str = "Content-Type: Application/x-ns-proxy-autoconfig; a=b\r\n";
     const GZIP: &[u8] = &[
         31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 43, 205, 75, 46, 201, 204, 207, 83, 112, 203, 204,
@@ -108,8 +108,8 @@ fn an_answer_is_judged_by_who_named_the_address() {
                 "try { shExpMatch('a'.repeat(7000000), '*' + 'a'.repeat(900000) + '?b*'); }
                 catch (e) {} throw 1;",
             ),
-            LIMIT,
-            LIMIT,
+            "Evaluate(Inconclusive)",
+            "Evaluate(Inconclusive)",
         ),
         ("closes", Vec::new(), "unreachable", "unreachable"),
         (

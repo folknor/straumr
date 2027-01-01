@@ -81,7 +81,9 @@ fn told(answered: &Answered) -> std::result::Result<&str, &'static str> {
     match &answered.answer {
         Ok(answer) => Ok(answer),
         Err(Error::Script(why)) => Err(match why {
-            ScriptFailure::Limit => "Limit",
+            ScriptFailure::Shortage(Shortage::WorkLimit) => "Limit",
+            ScriptFailure::Shortage(Shortage::NameLookup) => "NameLookup",
+            ScriptFailure::Shortage(Shortage::NameCapacity) => "NameCapacity",
             ScriptFailure::Threw { .. } => "Threw",
             ScriptFailure::NotText => "NotText",
             ScriptFailure::ExecutionLimit => "ExecutionLimit",
@@ -189,7 +191,7 @@ fn a_lookup_has_all_of_its_time() {
         began.recv().unwrap();
         moved.advance(second);
     });
-    assert!(matches!(resolve("office"), Err(Refused { late: true })));
+    assert!(matches!(resolve("office"), Err(Refused::Late)));
     end.join().unwrap();
     arm(Cutoff::after(clock.handle(), SCRIPT_TIME), false);
     answers.send(Ok(vec![OFFICE])).unwrap();
@@ -249,7 +251,7 @@ fn a_reply_that_is_too_late_is_drained() {
 /// The script gets no answer then, and the same each time until its call is over.
 #[test]
 fn what_failed_here_is_asked_for_again_at_once() {
-    let refused = |host| matches!(resolve(host), Err(Refused { late: false }));
+    let refused = |host| resolve(host) == Err(Refused::Short(Shortage::NameLookup));
     let failures = AtomicUsize::new(0);
     RUNTIME.set(quick(move |_| {
         if failures.fetch_add(1, SeqCst) == 0 {
@@ -300,7 +302,7 @@ fn the_end_of_a_call_goes_before_a_failure_of_this_host() {
             Err(Unresolved::Local)
         })
     });
-    let is_late = |found| matches!(found, Err(Refused { late: true }));
+    let is_late = |found| matches!(found, Err(Refused::Late));
     arm(end(), false);
     assert!(!is_late(resolve("office")));
     clock.advance(SCRIPT_TIME);
@@ -325,8 +327,29 @@ fn a_script_decides_what_a_failure_of_this_host_means() {
     let uncaught = PacScript::load_inline(LOADED, Timeout::After(SCRIPT_TIME), failing(1));
     assert!(matches!(
         uncaught.map(drop),
-        Err(Error::Script(ScriptFailure::Limit))
+        Err(Error::Script(ScriptFailure::Shortage(Shortage::NameLookup)))
     ));
+    // Caught, and asked for again or thrown on, it is the same one. What fails in another way
+    // after it says nothing of the script, and not of this host either.
+    let asks = "try { isResolvable('office'); } catch (e) { KEPT }";
+    for (then, known) in [
+        ("isResolvable('office');", true),
+        ("throw e;", true),
+        ("throw 1;", false),
+        ("while (true) {}", false),
+        ("", false),
+    ] {
+        let text = asks.replace("KEPT", then);
+        let loaded = PacScript::load_inline(&text, Timeout::After(SCRIPT_TIME), failing(1));
+        let Err(Error::Script(why)) = loaded.map(drop) else {
+            panic!("{then}: it loads");
+        };
+        let expected = match known {
+            true => matches!(why, ScriptFailure::Shortage(Shortage::NameLookup)),
+            false => matches!(why, ScriptFailure::Inconclusive),
+        };
+        assert!(expected, "{then}: {why:?}");
+    }
 
     let catches = format!(
         "var asked = 0, office; try {{ office = isResolvable('office'); }} catch (e) {{}} {}",
@@ -345,7 +368,7 @@ fn a_script_decides_what_a_failure_of_this_host_means() {
         try { dnsResolve('office'); } catch (e) {} return dnsResolve('office'); }";
     let script = PacScript::load_inline(text, Timeout::After(SCRIPT_TIME), failing(1)).unwrap();
     let answered = ask(&script);
-    assert_eq!(told(&answered), Err("Limit"));
+    assert_eq!(told(&answered), Err("NameLookup"));
     assert_eq!(causes(&answered), [lacks(false)]);
     assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
 }
@@ -592,13 +615,31 @@ fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {
     // Kept from the call before, it is a thing of the script's like any other.
     let text = format!(
         "var kept; function FindProxyForURL() {{
-            if (kept) throw kept; try {{ {refused} }} catch (e) {{ kept = e; }} return ''; }}"
+            if (kept) {{ try {{ dnsResolve('x'.repeat(2000)); }} catch (e) {{}} throw kept; }} try {{ {refused} }} catch (e) {{ kept = e; }} return ''; }}"
     );
     let script = PacScript::load_inline(&text, Timeout::After(SCRIPT_TIME), runtime)?;
     assert_eq!(told(&ask(&script)), Ok(""));
     let answered = ask(&script);
     assert_eq!(told(&answered), Err("Threw"));
-    assert_eq!(causes(&answered), []);
+    // It is none of this call, though that has one like it.
+    assert_eq!(causes(&answered), [(false, Shortage::WorkLimit)]);
+
+    // Of two, the one that is thrown on.
+    let lookup = "try { dnsResolve('office'); } catch (e) { kept.push(e); }";
+    let limit = "try { dnsResolve('x'.repeat(2000)); } catch (e) { kept.push(e); }";
+    for (body, first, last) in [
+        (format!("{lookup} {limit}"), "NameLookup", "Limit"),
+        (format!("{limit} {lookup}"), "Limit", "NameLookup"),
+    ] {
+        for (index, expected) in [(0, first), (1, last)] {
+            let text = format!(
+                "function FindProxyForURL() {{ var kept = []; {body} throw kept[{index}]; }}"
+            );
+            let runtime = quick(|_| Err(Unresolved::Local));
+            let script = PacScript::load_inline(&text, Timeout::After(SCRIPT_TIME), runtime)?;
+            assert_eq!(told(&ask(&script)), Err(expected), "{text}");
+        }
+    }
     Ok(())
 }
 
@@ -870,7 +911,14 @@ fn a_script_without_a_place_is_refused_until_one_is_free() {
     };
     let text = "function FindProxyForURL() { return dnsResolve('office'); }";
     let load = || PacScript::load_inline(text, Timeout::After(SCRIPT_TIME), runtime.clone());
-    let full = |answer| matches!(answer, Err(Error::Script(ScriptFailure::WorkerCapacity)));
+    let full = |answer| {
+        matches!(
+            answer,
+            Err(Error::Script(ScriptFailure::Worker(
+                WorkerFailure::Capacity
+            )))
+        )
+    };
     let place = ONE.scripts.reserve().unwrap();
     assert!(full(load().map(drop)));
     drop(place);
@@ -880,7 +928,7 @@ fn a_script_without_a_place_is_refused_until_one_is_free() {
     // No lookup while there is no place for it, and one that is known needs none.
     let place = ONE.lookups.reserve().unwrap();
     let answered = ask(&script);
-    assert_eq!(told(&answered), Err("Limit"));
+    assert_eq!(told(&answered), Err("NameCapacity"));
     assert_eq!(causes(&answered), [(false, Shortage::NameCapacity)]);
     drop(place);
     assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));

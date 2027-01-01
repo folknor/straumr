@@ -271,7 +271,10 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
         Error::Io(std::io::ErrorKind::OutOfMemory.into()),
         Error::PacLookup {
             discovery: crate::PacDiscovery::Inline,
-            cause: crate::PacFailureCause::Evaluate(crate::ScriptFailure::WorkerCapacity).into(),
+            cause: crate::PacFailureCause::Evaluate(crate::ScriptFailure::Worker(
+                crate::WorkerFailure::Capacity,
+            ))
+            .into(),
         },
     ] {
         let nested = Error::SystemRead(error.into());

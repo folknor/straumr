@@ -405,6 +405,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
         }
         Failure::Lookup(e) => match e.cause() {
             Lookup::Capacity => Reason::Capacity,
+            Lookup::Host => Reason::ProxyLookup,
             Lookup::Internal => Reason::Invariant,
             Lookup::EmptyRoutes
             | Lookup::InvalidTarget
@@ -490,7 +491,58 @@ mod tests {
         use std::io::ErrorKind as Io;
         type Make = fn() -> LookupError;
         let capacity = ErrorKind::Local(LocalKind::ProxyCapacity);
-        let rows: [(Make, ErrorKind, Io); 8] = [
+        let lookup = ErrorKind::Local(LocalKind::ProxyLookup);
+        let rows: [(Make, ErrorKind, Io); 15] = [
+            (
+                || LookupError::SettingsThread(Io::QuotaExceeded.into()),
+                lookup,
+                Io::Other,
+            ),
+            (
+                || LookupError::KdeSettings {
+                    root: None,
+                    cause: FileFailure::Worker(WorkerFailure::Stopped),
+                },
+                lookup,
+                Io::Other,
+            ),
+            (
+                || LookupError::SettingsProgram {
+                    program: SettingsHelper::Gsettings,
+                    cause: SettingsProgramFailure::Worker(WorkerFailure::Start(
+                        Io::QuotaExceeded.into(),
+                    )),
+                },
+                lookup,
+                Io::Other,
+            ),
+            (
+                || LookupError::Script(ScriptFailure::Worker(WorkerFailure::Stopped)),
+                lookup,
+                Io::Other,
+            ),
+            (
+                || LookupError::PacLookup {
+                    discovery: PacDiscovery::Inline,
+                    cause: PacFailureCause::Evaluate(ScriptFailure::Shortage(
+                        crate::model::ProxyPacShortage::NameThread,
+                    ))
+                    .into(),
+                },
+                lookup,
+                Io::Other,
+            ),
+            (
+                || LookupError::Io(Io::OutOfMemory.into()),
+                lookup,
+                Io::OutOfMemory,
+            ),
+            // It is not known to be a failure of this host.
+            (
+                || LookupError::Script(ScriptFailure::Inconclusive),
+                ErrorKind::Proxy,
+                Io::Other,
+            ),
             (|| LookupError::LookupCapacity, capacity, Io::QuotaExceeded),
             (
                 || LookupError::KdeSettings {
@@ -509,7 +561,7 @@ mod tests {
                 Io::QuotaExceeded,
             ),
             (
-                || LookupError::Script(ScriptFailure::WorkerCapacity),
+                || LookupError::Script(ScriptFailure::Worker(WorkerFailure::Capacity)),
                 capacity,
                 Io::QuotaExceeded,
             ),
@@ -568,6 +620,10 @@ mod tests {
                 ConnectError::lookup(LookupError::LookupCapacity),
                 LocalKind::ProxyCapacity,
             ),
+            (
+                ConnectError::lookup(LookupError::SettingsThread(io::Error::other("private"))),
+                LocalKind::ProxyLookup,
+            ),
         ] {
             let reader = error.error().io_kind();
             let failure = unstaged_error(error);
@@ -585,6 +641,30 @@ mod tests {
         let failure = unstaged_error(failed(renewal));
         assert_eq!(failure.kind(), ErrorKind::ProxyDigestRenewalExhausted);
         assert_eq!(failure.diagnostic(), ConnectFailure::Proxy);
+    }
+
+    /// It is ours, and it is known whose TLS it was.
+    #[cfg(feature = "pac")]
+    #[test]
+    fn a_worker_of_the_tls_of_a_pac_server_is_ours() {
+        use straumr_dial::model::ConnectFailure;
+        use straumr_tls::{model::TlsWorkerFailure as Worker, tls::Error as Tls};
+        for (worker, kind) in [
+            (Worker::Lost, LocalKind::ProxyLookup),
+            (Worker::SignerWaits, LocalKind::ProxyCapacity),
+        ] {
+            let error = std::io::Error::other(Tls::Worker(worker));
+            let fetch = straumr_dial::ConnectError::from_tls(TlsPeer::Origin, error);
+            let cause = crate::PacFailureCause::Fetch(crate::PacFetchFailure::Http(fetch.into()));
+            let failure = unstaged_error(ConnectError::lookup(LookupError::PacLookup {
+                discovery: crate::PacDiscovery::Named,
+                cause: cause.into(),
+            }));
+            assert_eq!(failure.kind(), ErrorKind::Local(kind));
+            let (peer, tls) = failure.tls().unwrap();
+            assert_eq!((peer, tls), (TlsPeer::PacServer, &Tls::Worker(worker)));
+            assert!(matches!(failure.diagnostic(), ConnectFailure::PacTls(_)));
+        }
     }
 
     #[test]

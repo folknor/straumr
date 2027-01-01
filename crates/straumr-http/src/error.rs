@@ -75,6 +75,12 @@ pub enum LocalKind {
     /// lookups of a route, or the count of a Digest nonce. Neither the proxy nor
     /// its settings are at fault. The source says which.
     ProxyCapacity,
+    /// This host could not do its part of looking up a route. It got no thread for
+    /// that or lost one before it had a result, or was out of something that it needed
+    /// to read the settings or to fetch and run a PAC script, or the engine for scripts
+    /// failed by itself. Nothing says that the proxy or its settings are at fault. The
+    /// source has the failure of the lookup.
+    ProxyLookup,
 }
 
 /// What happened. No kind says whether to retry: see `Error::unprocessed`, and
@@ -107,7 +113,8 @@ pub enum ErrorKind {
     /// TLS with the proxy failed otherwise.
     ProxyTls,
     /// The proxy failed in another way than those here, or its settings did. What failed
-    /// on this side is [`LocalKind::LoginProvider`] or [`LocalKind::ProxyCapacity`].
+    /// on this side is [`LocalKind::LoginProvider`], [`LocalKind::ProxyCapacity`] or
+    /// [`LocalKind::ProxyLookup`].
     Proxy,
     /// The proxy asks for a login, and there is none for it.
     ProxyAuthenticationRequired,
@@ -185,7 +192,7 @@ pub enum ErrorKind {
 enum EventRule {
     Fixed(HttpFailure),
     Fallback(HttpFailure),
-    Local,
+    Local(LocalKind),
     Transport,
     Tls(TlsPeer),
 }
@@ -273,9 +280,21 @@ impl ErrorKind {
                 (Fallback(F::Timeout), Some(Io::ConnectionAborted))
             }
             Self::PingTimeout => (Fallback(F::PingTimeout), Some(Io::ConnectionAborted)),
-            Self::Local(LocalKind::Socket | LocalKind::ReaderAdmission) => (Local, None),
-            Self::Local(LocalKind::ProxyCapacity) => (Local, Some(Io::QuotaExceeded)),
-            Self::Local(_) => (Local, Some(Io::Other)),
+            Self::Local(local) => {
+                let terminal = match local {
+                    LocalKind::Socket | LocalKind::ReaderAdmission => None,
+                    LocalKind::ProxyCapacity => Some(Io::QuotaExceeded),
+                    LocalKind::Random
+                    | LocalKind::Thread
+                    | LocalKind::ReaderThread
+                    | LocalKind::Task
+                    | LocalKind::Invariant
+                    | LocalKind::DecoderAllocation
+                    | LocalKind::LoginProvider
+                    | LocalKind::ProxyLookup => Some(Io::Other),
+                };
+                (Local(local), terminal)
+            }
             Self::OriginCertificate | Self::OriginTls => (Tls(TlsPeer::Origin), None),
             Self::ProxyCertificate | Self::ProxyTls => (Tls(TlsPeer::Proxy), None),
             Self::Proxy
@@ -597,12 +616,18 @@ impl Error {
         }
         let io = source.and_then(|source| source.downcast_ref::<io::Error>());
         match event {
-            EventRule::Local => match self.kind() {
-                ErrorKind::Local(LocalKind::Thread) => {
-                    HttpFailure::WorkerRefused(io.map(io::Error::kind))
-                }
-                ErrorKind::Local(LocalKind::Task) => HttpFailure::TaskCancelled,
-                _ => HttpFailure::Local(io.map(io::Error::kind)),
+            EventRule::Local(local) => match local {
+                LocalKind::Thread => HttpFailure::WorkerRefused(io.map(io::Error::kind)),
+                LocalKind::Task => HttpFailure::TaskCancelled,
+                LocalKind::Random
+                | LocalKind::ReaderAdmission
+                | LocalKind::ReaderThread
+                | LocalKind::Socket
+                | LocalKind::Invariant
+                | LocalKind::DecoderAllocation
+                | LocalKind::LoginProvider
+                | LocalKind::ProxyCapacity
+                | LocalKind::ProxyLookup => HttpFailure::Local(io.map(io::Error::kind)),
             },
             EventRule::Transport => HttpFailure::Transport(io.map(io::Error::kind)),
             EventRule::Tls(peer) => tls_event(
@@ -692,6 +717,7 @@ impl fmt::Display for ErrorKind {
             Self::Local(LocalKind::ProxyCapacity) => {
                 "the connector for proxies has used up its capacity"
             }
+            Self::Local(LocalKind::ProxyLookup) => "this host could not look up the proxy",
             Self::Local(LocalKind::Invariant) => "the HTTP client broke an invariant of its own",
             Self::TlsSetup => "the TLS policy cannot be used",
             Self::Connect => "no connection could be made",

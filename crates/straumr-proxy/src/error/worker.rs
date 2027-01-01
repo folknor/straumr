@@ -17,7 +17,7 @@ impl WorkerFailure {
     pub(super) fn says(&self) -> Says {
         match self {
             Self::Capacity => Says::Full,
-            Self::Start(_) | Self::Stopped => Says::Here,
+            Self::Start(_) | Self::Stopped => Says::Host,
         }
     }
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
@@ -81,7 +81,7 @@ impl FileFailure {
     pub(crate) fn says(&self) -> Says {
         match self {
             Self::Worker(why) => why.says(),
-            Self::Open(e) | Self::Read(e) if exhausted(e) => Says::Here,
+            Self::Open(e) | Self::Read(e) if exhausted(e) => Says::Host,
             Self::Deadline => Says::Time,
             Self::Open(_) | Self::Read(_) | Self::TooLong | Self::InvalidUtf8 => Says::Source,
         }

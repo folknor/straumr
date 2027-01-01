@@ -925,6 +925,37 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
     assert_eq!((told.len(), refusals(&told)), (4, 2), "{told:?}");
     // The logger has its question in the middle of the report on the first.
     assert_eq!(told[2..], [short; 2]);
+
+    // An HTTP client hears that it was this host, also of a name that the script did without.
+    let desktop = Resolver::builder()
+        .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
+        .build();
+    let file = Resolver::pac_url("file:///nonexistent/straumr.pac");
+    let script = Resolver::pac_script(
+        "function FindProxyForURL() { dnsResolve('name.test'); return 'DIRECT'; }",
+    );
+    for resolver in [desktop, file, script] {
+        let config = Config {
+            connector: Arc::new(HttpConnector::new(ProxyConnector::new(resolver))),
+            ..Config::default()
+        };
+        let client = BlockingClient::try_new(config).unwrap();
+        let request = Request::get("http://example.test/").unwrap();
+        let error = client.send(request).err().unwrap();
+        let lookup = straumr_http::LocalKind::ProxyLookup;
+        assert_eq!(error.kind(), straumr_http::ErrorKind::Local(lookup));
+        let warned = process_events::drain().into_iter().any(|event| {
+            let failed = matches!(
+                event.get(),
+                Some(Event::ProxyLookupFailed {
+                    cause: Cause::Host,
+                    ..
+                })
+            );
+            failed && event.level() == straumr_diagnostics::Level::Warn
+        });
+        assert!(warned);
+    }
     straumr_test_support::child::complete(TEST, "alone");
 }
 
@@ -1062,7 +1093,9 @@ fn a_helper_that_somebody_else_reaped_gives_no_settings() {
 #[cfg(all(feature = "pac", unix, not(target_os = "macos")))]
 #[test]
 fn the_scripts_of_a_process_share_their_places() {
-    use straumr_proxy::{LookupError as Error, PacScript, PacScriptTuning, ScriptFailure};
+    use straumr_proxy::{
+        LookupError as Error, PacScript, PacScriptTuning, ScriptFailure, WorkerFailure,
+    };
     const TEST: &str = "the_scripts_of_a_process_share_their_places";
     if !alone(TEST, &[]) {
         return;
@@ -1085,7 +1118,9 @@ fn the_scripts_of_a_process_share_their_places() {
     for n in 0..2 {
         assert!(matches!(
             load(n),
-            Err(Error::Script(ScriptFailure::WorkerCapacity))
+            Err(Error::Script(ScriptFailure::Worker(
+                WorkerFailure::Capacity
+            )))
         ));
     }
     drop(scripts);

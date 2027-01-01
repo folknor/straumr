@@ -41,6 +41,8 @@ pub(super) enum Outcome {
     },
     /// Neither an answer nor an error.
     Silent,
+    /// What would have brought the answer is gone.
+    Lost,
     /// The time ran out. Nobody knows whether the script was running.
     Expired,
 }
@@ -72,6 +74,7 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
             NativePacFailure::CfNetwork { domain, code }
         }
         Outcome::Silent => NativePacFailure::NoCfNetworkAnswer,
+        Outcome::Lost => NativePacFailure::CfNetworkCallbackLost,
         Outcome::Expired => NativePacFailure::CfNetworkWait,
     };
     Err(source.native_failure(failure))
@@ -199,6 +202,11 @@ mod tests {
             judge(Outcome::Silent, &named()),
             Err(Error::PacLookup { cause, .. })
                 if matches!(*cause, PacFailureCause::Native(NativePacFailure::NoCfNetworkAnswer))
+        ));
+        assert!(matches!(
+            judge(Outcome::Lost, &named()),
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, PacFailureCause::Native(NativePacFailure::CfNetworkCallbackLost))
         ));
         assert!(matches!(
             judge(Outcome::Expired, &named()),

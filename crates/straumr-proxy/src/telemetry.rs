@@ -115,16 +115,28 @@ straumr_diagnostics::events! {Event {
     /// NTLM client used the Unix epoch.
     ProxyClockUnavailable => Meta::new(Warn, None),
     /// An open failed before it could attempt a route, possibly after
-    /// earlier routes failed. Standalone settings and lookup calls are separate.
+    /// earlier routes failed. It is a warning if this host could not do its part or had no
+    /// place for it. Standalone settings and lookup calls are separate.
     ProxyLookupFailed {
         /// Absent for a route lookup before pool admission.
         connection: Option<ClientConnection>,
         cause: ProxyLookupFailure,
     } => {
-        let level = if cause == ProxyLookupFailure::Internal {
-            Error
-        } else {
-            Debug
+        let level = match cause {
+            ProxyLookupFailure::Internal => Error,
+            ProxyLookupFailure::Capacity | ProxyLookupFailure::Host => Warn,
+            ProxyLookupFailure::InvalidEnvironment
+            | ProxyLookupFailure::InvalidSettings
+            | ProxyLookupFailure::SettingsRead
+            | ProxyLookupFailure::MissingEngine
+            | ProxyLookupFailure::PacDiscovery
+            | ProxyLookupFailure::PacFetch
+            | ProxyLookupFailure::PacEvaluation
+            | ProxyLookupFailure::PacNative
+            | ProxyLookupFailure::EmptyRoutes
+            | ProxyLookupFailure::InvalidTarget
+            | ProxyLookupFailure::Timeout(_)
+            | ProxyLookupFailure::BeforeNextRoute(_) => Debug,
         };
         connection.map_or(Meta::new(level, None), |id| Meta::client(level, id))
     },
@@ -241,3 +253,19 @@ straumr_diagnostics::events! {Event {
     /// No qualified host name was available for a domain search.
     ProxyWpadHostUnknown => Meta::new(Debug, None),
 }}
+
+#[test]
+fn a_lookup_that_failed_here_warns() {
+    use ProxyLookupFailure as Cause;
+    for (cause, level) in [
+        (Cause::Capacity, Warn),
+        (Cause::Host, Warn),
+        (Cause::Internal, Error),
+        (Cause::PacFetch, Debug),
+        (Cause::SettingsRead, Debug),
+    ] {
+        let connection = None;
+        let event = Event::ProxyLookupFailed { connection, cause };
+        assert_eq!(straumr_diagnostics::Event::new(event).level(), level);
+    }
+}

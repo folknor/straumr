@@ -116,7 +116,7 @@ impl Worker {
         self.state = State::Lost;
         // A panic there, in the engine or in a clock of the application. That is no answer
         // of the script and no silence either, and says nothing about the next question.
-        let gone = || Err(Error::Script(ScriptFailure::Engine));
+        let gone = || Err(Error::Script(ScriptFailure::Worker(WorkerFailure::Stopped)));
         if tx.send(question).is_err() {
             return gone();
         }
@@ -147,7 +147,7 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
         return failed(ScriptFailure::LoadTimeout);
     }
     let Ok(slot) = runtime.capacity.scripts.take() else {
-        return failed(ScriptFailure::WorkerCapacity);
+        return failed(ScriptFailure::Worker(WorkerFailure::Capacity));
     };
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready) = async_channel::bounded(1);
@@ -160,12 +160,12 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
             work(&text, worker_budget, &ready_tx, &rx);
         });
     if let Err(error) = started {
-        return failed(ScriptFailure::WorkerStart(error));
+        return failed(ScriptFailure::Worker(WorkerFailure::Start(error)));
     }
     let loaded = receive(budget, &ready).unwrap_or_else(|why| {
         Err(Error::Script(match why {
             NoAnswer::Expired => ScriptFailure::LoadTimeout,
-            NoAnswer::Gone => ScriptFailure::Engine,
+            NoAnswer::Gone => ScriptFailure::Worker(WorkerFailure::Stopped),
         }))
     });
     loaded.map(|()| tx)

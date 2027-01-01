@@ -22,6 +22,7 @@ impl From<straumr_dial::ErrorKind> for ErrorKind {
                     D::Socket => LocalKind::Socket,
                     D::Invariant => LocalKind::Invariant,
                     D::ProxyCapacity => LocalKind::ProxyCapacity,
+                    D::ProxyLookup => LocalKind::ProxyLookup,
                     D::LoginProvider => LocalKind::LoginProvider,
                 }
             }),

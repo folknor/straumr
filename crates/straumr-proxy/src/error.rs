@@ -1,4 +1,4 @@
-use crate::SocksReply;
+use crate::{SocksReply, model::ProxyPacShortage as Shortage};
 use std::{fmt, io, sync::Arc};
 use straumr_dial::{TlsPeer, socket::DialError};
 use straumr_host::tcp::exhausted;
@@ -8,13 +8,18 @@ impl ScriptFailure {
     fn says(&self) -> Says {
         match self {
             Self::LoadTimeout => Says::Time,
-            // A worker can panic during the initial load too.
-            Self::Engine
-            | Self::DiscoveryInputs
-            | Self::WorkerStart(_)
-            | Self::Limit
-            | Self::BudgetSpent => Says::Here,
-            Self::WorkerCapacity | Self::CacheCapacity => Says::Full,
+            Self::Engine => Says::Host,
+            Self::Worker(why) => why.says(),
+            Self::Shortage(cause) => match cause {
+                Shortage::NameCapacity => Says::Full,
+                Shortage::NameThread | Shortage::NameLookup | Shortage::OwnAddress => Says::Host,
+                Shortage::WorkLimit
+                | Shortage::NameTimeout
+                | Shortage::NamePending
+                | Shortage::NameUnavailable => Says::Here,
+            },
+            Self::DiscoveryInputs | Self::Inconclusive | Self::BudgetSpent => Says::Here,
+            Self::CacheCapacity => Says::Full,
             Self::TooLong
             | Self::Quarantined
             | Self::NoAnswer
@@ -31,7 +36,7 @@ impl PacFailureCause {
     pub(crate) fn says(&self) -> Says {
         use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
         match self {
-            Self::Discovery(Discovery::Hostname(e)) if exhausted(e) => Says::Here,
+            Self::Discovery(Discovery::Hostname(e)) if exhausted(e) => Says::Host,
             Self::Discovery(Discovery::Hostname(_)) => Says::Source,
             Self::Discovery(Discovery::Lease(why)) => why.says(),
             Self::Discovery(Discovery::Domain { cause, .. }) | Self::Fetch(Fetch::File(cause)) => {
@@ -39,31 +44,9 @@ impl PacFailureCause {
             }
             Self::Fetch(Fetch::Deadline) => Says::Time,
             #[cfg(feature = "pac")]
-            Self::Fetch(Fetch::Http(error))
-                if matches!(
-                    error.dial(),
-                    Some(
-                        straumr_dial::DialKind::UnknownName
-                            | straumr_dial::DialKind::NoRoute
-                            | straumr_dial::DialKind::Invalid(_)
-                    )
-                ) =>
-            {
-                // A new lookup may work immediately. Never cache this against the script.
-                Says::Here
-            }
+            Self::Fetch(Fetch::Http(error)) => of_request(error),
             #[cfg(feature = "pac")]
-            Self::Fetch(Fetch::Http(error)) if error.ran_out() => Says::Time,
-            // A TLS policy that cannot be used, or a host that lacks something. The server
-            // of the script has no part in either.
-            #[cfg(feature = "pac")]
-            Self::Fetch(Fetch::Http(error))
-                if error.kind().party() == straumr_http::Party::Host =>
-            {
-                Says::Here
-            }
-            #[cfg(feature = "pac")]
-            Self::Fetch(Fetch::Http(_) | Fetch::Redirect { .. }) => Says::Source,
+            Self::Fetch(Fetch::Redirect { .. }) => Says::Source,
             Self::Evaluate(why) => why.says(),
             Self::Native(why) => why.says(),
             Self::Fetch(
@@ -74,7 +57,52 @@ impl PacFailureCause {
     }
 }
 
-/// What a failure to read something says, and so for how long it is remembered.
+/// What a failed request for a script says.
+#[cfg(feature = "pac")]
+fn of_request(error: &straumr_http::Error) -> Says {
+    use straumr_dial::{ConnectReason, DialKind, TlsSetupError};
+    use straumr_http::{ErrorKind as Kind, Party};
+    use straumr_tls::{VerifierLimit, model::TlsWorkerFailure, tls::Error as Tls};
+    match error.kind() {
+        Kind::Local(_) => return Says::Host,
+        Kind::PoolFull(_) => return Says::Full,
+        _ => {}
+    }
+    // What loads the roots got no place or no thread, or ended without a result.
+    if let Some(ConnectReason::Setup(why)) = error.connector()
+        && matches!(&**why, TlsSetupError::Worker(_))
+    {
+        return Says::Host;
+    }
+    if let Some(DialKind::UnknownName | DialKind::NoRoute | DialKind::Invalid(_)) = error.dial() {
+        // A new lookup may work immediately. Never cache this against the script.
+        return Says::Here;
+    }
+    if error.ran_out() {
+        return Says::Time;
+    }
+    // The handshake has threads of its own, and the kind names the server all the same.
+    // Asked after the time: what came of it then is only the evidence beside a timeout.
+    match error.tls() {
+        Some((_, Tls::Worker(TlsWorkerFailure::SignerWaits))) => return Says::Full,
+        Some((_, Tls::Worker(_))) => return Says::Host,
+        Some((_, Tls::VerifierUnavailable(why))) => {
+            let cause = std::error::Error::source(why);
+            if matches!(cause, Some(cause) if cause.is::<VerifierLimit>()) {
+                return Says::Full;
+            }
+        }
+        _ => {}
+    }
+    // A TLS policy that cannot be used. The server of the script has no part in that.
+    if error.kind().party() == Party::Host {
+        return Says::Here;
+    }
+    Says::Source
+}
+
+/// What a failure to read something says. For how long it is remembered goes by this, and so
+/// does whether an HTTP client is told of a failure of this host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Says {
     /// Something of what was read. The next one would find the same.
@@ -82,9 +110,13 @@ pub(crate) enum Says {
     /// That there was too little time. A lookup that had spent a part of its own
     /// elsewhere says nothing by that.
     Time,
-    /// Something of this process or this host alone, such as that it is out of descriptors.
+    /// Nothing that holds for the next one. What was to be read is not known, and neither is
+    /// whether this host is to blame: the name of a server could not be looked up, for one.
     Here,
-    /// That all places which this crate has for such work are taken.
+    /// That this host could not do its part. It had no thread for it or lost one, or was out of
+    /// descriptors, or an engine here failed by itself.
+    Host,
+    /// That all places which there are for such work are taken.
     Full,
 }
 impl Says {
@@ -98,15 +130,9 @@ impl Says {
         use crate::work::Budget;
         match (self, budget) {
             (Self::Source, _) | (Self::Time, Budget::Whole) => ttl,
-            (Self::Here | Self::Full, _) | (Self::Time, Budget::Shortened) => {
+            (Self::Here | Self::Host | Self::Full, _) | (Self::Time, Budget::Shortened) => {
                 straumr_base::time::Timeout::After(std::time::Duration::ZERO)
             }
-        }
-    }
-    fn is_full(self) -> bool {
-        match self {
-            Self::Full => true,
-            Self::Source | Self::Time | Self::Here => false,
         }
     }
 }
@@ -393,7 +419,7 @@ impl LookupError {
     }
     pub(crate) fn io_kind(&self) -> io::ErrorKind {
         let this = self.unshared();
-        if this.says().is_full() {
+        if this.says() == Says::Full {
             return io::ErrorKind::QuotaExceeded;
         }
         match this {
@@ -429,8 +455,8 @@ impl LookupError {
             Self::SettingsProgram { cause, .. } => cause.says(),
             Self::KdeSettings { cause, .. } => cause.says(),
             Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.says(),
-            Self::Io(e) if exhausted(e) => Says::Here,
-            Self::SettingsThread(_) => Says::Here,
+            Self::Io(e) if exhausted(e) => Says::Host,
+            Self::SettingsThread(_) => Says::Host,
             Self::LookupCapacity => Says::Full,
             Self::PacLookup { cause, .. } => cause.says(),
             Self::Script(cause) => cause.says(),

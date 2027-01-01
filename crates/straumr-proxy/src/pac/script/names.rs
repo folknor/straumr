@@ -50,8 +50,8 @@ enum Entry {
 pub(super) enum Told {
     /// That it is missing.
     Missing,
-    /// Nothing: it gets an exception.
-    Refused,
+    /// Nothing: it gets an exception, for this.
+    Refused(Shortage),
 }
 
 /// Why nobody knows a name, by what the script is told.
@@ -237,7 +237,7 @@ pub(super) fn contradict_the_load() -> bool {
 pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
     if host.len() > limits::DNS_NAME_BYTES {
         fell_short(Shortage::WorkLimit);
-        return Err(Refused { late: false });
+        return Err(Refused::Short(Shortage::WorkLimit));
     }
     if let Some(known) = straumr_dial::socket::known_addresses(host) {
         return Ok(known);
@@ -258,10 +258,10 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
         return Ok(list);
     }
     let found = look_up(host, &deadline, &runtime)?;
-    let told = found.as_ref().err().map(|lack| {
-        let (cause, told) = match *lack {
+    let told = found.map_err(|lack| {
+        let (cause, told) = match lack {
             Lack::Answer(cause) => (cause, Told::Missing),
-            Lack::Means(cause) => (cause, Told::Refused),
+            Lack::Means(cause) => (cause, Told::Refused(cause)),
         };
         fell_short(cause);
         let loading = BUDGET.with_borrow_mut(|budget| {
@@ -276,25 +276,21 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
                 Told::Missing if runtime.tuning.dns_timeout.is_zero() => {}
                 Told::Missing => names.doubt(host),
                 // The next load can find what this one did not get, also if the script went on.
-                Told::Refused => names.stale = true,
+                Told::Refused(_) => names.stale = true,
             });
         }
         told
     });
     // An exhausted evaluation deadline must never produce a false DNS predicate.
     spend(|_| Some(()))?;
-    match (found, told) {
-        (Ok(list), _) => Ok(list),
-        (Err(_), Some(told)) => told.answer(),
-        (Err(_), None) => Err(Refused { late: false }),
-    }
+    told.or_else(Told::answer)
 }
 
 impl Told {
     fn answer(self) -> Result<Vec<IpAddr>, Refused> {
         match self {
             Self::Missing => Ok(Vec::new()),
-            Self::Refused => Err(Refused { late: false }),
+            Self::Refused(cause) => Err(Refused::Short(cause)),
         }
     }
 }

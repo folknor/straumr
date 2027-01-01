@@ -35,11 +35,11 @@ use std::{
     },
 };
 
-use crate::ScriptFailure;
 use crate::answer::{NoAnswer, answer};
 use crate::model::ProxyPacShortage as Shortage;
 use crate::telemetry::Event;
 use crate::tuning::pac as limits;
+use crate::{ScriptFailure, WorkerFailure};
 use names::{NAMES, Names, Told, resolve, system::Found};
 use straumr_base::time::Cutoff;
 use straumr_diagnostics::{gather, report};
@@ -347,7 +347,10 @@ impl Shared {
         claim
             .run(time, move |worker, budget| worker.ask(&target, budget))
             .await
-            .unwrap_or_else(|error| Err(Error::Script(ScriptFailure::WorkerStart(error))))
+            .unwrap_or_else(|error| {
+                let why = WorkerFailure::Start(error);
+                Err(Error::Script(ScriptFailure::Worker(why)))
+            })
     }
 }
 
@@ -437,20 +440,33 @@ fn fell_short(cause: Shortage) {
 }
 
 /// A host function does not answer, and throws.
-#[derive(Clone, Copy, Debug)]
-struct Refused {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
     /// Because the time was up.
-    late: bool,
+    Late,
+    /// For want of this, which [`fell_short`] was told.
+    Short(Shortage),
 }
 enum OfHost {}
 /// What the exception holds, out of the script's reach: that it is ours, the number of
-/// the load or call that it belongs to, and whether that was late. Nothing that the
-/// script can read or make tells it apart from an exception of its own.
-type Exception = (PhantomData<OfHost>, u64, bool);
+/// the load or call that it belongs to, and the place of its cause in [`WorkBudget::short`] of that
+/// one, or none if it was late. Nothing that the script can read or make tells it apart from an
+/// exception of its own.
+type Exception = (PhantomData<OfHost>, u64, Option<usize>);
 
 impl Refused {
     fn thrown(self, context: &Context) -> JsError {
-        let data: Exception = (PhantomData, EVALUATIONS.get(), self.late);
+        let cause = match self {
+            Self::Late => None,
+            Self::Short(cause) => {
+                let noted = BUDGET.with_borrow(|budget| {
+                    let short = &budget.as_ref()?.short;
+                    short.iter().position(|one| *one == cause)
+                });
+                Some(noted.expect("a shortage is noted before it is thrown"))
+            }
+        };
+        let data: Exception = (PhantomData, EVALUATIONS.get(), cause);
         let error = context.intrinsics().constructors().error().prototype();
         JsError::from_opaque(JsObject::from_proto_and_data(error, data).into())
     }
@@ -460,7 +476,16 @@ impl Refused {
     fn of(error: &JsError) -> Option<Self> {
         let thrown = error.as_opaque()?.as_object()?;
         let data = thrown.downcast_ref::<Exception>()?;
-        (data.1 == EVALUATIONS.get()).then_some(Self { late: data.2 })
+        if data.1 != EVALUATIONS.get() {
+            return None;
+        }
+        let Some(cause) = data.2 else {
+            return Some(Self::Late);
+        };
+        BUDGET.with_borrow(|budget| {
+            let cause = budget.as_ref()?.short.get(cause)?;
+            Some(Self::Short(*cause))
+        })
     }
 }
 
@@ -476,10 +501,11 @@ fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> std::result::Res
     });
     done.ok_or_else(|| {
         let late = BUDGET.with_borrow(|budget| budget.as_ref().is_some_and(|b| b.late.get()));
-        if !late {
-            fell_short(Shortage::WorkLimit);
+        if late {
+            return Refused::Late;
         }
-        Refused { late }
+        fell_short(Shortage::WorkLimit);
+        Refused::Short(Shortage::WorkLimit)
     })
 }
 #[cfg(test)]

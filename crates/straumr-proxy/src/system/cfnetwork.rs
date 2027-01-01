@@ -306,7 +306,7 @@ unsafe fn run(
         // be waited for in a busy loop.
         // SAFETY: as above.
         if ended == RUN_FINISHED && unsafe { (*info).is_none() } {
-            return Outcome::Silent;
+            return Outcome::Lost;
         }
     }
     drop(source);

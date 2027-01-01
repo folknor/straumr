@@ -143,13 +143,6 @@ impl From<Unanswered> for Failure {
         }
     }
 }
-/// Of the thread that reads the output. If that one is gone, who runs the program is not.
-fn unread(why: Unanswered) -> Failure {
-    match why {
-        Unanswered::Worker(WorkerFailure::Stopped) => Failure::ReadOutput(None),
-        why => why.into(),
-    }
-}
 
 fn reaper_failure(reason: ReaperRefused) -> Failure {
     Failure::Worker(match reason {
@@ -197,11 +190,11 @@ fn supervise(
     let out = read_output(end, slot, move || {
         read_within(stdout, helper::OUTPUT, &until)
     })
-    .map_err(unread)?
+    .map_err(Failure::from)?
     .map_err(|why| match why {
         Unread::Expired => Failure::Deadline,
         Unread::TooLong => Failure::OutputLimit,
-        Unread::Failed(error) => Failure::ReadOutput(Some(error)),
+        Unread::Failed(error) => Failure::ReadOutput(error),
     })?;
     let mut sleeper = straumr_host::Sleeper::alone(straumr_host::BlockingClock::require(
         Arc::clone(end.clock()),
