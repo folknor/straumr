@@ -48,13 +48,17 @@ file and disable the default certificate directories.
 `brokkr test -p straumr-pki native_bundle` loads the roots of a Linux host. The gate
 leaves it out.
 
-Tests create private scratch directories under the OS temporary directory and
-remove them on scope exit, including during unwinding. Set the platform's
-temporary-directory variable (TMPDIR on Unix) to a writable directory outside
-the checkout and Cargo's target directory when the default is unsuitable. Keep it
-short: some tests put Unix sockets in there, and the system limits the whole path of a
-socket to about 100 bytes, less on macOS than on Linux. The names of the scratch
-directories and sockets need up to about 50 of them, whatever the test is called.
+For a gate run use `python3 -IB scripts/test_scratch.py check`. It starts
+`brokkr check` with a fresh private directory under `STRAUMR_TEST_SCRATCH`
+or the OS temporary directory if unset. Both Rust and Python create their
+own directories in it and remove them on scope exit. The launcher removes
+its directory when brokkr returns, including files left by killed tests.
+A direct run uses the same setting and fallback without the outer cleanup.
+Nothing scans for old directories if the launcher itself dies.
+
+Choose a short writable path outside the checkout and Cargo's target and
+build directories. Unix socket paths have room for about 100 bytes including
+the canonical directory name. Allow 50 bytes for the run, test and socket names.
 
 Each suite reads its fixture and survey setting once per process when first
 needed. Paths can contain non-Unicode characters. Relative paths resolve against
@@ -62,6 +66,7 @@ the working directory at first use. Each survey group must have a nonempty name.
 
 | Variable | Owner | Meaning |
 |---|---|---|
+| `STRAUMR_TEST_SCRATCH` | `straumr-test-base` and Python script tests | Absolute directory for private test directories. Defaults to the OS temporary directory. |
 | `STRAUMR_TEST_ROOT` | `straumr-test-base` | Nonempty directory containing `testdata/wycheproof` and `testdata/mldsa`. Defaults to the directory of `straumr-crypto`. |
 | `STRAUMR_LIMBO_JSON` | PKI limbo tests | Required path to the external x509-limbo JSON corpus for `compare_limbo`, `limbo_unpinned` and `limbo_live`. |
 | `STRAUMR_SURVEY_HOSTS` | TLS survey | Required path to the server list for the ignored public internet surveys. |
@@ -100,7 +105,7 @@ wildcards. `compare_limbo` checks the pinned corpus offline. Download
 [limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
 to a place outside the source tree. Then run
 `STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-pki compare_limbo`. The test takes
-no other file than this one: `PIN` in `crates/straumr-pki/tests/limbo/corpus.rs` has its SHA-256.
+only bytes matching the SHA-256 in `crates/straumr-pki/testdata/limbo-pin.json`.
 It also has the instant at which the test judges the cases that leave the time to the clock, so the
 date of the run changes nothing.
 
@@ -118,8 +123,8 @@ they print:
 - `limbo_unpinned` compares a file of any revision, to see what another one would change. It holds
   it to the ledgers of the pinned one, so new cases that are rightly refused show as other numbers
   of refusals, and any change in the text of a case that a ledger names shows as well. To
-  change over to it, read the cases it names, then update the ledgers, `PIN`, the URL above and
-  `crates/straumr-pki/NOTICE`. A test of the gate holds the last two to `PIN`.
+  change over to it, read the cases it names, then update the ledgers, `limbo-pin.json`, its entry in
+  `SHA256SUMS`, the URL above and `crates/straumr-pki/NOTICE`.
 - `limbo_live` compares the pinned file and judges the cases that leave the time to the clock at the
   present time of the machine, read once for the run.
 

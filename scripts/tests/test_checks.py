@@ -21,38 +21,33 @@ import check_workspace as workspace
 import ci_doctest_runner as runner
 import ci_required_tests as required
 import fuzz_runner as fuzz
+import test_protocol
 import notes_entries as notes
-from check_vectors import crypto, mldsa_pin_errors, shared_pem_errors
+from check_vectors import converter_errors, crypto, limbo_errors, mldsa_pin_errors, origin_errors, suffix
 import vectors
-
-
-def scratch():
-    directory = Path(tempfile.gettempdir()).resolve(strict=True)
-    build = Path(workspace.os.environ.get("CARGO_TARGET_DIR", release.ROOT / "target"))
-    for excluded in (release.ROOT, build):
-        if directory.is_relative_to(excluded.resolve()):
-            raise ValueError(f"scratch directory inside {excluded}")
-    return directory
+from test_scratch import SETTING, main as scratch_main, run_directory, scratch
 
 
 class Checks(unittest.TestCase):
-    def test_shared_keys_have_readers_in_crypto(self):
-        first = 'pub const RSA_2048: &str =\n    include_str!("../testdata/a.pem");'
-        reader = "straumr_test_base::pem::RSA_2048"
-        root = 'pub const ROOT_PEM: &str = include_str!("../testdata/ed25519_refusal_root.pem");'
-        tls = "straumr_test_base::pem::ROOT_PEM"
-        self.assertEqual(list(shared_pem_errors(reader, first + root, tls)), [])
-        self.assertTrue(list(shared_pem_errors(reader, first, tls)))
-        self.assertTrue(list(shared_pem_errors(reader, first + root, tls + "_OTHER")))
-        for source, declarations in [
-            (reader + "_B", first),
-            ("pem::RSA_2048", first),
-            ("", first),
-            (reader, first.replace("pub const", "static")),
-            (reader + " " + reader + "_B", first + "\n" + first.replace("2048", "2048_B")),
-        ]:
-            with self.subTest(source=source, declarations=declarations):
-                self.assertTrue(list(shared_pem_errors(source, declarations + root, tls)))
+    def test_converter_inventory_rejects_extra_missing_and_repeated_files(self):
+        expected = {"wycheproof/a.txt", "wycheproof/ab.txt", "mldsa/full.bin"}
+        self.assertEqual(list(converter_errors(["ab", "a"], expected)), [])
+        for inputs in (["ab"], ["a", "ab", "c"], ["a", "ab", "a"]):
+            self.assertTrue(list(converter_errors(inputs, expected)))
+
+    def test_suffix_origin_binds_rules_and_input(self):
+        table = '    "example",\n'
+        record = suffix.origin("a" * 40, "2026-01-01", "b" * 64, table)
+        self.assertEqual(list(origin_errors(record, "// header\r\n" + table.replace("\n", "\r\n"))), [])
+        self.assertTrue(list(origin_errors(record, table * 2)))
+        for field, value in (("revision", "c" * 40), ("date", "2026-01-02"), ("input_sha256", "d" * 64)):
+            self.assertTrue(list(origin_errors({**record, field: value}, table)))
+
+    def test_limbo_origin_requires_full_pins_and_utc(self):
+        pin = dict(revision="a" * 40, sha256="b" * 64, excepted="c" * 64, instant="2026-01-01T12:00:00Z")
+        self.assertEqual(list(limbo_errors(pin)), [])
+        for field in pin:
+            self.assertTrue(list(limbo_errors({**pin, field: pin[field][:-1]})))
 
     def test_mldsa_pins_are_bound_to_filenames(self):
         sample, full = "a" * 64, "b" * 64
@@ -351,6 +346,19 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 workspace.cpu_profiles(wrong)
 
+    def test_bench_masks_follow_shared_profiles(self):
+        levels = workspace.cpu_profiles((release.ROOT / workspace.CPU_PROFILES).read_text(encoding="utf-8"))
+        self.assertEqual(levels["host"], "unmasked")
+        table = workspace.read(release.ROOT / "devtools/bench/catalog/benches-crypto.toml")
+        mask = table["bench_params"]["crypto_mask"]["mask"]
+        self.assertFalse(list(workspace.mask_errors(mask, levels)))
+        self.assertTrue(list(workspace.mask_errors(mask, levels | {"host": "arm"})))
+        choices = mask["choices"]
+        for bad in [choices[1:], choices[:-1], choices + ["host"], choices + ["neon-only"],
+                    choices + ["portable"], choices + ["mystery"]]:
+            self.assertTrue(list(workspace.mask_errors(mask | {"choices": bad}, levels)))
+        self.assertTrue(list(workspace.mask_errors(mask | {"default": "portable"}, levels)))
+
     def test_environment_of_lanes_and_guide(self):
         rows = {"STRAUMR_NATIVE_BUILD": "Unset or `1`. Text.", "STRAUMR_TEST_CPU": "A level.", "STRAUMR_EXPECT_CPU": "A level."}
         source = "".join(f'"{name}"' for name in rows)
@@ -363,13 +371,14 @@ class Checks(unittest.TestCase):
             }
             def read(path):
                 if path == workspace.CPU_PROFILES:
-                    return 'profiles! { shared PORTABLE "portable" [], shared HASWELL "haswell" ["avx2"], }'
+                    return 'profiles! { shared PORTABLE "portable" [], shared HASWELL "haswell" ["avx2"], arm NEON "neon" [], unmasked HOST "host" [], }'
                 return guide if path.endswith(".md") else source
             return list(workspace.environment_errors(config, read))
 
         for env, wrong in [
             ({}, 0), ({"STRAUMR_NATIVE_BUILD": "1", "STRAUMR_TEST_CPU": "haswell", "CARGO_TERM_COLOR": "0"}, 0),
             ({"STRAUMR_NATIVE_BUILD": "0"}, 1), ({"STRAUMR_NATIVE_BUILD": ""}, 1),
+            ({"STRAUMR_TEST_CPU": "host"}, 0), ({"STRAUMR_TEST_CPU": "neon"}, 1),
             ({"STRAUMR_TEST_CPU": ""}, 1), ({"STRAUMR_TEST_CPU": "none"}, 1), ({"STRAUMR_TEST_CPU2": "haswell"}, 1),
             ({"STRAUMR_EXPECT_CPU": "haswell"}, 1),
         ]:
@@ -562,12 +571,43 @@ class Checks(unittest.TestCase):
                 self.assertEqual(required.main(), 2)
 
     def test_scratch_excludes_build_and_checkout(self):
-        with patch.object(tempfile, "gettempdir", return_value=str(release.ROOT)):
-            with self.assertRaises(ValueError):
-                scratch()
-        with patch.dict(workspace.os.environ, CARGO_TARGET_DIR=tempfile.gettempdir()):
-            with self.assertRaises(ValueError):
-                scratch()
+        env = workspace.os.environ
+        with patch.dict(env, {SETTING: str(release.ROOT)}), self.assertRaises(ValueError):
+            scratch()
+        with patch.dict(env, {SETTING: "."}), self.assertRaises(ValueError):
+            scratch()
+        with patch.dict(env, TMPDIR=str(release.ROOT)), self.assertRaises(ValueError):
+            env.pop(SETTING, None)
+            scratch()
+        with run_directory() as root, patch.dict(env, {SETTING: root}):
+            for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+                with self.subTest(key=key), patch.dict(env, {key: root}), self.assertRaises(ValueError):
+                    scratch()
+            home = Path(root) / "cargo"
+            home.mkdir()
+            with patch.dict(env, CARGO_HOME=str(home)):
+                for key in ("target-dir", "build-dir"):
+                    (home / "config.toml").write_text(f'[build]\n{key} = "."\n', encoding="utf-8")
+                    with self.subTest(key=key), self.assertRaises(ValueError):
+                        scratch()
+
+    def test_only_the_owned_run_is_collected(self):
+        with run_directory() as other:
+            neighbor = Path(other) / "str-1-0"
+            neighbor.mkdir()
+
+            def gate(command, *, env):
+                self.assertEqual(command, ["brokkr", "check"])
+                run = Path(env[SETTING])
+                abandoned = run / neighbor.name
+                abandoned.mkdir()
+                (abandoned / "partial").write_bytes(b"child output")
+                return subprocess.CompletedProcess(command, 1)
+
+            with patch.object(subprocess, "run", side_effect=gate) as start:
+                self.assertEqual(scratch_main(["check"]), 1)
+            self.assertFalse(Path(start.call_args.kwargs["env"][SETTING]).exists())
+            self.assertTrue(neighbor.is_dir())
 
     def test_instrument_guards(self):
         for text in ("const PATIENCE: Duration = duration();", "command.spawn()", "#!/bin/sh", "ip link set lo up"):
@@ -963,7 +1003,9 @@ class Checks(unittest.TestCase):
             (["test-validity-owner"], [("Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), Time::utc(2030, 1, 1, 0, 0, 0))", 1)]),
             (["test-pem-owner"], [('include_str!("ed25519_refusal_root.pem")', 1),('include_bytes!("rsa2048_test_a.pem")', 1),
                                   ('crypto_data!("rsa2048_composite_factor.pem")', 1),
-                                  ('"rsa512_selfsigned_cert.pem"', 0)]),
+                                  ('"rsa512_selfsigned_cert.pem"', 1),
+                                  ('"params-prime256v1.der"', 1), ('"rfc8448_client_hello.hex"', 1),
+                                  ('"params-secp112r1.der"', 0)]),
             (["crypto-source-owner"], [('#[path = "../../straumr-crypto/src/test_util.rs"]', 1),
                                        ('use straumr_test_crypto::drbg;', 0)]),
             (["server-test-harness-owner"], [("struct Running {", 1)]),
@@ -1393,9 +1435,12 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fuzz.packages(root)
 
+    def test_fuzz_runner_protocol(self):
+        test_protocol.check()
+
     def test_fuzz_cpu_override(self):
         with patch.object(fuzz, "targets") as listing:
-            for level in ("", "portable", "host"):
+            for level in ("", "portable", "host", "unknown", fuzz.os.fsdecode(b"host\xff")):
                 with patch.dict(fuzz.os.environ, STRAUMR_TEST_CPU=level):
                     for args in (["run", "--all"], ["run", "x", "--again"], ["minimise", "x"]):
                         with self.assertRaisesRegex(SystemExit, "STRAUMR_TEST_CPU"):
@@ -1480,27 +1525,24 @@ class Checks(unittest.TestCase):
     def test_what_fuzzers_take_by_path_is_among_their_sources(self):
         """Modules and data of other packages. Cargo knows none of these, so a run would not be known to be old."""
         site = re.compile(r"^\s*#\[path\s*=\s*([^\]]*)\]|\binclude(?:_str|_bytes)?!\(\s*((?:[^()]|\([^()]*\))*?)\s*\)", re.MULTILINE)
-        macro = re.compile(r'crypto_data!\("([^"]+)"\)')
-        outside = 0
         for name in fuzz.packages(fuzz.ROOT).values():
             directory = f"devtools/{name}"
             paths = fuzz.sources(fuzz.ROOT / directory)
             tracked = set(fuzz.git("ls-files", "--cached", "--others", "--exclude-standard", "--", *paths).stdout.splitlines())
+            if name == "fuzz":
+                data = fuzz.ROOT / "crates/straumr-test-base/testdata"
+                self.assertIn("crates/straumr-test-base", paths)
+                for file in data.iterdir():
+                    self.assertIn(file.relative_to(fuzz.ROOT).as_posix(), tracked)
             own = [path for path in paths if path.startswith(("devtools/", "crates/straumr-test-http1", "crates/straumr-test-ws"))]
             for path in own:
                 for source in (fuzz.ROOT / path).glob("src/**/*.rs"):
                     for match in site.finditer(source.read_text(encoding="utf-8")):
                         argument = match[1] or match[2]
                         with self.subTest(source=source, argument=argument):
-                            if data := macro.fullmatch(argument):
-                                file = fuzz.ROOT / "crates/straumr-crypto/testdata" / data[1]
-                            else:
-                                self.assertRegex(argument, r'^"[^"]+"$', "a form that this test does not know")
-                                file = (source.parent / argument.strip('"')).resolve()
+                            self.assertRegex(argument, r'^"[^"]+"$', "a form that this test does not know")
+                            file = (source.parent / argument.strip('"')).resolve()
                             self.assertIn(file.relative_to(fuzz.ROOT).as_posix(), tracked)
-                            outside += not file.is_relative_to(fuzz.ROOT / path)
-        # The encoder of the server, and test data of straumr-crypto, straumr-pki and straumr-tls.
-        self.assertGreaterEqual(outside, 3)
 
     def test_historical_seconds_are_independent_of_the_engine(self):
         with tempfile.TemporaryDirectory(dir=scratch()) as folder, patch.object(fuzz, "ROOT", Path(folder)):
@@ -1697,10 +1739,7 @@ class NotesEntries(unittest.TestCase):
 
     def setUp(self):
         # The script finds the notes beside its own directory, so a copy of it works on these.
-        # The directory is in the checkout, ignored by git.
-        parent = release.ROOT / "data/scratch"
-        parent.mkdir(parents=True, exist_ok=True)
-        directory = tempfile.TemporaryDirectory(dir=parent)
+        directory = tempfile.TemporaryDirectory(dir=scratch())
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         (root / "scripts").mkdir()

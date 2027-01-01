@@ -1636,6 +1636,7 @@ name = "straumr-fuzz-engine"
 version = "0.0.0"
 dependencies = [
  "straumr-base",
+ "straumr-crypto",
  "straumr-host",
  "straumr-test-base",
  "straumr-test-wait",
@@ -1710,6 +1711,15 @@ dependencies = [
  "straumr-test-base",
  "straumr-test-http1",
  "straumr-test-support",
+ "straumr-test-wire",
+]
+
+[[package]]
+name = "straumr-live"
+version = "0.0.0"
+dependencies = [
+ "crc32fast",
+ "straumr-test-wait",
  "straumr-test-wire",
 ]
 

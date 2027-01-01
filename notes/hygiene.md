@@ -50,7 +50,7 @@ What follows from this for the two reports:
 - B4.1: functions that return a `Result` panic on the clock or deadline of a caller.
 - B11.1: SFTP prefers `/usr/bin/ssh` to the PATH that a caller has set, and passwords need a `printenv` in
   one of two fixed places.
-- A2.7, A2.8, A2.9: unit tests of published crates do not compile from the package.
+- A2.8, A2.9: unit tests of published crates do not compile from the package.
 - C: a test fails or passes by what is installed here.
 
 ## Part A. Files read as text, and ways round the module system
@@ -93,63 +93,14 @@ directory like this.
 `proxy/src/pac/script.rs:40` (`prelude.js`). JavaScript evaluated by the PAC engine. A Rust string
 literal would only lose highlighting and tooling. Packaged.
 
-#### A2.4 Build-script output - 4, tooling for tests (unpublished), JUSTIFIED
-
-`test-compiler/src/lib.rs:4,5,6,7` read files that `build.rs` writes to `OUT_DIR`. The usual
-channel, `cargo::rustc-env`, is banned (textlint `build-scripts-set-no-rustc-env`: it recompiles
-the whole graph), and the usual alternative, generated Rust, needs `include!`, also banned.
-Reading at run time would not work for the `const` items. Without them the CPU tests cannot know
-which compiler and target features built them.
-
-#### A2.5 Test vectors and fixtures of the crate's own testdata - 23, tests, JUSTIFIED
-
-- crypto: `ec/parameters.rs:175` (macro with 24 invocations), `ec/parameters.rs:240`,
-  `mlkem/tests.rs:38` (macro with 10 invocations), `mlkem/tests/interop.rs:3`
-- pki: `pki/verify/tests.rs:21`, `x509/cert/tests.rs:1590`, `x509/cert/tests/pss.rs:344,348`
-- tls (`src/tls/`): `conn/sign/tests.rs:410,413,416`,
-  `connection/tests/authentication.rs:906,907,910`, `connection/tests/client_hellos.rs:52,55`,
-  `connection/tests/options.rs:32,33`, `crypto/aead.rs:239,242,253,256,269`
-
-External or OpenSSL-made bytes. As literals they would lose their provenance and the SHA-256 pins
-that `scripts/check_vectors.py` checks. The packaged crate's unit tests do not compile without the
-files; `docs/lints.md` ("Package file inventory") accepts that. The alternative, run-time loading
-as the ML-DSA vectors do, would change that and is a separate decision.
-
-#### A2.6 Shared fixture constants - 6, test kit (unpublished), JUSTIFIED
-
-`test-base/src/pem.rs:3,4,5,6,7,13`. The single home of shared keys, held by the textlint
-`test-pem-owner`. `check_vectors.py` parses these declarations by regex (see 5).
-
-#### A2.7 Another crate's testdata - 6, tests and tooling, HACK
-
-| Site | Takes |
-|---|---|
-| `tls/src/tls/connection/tests/options.rs:323` | pki `rsa512_selfsigned_cert.pem` |
-| `tls/src/tls/identity.rs:1055` | same |
-| `tls/src/tls/identity/signing/tests.rs:249` | same |
-| `devtools/fuzz/src/fixtures.rs:57` | same |
-| `devtools/fuzz/src/fixtures.rs:54` | tls `rfc8448_client_hello.hex` |
-| `devtools/fuzz/src/fixtures.rs:42` | crypto `ec-explicit/params-prime256v1.der` |
-
-It gets round the crate boundary: moving a file in one crate breaks another. The tls unit tests
-include files that no tls package can contain. Replacement: constants in `straumr-test-base`
-(as `pem.rs` already does for keys), with the file moved to its testdata; the owner's tests use
-the same constant. `a9297d29` ("Centralize sibling PEM fixture paths in test support") did this
-for keys; these were left or came later. The script test
-`test_what_fuzzers_take_by_path_is_among_their_sources` knows these fuzz sites and asserts at
-least three outside paths, so it changes with them.
-
-#### A2.8 Source code read as text by tests - 32, tests, HACK
+#### A2.8 Source code read as text by tests - 24, tests, HACK
 
 | Site | What is asserted | Replacement |
 |---|---|---|
-| `crypto/src/tests/wycheproof/common.rs:414` | parses the `INCLUDE` list of `tools/wycheproof/convert.py` | one list of vector files in Rust; the fixtures script checks the converter against the files |
-| same, `:438,439,440,441,442,443` | tokenizes six suite sources to see that each vector file is used | suites register their files through one macro or enum; the test iterates it |
 | `family-tests/tests/log.rs:225` | nothing: the file is just a long string | `"y".repeat(N)` |
 | `host/src/process/supervision.rs:972` | a doc comment in `../telemetry.rs` says certain words | assert on behaviour and constants; delete the comment check |
 | `http/src/client/defaults_tests.rs:108,109,152` | `Default:` lines of rustdoc in `config.rs`, `limits.rs` | delete, or generate both the rustdoc figure and the guide table from the constants |
 | same, `:112,130,258` | the same in `straumr-dial/src/socket/{options,dns}.rs` (another crate) | the assertion belongs in straumr-dial, then as above |
-| `pki/src/ident/public_suffix.rs:120` | hash of the generated table equals its header | move to `check_vectors.py` (provenance of a generated file) |
 | `proxy/src/tuning.rs:265,360,383` | rustdoc and message texts of `connector/settings.rs`, `error/worker.rs`, `error/script.rs` | assert on the produced message; delete doc checks |
 | `proxy/tests/suite/settings.rs:13,14` | rustdoc of `connector/settings.rs`, `resolver/builder.rs` | delete, or generate |
 | `server/src/tls/aging.rs:111` | `../model.rs` contains a sentence | delete |
@@ -161,12 +112,12 @@ are held to it here", header of `defaults_tests.rs`). The intent is sound; the m
 it tests spelling, breaks on rewrapping, and reaches across crates. Without it nothing holds those
 comments to the code. The proposed replacements are directions; each assertion needs its own
 reading, which I did not do for all of them. Packaging: these are unit tests in `src/`
-(except proxy `tests/`); the ones that reach `tools/` or a sibling crate cannot compile from the
+(except proxy `tests/`); the ones that reach a sibling crate cannot compile from the
 package.
 
-#### A2.9 Docs, README and NOTICE read as text by tests - 23
+#### A2.9 Docs and README read as text by tests - 20
 
-HACK (20), phrases of prose asserted:
+HACK (17), phrases of prose asserted:
 
 - `test-support/src/guide.rs:4,5` (`GUIDE`, `SECURITY`: the hub, used from many crates)
 - `family-tests/tests/settings.rs:202` (straumr-http's README, another crate)
@@ -175,9 +126,6 @@ HACK (20), phrases of prose asserted:
 - `proxy/src/down/tests.rs:504`, `proxy/src/tuning.rs:264,380`, `proxy/tests/suite/settings.rs:15`
 - `server/src/tuning/guide_tests.rs:297`
 - `tls/src/stream/limits/tests.rs:7`, `tls/src/tls/limits/tests.rs:9,16`
-- `pki/tests/limbo/tests.rs:6` (`docs/test-environment.md`)
-- `pki/tests/limbo/tests.rs:13`, `pki/src/ident/public_suffix.rs:148` (NOTICE revision): move both
-  to `check_vectors.py`, which already reads NOTICE
 
 UNSURE (3), tables compared with code: `crypto/src/keys/pbes2/tests.rs:113`,
 `family-tests/tests/proxy_variables.rs:16` (runs each row as a test case),
@@ -195,18 +143,6 @@ They go or stay with this decision.
 Packaging: a `docs/` path never ships, so each such unit test in a published `src/` fails to
 compile from the package. README and NOTICE paths inside the own crate are fine.
 
-#### A2.10 Devtools fuzz inventories and seeds - 7, tooling, UNSURE
-
-- `devtools/fuzz/src/main.rs:136,137`, `devtools/fuzz-ws/src/main.rs:49,50`
-  (`milestones.txt`, `regressions.txt`). Decides: whether the engine may load them at run time.
-  The callers already pass it `CARGO_MANIFEST_DIR`.
-- `devtools/fuzz-ws/src/losses.rs:1554`, `devtools/fuzz-ws/src/pump.rs:1847` (a saved regression
-  input as a named seed). Decides: whether replaying the regressions directory already covers
-  what the named seed is for. If so, delete.
-- `devtools/fuzz-engine/tests/inventory/main.rs:33` (`readers.txt`). A hand-kept list that a check
-  takes as input. Decides: whether it can be derived; if not, a Rust const is the same thing
-  without the include.
-
 #### A2.11 Other data files - 4
 
 | Site | Verdict | Reason |
@@ -215,12 +151,6 @@ compile from the package. README and NOTICE paths inside the own crate are fine.
 | `ws/tests/node.rs:19` (`node.mjs`, passed with `-e`) | JUSTIFIED | source of a foreign peer. `http/tests/interop.rs:26` passes a path instead; one way should win |
 | `test-wait/src/patience/tests.rs:6` (`patience.txt`) | UNSURE | one table for the Rust test and `scripts/tests/test_checks.py`; decides: whether the two implementations can become one |
 | `pki/tests/limbo/ledger.rs:28` (`limbo-policy.txt`) | UNSURE | a data ledger; decides: whether it is better as a typed Rust table |
-
-#### A2.12 The remaining one - UNSURE
-
-`crypto/src/ec/parameters.rs:216` includes `testdata/SHA256SUMS` to assert that the 24 invocations
-of 2.5 equal the pinned files. Decides: whether `check_vectors.py` can make that comparison; it
-requires files to be named in source, but these names are built with `concat!`.
 
 ### A3. `#[path]` (128 uses)
 
@@ -293,10 +223,7 @@ so that plain `mod` works where it is used.
 | `pki/src/roots/tests.rs:283`, `test-base/src/pem.rs:10` (`TEST_ROOT`) | OS and OpenSSL need a file path | JUSTIFIED |
 | `proxy/tests/kde.rs:8`, `http/tests/interop.rs:26` | a config directory, a peer script | JUSTIFIED |
 | `devtools/bench/src/manifest.rs:181`, `plan.rs:174` | bench fixtures | JUSTIFIED |
-| `devtools/fuzz/src/main.rs:127,135`, `fuzz-ws/src/main.rs:40,48`, `fuzz-engine/src/run.rs:396` | corpus and repository root for the fuzzer | JUSTIFIED |
 | `test-base/src/scratch.rs:28`, `scratch/tests.rs:24` | refuses scratch inside the checkout; reads nothing | JUSTIFIED |
-| `devtools/fuzz-engine/tests/inventory/main.rs:37,133` | reads every crate's manifest and parses all sources with `syn` (`source.rs:69-108`, `progress.rs:77`) | UNSURE: a lint written as a Rust test. It parses the AST, not text. Decides: whether such checks belong in script checks |
-| `devtools/fuzz-engine/src/cli.rs:281` | a cargo test runs `../fuzz-runner/test_protocol.py` | UNSURE: decides: whether a script check can run it |
 
 Nothing else of interest: `file!()` is used in `base/src/lock.rs:631` and
 `family-tests/tests/log.rs:169` for locations, not reads; `env!` otherwise names a built binary or
@@ -310,7 +237,6 @@ JUSTIFIED (`check_package_files.py`, `check_release.py`, `check_deps.py`, `bench
 These go further and match Rust source or doc wording by regex, and are UNSURE; in each case it
 decides whether the compiler or a generated file can state the fact instead:
 
-- `check_vectors.py` parses `pem.rs` declarations (lines 31-43): a change of spelling breaks it
 - `check_tls_evidence.py`: regex over limit sources of tls and pki, and a table of exact
   sentences in docs and sources (the script twin of 2.8)
 - `ci_required_tests.py` (`check_sources`, `check_probe`): test names parsed from sources
@@ -467,12 +393,6 @@ Searched: `env::var`/`var_os`/`split_paths`, `const`/`static` durations and size
 - `crates/straumr-tls/src/connector.rs:267` (also doc `:84`) and `crates/straumr-http-core/src/scheme.rs:8-13` (`Transport::default_port`). Duplicated because tls does not depend on http-core; the `tls-limits-owner` textlint excepts it. Nothing ties them; the value cannot drift in practice. Shape: move scheme defaults to straumr-base, or keep with a family test.
 - Related, held and left: ALPN names in `straumr-tls/src/lib.rs` and `straumr-http-core/src/protocol.rs` (a dial test and textlints); session output 32 MiB in `server/src/tuning.rs:161` and `ws/src/tuning.rs:45` (held by `server/src/tuning/guide_tests.rs`).
 
-#### B1.5 `STRAUMR_TEST_CPU` is read by more than one parser (diverged in meaning)
-- Owner `crates/straumr-crypto/src/cpu/process.rs:23`: unknown or empty fails.
-- `devtools/fuzz-engine/src/watchdog.rs:29,:137`: `env::var(CPU).unwrap_or_else(|_| "host")`, so a non-Unicode value is silently "host"; `:269` tests presence.
-- `devtools/fuzz-runner/fuzz_runner.py:325` refuses presence, even empty. Level lists also in `watchdog.rs:32`, the `crypto-*-cpu` and `tls-probe*` sweeps of `brokkr.toml`, `scripts/ci_required_tests.py:154`, `scripts/check_workspace.py:531`, `devtools/bench/catalog/benches-crypto.toml:45`.
-- Shape: one level list exported by straumr-crypto (the probe build), and the engine matching only `NotPresent` as "host". Script copies need a check that compares them with that list.
-
 #### B1.6 Redaction of header names in `Debug` (diverged in form)
 - `crates/straumr-http-core/src/redact.rs:20,31-54` (8 items, names up to 64 and tokens, shows the length otherwise).
 - `crates/straumr-http/src/request.rs:66-68` (8, 64, shows `..`, hides names of sensitive values).
@@ -483,7 +403,6 @@ Searched: `env::var`/`var_os`/`split_paths`, `const`/`static` durations and size
 - `BROKKR_MARKER_FIFO`: `devtools/bench/src/process.rs:93`, `sftp/idle.rs:191`, `sftp/open.rs:82,280`, `window.rs:27` (external name, owned by brokkr; one const in `window.rs` and one `scrub(Command)` helper would do).
 - `bench-bootstrap begin`/`end`: `devtools/bench/src/network.rs:37`, `main.rs:37`, `catalog/binding.lua:25-26`. A change in one side silently stops the Lua filter (inferred).
 - `SKIPPED:`: `crates/straumr-test-base/src/lib.rs:26`, `scripts/ci_required_tests.py:28` (held by a script test).
-- "Scratch outside checkout and build": `crates/straumr-test-base/src/scratch.rs:19-45` and `scripts/tests/test_checks.py:30-35` (two languages, see 11.2).
 - Enforce: a script check comparing the two spellings; the Rust and Python/Lua copies must stay duplicated.
 
 Not findings: wpad test literals pin `HostFile::path` on purpose; the proxy helper and SFTP environment allowlists serve different programs.
@@ -582,9 +501,6 @@ Bounded: proxy down list (1024), nonces (16), logins (`proxy/src/logins.rs:179-1
 - `crates/straumr-proxy/src/pac/script/program.rs:104-117` limits loop iterations and recursion, not memory; documented in docs/proxy-discovery.md and docs/security.md; known as straumr#241, which has the engines that were looked at. A WPAD-served script can exhaust the application.
 - Shape (rewrite, worth it): an engine of our own for the PAC subset with an allocation budget, or a child process with a memory limit. Enforce: a test script that allocates without end must be refused.
 
-#### B8.2 Test scratch left by killed tests
-- `crates/straumr-test-base/src/scratch.rs:88-108` removes on drop only; a killed or aborted test leaves `str-PID-N` directories in the temp directory, and nothing sweeps. After PID reuse, 64 names are tried (`:68-80`). Shape: see 11.2; with a root of our own the gate can empty it.
-
 ### B9. Secrets in diagnostics
 
 Searched: hand-written and derived `Debug` on configuration, credential and request types; event fields; error `Display`.
@@ -608,11 +524,6 @@ Searched: absolute path literals, `cfg!(unix|windows|target_os)` sites that pick
 - `:124`: `printenv` only at `/usr/bin/printenv` or `/bin/printenv`; on NixOS neither exists (inferred), and password auth is refused with `NoBuiltInAskpass`.
 - `crates/straumr-sftp/tests/suite/openssh.rs:45` repeats `/usr/bin/ssh`.
 - Shape: our own askpass answer mechanism (no external program), and let an explicit `environment` PATH beat the fixed path. Enforce: tests with a relocated layout; textlint on `"/usr/` in production with named owners.
-
-#### B11.2 Test scratch assumes the system temp directory and an env-named build directory
-- `crates/straumr-test-base/src/scratch.rs:52` `std::env::temp_dir()`; `:28-41` refuses only the checkout and `CARGO_TARGET_DIR`, not `CARGO_BUILD_BUILD_DIR` or a `build.target-dir` from config (`devtools/fuzz*/.cargo/config.toml` set `../../target/fuzz*`; inside the checkout, so covered here, but a user's global config is not). `scripts/tests/test_checks.py:30-35` has the same gap. Its tests of `notes_entries.py` put their copies under `data/scratch` in the checkout.
-- On a developer's machine this writes to `/tmp`, which the user's rules forbid to agents, and fails by design where TMPDIR is inside the checkout or too long for a socket name.
-- Shape: one scratch root named by the gate (for example `STRAUMR_TEST_SCRATCH` under the user's cache or runtime directory), owned and emptied by it, with temp as the stated fallback. Enforce: the existing textlint on `temp_dir` with this as the sole owner.
 
 #### B11.3 Helper locale `C.UTF-8`
 - `crates/straumr-proxy/src/helpers/process.rs:78` `LC_ALL=C.UTF-8`. Where the libc has no such locale the helper falls back to C (inferred), and non-ASCII proxy settings can come out altered. Shape: state the requirement, or check the decoding failure names the locale. Not mechanically holdable.
@@ -684,35 +595,22 @@ sftp-server and ssh-keygen.
 - proxy `src/helpers/process.rs`: about a dozen `run("sh", ..)` between lines 263 and 454, a script at 354
 - proxy `tests/diagnostics.rs:794,1077`, `tests/suite/discovery.rs:330`
 - sftp `tests/suite/on_tokio/process.rs:17`, `tests/suite/openssh.rs:373`
-- test-base `src/tools/tests.rs:43,92,95`
 
-They play a program that hangs, closes its output, floods it, or dies. `straumr-test-wait/src/child.rs:66`
-starts the test program itself again as a child, and that child can play all of these in Rust. Where the
-product insists on a path to a program, the path is that of one that we build. `mkfifo`, `kill`, `id`,
-`sleep`, `cat` and `true` go the same way, or are a system call.
+Use `straumr_test_base::program::install` with `Action` for product arguments and
+`program::fifo` for named pipes. The libtest child filter is for re-running tests.
 
 ### C3. Real programs as the other side
 
-OpenSSL, Node, curl, gzip, zstd and OpenSSH. Their worth is that we did not write them. To keep that
-without the host:
-- **Recorded exchanges.** The bytes of a real exchange are saved with the program, its version and the
-  command that made them, and the tests replay them. Entropy and clocks are fixed in tests, so that our
-  side sends the same bytes each time. A recording is made again when we change what we send, by a tool in
-  `devtools/` that the gate never runs. A replay that no longer fits must fail loudly.
-- **The live run** is a step of its own before a release, in `reference/releasing.md`, against named
-  versions. What today's tests cover goes there and is not lost.
-- What only decodes our output (gzip, zstd) has independent decoders in `straumr-test-wire` already, by
-  what AGENTS.md says of it. To be verified.
-- The client of SFTP runs the system's `ssh`, so that its command line meets a real one is part of the
-  product: that is the live run, which takes in straumr#245 (OpenSSH 10.7). With straumr#251 it becomes a
-  run of our own client against a real sshd. The gate speaks with a peer of our own, such as `sftp_peer` of
-  straumr-family-tests.
+06-12 and SSH still have to migrate the cases in `devtools/live/src/required.rs`.
+Follow `devtools/live/README.md` for ownership, capture and commands. For each old test
+list the observation retained in the gate and the real peer case. Keep fresh key acceptance
+live. For gzip and zstd, 09 must check decoded prefixes and complete nonempty members
+separately with the independent readers in test-wire. For SFTP preserve the protocol
+outcomes over our own SSH client, including the OpenSSH 10.7 run of straumr#245.
+24 adds the live run against named versions to `reference/releasing.md`.
 
 ### C4. Tools
 
-- `devtools/fuzz-engine/src/cli.rs:278`: a cargo test runs a Python script. It becomes a script check.
-- `straumr-test-compiler` (`build.rs:9`, `src/lib.rs:18,28`) asks `rustc` what it turns on for a CPU. It is the
-  compiler that built the test, and no other program of the host.
 - `crypto/src/memcheck.rs:157` starts Valgrind, by hand only. It is not in the gate and stays.
 - `pki/src/system/macos/decision.rs:799` starts `xcrun`, `tls/src/tls/keylog/windows.rs:445,539` `icacls`. Not
   compiled here. The same rule holds for them.
@@ -739,19 +637,17 @@ says so here.
 |---|---|---|
 | straumr#26 | all, 24 | All three CI workflows failed to build on 2026-12-31. Best fixed before the briefs move test targets, or old failures and new ones cannot be told apart. |
 | straumr#4, straumr#242 | 08 | The survey in tls `tests/survey.rs` is due in mid-January and early March. Keep it runnable, and correct the command in #4 if a name or target changes. |
-| straumr#24, straumr#224 | 04, 06, 08, 09 | Lists of commands with test filters, for other machines. Correct them when a test moves. |
+| straumr#24, straumr#224 | 06, 08, 09 | Lists of commands with test filters, for other machines. Correct them when a test moves. |
 | straumr#33 | none | Threads that stay behind on Windows while a descendant holds the pipes. Ends with straumr#251. |
 | straumr#95 | 09, 24 | What the next macOS run has to show of the server. It names tests and files. |
 | straumr#221 | 11 | A forwarding test failed once. Its helper `own` loses the error, so let it print the error before the suite is moved. |
 | straumr#222 | 19, and 05, 20, 21 by file | I/O causes that can panic on their last drop, in the error types of most crates. Not at the same time as 19. |
-| straumr#223 | 04, 08 | A TLS probe test fails where there are no accelerated kernels. Small enough to take along. |
 | straumr#227, straumr#228 | 17 | Extra roots on Windows and macOS. #228 changes the same constructor of `SystemTrust`. |
 | straumr#239 | 23 | The script cache hashes an inline script whole for each lookup. Another engine would change it. |
 | straumr#240 | none | Its second half, how the messages of `ssh` are collected, ends with straumr#251. |
 | straumr#241 | 23 | The same work as B8.1. The brief closes it. |
 | straumr#245 | 02, 10, 24 | The run against OpenSSH 10.7 belongs in the live run. |
 | straumr#246 | 24 | What the changelog misses. Changes of public API by 05 and 17-23 go in as well. |
-| straumr#247 | 04 | Two fuzz targets without a passing run. Keep the targets and commands that it names. |
 | straumr#251 | 05, 10, 22 | Our own SSH client in place of the system's `ssh`. Takes the SFTP half out of 05, most of 10, and all of 22. |
 
 ### One order for this plan and the SSH client
@@ -778,10 +674,9 @@ From the same review. **They win over the briefs below**, so read the row of you
 
 | Brief | Correction |
 |---|---|
-| 01, 05, 11 | The child harness starts the test program again with the harness's own arguments. It cannot stand in for a program that the product calls with its arguments. 01 builds a real helper program, and 05 waits for it. Making a FIFO belongs to the helpers |
+| 05, 11 | Use the built stand-in and FIFO helper in C2. |
 | 02 | Three things are kept apart: replay of bytes, decoding by an independent reader, and the behaviour of a running peer. A recording cannot show that OpenSSL accepts a key that we made just now. Such cases stay live. List what each replaced test showed |
-| 03, 04, 06-08 | 03 and 04 both touch `devtools/fuzz`, and 03 changes files in crypto, pki and tls. Name one owner for `fixtures.rs`, the vector lists and the script tests. If 07 moves the suffix table, `check_release.py` and `reference/releasing.md` change with it |
-| 04 | A question to answer: do the CPU tests need to start `rustc` at all? What this build may use, `cfg!(target_feature = "...")` says at compile time. For another processor there may be no such way but `rustc --print cfg -C target-cpu=NAME`, or a build for that processor whose tests use `cfg!`. Look at what each test asks, use `cfg!` where it is about the build itself, and report what is left that needs `rustc` and why. Starting it is allowed |
+| 07 | If the suffix table moves, move its JSON origin record with it and update `check_vectors.py`, `check_release.py` and `reference/releasing.md` |
 | 09 | The readers for gzip and zstd take empty input as whole, and have verdicts that decide nothing. Check the decoded beginning and the whole end separately, or a test of unfinished streams is lost |
 | 10 | Go by what a test shows and not by its name: `a_short_reply_is_delivered_before_the_last_words` holds a promise about downloads. 10 owns the peer and the tests of lost writes and early replies. The owner of SSH 7 removes the process code and its tests. Agree on the test entry first. The overflow in B1.3 is caught at compile time already, and that check stays. Do not tie the SFTP ceiling to `MAX_WAIT` (B1.2): they are equal by chance |
 | 12 | Three owners if it is split: http, http-core, ws. Headers with 19, clocks with 21 |
@@ -804,7 +699,7 @@ From the same review. **They win over the briefs below**, so read the row of you
 - The scope of a crate includes its tests and manifest. Each owner updates the callers and
   documentation of their change. Schedule edits to the same file in sequence, including
   manifests, Cargo.lock, shared guides and scripts. Hand off the actual paths and test names
-  after moves. In particular, finish 03 before 06-08 change fixture users, 04 before 06 changes
+  after moves. In particular, finish 04 before 06 changes
   CPU modules, and 05 before 10 changes SFTP tests. Run 18 before 17 and 21 where their files overlap. Give 17-23 the affected files as soon as
   their previous owners finish. They need not wait for unrelated crates.
 - 24 owns the final gate configuration, CI, release instructions and common lint cases. Give
@@ -817,35 +712,11 @@ From the same review. **They win over the briefs below**, so read the row of you
 
 ### Shared inputs and tools
 
-**01. Child programs and scratch - test-wait, test-base and the Python scratch helper
-(C2, B1.7, B8.2, B11.2).** Extend the Rust child harness for exit status, blocking, early
-close, flooding, echo and termination. Supply a built executable path where a test must pass
-one to the product. Prove timeout, cleanup and reaping. Give Rust and Python one gate-owned
-scratch convention. Check checkout and configured build roots, short socket paths, concurrent
-runs and leftovers after a killed child. Clean only scratch owned by the run or proven stale.
-Hand the gate setup to 24. Leave removal of HostTool to 24.
-
-**02. Replay and live peers - devtools and shared test-wire support (C3).** Agree with 06-12
-on a recording format, ownership of fixtures and a direct, shell-free way to run each live
-case outside the gate. Supply the recorder and replay support. Record peer version, invocation
-and deterministic inputs, using test credentials only. Prove a changed byte, truncation and
-unexpected trailing data fail. Keep recording explicit. A test cannot refresh its own oracle.
-Give 24 a live-run entry point and a way to identify missing cases.
-
-**03. Shared data and provenance - test-base fixtures, check_vectors.py and A2.7 consumers
-(A2.5-9, A2.12, A5).** Move the three shared inputs once, convert original owners and borrowers,
-and replace the script assumption about three outside paths. Coordinate test-base exports with
-01. Keep vector hashes, EC parameter coverage, suffix data and Limbo origins verifiable from
-data and generator inputs. Remove dependencies on the spelling of pem.rs, comments and NOTICE.
-Give 06 and 07 the resulting data interfaces.
-
-**04. CPU and fuzz tooling - crypto probe, devtools/fuzz*, test-compiler and CPU check scripts
-(A2.4, A2.10, A4, B1.5, C4).** Give supported levels one machine-readable owner. Exercise unset,
-empty, unknown and non-Unicode values separately, preserving the runner's ban on overrides.
-Check profile consumers including the bench catalog. Account for each named seed before
-deduplicating it, resolve inventory ownership and retain structural reader coverage. Move the
-Python protocol run out of the Rust test into script checks. Keep compiler queries tied to the
-building compiler. Verify corpus replay and pass any changed runner commands to 24.
+**02. Finish live peers (C3, phase H).** After 06-12 and SSH register their cases,
+reconcile their old-to-new test mappings with `devtools/live/src/required.rs`. Require
+`brokkr run straumr-live -- audit` and then `brokkr run straumr-live -- all` on the release
+host. Give 24 the peer versions and results, including OpenSSH 10.7 and both ciphers
+against OpenSSH and Go. Keep straumr#245 open until its Linux run is on record.
 
 **05. Program selection - proxy helper lookup (B1.1).** The SFTP half is dropped for
 straumr#251. Keep the rule of the proxy: absolute entries only. Cover empty, relative, absolute
@@ -950,6 +821,11 @@ cases. Keep resource tests bounded. Report any required change to supported scri
 remaining test-base lookup and release reference (A1-2, A7-8, B3.1, C1-5).** Start by
 recording current targets, gate commands and foreign peers. Finish after the other owners
 hand back their paths.
+Use `python3 -IB scripts/test_scratch.py check` for per-run cleanup, with a short
+`STRAUMR_TEST_SCRATCH` parent outside the build and checkout. Give CI the same run
+directory lifetime. The scratch lint covers Cargo temporary paths but misses
+`std::env::temp_dir()` outside the scratch owner. One SFTP test passes it twice
+as a directory argument. Resolve those with the SSH switch before tightening the lint.
 
 1. Reconcile every C1 and C2 entry and search for launches outside HostTool. Remove obsolete
    discovery, skip logic and gate installation steps. Keep build tools, script checks, manual

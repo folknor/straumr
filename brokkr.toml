@@ -155,6 +155,7 @@ packages = [
     "straumr-host",
     "straumr-http",
     "straumr-http-core",
+    "straumr-live",
     "straumr-pki",
     "straumr-proxy",
     "straumr-server",
@@ -346,6 +347,7 @@ packages = [
     "straumr-host",
     "straumr-http",
     "straumr-http-core",
+    "straumr-live",
     "straumr-pki",
     "straumr-proxy",
     "straumr-server",
@@ -1278,6 +1280,7 @@ packages = [
     "straumr-host",
     "straumr-http",
     "straumr-http-core",
+    "straumr-live",
     "straumr-pki",
     "straumr-proxy",
     "straumr-server",
@@ -1357,6 +1360,7 @@ packages = [
     "straumr-host",
     "straumr-http",
     "straumr-http-core",
+    "straumr-live",
     "straumr-pki",
     "straumr-proxy",
     "straumr-server",
@@ -1465,8 +1469,7 @@ match = "last-line"
 stage = "background"
 needs_lock = false
 
-# Script tests write to private directories outside the build. The notes
-# tests put their copies under the ignored data/scratch in the checkout.
+# Script tests, including copies of the notes, use private scratch outside the checkout and build.
 [[script_check]]
 name = "script-tests"
 command = "python3 -IB scripts/tests/test_checks.py"
@@ -2021,12 +2024,12 @@ message = "unwrap it or compare it, or say with // dropped: on the line above wh
 
 [[textlint]]
 name = "test-pem-owner"
-pattern = '\b(?:rsa2048_(?:test_[ab]|composite_factor)|rsa512_selfsigned_key|p256_pkcs8_openssl_default|ed25519_refusal_root)\.pem\b'
+pattern = '\b(?:(?:rsa2048_(?:test_[ab]|composite_factor)|rsa512_selfsigned_(?:key|cert)|p256_pkcs8_openssl_default|ed25519_refusal_root)\.pem|rfc8448_client_hello\.hex|params-prime256v1\.der)\b'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 exclude = ["crates/straumr-test-base/src/pem.rs"]
 region = "string"
-message = "take shared PEM from straumr_test_base::pem or parsed keys from straumr_test_crypto"
+message = "take shared inputs from straumr_test_base::pem or parsed keys from straumr_test_crypto"
 
 [[textlint]]
 name = "crypto-source-owner"
