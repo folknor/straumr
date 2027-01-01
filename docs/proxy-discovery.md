@@ -460,6 +460,12 @@ Two independent settings control the environment.
 Use `settings(SettingsSource::reader(read))` to replace settings reads. A search with
 WPAD still asks `nmcli` for the lease. `SystemSettings::read` captures a fresh session on each call.
 
+The resolver tries absolute directories in order. A permission denial allows a later
+executable to run. If none starts, the denial fails the lookup. When a program starts,
+the debug event `ProxyHelperSelected` gives its query, invocation number, process ID
+and the zero-based position of the directory among the absolute entries. It omits
+paths, arguments and environment values.
+
 A missing helper, inactive NetworkManager (8) or exit 1 (which can mean
 a missing schema or message bus) counts as nothing to read. Other failures
 stop the read, with one retry for vanished NetworkManager profiles. A

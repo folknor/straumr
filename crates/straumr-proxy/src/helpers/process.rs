@@ -40,13 +40,7 @@ pub(crate) fn execute(
     let helper = HelperInvocation::new(query.purpose());
     classify(
         helper,
-        command(
-            helper,
-            environment,
-            query.program().command(),
-            &query.args(),
-            end,
-        ),
+        command(helper, environment, query.program(), &query.args(), end),
     )
 }
 
@@ -59,15 +53,55 @@ pub(crate) fn execute(
 fn command(
     helper: HelperInvocation,
     environment: &HelperEnvironment,
-    name: &str,
+    program: crate::error::SettingsHelper,
     args: &[&str],
     end: &Cutoff,
 ) -> Output {
     if end.expired() {
         return Err(Failure::Deadline);
     }
-    let mut command = Command::new(name);
-    environment.apply(&mut command)?;
+    // Validate the supervisor's clock before any helper is started.
+    let clock = straumr_host::BlockingClock::new(end.clock().clone())
+        .ok_or_else(|| Failure::Wait(io::ErrorKind::InvalidInput.into()))?;
+    let search = environment.search()?;
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let until = end.clone();
+    let (_cancel_on_return, cancel) = cancellation();
+    aside(end, &HELPERS, move |slot| {
+        let mut denied = None;
+        for (index, mut command) in search.commands(program).enumerate() {
+            if until.expired() {
+                return Err(Failure::Deadline);
+            }
+            configure(&mut command, &args);
+            let reaper = straumr_host::process::reaper().map_err(reaper_failure)?;
+            match reaper.spawn(&mut command, owner(helper), Some(Arc::clone(&slot))) {
+                Ok((child, streams)) => {
+                    report!(Event::ProxyHelperSelected {
+                        helper,
+                        pid: child.id(),
+                        directory: crate::model::HelperDirectoryIndex::new(index),
+                    });
+                    return supervise(child, streams, slot, cancel, clock, &until);
+                }
+                // As in a PATH search, a later executable can win over an
+                // inaccessible one. Never turn a denied launch into absence.
+                Err(e) => match e.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {}
+                    io::ErrorKind::PermissionDenied => denied = Some(e),
+                    _ => return Err(Failure::Spawn(e.into())),
+                },
+            }
+        }
+        match denied {
+            Some(e) => Err(Failure::Spawn(e.into())),
+            None => Ok(None),
+        }
+    })
+    .unwrap_or_else(|why| Err(why.into()))
+}
+
+fn configure(command: &mut Command, args: &[String]) {
     // After the environment, whoever gave it.
     command
         .args(args)
@@ -81,12 +115,6 @@ fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let until = end.clone();
-    let (_cancel_on_return, cancel) = cancellation();
-    aside(end, &HELPERS, move |slot| {
-        supervise(helper, command, slot, cancel, &until)
-    })
-    .unwrap_or_else(|why| Err(why.into()))
 }
 
 /// Standard output, untranslated and in UTF-8. None when the program is
@@ -163,24 +191,15 @@ pub(super) fn owner(helper: HelperInvocation) -> ProcessOwner {
     }
 }
 
-/// What the program printed and how it ended. None if there is no such program.
+/// The slot stays held until both the program and its output are finished.
 fn supervise(
-    helper: HelperInvocation,
-    mut command: Command,
+    child: straumr_host::process::Supervised,
+    streams: straumr_host::process::Streams,
     slot: Lease,
     cancel: Cancellation,
+    clock: straumr_host::BlockingClock,
     end: &Cutoff,
 ) -> Output {
-    // Held until the program is over and its output is read. Either can take longer than
-    // this does.
-
-    let reaper = straumr_host::process::reaper().map_err(reaper_failure)?;
-    let (child, streams) = match reaper.spawn(&mut command, owner(helper), Some(Arc::clone(&slot)))
-    {
-        Ok(child) => child,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Failure::Spawn(error.into())),
-    };
     let pid = child.id();
     let stdout = streams.stdout.ok_or(Failure::MissingOutput)?;
     // A grandchild can hold the pipe open past the kill. If the start of the
@@ -195,8 +214,7 @@ fn supervise(
         Unread::TooLong => Failure::OutputLimit,
         Unread::Failed(error) => Failure::ReadOutput(error),
     })?;
-    let mut sleeper =
-        straumr_host::Sleeper::alone(straumr_host::BlockingClock::require(end.clock().clone()));
+    let mut sleeper = straumr_host::Sleeper::alone(clock);
     let ended = child.wait(cancel, |pause| {
         sleeper.begin();
         // real-time: only the fallback probe follows system time.
@@ -222,6 +240,15 @@ mod tests {
     use super::*;
     use std::{thread, time::Duration};
     use straumr_host::SystemClock;
+    use straumr_test_base::{
+        Scratch,
+        program::{
+            Action::{
+                Block, CloseStdout, DelayMillis, Env, Exit, Flood, Out, PublishPid, Terminate,
+            },
+            install,
+        },
+    };
     use straumr_test_support::HandClock;
     use straumr_test_wait::eventually;
 
@@ -245,12 +272,16 @@ mod tests {
     fn the_cutoff_of_the_caller_ends_a_helper() {
         let scratch = straumr_test_base::Scratch::new("helper-pid");
         let long = Duration::from_secs(10);
-        for (name, closes) in [("open", ""), ("closed", "exec >&-; ")] {
-            let file = scratch.path().join(name);
-            let shown = file.to_str().unwrap();
-            // The name appears with its content.
-            let script =
-                format!("{closes}echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec sleep 20");
+        for (name, closes) in [("open", false), ("closed", true)] {
+            let dir = scratch.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let mut actions = Vec::new();
+            if closes {
+                actions.push(CloseStdout);
+            }
+            actions.extend([PublishPid, Block]);
+            let file = install(dir.join("gsettings"), &actions).with_added_extension("pid");
+            let environment = HelperEnvironment::fixture(&dir);
             let clock = HandClock::new();
             let end = Cutoff::after(clock.handle(), long);
             let pid = thread::scope(|scope| {
@@ -259,18 +290,14 @@ mod tests {
                     clock.advance(long);
                     std::fs::read_to_string(&file).unwrap()
                 });
-                assert!(matches!(
-                    run_at("sh", &["-c", &script, "sh", shown], &end),
-                    Err(Failure::Deadline)
-                ));
+                assert!(matches!(ask(&environment, &end), Err(Failure::Deadline)));
                 started.join().unwrap()
             });
             // Killed by the thread that was left behind, and reaped.
-            let there = || {
-                let args = ["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid.trim()];
-                run("sh", &args, long).unwrap().is_some()
-            };
-            eventually(&format!("the end of the {name} one"), || !there());
+            let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+            eventually(&format!("the end of the {name} one"), || {
+                rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+            });
         }
     }
 
@@ -281,12 +308,12 @@ mod tests {
         straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
             let (writer, cancel) = cancellation();
+            let scratch = Scratch::new("helper-cancel");
+            let peer = install(scratch.path().join("gsettings"), &[Block]);
             let (child, _streams) = straumr_host::process::reaper()
                 .unwrap()
                 .spawn(
-                    straumr_test_base::HostTool::Cat
-                        .command()
-                        .stdin(Stdio::piped()),
+                    Command::new(peer).stdin(Stdio::piped()),
                     owner(helper),
                     None,
                 )
@@ -306,7 +333,7 @@ mod tests {
     fn a_helper_can_exit_after_closing_output_with_the_clock_still() {
         let clock = HandClock::new();
         let end = Cutoff::after(clock.handle(), Duration::from_secs(10));
-        let output = run_at("sh", &["-c", "printf done; exec >&-; exec sleep 1"], &end)
+        let output = run_at(&[Out(b"done"), CloseStdout, DelayMillis(1000)], &end)
             .unwrap()
             .unwrap();
         assert_eq!(output.as_str(), "done");
@@ -319,49 +346,94 @@ mod tests {
     /// The end of its output is not waited for, nor its own.
     #[test]
     fn a_program_that_prints_too_much_is_ended() {
-        let script = "head -c 1048577 /dev/zero; exec sleep 20";
         assert!(matches!(
-            run("sh", &["-c", script], Duration::from_secs(10)),
+            run(&[Flood(1_048_577), Block], Duration::from_secs(10)),
             Err(Failure::OutputLimit)
         ));
     }
 
     type Ran = Result<Option<Zeroizing<String>>, Failure>;
 
-    fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Ran {
-        let environment = HelperEnvironment::process();
+    fn ask(environment: &HelperEnvironment, end: &Cutoff) -> Ran {
         let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
-        let done = command(helper, &environment, name, args, end);
-        classify(helper, done)
+        classify(
+            helper,
+            command(
+                helper,
+                environment,
+                crate::error::SettingsHelper::Gsettings,
+                &[],
+                end,
+            ),
+        )
     }
 
-    /// Nothing of this process reaches a helper then, the program is found by the
-    /// `PATH` that was given, and the locale is set all the same.
-    // Where no helper runs, what was given is not looked at.
+    fn run_at(actions: &[straumr_test_base::program::Action<'_>], end: &Cutoff) -> Ran {
+        let scratch = Scratch::new("helper");
+        install(scratch.path().join("gsettings"), actions);
+        ask(&HelperEnvironment::fixture(scratch.path()), end)
+    }
+
+    /// A real peer in the current directory, one in a relative directory and
+    /// one on the inherited PATH must all lose to the pinned search.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_pinned_environment_is_all_that_a_helper_gets() {
-        let scratch = straumr_test_base::Scratch::new("helper-path");
-        // One name in two directories, and a third without it.
-        for (dir, says) in [("one", "first"), ("two", "second"), ("none", "")] {
-            let dir = scratch.path().join(dir);
-            std::fs::create_dir(&dir).unwrap();
-            if says.is_empty() {
-                continue;
+        const CASE: straumr_test_wait::child::Case<'static> = straumr_test_wait::child::Case::new(
+            "helpers::process::tests::a_pinned_environment_is_all_that_a_helper_gets",
+            "path",
+        );
+        let Some(entered) = CASE.enter() else {
+            let scratch = Scratch::new("helper-path");
+            for dir in ["", "relative", "session", "one", "two", "none", "denied"] {
+                let path = scratch.path().join(dir);
+                if !dir.is_empty() {
+                    std::fs::create_dir(&path).unwrap();
+                }
+                if dir == "none" {
+                    continue;
+                }
+                if dir == "denied" {
+                    std::fs::write(path.join("gsettings"), b"").unwrap();
+                    continue;
+                }
+                install(
+                    path.join("gsettings"),
+                    &[
+                        Out(dir.as_bytes()),
+                        Out(b"|"),
+                        Env("MARK"),
+                        Out(b"|"),
+                        Env("HOME"),
+                        Out(b"|"),
+                        Env("LC_ALL"),
+                        Out(b"|"),
+                        Env("CHARSET"),
+                        Out(b"|"),
+                        Env("LANGUAGE"),
+                        Out(b"|"),
+                        Env("PATH"),
+                    ],
+                );
             }
-            let program = dir.join("straumr-helper");
-            let script = format!(
-                "#!/bin/sh\necho {says} \"$MARK\" \"$HOME\" \"$LC_ALL\" \"$CHARSET\" \"$LANGUAGE\" \"$PATH\"\n"
-            );
-            std::fs::write(&program, script).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(&program, mode).unwrap();
-        }
-        let at = |dir: &str| scratch.path().join(dir).to_str().unwrap().to_owned();
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .current_dir(scratch.path())
+                .env("PATH", scratch.path().join("session"))
+                .env("HOME", "private");
+            CASE.select(child).run();
+            return;
+        };
+        let root = std::env::current_dir().unwrap();
+        let at = |dir: &str| root.join(dir).to_str().unwrap().to_owned();
         let end = Cutoff::after(Arc::new(SystemClock), Duration::from_secs(10));
-        let ask = |path: &str| {
-            let environment = HelperEnvironment::pinned(
+        let session = HelperEnvironment::process();
+        assert_eq!(
+            ask(&session, &end).unwrap().unwrap().as_str(),
+            format!("session||private|C.UTF-8|UTF-8||{}", at("session"))
+        );
+        let pinned = |path: &str| {
+            HelperEnvironment::pinned(
                 [
                     ("MARK", "mark"),
                     ("LC_ALL", "C"),
@@ -372,87 +444,89 @@ mod tests {
                 .map(|(name, value)| (name.into(), value.into()))
                 .into(),
             )
-            .unwrap();
-            let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
-            let done = command(helper, &environment, "straumr-helper", &[], &end);
-            classify(helper, done)
-                .unwrap()
-                .map(|said| said.trim_end().to_owned())
         };
-        for (path, expected) in [
-            (format!("{}:{}", at("one"), at("two")), Some("first")),
-            (format!("{}:.:{}", at("none"), at("two")), Some("second")),
-            (at("none"), None),
-        ] {
-            let seen = path.replace(":.:", ":");
-            // `HOME` is not there, so nothing stands for it.
-            let expected = expected.map(|says| format!("{says} mark  C.UTF-8 UTF-8  {seen}"));
-            assert_eq!(ask(&path), expected);
+        for bad in ["", "::", ".:relative"] {
+            assert!(matches!(
+                pinned(bad),
+                Err(crate::LookupError::Invalid(crate::InvalidInput::HelperPath))
+            ));
         }
-        // A program that this process would find.
-        let none = HelperEnvironment::pinned(vec![("PATH".into(), at("none").into())]).unwrap();
-        let shell = command(
-            HelperInvocation::new(ProxyHelperQuery::GnomeSettings),
-            &none,
-            "sh",
-            &["-c", ":"],
-            &end,
+        for (first, second, winner, index) in [
+            ("one", "two", "one", 0),
+            ("two", "one", "two", 0),
+            ("none", "two", "two", 1),
+            ("denied", "one", "one", 1),
+        ] {
+            let path = format!(":relative:{}::.:{}:", at(first), at(second));
+            let env = pinned(&path).unwrap();
+            let (result, events) = straumr_diagnostics::gather(|| ask(&env, &end));
+            let expected = format!("{winner}|mark||C.UTF-8|UTF-8||{}:{}", at(first), at(second));
+            assert_eq!(result.unwrap().unwrap().as_str(), expected);
+            assert_eq!(events.len(), 1);
+            assert!(
+                matches!(events[0].get(), Some(Event::ProxyHelperSelected { helper, pid, directory })
+                if helper.query == ProxyHelperQuery::GnomeSettings && pid.0 != 0
+                && directory == crate::model::HelperDirectoryIndex::new(index))
+            );
+        }
+        let missing = pinned(&format!(":relative:.:{}", at("none"))).unwrap();
+        assert!(ask(&missing, &end).unwrap().is_none());
+        let denied = pinned(&format!("{}:{}", at("denied"), at("none"))).unwrap();
+        assert!(
+            matches!(ask(&denied, &end), Err(Failure::Spawn(e)) if e.kind() == io::ErrorKind::PermissionDenied)
         );
-        assert!(matches!(shell, Ok(None)));
+        entered.complete();
     }
 
     fn run(
-        program: &'static str,
-        args: &[&str],
+        actions: &[straumr_test_base::program::Action<'_>],
         time: impl Into<straumr_base::time::Timeout>,
     ) -> Ran {
-        run_at(program, args, &Cutoff::after(Arc::new(SystemClock), time))
+        run_at(actions, &Cutoff::after(Arc::new(SystemClock), time))
     }
+
     #[test]
     fn programs_are_bounded() {
         let long = Duration::from_secs(10);
         assert_eq!(
-            run("sh", &["-c", "echo $LC_ALL $CHARSET"], long)
-                .unwrap()
-                .as_ref()
-                .map(|s| s.as_str()),
-            Some("C.UTF-8 UTF-8\n")
+            run(
+                &[Env("LC_ALL"), Out(b" "), Env("CHARSET"), Out(b"\n")],
+                long
+            )
+            .unwrap()
+            .unwrap()
+            .as_str(),
+            "C.UTF-8 UTF-8\n"
         );
         for unbounded in [
             straumr_base::time::Timeout::Off,
             straumr_base::time::Timeout::After(Duration::MAX - Duration::from_nanos(1)),
         ] {
-            let out = run("sh", &["-c", "echo x"], unbounded).unwrap();
+            let out = run(&[Out(b"x\n")], unbounded).unwrap();
             assert_eq!(out.as_ref().map(|s| s.as_str()), Some("x\n"));
         }
+        assert!(run(&[Out(b"x\n"), Exit(1)], long).unwrap().is_none());
+        let scratch = Scratch::new("missing");
+        let end = Cutoff::after(Arc::new(SystemClock), long);
         assert!(
-            run("sh", &["-c", "echo x; exit 1"], long)
+            ask(&HelperEnvironment::fixture(scratch.path()), &end)
                 .unwrap()
                 .is_none()
         );
-        assert!(run("straumr-no-such-program", &[], long).unwrap().is_none());
-        for (script, code) in [("exit 3", Some(3)), ("kill -9 $$", None)] {
-            let end = Cutoff::after(Arc::new(SystemClock), long);
-            let environment = HelperEnvironment::process();
-            let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
-            let done = command(helper, &environment, "sh", &["-c", script], &end);
-            let result = classify(helper, done);
-            assert!(matches!(result, Err(Failure::Exit(c)) if c == code));
+        for (action, code) in [(Exit(3), Some(3)), (Terminate, None)] {
+            assert!(matches!(run(&[action], long), Err(Failure::Exit(c)) if c == code));
         }
-        assert!(run("sh", &["-c", "kill -9 $$"], long).is_err());
         assert!(matches!(
-            run("sh", &["-c", "printf '\\377'"], long),
+            run(&[Out(b"\xff")], long),
             Err(Failure::InvalidUtf8)
         ));
         let start = crate::testing::monotonic_now();
-        let is_deadline = |result| matches!(result, Err(Failure::Deadline));
-        assert!(is_deadline(run(
-            "sleep",
-            &["20"],
-            Duration::from_millis(50)
-        )));
-        let closed = ["-c", "exec >&-; exec sleep 20"];
-        assert!(is_deadline(run("sh", &closed, Duration::from_millis(50))));
+        for actions in [&[Block][..], &[CloseStdout, Block]] {
+            assert!(matches!(
+                run(actions, Duration::from_millis(50)),
+                Err(Failure::Deadline)
+            ));
+        }
         assert!(start.elapsed() < long);
     }
 }

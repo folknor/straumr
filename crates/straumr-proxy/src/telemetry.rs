@@ -83,6 +83,13 @@ straumr_diagnostics::events! {Event {
         },
         None,
     ),
+    /// A settings helper started. Identify the directory by position only,
+    /// since the path and other session variables can be private.
+    ProxyHelperSelected {
+        helper: HelperInvocation,
+        pid: straumr_host::process::ProcessId,
+        directory: HelperDirectoryIndex,
+    } => Meta::new(Debug, Some(Subject::Helper(helper.number))),
     /// A program that knows proxy settings said that it failed, and that was taken for
     /// having nothing to say. What comes after it decides, which can be to go direct.
     ProxyHelperFailed {

@@ -58,6 +58,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Rpc",
 ] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [dev-dependencies]
 straumr-test-host.workspace = true
 straumr-pki.workspace = true

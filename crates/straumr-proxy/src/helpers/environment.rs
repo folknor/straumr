@@ -3,7 +3,10 @@
 use crate::error::InvalidInput;
 use crate::error::LookupResult as Result;
 use std::ffi::OsString;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
 use std::sync::Arc;
 
 /// As the application gives them, in types that do not wipe what they hold.
@@ -14,14 +17,14 @@ pub(crate) enum HelperEnvironment {
     #[default]
     Unused,
     #[cfg(all(unix, not(target_os = "macos")))]
-    Session(std::result::Result<Arc<crate::environment::Variables>, InvalidInput>),
-    #[cfg(all(unix, not(target_os = "macos")))]
-    Pinned(Arc<crate::environment::Variables>),
+    Session(std::result::Result<Arc<Search>, InvalidInput>),
+    #[cfg(all(unix, any(test, not(target_os = "macos"))))]
+    Pinned(Arc<Search>),
     /// The user supplied variables but the plan or platform has no helper.
     /// Preserve the choice for validation without retaining the values.
     Ignored,
 }
-#[cfg(test)]
+#[cfg(all(test, any(feature = "pac", all(unix, not(target_os = "macos")))))]
 impl HelperEnvironment {
     pub(crate) fn process() -> Self {
         Self::session(&crate::environment::EnvironmentSnapshot::process())
@@ -73,7 +76,7 @@ impl HelperEnvironment {
         match self {
             Self::Ignored => true,
             Self::Unused => false,
-            #[cfg(all(unix, not(target_os = "macos")))]
+            #[cfg(all(unix, any(test, not(target_os = "macos"))))]
             Self::Pinned(_) => true,
             #[cfg(all(unix, not(target_os = "macos")))]
             Self::Session(_) => false,
@@ -84,7 +87,7 @@ impl HelperEnvironment {
             Self::Unused | Self::Ignored => true,
             #[cfg(all(unix, not(target_os = "macos")))]
             Self::Session(vars) => vars.is_err(),
-            #[cfg(all(unix, not(target_os = "macos")))]
+            #[cfg(all(unix, any(test, not(target_os = "macos"))))]
             Self::Pinned(_) => false,
         }
     }
@@ -115,32 +118,76 @@ impl HelperEnvironment {
         all(unix, any(test, not(target_os = "macos"))),
         all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
     ))]
-    pub(super) fn apply(
+    pub(super) fn search(
         &self,
-        command: &mut std::process::Command,
-    ) -> std::result::Result<(), crate::error::SettingsProgramFailure> {
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let vars = match self {
-                Self::Session(Ok(vars)) | Self::Pinned(vars) => vars,
-                Self::Session(Err(reason)) => {
-                    return Err(crate::error::SettingsProgramFailure::Environment(*reason));
-                }
-                Self::Unused | Self::Ignored => {
-                    return Err(crate::error::SettingsProgramFailure::Environment(
-                        InvalidInput::HelperPath,
-                    ));
-                }
-            };
-            command.env_clear().envs(
-                vars.iter()
+    ) -> std::result::Result<Arc<Search>, crate::error::SettingsProgramFailure> {
+        use crate::error::SettingsProgramFailure::Environment;
+        match self {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Session(Ok(search)) => Ok(Arc::clone(search)),
+            #[cfg(unix)]
+            Self::Pinned(search) => Ok(Arc::clone(search)),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Session(Err(reason)) => Err(Environment(*reason)),
+            Self::Unused | Self::Ignored => {
+                Err(Environment(crate::error::InvalidInput::HelperPath))
+            }
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn fixture(directory: &std::path::Path) -> Self {
+        Self::Pinned(Arc::new(
+            checked(vec![("PATH".into(), directory.into())]).unwrap(),
+        ))
+    }
+}
+
+/// Only the proxy searches for these programs. Certificate and desktop
+/// directory lists have their own rules. Keep the absolute search path
+/// and the other child variables together, all wiped on last drop.
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
+pub(crate) struct Search {
+    #[cfg(unix)]
+    path: straumr_base::wipe::Zeroizing<Vec<u8>>,
+    #[cfg(unix)]
+    vars: crate::environment::Variables,
+}
+
+#[cfg(any(
+    all(unix, any(test, not(target_os = "macos"))),
+    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
+))]
+impl Search {
+    // Use the very PATH the child sees, without asking the launcher to
+    // search or guessing from file metadata.
+    #[cfg(unix)]
+    pub(super) fn commands(
+        &self,
+        program: crate::error::SettingsHelper,
+    ) -> impl Iterator<Item = std::process::Command> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::OsStr::from_bytes(&self.path);
+        std::env::split_paths(path).map(move |dir| {
+            let mut command = std::process::Command::new(dir.join(program.command()));
+            command.env_clear().env("PATH", path).envs(
+                self.vars
+                    .iter()
                     .map(|(name, value)| (name, std::ffi::OsStr::from_bytes(value))),
             );
-        }
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
-        let _ = command;
-        Ok(())
+            command
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn commands(
+        &self,
+        _: crate::error::SettingsHelper,
+    ) -> impl Iterator<Item = std::process::Command> {
+        std::iter::empty()
     }
 }
 
@@ -151,10 +198,10 @@ impl HelperEnvironment {
 /// choice without it, and a program that is not found counts as a desktop that is not
 /// in use: leaving `PATH` out would quietly mean that no proxy is configured.
 #[cfg(all(unix, any(test, not(target_os = "macos"))))]
-fn checked(vars: Plain) -> std::result::Result<crate::environment::Variables, InvalidInput> {
+fn checked(vars: Plain) -> std::result::Result<Search, InvalidInput> {
     let mut seen = std::collections::BTreeSet::new();
     let mut kept = Vec::new();
-    let mut searches = false;
+    let mut search = None;
     for (name, value) in crate::environment::hold_variables(vars.into_iter()) {
         if !seen.insert(name.clone()) {
             continue;
@@ -163,28 +210,23 @@ fn checked(vars: Plain) -> std::result::Result<crate::environment::Variables, In
         if bytes.is_empty() || bytes.iter().any(|b| matches!(b, 0 | b'=')) || value.contains(&0) {
             return Err(InvalidInput::HelperVariable);
         }
-        let value = if name == "PATH" {
+        if name == "PATH" {
             use std::os::unix::ffi::OsStrExt;
             let path = std::ffi::OsStr::from_bytes(&value);
-            let mut dirs = std::env::split_paths(path)
-                .filter(|dir| dir.is_absolute())
-                .peekable();
-            searches = dirs.peek().is_some();
-            straumr_base::wipe::Zeroizing::new(
+            let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
+            search = Some(straumr_base::wipe::Zeroizing::new(
                 std::env::join_paths(dirs)
                     .map_err(|_| InvalidInput::HelperPath)?
                     .into_encoded_bytes(),
-            )
+            ));
         } else {
-            value
-        };
-        kept.push((name, value));
+            kept.push((name, value));
+        }
     }
-    if searches {
-        Ok(kept)
-    } else {
-        Err(InvalidInput::HelperPath)
-    }
+    let path = search
+        .filter(|path| !path.is_empty())
+        .ok_or(InvalidInput::HelperPath)?;
+    Ok(Search { path, vars: kept })
 }
 
 #[cfg(all(test, unix))]
@@ -209,14 +251,17 @@ mod tests {
         let bad = snapshot(".:relative");
         assert!(bad.unavailable());
         assert!(matches!(
-            bad.apply(&mut std::process::Command::new("/absolute/gsettings")),
+            bad.search(),
             Err(crate::SettingsProgramFailure::Environment(
                 InvalidInput::HelperPath
             ))
         ));
         let environment = snapshot(":/absolute:.");
-        let mut cmd = std::process::Command::new("/absolute/gsettings");
-        environment.apply(&mut cmd).unwrap();
+        let search = environment.search().unwrap();
+        let mut commands = search.commands(crate::error::SettingsHelper::Gsettings);
+        let cmd = commands.next().unwrap();
+        assert_eq!(cmd.get_program(), "/absolute/gsettings");
+        assert!(commands.next().is_none());
         let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(vars.len(), 3);
         assert_eq!(
@@ -241,11 +286,13 @@ mod tests {
             ("PATH", "/evil"),
         ])
         .unwrap();
+        assert_eq!(good.path.as_slice(), b"/a/bin:/b/bin");
         assert_eq!(
-            good.iter()
+            good.vars
+                .iter()
                 .map(|(k, v)| (k.to_str().unwrap(), v.as_slice()))
                 .collect::<Vec<_>>(),
-            [("PATH", b"/a/bin:/b/bin".as_slice()), ("X", b"")]
+            [("X", b"".as_slice())]
         );
         for (vars, expected) in [
             (&[][..], InvalidInput::HelperPath),

@@ -398,6 +398,10 @@ straumr_base::positions!(
     BypassIndex: usize
 );
 straumr_base::positions!(
+    /// Zero-based position among absolute directories in the helper PATH.
+    HelperDirectoryIndex: usize
+);
+straumr_base::positions!(
     /// Zero-based candidate within a WPAD source.
     CandidateIndex: usize
 );

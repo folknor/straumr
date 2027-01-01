@@ -337,7 +337,8 @@ single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may h
 
 `Dialer::with_timeout` covers only the opening handshake. On the blocking driver
 `accept_until` and `connect_until` take a `&Cutoff` whose clock advances independently of
-the caller. The Tokio forms also take a `&Cutoff`. Both drivers keep its clock after the opening.
+the caller. An executor-dependent clock returns `Error::Io` with `InvalidInput` before I/O.
+The Tokio forms also take a `&Cutoff`. Both drivers keep its clock after the opening.
 The Tokio constructors that need the current runtime return `Error::Runtime` if its timers
 are unavailable. This includes `WebSocket::from_upgraded`.
 
@@ -473,7 +474,9 @@ driver's requirements. The application remains responsible for any raw reference
   `Deadline::Never`). A bare `Deadline` is meaningful only on one known clock.
   `Deadline::share` divides the remaining time and keeps `Deadline::Never`
   unlimited. Comparisons and elapsed time calculations return `None` for
-  readings on unrelated timelines.
+  readings on unrelated timelines. A blocking timer, sleeper or server callback wait
+  reports `WrongClock` for a deadline from another timeline. `TimedSocket::read_until`
+  and `write_until` return `InvalidInput` for a finite deadline outside the system timeline.
 - **`Clock`** supplies monotonic timestamps (`now`) and wakeups (`sleep_until`,
   called at most `MAX_WAIT` ahead). Drivers provide defaults:
   `straumr_host::SystemClock` (OS clock, with one timer thread for the process) for
@@ -497,10 +500,10 @@ Each crate plugs into clocks at its configuration boundary: `straumr-http` via
 `Config::clock`, `straumr-proxy` via `ResolverBuilder::clock` and
 `ProxyConnector::new_with_clock` (through `HttpConnector`, connections run on
 the HTTP client's or WebSocket dialer's clock), `straumr-ws` via
-`Dialer::with_clock`, `WebSocket::from_upgraded_with_clock` and the `Cutoff` of the Tokio
-`accept_until` and `connect_until`, with a `Moment` supplied to the sans-IO
-`Connection::at` and `Connection::on_time` (blocking openings over a `TimedSocket`
-always use the system clock),
+`Dialer::with_clock`, `WebSocket::from_upgraded_with_clock` and the `Cutoff` of
+`accept_until` and `connect_until` in both drivers, with a `Moment` supplied to the sans-IO
+`Connection::at` and `Connection::on_time` (the blocking upgrade constructor takes a
+`straumr_host::BlockingClock`),
 `straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
 blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
@@ -1311,6 +1314,8 @@ Some events say what no error does:
   a delay. The next attempt can proceed immediately.
 - `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not
   refused it.
+- `ProxyHelperSelected` records the helper invocation and process ID at `Debug`.
+  Its `directory` counts from zero among the absolute entries in the helper's `PATH`.
 - `ProxyHelperMissing` and `ProxyHelperFailed`: `gsettings` or `nmcli` was not found, or ended
   with that exit `code`, and counts as having nothing to say about what was asked (`helper.query`).
 - `ProxyPacShortage`: a PAC script in Boa had to do without something, such as a name that was not
