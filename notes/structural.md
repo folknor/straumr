@@ -191,17 +191,6 @@ The RSA test keys have two owners, `test_support::pem::RSA_2048` and `rsa_test_k
   last two test one round that nothing else uses. The key schedules and FIPS vectors cover the
   permutation, so I would delete them. If something needs a single round, I did not find it.
 
-## STR-019 - The ML-DSA key that checks an outside signer expands its matrix each time
-
-*Paths relative to `crates/straumr-tls/src/tls/`.*
-
-`EngineIdentity::check_own_signature` (`opts.rs`) verifies what an external or a device signer returned, in each
-handshake that it signs, under the key of the leaf that `Identity` keeps. With an ML-DSA leaf each of these
-checks expands the matrix of that key again. `AnyPublicKey::for_reuse()` of `straumr-crypto` lets the first
-verification that succeeds keep it, for all clones of the key. To do: call it on the leaf where
-`Identity::checked` (`identity.rs`) stores it, which is before the key is cloned into an `EngineIdentity`. It can
-be called for every identity, since a key that never verifies keeps nothing. Trust anchors do so already.
-
 ## STR-020 - Portable GHASH is slow
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -693,13 +682,6 @@ A direction that holds:
 - `RecordLayer` has some twenty methods, and `Observed`/`SessionEngine` in `connection/engine.rs` repeat most of them one level up. A close state returned as one value (`sent`, `received`, `mutual`) replaces three methods in each. `reply_required` now passes through five layers to say one thing about TLS 1.2.
 - `conn/common.rs` holds SNI, ALPN and `ServerSetup`, which have nothing in common.
 - `tests/pair.rs` is the loopback, and ends with a builder for a HelloRetryRequest.
-
-## STR-093 - Tests of the TLS stream build their version range with a method that only tests have
-
-`between(low, high)` on `ClientPolicy` and `ServerPolicy` exists under `cfg(test)` alone, in the module `widened` of
-`crates/straumr-tls/src/tls/policy.rs`. `versions(&[..])` does the same and is what ships. The two calls that are left
-are in `crates/straumr-tls/src/stream/tests.rs`, both `between(version, version)`: make them `versions(&[version])` and
-delete `between` with its helper. Nothing else is in the way.
 
 ## STR-097 - Separate ALPN, stapling and connector errors from policy compilation
 

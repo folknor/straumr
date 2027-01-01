@@ -751,17 +751,7 @@ impl Default for ServerPolicy {
 /// What no profile has, for tests of what either end does with such a peer.
 #[cfg(test)]
 mod widened {
-    use super::{
-        ClientPolicy, NamedGroup, ProtocolVersion, Requested, ServerPolicy, SignaturePolicy,
-    };
-
-    impl Requested {
-        fn between(&mut self, lowest: ProtocolVersion, highest: ProtocolVersion) {
-            if lowest == highest {
-                self.versions(&[lowest]);
-            }
-        }
-    }
+    use super::{ClientPolicy, NamedGroup, ServerPolicy, SignaturePolicy};
 
     impl ClientPolicy {
         pub(crate) fn with_signatures(mut self, signatures: SignaturePolicy) -> Self {
@@ -775,10 +765,6 @@ mod widened {
         }
         pub(crate) fn with_rsa_from(self, bits: u32) -> Self {
             self.with_signatures(SignaturePolicy::modern().with_min_rsa_bits(bits))
-        }
-        pub(crate) fn between(mut self, low: ProtocolVersion, high: ProtocolVersion) -> Self {
-            self.0.between(low, high);
-            self
         }
     }
 
@@ -794,10 +780,6 @@ mod widened {
         }
         pub(crate) fn with_rsa_from(self, bits: u32) -> Self {
             self.with_signatures(SignaturePolicy::modern().with_min_rsa_bits(bits))
-        }
-        pub(crate) fn between(mut self, low: ProtocolVersion, high: ProtocolVersion) -> Self {
-            self.requested.between(low, high);
-            self
         }
     }
 }

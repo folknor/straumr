@@ -390,12 +390,12 @@ fn ends_with_limit(
         ServerPolicy::public(),
         Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
     )
-    .policy(|p| p.between(version, version));
+    .policy(|p| p.versions(&[version]));
     let client = ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),
     )
-    .policy(|p| p.between(version, version))
+    .policy(|p| p.versions(&[version]))
     .server_name("localhost")
     .key_log(log);
     let (client, server) = match limit {

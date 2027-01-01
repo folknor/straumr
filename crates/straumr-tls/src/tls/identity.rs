@@ -447,7 +447,7 @@ impl Identity {
             validity,
             chain,
             key: Arc::new(key),
-            leaf,
+            leaf: leaf.for_reuse(),
             shown: Arc::new(shown),
             tls12_exclusion,
         })
