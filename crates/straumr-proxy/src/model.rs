@@ -128,18 +128,18 @@ pub enum ProxySettingsNews {
 #[non_exhaustive]
 pub enum ProxySettingsFailure {
     /// The program that knows them could not be started.
-    Spawn(std::io::ErrorKind),
+    Spawn(straumr_base::IoCode),
     /// There was no thread for it.
-    WorkerStart(std::io::ErrorKind),
+    WorkerStart(straumr_base::IoCode),
     /// The thread that read them is gone.
     Stopped,
     /// Too many other reads are not over yet.
     ReaderCapacity,
     Deadline,
-    Io(std::io::ErrorKind),
+    Io(straumr_base::IoCode),
     /// Something else in this program has reaped the one that knows them, or `SIGCHLD` is
     /// ignored, so nobody can tell how that one ended.
-    Reaped(std::io::ErrorKind),
+    Reaped(straumr_base::IoCode),
     TooLong,
     /// What was read makes no sense.
     Unreadable,
@@ -284,19 +284,19 @@ pub enum ProxyLookupFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProxyRouteFailure {
-    OriginUnreachable(std::io::ErrorKind),
-    ProxyUnreachable(std::io::ErrorKind),
+    OriginUnreachable(straumr_base::IoCode),
+    ProxyUnreachable(straumr_base::IoCode),
     /// This host can use no address of whom it had to reach. It says nothing about
     /// them.
-    NoRoute(std::io::ErrorKind),
+    NoRoute(straumr_base::IoCode),
     /// This side could not make, set up or look up for a socket.
-    LocalSocket(std::io::ErrorKind),
+    LocalSocket(straumr_base::IoCode),
     Socket(SocketFailure),
-    Io(std::io::ErrorKind),
+    Io(straumr_base::IoCode),
     Timeout(ProxyLimit),
     ProxyTls(TlsCause),
     /// This host could not prepare the TLS session.
-    LocalTls(std::io::ErrorKind),
+    LocalTls(straumr_base::IoCode),
     AuthenticationRequired,
     PasswordRejected {
         remembered: bool,

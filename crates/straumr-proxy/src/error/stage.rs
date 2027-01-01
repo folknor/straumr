@@ -9,8 +9,10 @@ use super::{DialTarget, HandshakeError, HandshakeInput, Incompatibility, RouteEr
 use crate::model::ProxyRouteFailure as Cause;
 use crate::socks::SocksReply;
 use std::io;
+use straumr_base::IoCode;
 use straumr_dial::{DialKind, socket::InvalidAddress};
 use straumr_dial::{TlsFault, TlsPeer};
+use straumr_host::failure::io_code;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retry {
@@ -41,7 +43,10 @@ impl RouteError {
                 source,
             } => {
                 let source = source.error();
-                let io = source.io_kind();
+                let io = IoCode {
+                    kind: source.io_kind(),
+                    raw: source.raw_os_error(),
+                };
                 // `DialFailure::new` leaves no `Expired`, which would be a failure of this side.
                 let kind = straumr_dial::DialFailure::of(source)
                     .map_or(DialKind::Local, |failure| failure.kind());
@@ -73,14 +78,30 @@ impl RouteError {
                 (Some(Step::Dial(*target, *step)), cause, retry)
             }
             Self::BlockingStream => (None, Cause::BlockingStream, Final),
-            Self::BlockingSetup(e) => (None, Cause::LocalSocket(e.kind()), Final),
+            Self::BlockingSetup(e) => (None, Cause::LocalSocket(io_code(e)), Final),
             Self::Timeout { step, limit, .. } => {
                 (Some(*step), Cause::Timeout(*limit), Retry::Timeout)
             }
             Self::ProxyTlsSetup(e) => {
                 let cause = match e.fault() {
                     straumr_dial::tls::TlsSetupFault::Policy => Cause::Invalid,
-                    fault => Cause::LocalTls(fault.io_kind()),
+                    fault => {
+                        use straumr_dial::TlsSetupError;
+                        let raw = match e.as_ref() {
+                            TlsSetupError::Worker(error) => io_code(error).raw,
+                            TlsSetupError::Session(straumr_tls::tls::Error::Worker(
+                                straumr_tls::model::TlsWorkerFailure::Start { code, .. },
+                            )) => *code,
+                            TlsSetupError::Roots(error) => {
+                                error.shortage().and_then(|e| io_code(e).raw)
+                            }
+                            _ => None,
+                        };
+                        Cause::LocalTls(IoCode {
+                            kind: fault.io_kind(),
+                            raw,
+                        })
+                    }
                 };
                 (Some(Step::ProxyTls), cause, Final)
             }
@@ -169,9 +190,7 @@ impl HandshakeError {
                 // The diagnostics name what the system said. An `io::Error` has to keep the outer
                 // kind, or a stream that a timeout has ended would seem to go on.
                 let transport = straumr_tls::transport_error(e).unwrap_or(e);
-                let kind = straumr_host::stream::ended_by(transport)
-                    .unwrap_or(transport)
-                    .kind();
+                let kind = io_code(straumr_host::stream::ended_by(transport).unwrap_or(transport));
                 (exchange, Cause::Io(kind), Unreachable, Fault::Io(e.kind()))
             }
             Self::Closed => (exchange, Cause::Closed, Unreachable, Fault::Closed),

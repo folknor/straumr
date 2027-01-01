@@ -185,6 +185,12 @@ pub(crate) mod pac {
     pub(crate) const QUESTION_BYTES: usize = 1 << 20;
     pub(crate) const HEAP_BYTES: usize = 32 << 20;
     pub(crate) const STEPS: u64 = 1_000_000;
+    // Small deterministic budgets for the synchronous coverage runner.
+    pub(crate) mod exercise {
+        pub(crate) const BYTES: usize = 64 << 10;
+        pub(crate) const STEPS: u64 = 4096;
+        pub(crate) const GLOB_STEPS: u64 = 64 << 10;
+    }
     pub(crate) const RECURSION: usize = 64;
     #[cfg(any(test, not(target_os = "macos")))]
     pub(crate) const CACHED_SCRIPTS: usize = 8;

@@ -11,6 +11,7 @@ use objects::Objects;
 use parser::{END, Id, Node, Op};
 mod builtins;
 mod dates;
+mod exercise;
 pub(super) mod host;
 mod memory;
 mod objects;
@@ -135,10 +136,10 @@ pub(super) fn load(text: &str) -> Result<Program, ScriptFailure> {
 }
 pub(super) fn bounded(text: &str, bytes: usize) -> Result<Program, ScriptFailure> {
     NAMES.with_borrow_mut(Names::forget_doubts);
-    Program::start(text, Heap::new(bytes)).map_err(|e| e.failure(true))
+    Program::start(text, Heap::new(bytes), limits::STEPS).map_err(|e| e.failure(true))
 }
 impl Program {
-    fn start(text: &str, heap: Heap) -> Run<Self> {
+    fn start(text: &str, heap: Heap, steps: u64) -> Run<Self> {
         let (nodes, body) = parser::parse(text, &heap)?;
         let mut objects = Objects::new();
         let scope = objects.alloc(&heap)?;
@@ -147,7 +148,7 @@ impl Program {
             nodes,
             objects,
             scope,
-            steps: limits::STEPS,
+            steps,
             depth: 0,
             frame: ScriptPosition { line: 1, column: 1 },
         };
@@ -164,7 +165,15 @@ impl Program {
         }
     }
     pub(super) fn ask(&mut self, url: &str, host: &str) -> Result<String, ScriptFailure> {
-        self.steps = limits::STEPS;
+        self.ask_with_steps(url, host, limits::STEPS)
+    }
+    fn ask_with_steps(
+        &mut self,
+        url: &str,
+        host: &str,
+        steps: u64,
+    ) -> Result<String, ScriptFailure> {
+        self.steps = steps;
         let result = self.question(url, host).map_err(|e| e.failure(false));
         self.objects.collect();
         let Value::Str(s) = result? else {

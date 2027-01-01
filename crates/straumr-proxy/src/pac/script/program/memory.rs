@@ -6,14 +6,30 @@ use super::{Fault, Run};
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
 #[derive(Clone)]
-pub(super) struct Heap(Rc<Cell<usize>>);
+pub(super) struct Heap(Rc<Balance>);
+struct Balance {
+    left: Cell<usize>,
+    refused: Cell<bool>,
+}
 impl Heap {
     pub(super) fn new(bytes: usize) -> Self {
-        Self(Rc::new(Cell::new(bytes)))
+        Self(Rc::new(Balance {
+            left: Cell::new(bytes),
+            refused: Cell::new(false),
+        }))
+    }
+    pub(super) fn refused(&self) -> bool {
+        self.0.refused.replace(false)
+    }
+    pub(super) fn remaining(&self) -> usize {
+        self.0.left.get()
     }
     pub(super) fn reserve(&self, bytes: usize) -> Run<Ticket> {
-        self.0
-            .set(self.0.get().checked_sub(bytes).ok_or(Fault::Limit)?);
+        let Some(left) = self.remaining().checked_sub(bytes) else {
+            self.0.refused.set(true);
+            return Err(Fault::Limit);
+        };
+        self.0.left.set(left);
         Ok(Ticket(self.clone(), bytes))
     }
     pub(super) fn text(&self, s: &str) -> Run<Text> {
@@ -40,7 +56,7 @@ impl Heap {
 pub(super) struct Ticket(Heap, usize);
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let balance = &self.0.0;
+        let balance = &self.0.0.left;
         balance.set(balance.get() + self.1);
     }
 }

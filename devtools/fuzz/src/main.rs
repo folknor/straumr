@@ -65,6 +65,7 @@ mod http2;
 mod keys;
 mod ntlm;
 mod pac;
+mod pac_script;
 mod path;
 mod pem;
 mod pq;
@@ -131,6 +132,7 @@ fn targets() -> Vec<Target> {
         request::TARGETS,
         resume::TARGETS,
         pac::TARGETS,
+        pac_script::TARGETS,
         ntlm::TARGETS,
         priority::TARGETS,
     ]

@@ -157,7 +157,12 @@ straumr-proxy/src/bypass.rs
 straumr-proxy/src/matching/
 straumr-proxy/src/target.rs
 
-= not: The portable PAC interpreter reads a script and runs it, on a thread of its own that goes on after a call. The counters of the engine have no place for that. The tests of the crate have the limits, and hold the functions that a script calls to what the reference of PAC says
+= pac_script: answered
+straumr-proxy: PacScript::exercise
+straumr-proxy/src/pac/script/program.rs
+straumr-proxy/src/pac/script/program/
+
+= not: Production PAC workers, discovery and fetching use threads that can outlive a call. The coverage target runs the interpreter synchronously with fixed host inputs
 straumr-proxy: PacScript::new PacScript::with_runtime
 straumr-proxy/src/pac/
 

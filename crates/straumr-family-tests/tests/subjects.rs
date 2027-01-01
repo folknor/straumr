@@ -121,7 +121,7 @@ mod tests {
             Level::Error
         );
         for cause in [
-            ProxyRouteFailure::LocalSocket(std::io::ErrorKind::Other),
+            ProxyRouteFailure::LocalSocket(std::io::ErrorKind::Other.into()),
             ProxyRouteFailure::Entropy,
             ProxyRouteFailure::LoginCapacity,
         ] {

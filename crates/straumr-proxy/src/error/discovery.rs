@@ -13,6 +13,7 @@ use crate::model::{
 };
 use crate::routing::Origin;
 use std::io;
+use straumr_host::failure::io_code;
 
 impl LookupError {
     /// The one judgement of a failed lookup. The HTTP client goes by it as well.
@@ -86,8 +87,8 @@ impl LookupError {
                 };
                 (problem.origin, cause)
             }
-            Self::Io(e) => (Origin::Application, Failure::Io(e.kind())),
-            Self::SettingsThread(e) => (Origin::Application, Failure::WorkerStart(e.kind())),
+            Self::Io(e) => (Origin::Application, Failure::Io(io_code(e))),
+            Self::SettingsThread(e) => (Origin::Application, Failure::WorkerStart(io_code(e))),
             Self::LookupCapacity => (Origin::Application, Failure::ReaderCapacity),
             Self::Invalid(_)
             | Self::InvalidConnect(_)
@@ -105,13 +106,13 @@ impl LookupError {
 fn of_program(cause: &SettingsProgramFailure) -> Failure {
     use SettingsProgramFailure as Program;
     match cause {
-        Program::Environment(_) => Failure::Io(io::ErrorKind::InvalidInput),
+        Program::Environment(_) => Failure::Io(io::ErrorKind::InvalidInput.into()),
         Program::Vanished { code, .. } => Failure::Exit(Some(*code)),
-        Program::Spawn(e) => Failure::Spawn(e.kind()),
+        Program::Spawn(e) => Failure::Spawn(io_code(e)),
         Program::Worker(why) => of_worker(why),
-        Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe),
-        Program::ReadOutput(e) | Program::Wait(e) => Failure::Io(e.kind()),
-        Program::Reaped(e) => Failure::Reaped(e.kind()),
+        Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe.into()),
+        Program::ReadOutput(e) | Program::Wait(e) => Failure::Io(io_code(e)),
+        Program::Reaped(e) => Failure::Reaped(io_code(e)),
         Program::Deadline => Failure::Deadline,
         Program::OutputLimit => Failure::TooLong,
         Program::InvalidUtf8 => Failure::Unreadable,
@@ -120,7 +121,7 @@ fn of_program(cause: &SettingsProgramFailure) -> Failure {
 }
 fn of_file(cause: &FileFailure) -> Failure {
     match cause {
-        FileFailure::Open(e) | FileFailure::Read(e) => Failure::Io(e.kind()),
+        FileFailure::Open(e) | FileFailure::Read(e) => Failure::Io(io_code(e)),
         FileFailure::Worker(why) => of_worker(why),
         FileFailure::Deadline => Failure::Deadline,
         FileFailure::TooLong => Failure::TooLong,
@@ -140,7 +141,7 @@ fn of_worker(why: &WorkerFailure) -> Failure {
     match why {
         WorkerFailure::Capacity => Failure::ReaderCapacity,
         WorkerFailure::Stopped => Failure::Stopped,
-        WorkerFailure::Start(e) => Failure::WorkerStart(e.kind()),
+        WorkerFailure::Start(e) => Failure::WorkerStart(io_code(e)),
     }
 }
 

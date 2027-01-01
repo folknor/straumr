@@ -35,7 +35,25 @@ impl Changes {
     }
 
     fn failure(&mut self, error: &Error) -> Result<Vec<Event>, TooMany> {
-        let failure = error.settings_summary();
+        let (origin, cause) = error.settings_summary();
+        // A new system code for the same kind consumes no additional slot.
+        let mut group = cause;
+        match &mut group {
+            Failure::Io(code)
+            | Failure::Spawn(code)
+            | Failure::WorkerStart(code)
+            | Failure::Reaped(code) => code.raw = None,
+            Failure::Stopped
+            | Failure::ReaderCapacity
+            | Failure::Deadline
+            | Failure::TooLong
+            | Failure::Unreadable
+            | Failure::CoreFoundationCopy
+            | Failure::Exit(_)
+            | Failure::System(_)
+            | Failure::Other => {}
+        }
+        let failure = (origin, group);
         if self.failures.contains(&failure) {
             return Ok(Vec::new());
         }
@@ -43,7 +61,6 @@ impl Changes {
             return Err(TooMany);
         }
         self.failures.push(failure);
-        let (origin, cause) = failure;
         Ok(vec![Event::ProxySettingsReadFailed { origin, cause }])
     }
 
@@ -156,7 +173,7 @@ mod tests {
             (
                 Error::SettingsThread(kind.into()),
                 Origin::Application,
-                Failure::WorkerStart(kind),
+                Failure::WorkerStart(kind.into()),
             ),
             (
                 Error::LookupCapacity,
@@ -180,8 +197,8 @@ mod tests {
                 .1
         };
         let reaped = told(SettingsProgramFailure::Reaped(gone().into()));
-        assert_eq!(reaped, Failure::Reaped(io::ErrorKind::NotFound));
+        assert_eq!(reaped, Failure::Reaped(io::ErrorKind::NotFound.into()));
         let waited = told(SettingsProgramFailure::Wait(gone().into()));
-        assert_eq!(waited, Failure::Io(io::ErrorKind::NotFound));
+        assert_eq!(waited, Failure::Io(io::ErrorKind::NotFound.into()));
     }
 }

@@ -33,6 +33,7 @@ ocsp | delegated | good | nonce | read | revoked | unsuccessful
 p384_mlkem1024_client_share | accepted
 p384_mlkem1024_server_share | accepted
 pac_answer | proxy | skipped | truncated | unusable
+pac_script | answered | call heap | execution limit | load heap | loaded | recovered | rejected | threw
 path | accepted | ladder | mapped | names | pinned | policy | refused critical | refused length | refused name | refused policy | refused role
 pbes2 | default | ec | key | known | opened | rsa | rsa default
 pem | base64 | document

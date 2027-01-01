@@ -442,7 +442,10 @@ fn too_many_addresses_are_no_wrong_setting() {
     use crate::model::ProxyRouteFailure as Cause;
     use straumr_dial::socket::InvalidAddress::{Missing, TooMany, ZeroPort};
     for (address, cause) in [
-        (TooMany, Cause::LocalSocket(io::ErrorKind::QuotaExceeded)),
+        (
+            TooMany,
+            Cause::LocalSocket(io::ErrorKind::QuotaExceeded.into()),
+        ),
         (ZeroPort, Cause::Invalid),
         (Missing, Cause::Invalid),
     ] {
@@ -457,6 +460,27 @@ fn too_many_addresses_are_no_wrong_setting() {
     }
 }
 
+#[test]
+fn a_local_tls_worker_keeps_the_system_code_under_its_own_classification() {
+    use straumr_dial::TlsSetupError;
+    let system = io::Error::from_raw_os_error(2);
+    let start = straumr_tls::model::TlsWorkerFailure::Start {
+        kind: system.kind(),
+        code: system.raw_os_error(),
+    };
+    for setup in [
+        TlsSetupError::Worker(system.into()),
+        TlsSetupError::Session(straumr_tls::tls::Error::Worker(start)),
+    ] {
+        let kind = setup.fault().io_kind();
+        let route = R::ProxyTlsSetup(setup.into());
+        assert_eq!(
+            route.assess().cause,
+            crate::model::ProxyRouteFailure::LocalTls(straumr_base::IoCode { kind, raw: Some(2) })
+        );
+    }
+}
+
 /// A timeout that ended the stream must not look like one that can be waited out, and the
 /// diagnostics still say that it was one.
 #[test]
@@ -467,7 +491,7 @@ fn an_ended_stream_has_the_kind_of_its_layer() {
     let error = H::Io(ended.into());
     assert_eq!(error.io_kind(), io::ErrorKind::ConnectionAborted);
     let cause = error.assess().0.cause;
-    assert_eq!(cause, Cause::Io(io::ErrorKind::TimedOut));
+    assert_eq!(cause, Cause::Io(io::ErrorKind::TimedOut.into()));
 }
 
 #[test]

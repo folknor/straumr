@@ -211,7 +211,7 @@ fn run_failures_before_and_after_route_attempts() {
             let told = process_events::take_one();
             let failed = Event::ProxySettingsReadFailed {
                 origin: ProxySettingsOrigin::Application,
-                cause: ProxySettingsFailure::Io(std::io::ErrorKind::UnexpectedEof),
+                cause: ProxySettingsFailure::Io(std::io::ErrorKind::UnexpectedEof.into()),
             };
             assert_eq!(told, failed);
         }
@@ -319,7 +319,7 @@ fn run_failures_before_and_after_route_attempts() {
     assert!(told.iter().any(|event| matches!(
         event.downcast_ref(),
         Some(Event::ProxyRouteFailed { route, cause: ProxyRouteFailure::ProxyUnreachable(kind) })
-            if route.connection == number && *kind == refused
+            if route.connection == number && *kind == code
     )));
     let proxy = serve(|mut peer| {
         head_so_far(&mut peer);
@@ -424,9 +424,9 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
             cause: FileFailure::Open(kind.into()),
         })
     };
-    let failed = |kind| Event::ProxySettingsReadFailed {
+    let failed = |kind: std::io::ErrorKind| Event::ProxySettingsReadFailed {
         origin: ProxySettingsOrigin::Kde,
-        cause: ProxySettingsFailure::Io(kind),
+        cause: ProxySettingsFailure::Io(kind.into()),
     };
     let (denied, gone) = (
         std::io::ErrorKind::PermissionDenied,
@@ -456,6 +456,19 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
         [read(Changed, true), skipped(0)]
     );
     assert_eq!(after(Ok(None)), [read(Changed, false)]);
+    let system = std::io::Error::from_raw_os_error(2);
+    let code = straumr_base::IoCode::from(&system);
+    assert_eq!(
+        after(Err(Error::KdeSettings {
+            root: None,
+            cause: FileFailure::Open(system.into()),
+        })),
+        [Event::ProxySettingsReadFailed {
+            origin: ProxySettingsOrigin::Kde,
+            cause: ProxySettingsFailure::Io(code),
+        }]
+    );
+    assert_eq!(after(kde(code.kind)), []);
 }
 
 /// Where a list is used, and not where it is parsed.
@@ -653,7 +666,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
         failed: 1,
     };
     let again = Event::ProxyAnsweredAgain { route: first };
-    let refused = ProxyRouteFailure::ProxyUnreachable(std::io::ErrorKind::ConnectionRefused);
+    let refused = ProxyRouteFailure::ProxyUnreachable(std::io::ErrorKind::ConnectionRefused.into());
     let timeout = ProxyRouteFailure::Timeout(straumr_proxy::TimeLimit::ConnectorShare);
     assert_eq!(
         connect(&ten, None),

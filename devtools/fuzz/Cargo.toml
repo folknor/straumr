@@ -26,7 +26,7 @@ straumr-tls = { workspace = true, features = ["futures-io", "tokio"] }
 straumr-host = { workspace = true, features = ["stream"] }
 futures-io.workspace = true
 straumr-http-core = { workspace = true, features = ["h2"] }
-straumr-proxy.workspace = true
+straumr-proxy = { workspace = true, features = ["pac"] }
 straumr-sftp.workspace = true
 straumr-server = { workspace = true, features = ["h2", "compression", "form", "json", "multipart", "tokio"] }
 straumr-test-http1.workspace = true
