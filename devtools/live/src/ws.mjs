@@ -1,5 +1,5 @@
-// The Rust test supplies an ephemeral loopback port and an echo server.
-const port = process.argv[1];
+// The live runner supplies an ephemeral loopback port and an echo server.
+const port = process.argv[2];
 const deadline = setTimeout(() => process.exit(1), 15000);
 const ws = new WebSocket(`ws://127.0.0.1:${port}/x`);
 ws.binaryType = "arraybuffer";

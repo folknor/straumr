@@ -226,7 +226,7 @@ impl Pair {
         let mut s = [0; 32];
         s[..8].copy_from_slice(&seed.to_le_bytes());
         Self {
-            client: End::new(straumr_test_ws::client(s)),
+            client: End::new(crate::client(s)),
             server: End::new(Connection::server()),
             clock: 0,
         }

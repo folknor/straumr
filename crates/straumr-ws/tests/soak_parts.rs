@@ -2,16 +2,10 @@
 //! made-up heaps, and the settings of the tests of this crate. The soak itself is in
 //! `soak.rs`, whose allocator allows no other test beside it.
 
-#[path = "support/soak.rs"]
-mod support;
-#[path = "support/test_env.rs"]
-pub mod test_env;
-
 use std::env::VarError;
 
-use support::{Progress, Seen, Soak, Trend};
-use test_env::MODEL_SEEDS;
-use test_env::{SOAK_PAIRS, SOAK_ROUNDS};
+use straumr_test_ws::soak::{Progress, Seen, Soak, Trend};
+use straumr_test_ws::test_env::{MODEL_SEEDS, SOAK_PAIRS, SOAK_ROUNDS};
 
 /// Too short to say anything about growth.
 #[test]

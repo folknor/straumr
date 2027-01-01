@@ -1,10 +1,7 @@
 //! Opening connections from a URL, in both drivers, against local servers.
 
-#[path = "dial/backpressure.rs"]
 mod backpressure;
-#[path = "dial/connector.rs"]
 mod connector;
-#[path = "dial/deadlines.rs"]
 mod deadlines;
 
 use std::{

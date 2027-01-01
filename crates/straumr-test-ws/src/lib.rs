@@ -8,8 +8,14 @@
 pub mod closing;
 #[cfg(feature = "dial")]
 pub mod dial;
+#[cfg(feature = "dial")]
+pub mod echo;
 pub mod frames;
 pub mod line;
+#[cfg(feature = "dial")]
+pub mod soak;
+#[cfg(feature = "dial")]
+pub mod test_env;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

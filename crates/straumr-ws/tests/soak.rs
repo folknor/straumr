@@ -19,13 +19,9 @@
 //! the gate, by `soak_parts.rs`. Keep this the only test in here: the allocator counts for the
 //! whole process.
 
-#[path = "support/soak.rs"]
-mod support;
-#[path = "support/test_env.rs"]
-pub mod test_env;
-
 use straumr_test_base::Heap;
-use support::{Progress, Seen, Soak, Trend};
+use straumr_test_ws::soak::{Progress, Seen, Soak, Trend};
+use straumr_test_ws::test_env;
 
 #[global_allocator]
 static GLOBAL: Heap = Heap::new();

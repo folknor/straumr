@@ -11,10 +11,11 @@ publish = false
 dial = [
     "straumr-ws/dial", "straumr-ws/tokio", "dep:straumr-dial", "dep:straumr-tls",
     "dep:straumr-test-host", "dep:straumr-test-support", "dep:straumr-test-tls",
-    "dep:straumr-test-wait", "tokio/rt",
+    "dep:straumr-test-wait", "dep:straumr-test-base", "tokio/rt", "tokio/net", "tokio/time",
 ]
 
 [dependencies]
+straumr-test-base = { workspace = true, optional = true }
 straumr-dial = { workspace = true, optional = true }
 straumr-tls = { workspace = true, optional = true }
 straumr-test-host = { workspace = true, optional = true }

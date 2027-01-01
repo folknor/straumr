@@ -24,6 +24,7 @@ use straumr_ws::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use straumr_test_base::random::Stream as RandomStream;
+use straumr_test_ws::test_env;
 
 #[derive(Default)]
 struct Pipe {
@@ -414,6 +415,3 @@ fn run_batch(batch: Batch) {
         );
     }
 }
-
-#[path = "support/test_env.rs"]
-pub mod test_env;
