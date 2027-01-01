@@ -557,19 +557,18 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
     std::fs::write(&bundle, bad.repeat(2)).unwrap();
     let (count, told) = straumr_test_support::observed(|| {
         let mut roots = straumr_pki::RootCertStore::new();
-        let report =
-            straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut roots);
-        report.skipped().len()
+        let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]));
+        plan.load(&mut roots).unwrap_err().report().skipped().len()
     });
     assert_eq!(count, 2);
     assert_eq!(
         told,
         [straumr_pki::telemetry::Event::PkiInstalledRootsSkipped {
-            count,
             load: straumr_pki::model::PkiRootLoad {
                 refused: 2,
                 ..Default::default()
-            }
+            },
+            aborted: false
         }]
     );
 }
@@ -589,35 +588,43 @@ fn installed_roots_report_duplicates_and_rollback() {
     assert!(
         straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]))
             .load(&mut store)
-            .outcome()
             .is_err()
     );
     std::fs::write(&bundle, &pem).unwrap();
-    let duplicate =
-        straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut store);
-    assert_eq!((duplicate.accepted(), duplicate.outcome().unwrap()), (1, 0));
+    let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]));
+    let duplicate = plan.load(&mut store).unwrap();
+    assert_eq!((duplicate.report().usable(), duplicate.loaded()), (1, 0));
     std::fs::write(
         &bundle,
         format!("{pem}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
     )
     .unwrap();
-    let mixed = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut store);
+    let mixed = plan.load(&mut store).unwrap();
+    let report = mixed.report();
     assert_eq!(
-        (
-            mixed.accepted(),
-            mixed.skipped().len(),
-            mixed.outcome().unwrap()
-        ),
+        (report.usable(), report.skipped().len(), mixed.loaded()),
         (1, 1, 0)
     );
+    // The store keeps what it had and gets nothing of what the failed load found.
+    let other = straumr_pki::x509::Certificate::loopback_server(&validity(), &[])
+        .unwrap()
+        .0
+        .to_pem();
+    std::fs::write(&bundle, format!("{pem}{other}")).unwrap();
     let failed = straumr_pki::RootPlan::with_overrides(
         Some(&bundle),
         Some(&[scratch.path().join("missing")]),
     )
-    .load(&mut store);
-    assert!(failed.outcome().is_err());
-    assert_eq!(
-        (failed.loaded(), failed.accepted(), failed.rolled_back()),
-        (0, 0, 1)
-    );
+    .load(&mut store)
+    .unwrap_err();
+    assert_eq!((failed.report().usable(), store.len()), (2, 1));
+    use straumr_pki::Admission;
+    assert!(matches!(
+        store.add_pem(&pem).unwrap(),
+        Admission::AlreadyGranted
+    ));
+    assert!(matches!(
+        store.add_pem(&other).unwrap(),
+        Admission::Inserted
+    ));
 }

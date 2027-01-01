@@ -1,8 +1,13 @@
 //! What a load of installed roots did, and why it left out what it did.
-use super::plan::{ENV_DIR, ENV_FILE, RootSetting};
+//!
+//! Both results of a load are here, with fields that nobody else can fill in: only
+//! `Recorder::finish` puts a reason and a report together.
+use super::error::{InstalledRootsReason, LoadStop};
+use crate::PemIndex;
+use crate::model::PkiRootLoad;
 use crate::pki::Admission;
-use crate::{PemIndex, RootsError};
-use std::path::Path;
+use alloc::{sync::Arc, vec::Vec};
+use std::path::{Path, PathBuf};
 use straumr_base::Shown;
 use straumr_crypto::der::PemError;
 
@@ -10,129 +15,196 @@ use straumr_crypto::der::PemError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RootSourceIndex(pub usize);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RootLimit {
-    Entries,
-    Bytes,
-    Certificates,
-}
-
-/// What [`RootPlan::load`](crate::RootPlan::load) did.
-#[derive(Clone, Default)]
-#[non_exhaustive]
-#[must_use = "check outcome() even when zero new roots were added"]
+/// A load of installed roots that the store has now.
+#[derive(Clone, Debug)]
 pub struct NativeRoots {
     loaded: usize,
-    /// Files and directories that were read, whether or not they held roots.
-    sources: alloc::vec::Vec<std::path::PathBuf>,
-    /// Counts by source and cause, including failures beyond the sample. The usable
-    /// occurrences are here alone, by their place.
-    summary: crate::model::PkiRootLoad,
-    stopped: Option<LoadStop>,
-    /// First 64 failures in encounter order.
-    skipped: alloc::vec::Vec<Skipped>,
+    report: RootLoadReport,
 }
 
+impl NativeRoots {
+    /// Newly inserted roots. Zero if the store had all of them before.
+    pub fn loaded(&self) -> usize {
+        self.loaded
+    }
+
+    pub fn report(&self) -> &RootLoadReport {
+        &self.report
+    }
+
+    pub fn into_report(self) -> RootLoadReport {
+        self.report
+    }
+}
+
+/// A load of installed roots that failed. The store is as it was.
+///
+/// Only a load makes one, so its reason and its report are of the same event. It says which
+/// setting named a source that cannot be read, and in no case what a setting is or where
+/// anything lies. The paths that are known of are in the report.
 #[derive(Clone)]
-pub enum LoadStop {
-    Limit(RootLimit),
-    Required {
-        setting: RootSetting,
-        ordinal: RootSourceIndex,
-    },
-    Resolve(alloc::sync::Arc<std::io::Error>),
-    Unreadable {
-        setting: RootSetting,
-        ordinal: RootSourceIndex,
-        source: alloc::sync::Arc<std::io::Error>,
-    },
+pub struct InstalledRootsError(Arc<Failed>);
+
+struct Failed {
+    reason: InstalledRootsReason,
+    report: RootLoadReport,
 }
 
-impl core::fmt::Debug for LoadStop {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Limit(limit) => f.debug_tuple("Limit").field(limit).finish(),
-            Self::Required { setting, ordinal } => f
-                .debug_tuple("Required")
-                .field(setting)
-                .field(ordinal)
-                .finish(),
-            Self::Resolve(source) => f
-                .debug_tuple("Resolve")
-                .field(&Shown::new(&**source))
-                .finish(),
-            Self::Unreadable {
-                setting,
-                ordinal,
-                source,
-            } => f
-                .debug_struct("Unreadable")
-                .field("setting", setting)
-                .field("ordinal", ordinal)
-                .field("source", &Shown::new(&**source))
-                .finish(),
-        }
+impl InstalledRootsError {
+    pub fn reason(&self) -> &InstalledRootsReason {
+        &self.0.reason
+    }
+
+    /// What the load found until it failed. The store got nothing of it.
+    pub fn report(&self) -> &RootLoadReport {
+        &self.0.report
     }
 }
 
-impl core::fmt::Display for LoadStop {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Unreadable {
-                setting, ordinal, ..
-            } => {
-                let number = ordinal.0.saturating_add(1);
-                match setting {
-                    RootSetting::EnvFile => {
-                        write!(f, "the root certificates {ENV_FILE} names cannot be read")
-                    }
-                    RootSetting::EnvDirs => {
-                        write!(f, "directory #{number} in {ENV_DIR} cannot be read")
-                    }
-                    RootSetting::File => {
-                        f.write_str("the given file of root certificates cannot be read")
-                    }
-                    RootSetting::Dirs => write!(
-                        f,
-                        "a given directory of root certificates cannot be read (#{number})"
-                    ),
-                }
-            }
-            Self::Limit(limit) => write!(f, "installed root load reached its {limit:?} limit"),
-            Self::Required { setting, ordinal } => write!(
-                f,
-                "required root source {setting:?} at index {} had no usable roots",
-                ordinal.0
-            ),
-            Self::Resolve(_) => f.write_str("cannot resolve root source paths"),
-        }
+/// What a load of installed roots found, whether it succeeded or not. Which of the two it was is
+/// said by who has the report: [`NativeRoots`] or [`InstalledRootsError`].
+#[derive(Clone)]
+pub struct RootLoadReport {
+    /// Files and directories that were read, whether or not they held roots.
+    sources: Vec<PathBuf>,
+    summary: PkiRootLoad,
+    /// First 64 failures in encounter order.
+    skipped: Vec<Skipped>,
+}
+
+impl RootLoadReport {
+    /// Files and directories read, including empty sources.
+    pub fn sources(&self) -> &[PathBuf] {
+        &self.sources
+    }
+    /// Counts by source and cause, including failures beyond the sample.
+    pub fn summary(&self) -> PkiRootLoad {
+        self.summary
+    }
+    /// Occurrences of usable certificates, with duplicates and those that the store had already.
+    /// If the load failed, they were dropped.
+    pub fn usable(&self) -> usize {
+        self.summary.usable()
+    }
+    /// The first 64 failures in encounter order.
+    pub fn skipped(&self) -> &[Skipped] {
+        &self.skipped
+    }
+    /// Total number skipped, even when only a sample was kept.
+    pub fn skipped_count(&self) -> usize {
+        self.summary.skipped_count()
     }
 }
 
-impl LoadStop {
-    /// The I/O error behind it, if there is one.
-    pub(in crate::roots) fn cause(&self) -> Option<&std::io::Error> {
-        match self {
-            Self::Resolve(source) | Self::Unreadable { source, .. } => Some(source),
-            Self::Limit(_) | Self::Required { .. } => None,
-        }
-    }
-}
-
-impl core::fmt::Debug for NativeRoots {
+impl core::fmt::Debug for RootLoadReport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("NativeRoots")
-            .field("loaded", &self.loaded())
-            .field("accepted", &self.accepted())
-            .field("rolled_back", &self.rolled_back())
+        f.debug_struct("RootLoadReport")
             .field("sources", &self.sources.len())
-            .field("skipped", &self.skipped.len())
-            .field("stopped", &self.stopped)
+            .field("summary", &self.summary)
             .finish()
     }
 }
 
-/// A file or a certificate in it that [`NativeRoots`] left out.
+/// A load under way. Nothing else counts, and nothing else decides what came of it.
+pub(super) struct Recorder {
+    loaded: usize,
+    report: RootLoadReport,
+    /// What to say if there turns out to be no usable root: the first read failure, or else the
+    /// first reason of all. The sample may have no room left for it.
+    unusable: Option<SkipReason>,
+}
+
+/// Where a certificate was found.
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    Bundle,
+    Directory,
+}
+
+impl Recorder {
+    pub(super) fn new() -> Self {
+        Self {
+            loaded: 0,
+            report: RootLoadReport {
+                sources: Vec::new(),
+                summary: PkiRootLoad::default(),
+                skipped: Vec::new(),
+            },
+            unusable: None,
+        }
+    }
+
+    /// A file or directory was read, whatever is in it.
+    pub(super) fn opened(&mut self, source: &Path) {
+        self.report.sources.push(source.to_path_buf());
+    }
+
+    pub(super) fn admitted(&mut self, place: Place, admission: &Admission) {
+        match place {
+            Place::Bundle => self.report.summary.bundle += 1,
+            Place::Directory => self.report.summary.directories += 1,
+        }
+        self.loaded += usize::from(*admission == Admission::Inserted);
+    }
+
+    pub(super) fn skip(&mut self, path: &Path, index: Option<PemIndex>, reason: SkipReason) {
+        let summary = &mut self.report.summary;
+        match reason {
+            SkipReason::Io(_)
+            | SkipReason::NotAFile
+            | SkipReason::NoHashedFiles
+            | SkipReason::TooLarge { .. } => summary.unreadable += 1,
+            SkipReason::Refused(_) => summary.refused += 1,
+            SkipReason::UnknownFormat | SkipReason::NoCertificate | SkipReason::Pem(_) => {
+                summary.malformed += 1;
+            }
+        }
+        let better = match &self.unusable {
+            None => true,
+            Some(SkipReason::Io(_)) => false,
+            Some(_) => matches!(reason, SkipReason::Io(_)),
+        };
+        if better {
+            self.unusable = Some(reason.clone());
+        }
+        if self.report.skipped.len() < crate::x509::limits::ROOT_LOAD_DETAILS {
+            self.report.skipped.push(Skipped {
+                path: path.to_path_buf(),
+                index,
+                reason,
+            });
+        }
+    }
+
+    /// Usable occurrences so far. A certificate that the store had already is one as well.
+    pub(super) fn usable(&self) -> usize {
+        self.report.usable()
+    }
+
+    /// The only judgement of a load. `completion` is what came of going through its sources.
+    /// The store gets the roots if this is `Ok`, and then alone.
+    pub(super) fn finish(
+        self,
+        completion: Result<(), LoadStop>,
+    ) -> Result<NativeRoots, InstalledRootsError> {
+        let Self {
+            loaded,
+            report,
+            unusable,
+        } = self;
+        let reason = match completion {
+            Err(stop) => InstalledRootsReason::Stopped(stop),
+            Ok(()) if report.usable() != 0 => return Ok(NativeRoots { loaded, report }),
+            Ok(()) if report.sources.is_empty() && report.skipped_count() == 0 => {
+                InstalledRootsReason::NotInstalled
+            }
+            Ok(()) => InstalledRootsReason::Unusable(unusable),
+        };
+        Err(InstalledRootsError(Arc::new(Failed { reason, report })))
+    }
+}
+
+/// A file or a certificate in it that a load left out.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Skipped {
@@ -152,7 +224,7 @@ impl core::fmt::Debug for Skipped {
     }
 }
 
-/// Why something was left out of [`NativeRoots`]. Quotes nothing from the file.
+/// Why something was left out of a [`RootLoadReport`]. Quotes nothing from the file.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum SkipReason {
@@ -244,23 +316,6 @@ impl Skipped {
     }
 }
 
-#[test]
-fn debug_omits_root_paths() {
-    let skip = Skipped {
-        path: "private-user\nfile".into(),
-        index: Some(PemIndex(4)),
-        reason: SkipReason::NotAFile,
-    };
-    let report = NativeRoots {
-        skipped: alloc::vec![skip.clone();1000],
-        ..Default::default()
-    };
-    let text = alloc::format!("{skip} {skip:?} {report:#?}");
-    assert!(text.len() < 512 && !text.contains("private-user"));
-    let detail = alloc::format!("{}", skip.with_path());
-    assert!(detail.contains("private-user") && !detail.contains('\n'));
-}
-
 impl core::fmt::Display for Skipped {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.index {
@@ -270,144 +325,18 @@ impl core::fmt::Display for Skipped {
     }
 }
 
-/// Where a certificate was found.
-#[derive(Clone, Copy)]
-pub(super) enum Place {
-    Bundle,
-    Directory,
-}
-
-/// How a load under way is recorded. Nothing else counts.
-impl NativeRoots {
-    /// A file or directory was read, whatever is in it.
-    pub(super) fn opened(&mut self, source: &Path) {
-        self.sources.push(source.to_path_buf());
+#[test]
+fn debug_omits_root_paths() {
+    let mut recorder = Recorder::new();
+    let path = Path::new("private-user\nfile");
+    recorder.opened(path);
+    for _ in 0..1000 {
+        recorder.skip(path, Some(PemIndex(4)), SkipReason::NotAFile);
     }
-
-    pub(super) fn admitted(&mut self, place: Place, admission: &Admission) {
-        match place {
-            Place::Bundle => self.summary.bundle += 1,
-            Place::Directory => self.summary.directories += 1,
-        }
-        self.loaded += usize::from(*admission == Admission::Inserted);
-    }
-
-    pub(super) fn skip(&mut self, path: &Path, index: Option<PemIndex>, reason: SkipReason) {
-        match reason {
-            SkipReason::Io(_)
-            | SkipReason::NotAFile
-            | SkipReason::NoHashedFiles
-            | SkipReason::TooLarge { .. } => self.summary.unreadable += 1,
-            SkipReason::Refused(_) => self.summary.refused += 1,
-            SkipReason::UnknownFormat | SkipReason::NoCertificate | SkipReason::Pem(_) => {
-                self.summary.malformed += 1;
-            }
-        }
-        if self.skipped.len() < crate::x509::limits::ROOT_LOAD_DETAILS {
-            self.skipped.push(Skipped {
-                path: path.to_path_buf(),
-                index,
-                reason,
-            });
-        }
-    }
-
-    /// The load is given up, and the store has nothing of it.
-    pub(super) fn stop(&mut self, reason: LoadStop) {
-        self.stopped = Some(reason);
-    }
-
-    /// Usable occurrences so far, committed or not. A certificate that the store had already
-    /// is one as well.
-    pub(super) fn usable(&self) -> usize {
-        self.summary.bundle + self.summary.directories
-    }
-
-    #[cfg(all(test, feature = "system-trust", not(any(windows, target_os = "macos"))))]
-    pub(crate) fn record_unreadable_files(&mut self, path: &Path, count: usize) {
-        for _ in 0..count {
-            self.skip(path, None, SkipReason::NotAFile);
-        }
-    }
-}
-
-impl NativeRoots {
-    /// Newly inserted roots after commit.
-    pub fn loaded(&self) -> usize {
-        if self.stopped.is_none() {
-            self.loaded
-        } else {
-            0
-        }
-    }
-    /// Committed occurrences including duplicates.
-    pub fn accepted(&self) -> usize {
-        if self.stopped.is_none() {
-            self.usable()
-        } else {
-            0
-        }
-    }
-    /// Usable occurrences discarded on rollback.
-    pub fn rolled_back(&self) -> usize {
-        self.usable() - self.accepted()
-    }
-    pub fn stopped(&self) -> Option<&LoadStop> {
-        self.stopped.as_ref()
-    }
-    pub fn summary(&self) -> crate::model::PkiRootLoad {
-        crate::model::PkiRootLoad {
-            aborted: self.stopped.is_some(),
-            ..self.summary
-        }
-    }
-    /// Files and directories read, including empty sources.
-    pub fn sources(&self) -> &[std::path::PathBuf] {
-        &self.sources
-    }
-    /// The first 64 failures in encounter order.
-    pub fn skipped(&self) -> &[Skipped] {
-        &self.skipped
-    }
-    #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
-    pub(crate) fn into_skipped(self) -> alloc::vec::Vec<Skipped> {
-        self.skipped
-    }
-    /// Total number skipped, even when only a sample was kept.
-    pub fn skipped_count(&self) -> usize {
-        self.summary.unreadable + self.summary.malformed + self.summary.refused
-    }
-
-    #[cfg(test)]
-    pub(crate) fn into_result(self) -> std::io::Result<usize> {
-        self.outcome().map_err(std::io::Error::from)
-    }
-
-    /// Checks this load using the same rule as `RootCertStore::configured`.
-    /// Returns newly inserted roots. A duplicate-only load succeeds with zero.
-    /// The report remains available on either outcome.
-    pub fn outcome(&self) -> Result<usize, RootsError> {
-        let error = if let Some(reason) = &self.stopped {
-            RootsError::Stopped {
-                reason: reason.clone(),
-                report: self.clone().into(),
-            }
-        } else if self.usable() != 0 {
-            return Ok(self.loaded);
-        } else if self.sources.is_empty() && self.skipped.is_empty() {
-            RootsError::NotInstalled
-        } else {
-            let reason = self
-                .skipped
-                .iter()
-                .map(|s| &s.reason)
-                .min_by_key(|reason| !matches!(reason, SkipReason::Io(_)))
-                .cloned();
-            RootsError::Unusable {
-                reason,
-                report: self.clone().into(),
-            }
-        };
-        Err(error)
-    }
+    let error = recorder.finish(Ok(())).unwrap_err();
+    let (report, skip) = (error.report(), &error.report().skipped()[0]);
+    let text = alloc::format!("{skip} {skip:?} {report:#?} {error:#?}");
+    assert!(text.len() < 768 && !text.contains("private-user"), "{text}");
+    let detail = alloc::format!("{}", skip.with_path());
+    assert!(detail.contains("private-user") && !detail.contains('\n'));
 }

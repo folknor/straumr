@@ -101,7 +101,7 @@ or `Trust::platform_verifier`. A store without a certificate is refused
 `certificate_verifier`, which can only add restrictions.
 
 - `RootCertStore::mozilla()` loads the bundled Mozilla roots.
-- With `native-roots` or `system-trust`, `RootPlan::from_env().load(&mut store).outcome()?` adds the installed
+- With `native-roots` or `system-trust`, `RootPlan::from_env().load(&mut store)?` adds the installed
   Unix roots (or those of `SSL_CERT_FILE` / `SSL_CERT_DIR`) to a store.
 - `RootCertStore::configured()?` combines `webpki-roots` and `native-roots`
   as enabled. Selecting `system-trust` alone adds no roots to this store. It fails if

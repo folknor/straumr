@@ -73,7 +73,7 @@ fn trusting(verifier: impl PathVerifier + 'static, extras: Vec<Extra>) -> System
 }
 
 #[test]
-fn platform_backend_reports_blocking_without_skipped_files() {
+fn platform_backend_reports_blocking_and_reads_no_files() {
     struct Platform;
     impl PathVerifier for Platform {
         fn accepted_path<'a>(
@@ -86,8 +86,7 @@ fn platform_backend_reports_blocking_without_skipped_files() {
     }
     let trust = trusting(Platform, Vec::new());
     assert!(trust.blocks());
-    assert!(trust.skipped().is_empty());
-    assert_eq!(trust.skipped_count(), 0);
+    assert!(trust.installed_report().is_none());
 }
 
 #[test]
@@ -119,6 +118,17 @@ fn system_extra_roots_are_checked() {
     assert!(parse(&issued).is_err());
     for bad in [issued.to_der().to_vec(), vec![0x30, 0], vec![]] {
         let e = SystemTrust::with_extra_roots([bad]).unwrap_err(); // machine trust
+        let super::SystemTrustError::Extra(extra) = &e else {
+            panic!("{e:?}");
+        };
+        // The message is that of the extra root's error, so that one is no cause besides.
+        let cause = core::error::Error::source(&e);
+        match extra.fault() {
+            super::ExtraRootFault::Refused(_) => {
+                assert!(cause.unwrap().is::<crate::StoreError>());
+            }
+            _ => assert!(cause.is_none()),
+        }
         assert_eq!(
             std::io::Error::from(e).kind(),
             std::io::ErrorKind::InvalidInput
@@ -336,10 +346,8 @@ fn wall() -> Time {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
     let file = straumr_test_support::TEST_ROOT;
-    SystemTrust::built_in(super::collect_extras(roots).unwrap(), |store| {
-        crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[])).load(store)
-    })
-    .unwrap()
+    let plan = crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[]));
+    SystemTrust::built_in(super::collect_extras(roots).unwrap(), &plan).unwrap()
 }
 
 /// A CA, an intermediate and the key that signs leaves.
@@ -953,14 +961,42 @@ fn omitted_intermediates_record_the_response_route() {
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn skipped_total_survives_sampling() {
-    let file = straumr_test_support::TEST_ROOT;
-    let trust = SystemTrust::built_in(Vec::new(), |store| {
-        let mut report =
-            crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[])).load(store);
-        report.record_unreadable_files(file.as_ref(), 65);
-        report
-    })
-    .unwrap();
-    assert_eq!(trust.skipped().len(), 64);
-    assert_eq!(trust.skipped_count(), 65);
+    let scratch = straumr_test_support::Scratch::new("system-sample");
+    let file = scratch.path().join("roots.pem");
+    let good = root("good", &key(), true, Ku::KEY_CERT_SIGN).to_pem();
+    let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    std::fs::write(&file, good + &bad.repeat(65)).unwrap();
+    let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[]));
+    let trust = SystemTrust::built_in(Vec::new(), &plan).unwrap();
+    let report = trust.installed_report().unwrap();
+    assert_eq!((report.skipped().len(), report.skipped_count()), (64, 65));
+}
+
+/// Extra roots neither stand in for the installed ones nor are in their way.
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn extra_roots_need_usable_installed_ones_beside_them() {
+    use alloc::string::ToString;
+    let scratch = straumr_test_support::Scratch::new("system-extras");
+    let file = scratch.path().join("roots.pem");
+    let extra = root("extra", &key(), true, Ku::KEY_CERT_SIGN);
+    let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[]));
+    let load = || {
+        let extras = super::collect_extras([extra.to_der().to_vec()]).unwrap();
+        SystemTrust::built_in(extras, &plan)
+    };
+    std::fs::write(&file, extra.to_pem()).unwrap();
+    assert_eq!(load().unwrap().installed_report().unwrap().usable(), 1);
+
+    std::fs::write(&file, "nothing").unwrap();
+    let error = load().unwrap_err();
+    let message = error.to_string();
+    let error = super::SystemTrustError::from(error);
+    assert_eq!(error.to_string(), message);
+    // It is the message of the one error, so that one is no cause besides.
+    let cause = core::error::Error::source(&error).unwrap();
+    assert!(cause.is::<crate::SkipReason>());
+    let error = std::io::Error::from(error);
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.get_ref().unwrap().is::<crate::RootsError>());
 }

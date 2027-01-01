@@ -94,7 +94,7 @@ impl StdError for Foreign {}
 /// holds this. And what an error shows that holds them in turn, for which the type has to have said
 /// that it quotes nobody.
 fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
-    use straumr_pki::{RootSetting, RootsError, SkipReason};
+    use straumr_pki::{LoadStop, RootSetting, RootSourceIndex, SkipReason};
     let shared = || Arc::new(make());
     let errors: Vec<(&str, Box<dyn StdError + Send + Sync>)> = vec![
         (
@@ -166,24 +166,6 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             ))),
         ),
         ("skipped", Box::new(SkipReason::Io(shared()))),
-        (
-            "unreadable",
-            Box::new(RootsError::Stopped {
-                reason: straumr_pki::LoadStop::Unreadable {
-                    setting: RootSetting::File,
-                    ordinal: straumr_pki::RootSourceIndex(0),
-                    source: shared(),
-                },
-                report: Default::default(),
-            }),
-        ),
-        (
-            "unusable",
-            Box::new(RootsError::Unusable {
-                reason: Some(SkipReason::Io(shared())),
-                report: Default::default(),
-            }),
-        ),
         ("dial", Box::new(DialError::Unreachable(make()))),
         (
             "http",
@@ -232,6 +214,15 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
     ];
     let mut all = Vec::new();
+    // No errors by themselves, but what the error of a load shows.
+    let unreadable = LoadStop::Unreadable {
+        setting: RootSetting::File,
+        ordinal: RootSourceIndex(0),
+        source: shared(),
+    };
+    for stop in [unreadable, LoadStop::Resolve(shared())] {
+        all.extend([format!("{stop:?}"), format!("{stop:#?}")].map(|shown| ("stop", shown)));
+    }
     for (name, error) in errors {
         all.extend([(name, format!("{error:?}")), (name, format!("{error:#?}"))]);
         let holder = straumr_server::BodyError::Io(Arc::new(io::Error::other(error)));
@@ -404,6 +395,39 @@ fn a_foreign_cause_is_shown_if_its_type_makes_the_promise() {
         shown.contains("route") && !shown.contains(SECRET),
         "{shown}"
     );
+}
+
+/// The reason is shown by whoever holds the error, and no path by anybody.
+#[test]
+fn errors_of_installed_roots_read_well() {
+    use straumr_pki::{InstalledRootsReason, RootPlan, RootsError, SystemTrustError};
+    let scratch = straumr_test_support::Scratch::new("installed-errors");
+    let directory = scratch.path().join(SECRET);
+    std::fs::create_dir(&directory).unwrap();
+    let missing = directory.join("missing");
+    let file = directory.join("roots.pem");
+    std::fs::write(&file, "nothing").unwrap();
+    for (path, reason) in [(&missing, "NotFound"), (&file, "NoCertificate")] {
+        let plan = RootPlan::with_overrides(Some(path), Some(&[]));
+        let error = plan.load(&mut RootCertStore::new()).unwrap_err();
+        let stopped = matches!(error.reason(), InstalledRootsReason::Stopped(_));
+        assert_eq!(stopped, path == &missing);
+        assert_eq!(error.report().skipped()[0].path, *path);
+        reads_well(&error);
+        reads_well(&RootsError::from(error.clone()));
+        reads_well(&SystemTrustError::from(error.clone()));
+        let held = io::Error::from(error.clone());
+        assert_eq!(held.kind(), error.kind());
+        assert!(held.get_ref().unwrap().is::<RootsError>());
+        reads_well(&held);
+        let system = io::Error::from(SystemTrustError::from(error.clone()));
+        assert!(system.get_ref().unwrap().is::<RootsError>());
+        let holder = straumr_server::BodyError::Io(Arc::new(held));
+        for shown in [format!("{error:?}"), format!("{holder:?}")] {
+            assert!(shown.contains(reason), "{shown}");
+            assert!(!shown.contains(SECRET), "{shown}");
+        }
+    }
 }
 
 #[test]

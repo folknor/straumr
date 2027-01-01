@@ -1,6 +1,9 @@
 //! Reads the sources of a plan into a copy of the store and publishes only a completed load.
+use super::error::{InstalledRootsReason, LoadStop, RootLimit};
 use super::plan::{RootPlan, RootSetting};
-use super::report::{LoadStop, NativeRoots, Place, RootLimit, RootSourceIndex, SkipReason};
+use super::report::{
+    InstalledRootsError, NativeRoots, Place, Recorder, RootSourceIndex, SkipReason,
+};
 use crate::RootCertStore;
 use crate::pki::Origin;
 use crate::roots::pem::Certificates;
@@ -24,7 +27,8 @@ pub enum RootRequirement {
 
 impl RootPlan {
     /// Load the installed roots into a store, from files and hash directories.
-    /// It takes a usable certificate anywhere in the selection.
+    /// It takes a usable certificate anywhere in the selection. One that the store has already
+    /// is enough. If this fails, the store is as it was.
     ///
     /// What was not chosen is looked for in the known places of Linux, the BSDs and macOS:
     ///
@@ -39,11 +43,11 @@ impl RootPlan {
     /// regular files of at most 1 MiB.
     /// A certificate found twice is added once. A file that cannot be read
     /// and each occurrence of a certificate that does not parse or is refused
-    /// as an anchor are skipped and listed in the report. A missing PEM footer
+    /// as an anchor are skipped. The report counts all and lists the first 64. A missing PEM footer
     /// does not hide the next block, as
     /// [`pem_blocks`](straumr_crypto::der::pem_blocks) has it. A bundle or directory that was
-    /// named and cannot be read aborts the load, and the store stays as it was. How many were
-    /// skipped is also an event of `straumr-diagnostics`, once for each load.
+    /// named and cannot be read ends the load. One that skipped something or
+    /// was ended is also an event of `straumr-diagnostics`.
     ///
     /// Whatever the file, it counts as a bundle: a root that Mozilla trusts only for some
     /// names is limited to those here too, though the files do not say so.
@@ -58,7 +62,7 @@ impl RootPlan {
     /// would lack those Windows fetches on demand, and would lose what else it
     /// knows about them, such as which certificates below them it distrusts.
     /// `SystemTrust` asks Windows itself.
-    pub fn load(&self, store: &mut RootCertStore) -> NativeRoots {
+    pub fn load(&self, store: &mut RootCertStore) -> Result<NativeRoots, InstalledRootsError> {
         self.load_with(store, RootRequirement::Aggregate)
     }
 
@@ -68,7 +72,7 @@ impl RootPlan {
         &self,
         store: &mut RootCertStore,
         requirement: RootRequirement,
-    ) -> NativeRoots {
+    ) -> Result<NativeRoots, InstalledRootsError> {
         run(store, self, requirement, Budget::default())
     }
 
@@ -79,11 +83,11 @@ impl RootPlan {
     pub(in crate::roots) fn load_if_expected(
         &self,
         store: &mut RootCertStore,
-    ) -> Result<(), crate::RootsError> {
+    ) -> Result<(), InstalledRootsError> {
         if self.files().is_empty() && self.directories().is_empty() {
             return Ok(());
         }
-        self.load(store).outcome().map(|_| ())
+        self.load(store).map(|_| ())
     }
 }
 
@@ -136,25 +140,32 @@ pub(super) fn run(
     plan: &RootPlan,
     requirement: RootRequirement,
     left: Budget,
-) -> NativeRoots {
+) -> Result<NativeRoots, InstalledRootsError> {
     let mut load = Load {
         staged: store.clone(),
-        report: NativeRoots::default(),
+        recorder: Recorder::new(),
         requirement,
         left,
     };
-    match load.sources(plan) {
-        Ok(()) => *store = load.staged,
-        Err(reason) => load.report.stop(reason),
+    let completion = load.sources(plan);
+    let result = load.recorder.finish(completion);
+    if result.is_ok() {
+        *store = load.staged;
     }
-    let report = load.report;
-    if report.skipped_count() != 0 || report.stopped().is_some() {
+    let (report, aborted) = match &result {
+        Ok(roots) => (roots.report(), false),
+        Err(error) => (
+            error.report(),
+            matches!(error.reason(), InstalledRootsReason::Stopped(_)),
+        ),
+    };
+    if aborted || report.skipped_count() != 0 {
         straumr_diagnostics::report!(crate::telemetry::Event::PkiInstalledRootsSkipped {
-            count: report.skipped_count(),
-            load: report.summary()
+            load: report.summary(),
+            aborted
         });
     }
-    report
+    result
 }
 
 /// Why a file or a directory gave nothing.
@@ -181,7 +192,7 @@ type Named = Option<(RootSetting, RootSourceIndex)>;
 /// One load under way.
 struct Load {
     staged: RootCertStore,
-    report: NativeRoots,
+    recorder: Recorder,
     requirement: RootRequirement,
     left: Budget,
 }
@@ -195,8 +206,8 @@ impl Load {
         for path in plan.files() {
             match read(path, ROOT_BUNDLE_BYTES, &mut self.left, open_root) {
                 Ok(bytes) => {
-                    let before = self.report.usable();
-                    self.report.opened(path);
+                    let before = self.recorder.usable();
+                    self.recorder.opened(path);
                     self.decode(Place::Bundle, path, &bytes)?;
                     self.require(named, before)?;
                     break;
@@ -217,16 +228,16 @@ impl Load {
     }
 
     fn directory(&mut self, dir: &Path, named: Named, files: Vec<PathBuf>) -> Result<(), LoadStop> {
-        let before = self.report.usable();
-        self.report.opened(dir);
+        let before = self.recorder.usable();
+        self.recorder.opened(dir);
         if named.is_some() && files.is_empty() {
-            self.report.skip(dir, None, SkipReason::NoHashedFiles);
+            self.recorder.skip(dir, None, SkipReason::NoHashedFiles);
         }
         for path in files {
             match read(&path, HASHED_ROOT_BYTES, &mut self.left, open_root) {
                 Ok(bytes) => self.decode(Place::Directory, &path, &bytes)?,
                 Err(Failure::Stop(reason)) => return Err(reason),
-                Err(Failure::Entry(reason)) => self.report.skip(&path, None, reason),
+                Err(Failure::Entry(reason)) => self.recorder.skip(&path, None, reason),
             }
         }
         self.require(named, before)
@@ -241,7 +252,7 @@ impl Load {
         };
         let Some((setting, ordinal)) = named else {
             if !matches!(&reason, SkipReason::Io(e) if e.kind() == ErrorKind::NotFound) {
-                self.report.skip(path, None, reason);
+                self.recorder.skip(path, None, reason);
             }
             return Ok(());
         };
@@ -249,7 +260,7 @@ impl Load {
             SkipReason::Io(e) => Arc::clone(e),
             other => Arc::new(std::io::Error::new(ErrorKind::InvalidData, other.clone())),
         };
-        self.report.skip(path, None, reason);
+        self.recorder.skip(path, None, reason);
         Err(LoadStop::Unreadable {
             setting,
             ordinal,
@@ -263,7 +274,7 @@ impl Load {
         match named {
             Some((setting, ordinal))
                 if self.requirement == RootRequirement::EachNamed
-                    && self.report.usable() == before =>
+                    && self.recorder.usable() == before =>
             {
                 Err(LoadStop::Required { setting, ordinal })
             }
@@ -274,7 +285,7 @@ impl Load {
     fn decode(&mut self, place: Place, path: &Path, bytes: &[u8]) -> Result<(), LoadStop> {
         decode(
             &mut self.staged,
-            &mut self.report,
+            &mut self.recorder,
             &mut self.left,
             place,
             path,
@@ -286,39 +297,39 @@ impl Load {
 /// Every PEM certificate in a file, or the file as one DER certificate.
 pub(super) fn decode(
     store: &mut RootCertStore,
-    report: &mut NativeRoots,
+    recorder: &mut Recorder,
     left: &mut Budget,
     place: Place,
     path: &Path,
     bytes: &[u8],
 ) -> Result<(), LoadStop> {
     let mut add =
-        |report: &mut NativeRoots, index, der: Result<&[u8], SkipReason>| -> Result<(), LoadStop> {
+        |recorder: &mut Recorder, index, der: Result<&[u8], SkipReason>| -> Result<(), LoadStop> {
             left.take_certificate()?;
             match der.and_then(|der| {
                 store
                     .admit(der, Origin::Bundle)
                     .map_err(SkipReason::Refused)
             }) {
-                Ok(admission) => report.admitted(place, &admission),
-                Err(reason) => report.skip(path, index, reason),
+                Ok(admission) => recorder.admitted(place, &admission),
+                Err(reason) => recorder.skip(path, index, reason),
             }
             Ok(())
         };
     if is_der(bytes) {
-        return add(report, None, Ok(bytes));
+        return add(recorder, None, Ok(bytes));
     }
     let text = alloc::string::String::from_utf8_lossy(bytes);
     let mut blocks = Certificates::new(&text);
     for (index, der) in blocks.by_ref() {
         add(
-            report,
+            recorder,
             Some(index),
             der.as_deref().map_err(|err| SkipReason::Pem(*err)),
         )?;
     }
     if blocks.no_certificate().is_some() {
-        report.skip(
+        recorder.skip(
             path,
             None,
             match text {

@@ -425,16 +425,21 @@ mod tests {
 
     fn run_a_logger_can_need_the_roots_that_it_hears_of() {
         use straumr_pki::telemetry::Event::PkiInstalledRootsSkipped;
+        const SKIPPED: straumr_pki::telemetry::Event = PkiInstalledRootsSkipped {
+            load: straumr_pki::model::PkiRootLoad {
+                bundle: 0,
+                directories: 0,
+                unreadable: 4711,
+                malformed: 0,
+                refused: 0,
+            },
+            aborted: false,
+        };
         type Logger = Box<dyn FnOnce() + Send>;
         static LOGGER: Lock<Option<Logger>> = Lock::new(None);
         // The only observer of the unit tests.
         straumr_diagnostics::set_observer(|event| {
-            if event
-                == (PkiInstalledRootsSkipped {
-                    count: 4711,
-                    load: Default::default(),
-                })
-            {
+            if event == SKIPPED {
                 let logger = LOGGER.lock().take();
                 logger.into_iter().for_each(|logger| logger());
             }
@@ -451,10 +456,7 @@ mod tests {
                 tell.send(got).unwrap();
             }));
             let load = move || {
-                straumr_diagnostics::report!(PkiInstalledRootsSkipped {
-                    count: 4711,
-                    load: Default::default()
-                });
+                straumr_diagnostics::report!(SKIPPED);
                 if works_out { works() } else { fails() }
             };
             let got = watched(patience(), move || block_on(same.get(load)));

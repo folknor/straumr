@@ -64,7 +64,7 @@ pub enum StapleRejection {
     StatusUnknown,
 }
 
-/// Installed root load totals, including occurrences later rolled back.
+/// Installed root load totals, whether or not the load succeeded.
 /// Source counts include duplicate usable certificates. No paths are recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PkiRootLoad {
@@ -73,7 +73,16 @@ pub struct PkiRootLoad {
     pub unreadable: usize,
     pub malformed: usize,
     pub refused: usize,
-    pub aborted: bool,
+}
+impl PkiRootLoad {
+    /// Occurrences of usable certificates.
+    pub fn usable(&self) -> usize {
+        self.bundle + self.directories
+    }
+    /// Files, directories and certificates that were left out.
+    pub fn skipped_count(&self) -> usize {
+        self.unreadable + self.malformed + self.refused
+    }
 }
 
 /// Bounded context for a platform decision, including successful evaluations.

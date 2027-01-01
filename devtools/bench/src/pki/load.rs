@@ -48,10 +48,8 @@ impl Source {
                 RootPlan::with_overrides(Some(first), Some(directories)).load(&mut store)
             }
         };
-        if let Err(e) = loaded.outcome() {
-            return Err(format!("the roots were not read: {e}"));
-        }
-        if let Some(skipped) = loaded.skipped().first() {
+        let loaded = loaded.map_err(|e| format!("the roots were not read: {e}"))?;
+        if let Some(skipped) = loaded.report().skipped().first() {
             return Err(format!("a root was left out: {skipped}"));
         }
         Ok((store, 0))

@@ -2,9 +2,9 @@
 //!
 //! What an application uses of it is exported at the root of the crate. The rest is the seam to
 //! straumr-tls.
+use crate::InstalledRootsError;
 #[cfg(not(any(windows, target_os = "macos")))]
 use crate::RootCertStore;
-#[cfg(any(windows, target_os = "macos", test))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::io;
@@ -82,8 +82,7 @@ enum Backend {
     BuiltIn {
         /// With at least one anchor, or loading them has failed.
         roots: RootCertStore,
-        skipped: Vec<crate::Skipped>,
-        skipped_count: usize,
+        report: Arc<crate::RootLoadReport>,
     },
 }
 
@@ -94,9 +93,9 @@ impl core::fmt::Debug for SystemTrust {
 }
 
 impl SystemTrust {
-    /// Trust what the machine trusts. Fails if no root bundle is installed,
-    /// when using the built-in verifier.
-    pub fn new() -> Result<Self, crate::RootsError> {
+    /// Trust what the machine trusts. With the built-in verifier, this fails if the
+    /// installed roots cannot be loaded or none of them is usable.
+    pub fn new() -> Result<Self, InstalledRootsError> {
         Self::from_extras(Vec::new())
     }
 
@@ -120,7 +119,7 @@ impl SystemTrust {
         Ok(Self::from_extras(collect_extras(roots)?)?)
     }
 
-    fn from_extras(extras: Vec<extra::Extra>) -> Result<Self, crate::RootsError> {
+    fn from_extras(extras: Vec<extra::Extra>) -> Result<Self, InstalledRootsError> {
         #[cfg(windows)]
         {
             let machine = Machine::new(windows::binding::Verifier, extras);
@@ -132,26 +131,21 @@ impl SystemTrust {
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        Self::built_in(extras, |store| crate::RootPlan::from_env().load(store))
+        Self::built_in(extras, &crate::RootPlan::from_env())
     }
 
-    /// The built-in verifier over what `installed` loads.
+    /// The built-in verifier over the roots of a plan.
     #[cfg(not(any(windows, target_os = "macos")))]
     fn built_in(
         extras: Vec<extra::Extra>,
-        installed: impl FnOnce(&mut RootCertStore) -> crate::NativeRoots,
-    ) -> Result<Self, crate::RootsError> {
+        plan: &crate::RootPlan,
+    ) -> Result<Self, InstalledRootsError> {
         let mut roots = RootCertStore::new();
         for extra in extras {
             roots.add_anchor(extra.anchor);
         }
-        let report = installed(&mut roots);
-        report.outcome()?;
-        Ok(Self(Backend::BuiltIn {
-            roots,
-            skipped_count: report.skipped_count(),
-            skipped: report.into_skipped(),
-        }))
+        let report = Arc::new(plan.load(&mut roots)?.into_report());
+        Ok(Self(Backend::BuiltIn { roots, report }))
     }
 
     /// Whether feeding a connection during its handshake can block on disk or
@@ -165,25 +159,14 @@ impl SystemTrust {
         }
     }
 
-    /// Total failures reading or using installed root sources and certificates,
-    /// including failures beyond the sample. Zero with a platform verifier.
-    pub fn skipped_count(&self) -> usize {
+    /// What was found when the installed roots were read, with what had to be left out.
+    /// `None` with a platform verifier, for which nothing is read here.
+    pub fn installed_report(&self) -> Option<&crate::RootLoadReport> {
         match &self.0 {
             #[cfg(any(windows, target_os = "macos", test))]
-            Backend::Platform(_) => 0,
+            Backend::Platform(_) => None,
             #[cfg(not(any(windows, target_os = "macos")))]
-            Backend::BuiltIn { skipped_count, .. } => *skipped_count,
-        }
-    }
-
-    /// The first 64 failures in encounter order. See [`Self::skipped_count`]
-    /// for the total. Empty when using a platform verifier.
-    pub fn skipped(&self) -> &[crate::Skipped] {
-        match &self.0 {
-            #[cfg(any(windows, target_os = "macos", test))]
-            Backend::Platform(_) => &[],
-            #[cfg(not(any(windows, target_os = "macos")))]
-            Backend::BuiltIn { skipped, .. } => skipped,
+            Backend::BuiltIn { report, .. } => Some(report),
         }
     }
 }
@@ -226,27 +209,29 @@ impl From<crate::CertificateReason> for VerifierError {
 #[cfg(test)]
 mod tests;
 
-/// A refusal of an extra certificate or failure to load installed roots.
+/// A refusal of an extra certificate or failure to load installed roots. Message and causes are
+/// those of the error in it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum SystemTrustError {
     Extra(ExtraRootError),
-    Roots(crate::RootsError),
+    Installed(InstalledRootsError),
 }
 impl From<ExtraRootError> for SystemTrustError {
     fn from(error: ExtraRootError) -> Self {
         Self::Extra(error)
     }
 }
-impl From<crate::RootsError> for SystemTrustError {
-    fn from(error: crate::RootsError) -> Self {
-        Self::Roots(error)
+impl From<InstalledRootsError> for SystemTrustError {
+    fn from(error: InstalledRootsError) -> Self {
+        Self::Installed(error)
     }
 }
 impl From<SystemTrustError> for io::Error {
     fn from(error: SystemTrustError) -> Self {
         match error {
             SystemTrustError::Extra(e) => Self::new(io::ErrorKind::InvalidInput, e),
-            SystemTrustError::Roots(e) => e.into(),
+            SystemTrustError::Installed(e) => e.into(),
         }
     }
 }
@@ -254,7 +239,7 @@ impl core::fmt::Display for SystemTrustError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Extra(e) => e.fmt(f),
-            Self::Roots(e) => e.fmt(f),
+            Self::Installed(e) => e.fmt(f),
         }
     }
 }
@@ -264,10 +249,10 @@ where
 {
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(match self {
-            Self::Extra(e) => e,
-            Self::Roots(e) => e,
-        })
+        match self {
+            Self::Extra(e) => e.source(),
+            Self::Installed(e) => e.source(),
+        }
     }
 }
 impl straumr_base::QuotesNobody for SystemTrustError {}
@@ -321,9 +306,10 @@ impl Machine {
 impl SystemTrust {
     pub fn fixture_installed(file: &std::path::Path) -> Self {
         #[cfg(not(any(windows, target_os = "macos")))]
-        return Self::built_in(Vec::new(), |store| {
-            crate::RootPlan::with_overrides(Some(file), Some(&[])).load(store)
-        })
+        return Self::built_in(
+            Vec::new(),
+            &crate::RootPlan::with_overrides(Some(file), Some(&[])),
+        )
         .unwrap();
         #[cfg(any(windows, target_os = "macos"))]
         {

@@ -38,9 +38,11 @@ fn a_text_of_roots_is_added_with_a_report() {
         std::fs::write(&file, &text).unwrap();
         let mut native = super::RootCertStore::new();
         let installed = super::RootPlan::with_overrides(Some(&file), Some(&[])).load(&mut native);
-        assert_eq!((installed.accepted(), installed.outcome().unwrap()), (3, 2));
+        let installed = installed.unwrap();
+        assert_eq!((installed.report().usable(), installed.loaded()), (3, 2));
         assert!(
             installed
+                .report()
                 .skipped()
                 .iter()
                 .map(|skip| skip.index)
@@ -259,7 +261,7 @@ fn configured_includes_the_named_bundle() {
     straumr_test_support::with_bundle(test, file.as_ref(), || {
         let mut native = super::RootCertStore::new();
         let plan = super::RootPlan::from_env(); // machine trust
-        assert_eq!(plan.load(&mut native).outcome().unwrap(), 1);
+        assert_eq!(plan.load(&mut native).unwrap().loaded(), 1);
         let mut union = super::RootCertStore::configured().unwrap(); // machine trust
         #[cfg(feature = "webpki-roots")]
         let bundled = super::RootCertStore::mozilla().len();
@@ -285,16 +287,19 @@ fn configured_requires_the_named_bundle() {
         let Err(error) = result else {
             panic!("accepted a directory as a root bundle");
         };
+        let super::RootsError::Installed(installed) = &error else {
+            panic!("{error:?}");
+        };
         assert!(matches!(
-            error,
-            super::RootsError::Stopped {
-                reason: super::LoadStop::Unreadable {
-                    setting: super::RootSetting::EnvFile,
-                    ..
-                },
+            installed.reason(),
+            super::InstalledRootsReason::Stopped(super::LoadStop::Unreadable {
+                setting: super::RootSetting::EnvFile,
                 ..
-            }
+            })
         ));
+        // Whichever of the two is converted, the payload is the same type.
+        let direct = std::io::Error::from(installed.clone());
+        assert!(direct.get_ref().unwrap().is::<super::RootsError>());
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         check_io_error(error);
     });
@@ -306,6 +311,6 @@ fn configured_requires_the_named_bundle() {
 fn native_bundle() {
     let mut store = super::RootCertStore::new();
     let plan = super::RootPlan::from_env(); // machine trust
-    let loaded = plan.load(&mut store).outcome().unwrap();
+    let loaded = plan.load(&mut store).unwrap().loaded();
     assert!(loaded > 0, "loaded {loaded} native certificates");
 }

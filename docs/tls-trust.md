@@ -88,29 +88,37 @@ Use `RootPlan::with_overrides(file, dirs)` to ignore the environment. Inspect
 directories-only installation or `without_directories()` for a bundle alone.
 Call `relative_to(base)` with an absolute directory to pin relative locations.
 Each `plan.load(&mut store)` reads the files again and adds to the store.
-For a replacement, load a fresh store and check the report before switching with `with_roots`.
+For a replacement, load a fresh store and switch with `with_roots` once that succeeded.
 
-Check `report.outcome()` even when `report.loaded()` is zero. A duplicate-only
-load succeeds. `accepted()` includes duplicates, and `rolled_back()` counts
-usable occurrences discarded after a source failed. `RootsError::report()`
-provides the failed load's details when available. `stopped()` identifies the
-cause of a rollback. `summary()` counts all failures and `skipped()` samples
-the first 64. Treat paths in `sources()` and `skipped()` as private.
+A load that succeeds gives `NativeRoots`, and the store has the roots. One that fails gives an
+`InstalledRootsError`, and the store is as it was. A duplicate-only load succeeds, and `loaded()` is zero then. `reason()` of
+the error is an `InstalledRootsReason`:
 
-`report.outcome()`, `RootCertStore::configured` and `SystemTrust::new` return
-`RootsError` on failure. With `SystemTrust::with_extra_roots`, match
-`SystemTrustError::Roots` for an installed source failure and
-`SystemTrustError::Extra` for a rejected input. The latter identifies the
-zero-based position in the original input, including duplicates.
+- `Stopped` with a `LoadStop`: the load was given up, for instance because a named source cannot be read.
+- `NotInstalled`: where the plan looks there is neither a bundle nor a directory.
+- `Unusable`: no usable root, with the first read failure, or the first other reason for skipping
+  an entry if all reads succeeded. It has none if nothing was skipped, as in an empty directory.
+
+Both have a `report()` of what was found, a `RootLoadReport`. `usable()` counts the occurrences
+of usable certificates, with duplicates. If the load failed, they were dropped.
+`summary()` counts everything that was skipped and `skipped()` samples the first 64, which need not include the
+one in `Unusable`. Treat paths in `sources()` and `skipped()` as private. The errors do not
+print them.
+
+`SystemTrust::new` fails with an `InstalledRootsError` too, and `SystemTrust::with_extra_roots` with
+`SystemTrustError::Installed` for that and with `SystemTrustError::Extra` for a rejected input. The
+latter identifies the zero-based position in the original input, including duplicates.
+`RootCertStore::configured` fails with a `RootsError`: `Installed` has the error of the
+load, and `NoSource` says that no source applies to this build. As an `io::Error`, each failure of installed
+roots has a `RootsError` as its payload.
 
 Duplicates across sources are added once. Unparseable or unsupported entries
-(such as OpenSSL `TRUSTED CERTIFICATE` blocks) are skipped and listed by
-`skipped()` of the report. An unreadable path named explicitly by
+(such as OpenSSL `TRUSTED CERTIFICATE` blocks) are skipped and recorded in
+the report. An unreadable path named explicitly by
 `SSL_CERT_FILE` or `SSL_CERT_DIR` aborts loading.
 
-An explicitly selected directory with no hash names adds one
-`SkipReason::NoHashedFiles` entry to the native roots report, even when a
-separate bundle loads successfully.
+An explicitly selected directory with no hash names counts as one skipped entry, with
+`SkipReason::NoHashedFiles`, even when a separate bundle loads successfully.
 
 By default `RootRequirement::Aggregate` accepts any usable source among those
 read. Use `plan.load_with(&mut roots, RootRequirement::EachNamed)` to require
@@ -120,8 +128,9 @@ to 65,536 locations and directory entries, reads up to 64 MiB and tries up to
 whole load.
 
 The report retains the first 64 failures. `skipped_count()` includes every skip.
-`PkiInstalledRootsSkipped` reports whether the load aborted, usable occurrences
-from bundles and directories, and counts of read, format and admission failures.
+`PkiInstalledRootsSkipped` has the `summary()` of the report: usable occurrences
+from bundles and directories, and counts of read, format and admission failures. Its `aborted`
+says whether the load was stopped. The event comes if something was skipped or the load was stopped.
 
 A file is PEM text with any number of certificates, or one certificate in DER. A DER file that is damaged or
 refused is not searched for PEM.
@@ -164,9 +173,8 @@ fn config() -> Result<ClientTarget, Box<dyn std::error::Error>> {
 
 On Windows and macOS, `SystemTrust` asks the OS. Elsewhere it loads the same files as
 `RootPlan::from_env()`, including environment overrides, and requires at least one usable root
-from those files even when you supply extra roots. `skipped()` gives a sample of what was left out,
-the first 64 sources and certificates, and `skipped_count()` the total. There are none where the OS is
-asked. To select files independently
+from those files even when you supply extra roots. `installed_report()` has the report of that load,
+with what was left out. It is `None` where the OS is asked. To select files independently
 of the environment, load them into a
 `RootCertStore` with `RootPlan::with_overrides` and pass that to `Trust::roots`.
 

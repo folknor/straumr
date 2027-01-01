@@ -52,11 +52,13 @@ straumr_diagnostics::events! {Event {
         judgement: JudgementId,
         search: SearchId,
     } => Meta::new(JUDGEMENT, Some(Subject::Judgement(judgement))).judged(Some(judgement)),
-    /// So many files or entries of the system's trust store cannot be used. What
-    /// only they vouch for is not trusted.
+    /// Files or entries of the system's trust store cannot be used, or the load was given up.
+    /// What only they vouch for is not trusted.
     PkiInstalledRootsSkipped {
-        count: usize,
         load: PkiRootLoad,
+        /// The load was stopped, for instance by a limit or a source that had to be there, and
+        /// the store got nothing of it. Nothing need have been skipped then.
+        aborted: bool,
     } => Meta::new(Warn, None),
     /// A candidate path was given up at the certificate at `child_index` in the peer's
     /// chain, which would have come below a trust anchor (`anchor`) or below another

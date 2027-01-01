@@ -8,7 +8,7 @@ use std::{
 
 pub(super) const HAS_KNOWN_LOCATIONS: bool = cfg!(unix);
 /// What there is to say where no source exists.
-pub(in crate::roots) const NOT_INSTALLED: &str = if HAS_KNOWN_LOCATIONS {
+pub(super) const NOT_INSTALLED: &str = if HAS_KNOWN_LOCATIONS {
     "no root certificate bundle or directory installed"
 } else {
     "no known root file locations on this platform"

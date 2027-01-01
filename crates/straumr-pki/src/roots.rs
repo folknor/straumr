@@ -17,8 +17,8 @@ mod tests;
 pub use error::RootsError;
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use installed::{
-    LoadStop, NativeRoots, RootLimit, RootPlan, RootRequirement, RootSetting, RootSourceIndex,
-    SkipReason, Skipped,
+    InstalledRootsError, InstalledRootsReason, LoadStop, NativeRoots, RootLimit, RootLoadReport,
+    RootPlan, RootRequirement, RootSetting, RootSourceIndex, SkipReason, Skipped,
 };
 #[cfg(feature = "webpki-roots")]
 pub use mozilla::{SkippedRoot, WebpkiRoots};
