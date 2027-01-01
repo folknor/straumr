@@ -106,9 +106,8 @@ hash/keccak/{mod,sponge,batch,portable,x86_avx2,x86_avx512f}.rs
 hash/{digest,registry,merkle_damgard,hmac}.rs
 ```
 
-`mod.rs` of each has the dispatcher and nothing else. Kernel documentation moves into the kernel. This also
-gives CON-007 its directory rule. `hash/mod.rs` today holds the traits, the registry macros, the label report
-and the sealing, which `digest.rs` and `registry.rs` would separate.
+`mod.rs` of each has the dispatcher and nothing else. Kernel documentation moves into the kernel.
+`hash/mod.rs` today holds the traits, the registry macros and the sealing, which `digest.rs` and `registry.rs` would separate.
 
 ## STR-015 - `secret.rs` is two modules
 
@@ -184,8 +183,8 @@ The RSA test keys have two owners, `test_support::pem::RSA_2048` and `rsa_test_k
   end with `let _ = ran;` for other architectures. If `Coverage` took a table of
   `(Level, Kernel)` rows that is empty where there are no kernels, both would go.
 - **Which kernels have to be covered is listed by hand in each suite.** A new kernel without an `expect` is not
-  noticed. With kernel identities declared by `entry!` (CON-001), one test could compare "all declared" with
-  "all expected". Entries without an `@ID` exist already: the three in `pmull_arm.rs`.
+  noticed. Every `entry!` declares an identity, so one test could compare "all declared" with
+  "all expected".
 - **`cfg(test)` API on production types:** `Gcm::{j0, encrypt_with_variable_nonce,
   decrypt_with_variable_nonce, validate_nonce}`, `AesRounds` and the hardware `aes_round` entries. The
   last two test one round that nothing else uses. The key schedules and FIPS vectors cover the
@@ -542,19 +541,6 @@ differently ordered search to find out *why* (`Phase::Explain`), because the fir
 policy forbids. In that phase `Outcome::Holds` "cannot happen" and is a `debug_assert!`. Split it into
 `find_path(..) -> Result<Path, Findings>` and `explain(findings) -> Fault`, where the second cannot return an
 accept by its type.
-
-## STR-074 - `RootsError` can contradict the report it carries
-
-*Paths relative to `crates/straumr-pki/src/`.*
-
-`RootsError` (`roots/error.rs`) has a variant of its own, `NoSource`, and three of the installed roots, each behind the
-features of those. So every method has a gate per variant, and `NativeRoots::outcome()` returns a type with a `NoSource`
-that it can never give. `Stopped { reason, report }` can hold another reason than the report has, and
-`Unusable { reason, report }` a report that is usable.
-
-*Proposal.* An `InstalledRootsError` in `roots/installed/` that owns a failed report, is made by `outcome()` alone and
-derives its reason from the report. `RootsError` is then `NoSource` or `Installed(InstalledRootsError)`, with one gate.
-`straumr-family-tests/tests/family/errors.rs` builds two of the variants by hand and has to get them from a load that fails.
 
 ## STR-075 - The platform code: good seam, too many gates
 
@@ -2122,117 +2108,6 @@ Suggested: `LoginStep` and `RouteAttempt`, `Answer` and `Budget`, `PasswordTurn`
 - `drive.rs::advance` zeroes a 4 KiB buffer on each poll, also when it only writes. SOCKS and CONNECT replies are small.
 - `Search::begin` clones the whole `ProxyConnector` for each attempt: 16 fields, two TLS policies among them. One `Arc<Config>` would do.
 
-## STR-310 - Module tree of straumr-sftp
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-The tree is flat and named by history. `client::transfer` holds public option types, `types.rs`
-others, and `options.rs` holds `RejectedOption`, which is about `ssh`. `limits.rs` holds protocol
-constants, thread buffers, `ssh` prompt lengths and display budgets, and imports from `proto` and
-`types`, which import from it. Other cycles: `proto` with `error` and `model`, `model` with
-`session` (through `Handle`), `error` with `change` and `local`. Two limits are not in `limits.rs`
-at all: 1024 worker threads in `driver/blocking.rs`, and the semaphores of 32 starts and 64 file jobs
-in `driver/tokio.rs` and `local/tokio.rs`.
-
-Suggested layers, each depending only on those above it:
-
-```
-text                      (or straumr-base)
-model/      path, attrs, open options, limits, statvfs
-proto/      codec, operations, status, extensions, its own ProtocolError, its constants
-session/    ids, tickets, typed handles, calls, send positions, limit negotiation
-client/     connection, ledger, atomic, transfer, files, paths, options, errors
-transport/  the trait, Source and Sink
-process/    child link, stderr capture, launch
-ssh/        config, options, resolution, authentication, prompts, login, versions
-local/      paths, gates, files
-driver/     blocking, tokio
-```
-
-- **`error.rs`** (1537 lines) holds settings errors, `ssh` prompt rules, process reports, path
-  faults, limits, the client's internal `Fault`, and the umbrella. Each belongs beside what produces
-  it. `Error` with 34 variants also serves layers that can produce three: `RemotePath::new` returns
-  `InvalidPath`, `Decoder` returns `Protocol`, `Disconnected` or a limit, `SshConfig::validate` only
-  `InvalidConfig` (`resolve_program` has to match on it and pass on "any other" that cannot occur).
-  Per-layer error types with `From` into `Error` make those signatures true.
-- **`ssh.rs`** and `login.rs` are two halves of one contract with OpenSSH. `log_verbose(new_keys)`
-  and `Plan` both derive from `Place::selected`, and `SshCommand::launch` has to build them with the
-  same arguments. Let `Plan` own the option value: `plan.log_verbose()`.
-- **`driver/blocking.rs`** is not thin: shared buffers, three thread loops, admission, write offers,
-  setup and the public `Sftp`. The shared `State` with its six flags (`read_ended`, `write_failed`,
-  `writer_gone`, `end_is_told`, `stop`, `news`) and `Admission` is a state machine without I/O.
-  Tokio's `Writer::{Open, Closing, Finished, Stopped}` is the clearer model of the same thing. Move
-  `State`, `Batch` and the hand-over into a module that can be tested without threads.
-- **`api.rs`** is right in idea. Still outside the macro, and duplicated with their docs, are
-  `messages`, `from_command`, `from_command_with_stderr`, `connect`, `connect_with`,
-  `connect_validated`, `download_file`, `upload_file` and `Debug`.
-
-## STR-311 - The public sans-IO core of SFTP is only half of one
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`pub mod session` invites a driver of one's own. But such a driver cannot do what ours do:
-
-- `apply_limits`, `receive_at`, `retract_sent`, `was_sent`, `require_extension` and `end` are
-  `pub(crate)`. A foreign driver cannot apply the packet limit that it negotiates, nor say how much
-  of its output may have been lost.
-- The negotiation of limits is in `Client::handshake`, not in `Session`.
-- All that makes the crate valuable (settling dropped calls, checkpoints, atomic publication) is in
-  `Client<T: Transport>`, which is private, as is `Transport`.
-
-Either make `Client` and `Transport` the public core and `Session` an internal of it, or complete
-`Session` and move negotiation into it. The middle state makes promises that no driver of the crate
-relies on.
-
-The facade also exports many things twice: at the root and in `model`, `proto` and `session`. The
-unit types, on the other hand, are only in `model`, though root types have them as public fields.
-
-## STR-312 - Tests of straumr-sftp
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `tests/suite` is divided by three different axes: by theme (`hostile`, `clock`, `upload_mode`,
-  `changes`), by driver (`on_tokio`) and by peer (`interop`, `openssh`, `process`). `changes` is
-  Tokio throughout except for `changes/blocking.rs`, so the tests of the blocking driver's end
-  handling compile only with the `tokio` feature. `on_tokio` is gated on Unix as a whole, though
-  much of it uses in-memory streams.
-- Scenarios are run on both drivers only where somebody wrote both: `upload_mode::expect`,
-  `both_drivers_report_session_and_pipe_events`. Findings BUG-128 and BUG-129 sit in that gap. What the
-  design has is one client over a `Transport` trait. The matching layout is a contract suite for
-  `Transport`, run against both drivers, plus one client suite over a scripted transport. The start
-  of the latter exists as `Script` in `client/end_tests.rs`.
-- Single `#[test]` functions stand between production items in `error.rs`, `ssh.rs`,
-  `limits.rs`, `model/path.rs`, `client/prepared.rs`, `client/transfer/mod.rs`, `local/gate.rs`.
-- `limits.rs` includes `../../../docs/timeouts-and-errors.md` from a unit test in `src`. The file is
-  not in the published package, so its unit tests do not compile from there.
-
-## STR-313 - Smaller observations on straumr-sftp
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `Client::before_settling` repeats `Client::local` for `LocalOp::OpenSource`, and `local` maps four
-  operations to `LocalWait::BeforeSettlement` that only arrive inside other errors. The mapping and
-  one of the two functions can go. `LocalWait` could be the parameter of `local`.
-- `FileEvidence::Reported { size, mtime }` and `transfer::Snapshot` are the same pair, filled from
-  the same attributes. `file_evidence()` is a side channel that is valid until the next call. It
-  would be better as part of the result of a transfer, which is now a bare `u64`.
-- `UploadCheckpoint` has two sources for one fact, `created: bool` and the shared `CreationCell`. A
-  cell that starts out set would do for a restored one.
-- Three enums are called `Phase` (`client`, `client/atomic`, `process`), a fourth is in `login`, two
-  `Disposition` (`model`, `process`) and a third in `straumr-diagnostics`, two structs `Prepared`,
-  two `Process` and two `Pipes`. `ProcessFailure` is the live state of a process that mostly has not
-  failed.
-- `Transport::Close` doubles as the result of waiting for a process (`process::wait_outcome`), where
-  "closed" is not meant.
-- `Shared::guarded` in the blocking driver uses `PipeOp::WriteInput` to mean "this is the writer
-  thread". `ThreadRole` exists for that.
-- `upload` names `Op::Write` by hand when it builds a refusal, though the ticket carries the
-  operation.
-- `Error::NotADirectory` prints `create_dir_all {path}`, a method name in an error text.
-- The timeouts of this crate cannot be turned off (`SessionTimeout` is at most one day), while
-  `set_deadline` takes a `Duration` with `Duration::MAX` as off. Two conventions meet in one
-  options type and its session.
-
 ## STR-316 - Unix time has no type
 
 *Hunter `foundation`; paths relative to `crates/`.*
@@ -2865,11 +2740,3 @@ in-memory workloads (`crypto`, `pki`, `hpack-decode`, `http-compress`, `ws-*` an
 - `MOST_WORKERS = 4` in `tls-connect.lua` copies `WORKERS`, `TOLERANCE_MS` in `server-idle.lua` copies `TOLERANCE` ("As in the instrument").
 - `http/clock.rs`, `sftp/open.rs::Counted` and `straumr-test-support::clock` each count timers. The first reports fired and cancelled ones, which the SFTP one could use: `timers_armed` alone was not enough for `http-idle`, as its header tells.
 
-## STR-918 - The HTTP/2 engine keeps a second cursor for a lent DATA frame
-
-*Paths relative to `crates/straumr-http-core/src/h2/conn/`. Read, not tried. Nothing is wrong today.*
-
-`Input::deferred` (`buffers.rs`) holds back the start of the input until the next call, which releases the frame. The start
-could move past the frame at once: only a call that takes the connection mutably moves the storage, and the lent event
-forbids that while it lives. That would remove `deferred`, `release`, the special case in `frame_step` and the sum in
-`receiving`.

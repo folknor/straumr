@@ -37,8 +37,9 @@ There are two exceptions to keep in mind:
 
 - **`straumr-sftp` session timeouts.** `SessionOptions` takes `SessionTimeout`
   values, which must be positive and at most one day; `Duration::MAX` is
-  rejected. (`Sftp::set_deadline(Timeout::Off)` does remove a session's overall
-  deadline.)
+  rejected. What an SSH process does cannot be told from a hang without them, and so none can
+  be turned off. (`Sftp::set_deadline(Timeout::Off)` does remove a session's overall
+  deadline, which is an addition to them.)
 - **Retry pauses in `straumr-server`.** A backoff delay such as
   `Admission::accept_retry` is a pause, not a timeout: it always ends, after one
   day at most.
@@ -1087,7 +1088,7 @@ error of your own connection. `TlsFailure::class()` says of either what it is ev
 not work out with the peer, that this side could not do its part, or that the connection was cut. A failure of this side, such as a signer that did not answer, makes
 the event a warning, and one of its key or of the TLS engine an error.
 Local TLS limits warn, as do HTTP local and TLS setup failures and proxy local socket,
-login capacity and entropy failures. Settings of the system that were read and cannot be made
+login capacity and entropy failures, and a proxy lookup that found no place or that this host could not do. Settings of the system that were read and cannot be made
 sense of are a `ProxySettingsRead` at warning level. Each affected connection reports its own failure,
 even when the underlying resource emitted a separate warning. Proxy and server invariant
 failures are errors. A proxy being marked down always warns.
@@ -1129,8 +1130,8 @@ sink produces `SftpPipeFailed` with `PipeOp::WriteDiagnostics`.
 `SftpPipeFailed` gives the operation and the I/O error kind for each read, write, flush or shutdown
 of a pipe, and for each failed look at whether the process has ended while the session lives. It is a
 warning if it is about the process or its standard error, and otherwise at debug, since a server that
-goes away shows like that. The operation and the timeout in `SftpEnd::TimedOut` have the same types as
-`straumr_sftp::PipeOp` and `straumr_sftp::Timeout`. `ProcessStopFailed` is a kill or a reap that failed,
+goes away shows like that. The operation is a
+`straumr_sftp::PipeOp`, and the timeout in `SessionEnd::TimedOut` a `straumr_sftp::TimeoutKind`. `ProcessStopFailed` is a kill or a reap that failed,
 of the process of a session or of a settings helper, with the `owner` and the `pid`, always a warning. The
 `owner` is the session, or a `Helper` with its number and the `name` of the program, `gsettings` or `nmcli`. Its `op` has the
 type of `straumr_sftp::StopOp`.
@@ -1258,8 +1259,8 @@ Some events say what no error does:
   released. The key is damaged in memory, or the machine miscomputed.
 - `PkiBundledRootsSkipped` reports how many Mozilla roots were refused when the
   shared bundle was initialized. `RootCertStore::mozilla_report()` retains the details.
-- `PkiInstalledRootsSkipped`: so many files or entries of the system's trust store could
-  not be used. See [TLS trust](tls-trust.md#native-roots).
+- `PkiInstalledRootsSkipped`: files or entries of the system's trust store could
+  not be used, or the load was stopped (`aborted`). See [TLS trust](tls-trust.md#native-roots).
 - `TlsVerifierLimitReached`, at `Warn`: a handshake was refused a thread for a verifier that blocks,
   because of one of the limits on [checks that hang](tls-trust.md#checks-that-hang). That handshake
   has the same in its error. The event is for whoever runs the process. It comes for the first

@@ -118,6 +118,10 @@ compiler comes first. After that each crate has what replaces what, and what els
 - **straumr-proxy**: A lookup that finds no place at any of its steps is `ErrorKind::Local` with `LocalKind::ProxyCapacity` under an HTTP
   client. It was `ErrorKind::Proxy` unless the lookup itself had found none. A failure that came through the shared read of the system settings
   has the kind that it has without that. The diagnostics call a name with too many addresses a failure of this host and not a wrong setting.
+- **straumr-proxy**: A lookup that this host could not do, since it got no thread or lost one, was out of descriptors or memory, or had an
+  engine fail by itself, is `ErrorKind::Local` with the new `LocalKind::ProxyLookup` under an HTTP client. It was `ErrorKind::Proxy`. `ProxyLookupFailed` has
+  the cause `Host` for it, and is at `Warn` for that and for `Capacity`. A PAC script whose server could not be asked for want of a thread for TLS is
+  asked for again at once. That was remembered for `PacTuning::failure_ttl`.
 
 **Events**
 
@@ -153,7 +157,7 @@ compiler comes first. After that each crate has what replaces what, and what els
 - `Debug` and `OperatorError` show every error of straumr within any other, but for `straumr_sftp::Error`, which quotes paths. The `Debug` of an error of your own is shown there too
   if its type is a `straumr_base::QuotesNobody`. The marks U+061C, U+200E and U+200F, which turn the direction of text, are escaped in lines for a log.
 - A waker of your executor that panics as it is woken, and again as it is dropped, no longer ends the process.
-- A stream or a reader that reports more bytes than it was given room for fails with `InvalidInput` and a `straumr_base::BadCount` everywhere.
+- A stream or a reader that reports more bytes than it was given, or had room for, fails with `InvalidInput` and a `straumr_base::BadCount` everywhere.
 
 ### straumr-diagnostics and straumr-host
 
@@ -253,7 +257,8 @@ These have changed as well:
 | `RsaPrivateKey::primes`, `num_primes` | `factors`, `factor_count` |
 | One `Error` for all | `SignError`, `VerifyError`, `VerificationFailed`, `GenerationError`, `EncryptError` and `CurveMismatch` |
 | ML-KEM `from_seeds` taking its `KeySeeds` | It borrows them |
-| The label `keccak_x4` in `kernels()` | `keccak_widest` |
+| `kernels()`, pairs of names | `kernels::Primitive` and its `selected()`. A kernel is named after the CPU features that it needs, such as `vaes+vpclmulqdq` for `fused-ymm`, and what was `scalar` or `soft` is `portable` |
+| The rows `ghash` and `keccak_x4` of `kernels()` | GHASH goes with `Primitive::Gcm`. `Primitive::KeccakWidest` |
 
 - Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads 4 to 8% faster.
 - Memory is wiped by a fill that the compiler cannot leave out, once and not twice. In 0.0.2 the wiping made sending WebSocket messages of 1 MiB almost three times as slow. More
@@ -261,6 +266,7 @@ These have changed as well:
 - `Digest` has `finalize_secret` and `digest_secret` for a digest that is a secret, and `finalize_into` for a place of your own.
 - `for_reuse()` of `mldsa::PublicKey` and `AnyPublicKey` is new. A key that verifies many ML-DSA signatures keeps its expanded matrix from the first one that is right,
   16 to 56 KiB, where each verification expands it again. The roots of a `RootCertStore` do so. ML-DSA samples several polynomials at once on CPUs with AVX2 or AVX-512, as ML-KEM did.
+- A digest or an HMAC asks for the CPU features when it is made and keeps the answer, a clone included. It asked for every run of blocks, and PBKDF2 twice in each iteration.
 - `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
 
 ### straumr-pki
@@ -299,15 +305,19 @@ These have changed as well:
 | `PlatformError::operation()`, a `PlatformOperation` | `PlatformError` is an enum: `Call` with a `PlatformCall` and the code, `Input` and `Answer` |
 | `check_for_cert` returning the status | A `VerifiedStaple`, with `require_good` |
 | `add_der`, `add_pem` of `RootCertStore` returning `()` | An `Admission`: new, there already, or freed from the limit of a bundle |
-| `RootCertStore::native`, `add_native_roots`, `add_native_roots_reporting` | `RootPlan::from_env().load(&mut store)`, whose report has the `outcome()` |
+| `RootCertStore::native`, `add_native_roots`, `add_native_roots_reporting` | `RootPlan::from_env().load(&mut store)?`. It fails with an `InstalledRootsError`, and the store is as it was then |
+| `NativeRoots` with the fields `loaded`, `sources`, `skipped` and `source_error` | It is the result of a load that succeeded, with `loaded()` and a `report()`. The `InstalledRootsError` of one that failed has a `reason()` and a `report()`. Both reports are a `RootLoadReport` |
+| `SystemTrust::skipped()` | `SystemTrust::installed_report()`, which is `None` where the system judges |
+| `TlsInstalledRootsSkipped { count }` | `PkiInstalledRootsSkipped { load, aborted }`. `load.skipped_count()` is the number, and the event also comes for a load that was stopped with nothing skipped |
 | `RootCertStore::add_native_roots_from(file, dirs)` | `RootPlan::with_overrides(file, dirs).load(&mut store)` |
 | `RootCertStore::distrust_spki_sha256`, `distrust_cert_sha256`, `is_distrusted` | `add_spki_sha256`, `add_cert_sha256` and `is_distrusted` of a `DistrustList`. Give it to `CertificatePolicy::with_distrust`, and to `distrust` of `RootTrust` and `ClientAuth` in **straumr-tls**. **Each of them needs it**, where a store brought its entries along |
 | `CertificatePolicy::configured(roots, crls, rules)` | `configured(roots, distrust, crls, rules)`, and the list is the second argument of `Trust::new` too |
 | `CrlStore::add` | It returns a `Result` |
-| Roots failing with an `io::Error` | With a `RootsError`, whose `report()` has the details |
+| `RootsError` with variants for the installed roots | It is `NoSource` or `Installed`, which has the `InstalledRootsError` |
+| `SystemTrust` failing with an `io::Error` | `new` with an `InstalledRootsError`, and `with_extra_roots` with a `SystemTrustError`. As an `io::Error` each failed load of installed roots has a `RootsError` as its payload |
 | `SignaturePolicy::permits(use, id, key)` | `permits(use, pair)` with a fitted pair, and `permits_name` |
 
-- `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named. `SystemTrust::skipped_count` has the whole number.
+- `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named.
 - `CertificatePolicy::with_roots` exchanges the roots of a policy and keeps the rest.
 - CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`. Reading one takes a quarter less time, or half with random serial numbers.
 - A certificate that is proven to be revoked is `Revoked`, also if the search then runs into its limit for signatures. A revocation counts beside extensions that have no part in the status.
@@ -353,7 +363,8 @@ These have changed as well:
 | `RequestHead` for the fields of any request | `RequestMessage`, which HTTP/2 has as well. `RequestHead` is the HTTP/1.1 view of it, and `ResponseMessage` goes with it |
 | `ServerConn::respond_with_date`, `respond_head_only` | `prepare_response` and `commit`, with a `Head` for a response whose body follows |
 | `Response::informational`, `switching_protocols` | A `Head` and a `Response<Handoff>`, so neither can be sent as an ordinary answer |
-| `ClientConn::send_connect` | `send_request` with a `RequestTarget::connect` |
+| `ClientConn::send_connect` | `send_request` with a `RequestTarget::connect`, which takes a `grammar::TunnelAuthority`: a `WebAuthority` with its port |
+| `consume_output(n)` of HTTP/2, which cut a number larger than the output | A `Result`, with a `BadCount` for such a number. Nothing changes then. For all of it pass `output().len()` |
 | `h2::conn::Config` for both roles | `ClientConfig` and `ServerConfig`. `request_limits` is `message_limits` |
 | `send_data(stream, data, end)`, `send_headers(.., end)` | `DataOffer` and `AfterHeaders` in place of the flag. `send_data` returns a `SendProgress` |
 | `StreamId::ZERO` for the connection | `FlowTarget`. A `StreamId` is never zero |
@@ -372,6 +383,7 @@ These have changed as well:
 
 - `grammar::WebAuthority` is new: a host and port that can be opened. It replaces `OwnedAuthority`, `Host::is_web_host`, `HostPort::empty_port` and
   `HostPort::parse`. `Authority` still takes what can only be passed on, such as `example.com:`.
+- `Request::connect` takes a `TunnelAuthority` too. A `CONNECT` that is received needs a port from 1 to 65535 after its host. An empty one, zero and larger ones are refused as `HttpRule::InvalidTarget`.
 - `grammar::Origin::parse` no longer trims white space. Trim the value of a field that you read from the wire yourself.
 - The HTTP/2 engine holds request bodies to `Limits::max_body`, 1 MiB by default, and ends one that is over it with `Event::BodyTooLarge`. It left that to its driver.
 - `Config::try_max_output` bounds field sections as well as data. `Event::Writable` tells when one that got `SendError::OutputFull` can be sent.
@@ -524,6 +536,7 @@ These have changed as well:
 - `OriginPolicy::permits` and `permits_at` take the values as they are. White space around the Host or the Origin is no part of either.
 - An empty list for `OriginPolicy::allow` is refused, and so is one of subprotocols on a server.
 - The timers no longer fire up to a millisecond early. A panic of a stream or a clock in a blocking call ends the connection, as it does on Tokio.
+- A payload that can no longer become valid fails at once: a character that the length of the final frame has no room to complete, also if it began in an earlier fragment, and the first byte of a Close status that no code begins with.
 - After both Close frames a TLS peer may leave without `close_notify`. A blocking driver whose stream does nothing but interrupt it returns `deferred()`.
 - `DialError::Io` has an `UpgradeIo` with `truncated()` and `tls()`, in place of an error of **straumr-http**. The feature `dial` no longer builds that crate.
 
@@ -544,6 +557,9 @@ These have changed as well:
 | `Exchange::step` | `initial`, `respond` and `finish`, with a `LoginOutput` |
 | `Lookup::asking()`, `Dial::trying(all_tried)` of a `Network` | They wrap the work: `lookup.asking(query)`, `dial.trying(coverage, connection)`. Return `Looking::local` or `Dialling::local` around it |
 | `Bypass::skipped()` as texts | `SkippedBypass`, with index and reason |
+| `ScriptFailure::WorkerCapacity`, `WorkerStart(error)`, and `Engine` after a panic | `ScriptFailure::Worker`, with a `WorkerFailure` |
+| `ScriptFailure::Limit` | `Shortage`, with the `ProxyPacShortage`, if an exception of a host function ended the script, and `Inconclusive` if it did not load in another way after one |
+| `SettingsProgramFailure::ReadOutput(None)`, `ReadOutput(Some(error))` | `Worker(WorkerFailure::Stopped)`, `ReadOutput(error)` |
 | `validate_with_settings()` as a list | The list, and the result of the read |
 
 - `ProxyConnector::clear_refusal(&proxy)` forgets one login. `AuthenticationRejected`, `HeaderRejected` and `ExchangeRejected` tell a refused password from a refused header or exchange. A
@@ -570,11 +586,17 @@ These have changed as well:
 | `DownloadOptions::allow_changes` | `changes: ChangePolicy::Allow` |
 | `UploadCheckpoint::resume(path, offset, created)` | `Provenance::MadeByThisUpload` or `Unknown` in place of the flag |
 | `Attrs` to set attributes | `AttrPatch`. One made from `Attrs` leaves out the size, so that a copy cannot cut another file |
-| `Handle` | `FileHandle` and `DirHandle` |
+| `Handle` | `session::FileHandle` and `session::DirHandle` |
 | Fields of `Failure` for the process | `failure.process`, a `ProcessReport` |
 | `Error::TimedOut` with a text | `limit`, an `Expired`, and the `failure` |
 | `download_file(remote, "file", ..)`, `upload_file("file", ..)` | `&LocalPath::resolve("file")?`, or `LocalPath::under(base, "file")?` |
 | `tokio::local_file_at_rest(path)` as an `io::Result` | It takes a `&LocalPath` and cannot fail |
+| Uploads and downloads returning the number of bytes | A `Transferred`. `end` is the size of the file, and `evidence` what the server said of it |
+| `Error::InvalidPath` from `RemotePath::new`, `RemoteName::new`, `SymlinkTarget::new` | A `PathFault`. `?` makes an `Error` of it |
+| `Error::InvalidConfig` from `SshConfig` and the settings | An `InvalidConfig`, with which `?` does the same |
+| `model::` in front of a type | The type is at the root, and the module is gone. The codes of a status are `StatusCode`, also at the root and not in `proto` |
+| `Session` failing with an `Error` | With a `SessionError`. A `Decoder` gives a `DecodeError`, `Message::decode` a `Violation`, and `Request::encode` a `RequestTooLong` |
+| `Session` taking requests behind the version of the server | Behind the answer to the limits too, which it asks for by itself as request 0: `is_ready()` |
 
 - A local path means the same in a transfer and in the SSH settings. One that cannot name a file, such as `file/.`, is `Error::InvalidLocalPath` before anything is sent, or
   `SettingFault::NotAFile`. `HostKeyPolicy::AcceptNew` took `known_hosts("new/")`, which `ssh` cannot write. On Windows a transfer no longer takes a drive-relative path,
@@ -587,6 +609,10 @@ These have changed as well:
 - `download_file` cuts a local file only if it is longer than the checkpoint, so ext4 no longer writes each new file as it is closed.
 - The Tokio driver looks for the end of the connection before each call, so a change to a server that has hung up is no longer `Error::Unconfirmed`.
 - `LocalPath::create_new` and `create_new_in` make a file for a download without following links.
+- A resumed upload to a server that does not tell the size of the file is `Error::SizeUnknown`, with what the server said in place of it. `Limit::MaxSize` has the size that it stated.
+- A writer that claims to have taken more than it was given no longer makes a change pass for one that was not sent. It is `Error::Unconfirmed` now.
+- On Tokio an answer that came before its request no longer confirms it, if it was read only after that was written. That ends the session as the protocol error that it is, and did already with the blocking driver.
+- `session::Session` has what a driver of your own needs: it negotiates and applies the limits, and with `end_output`, `delivery` and the `OutputLog` it tells what was not sent from what may have been. The README has an example.
 
 ## 0.0.2 - 2026-12-28
 

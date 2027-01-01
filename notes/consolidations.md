@@ -20,50 +20,6 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## CON-001 - Which kernel runs
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**When it is decided.** The question has three answers:
-
-| Primitive | Decided |
-|---|---|
-| AES | At key expansion, stored in `aes::Backend` |
-| GHASH, GCM | When the GCM key is made, stored in `gcm::engine::Engine` |
-| ChaCha20, Poly1305 | Features at key creation, the kernel per call by length |
-| SHA-1, SHA-256, SHA-512 | At every compression call (`ShaIsa::get`, `Avx::get`, `x86_backend`) |
-| Keccak batches | At every `plan` |
-
-In a release build they agree, since the CPU does not change. In tests with a capability level they do
-not: an `Aead` keeps the kernels that it was made with, a `Sha256` changes in the middle of a message.
-`at_every_level` documents this and asks suites to build their own keys. One rule, "a state holds the
-kernel that it was made with", would remove the caveat. It also saves the token checks in the PBKDF2
-loop, which today asks at each of its two compressions per iteration.
-
-**The stitched AEAD** is decided in `ChaCha20Poly1305::stitched` (token, length and alignment), again in
-`cipher::selected_kernels` (token), and in the test `compare_with_two_pass_reference` (token and length).
-The length threshold, `PASS_BYTES`, is not in `tuning.rs`, whose header lists the structural widths that
-are left out and does not name this one.
-
-**What it is called.** There are five vocabularies for the same thing:
-
-1. The labels of `kernels()`, such as `fused-xmm` and `avx2-8way`.
-2. `levels::Kernel` constants, such as `GCM_XMM_SEAL`, which exist only in tests and under `straumr_probe`.
-3. The free text given to `report_kernel`, such as "Xmm tier vs portable" and "neon 2x4-wide".
-4. The enum of each dispatcher (`Tier`, `Kernel` twice, `X86Backend`, `Backend` four times, `Batch`).
-5. The strings that the Lua benches expect.
-
-`kernels()` returns pairs of `&'static str`. Its one selective reader, `put_kernel` in
-`devtools/bench/src/tls_stream.rs`, searches for `name == "gcm"` and silently reports nothing if that is
-renamed. `vector_thresholds_select_the_expected_kernel` compares label strings to test a dispatcher.
-The Poly1305 label says `scalar` for the one-, two- and four-stripe paths alike.
-
-**The owner.** Make each dispatcher's enum the vocabulary. A `Primitive` enum and
-`trait Selected { fn kernel(&self) -> KernelId }`, with `KernelId` declared in `entry!` beside the entry
-point, outside tests too. Labels, reports and coverage then all come from the declaration, and
-`kernels()` returns `[(Primitive, KernelId)]`. Both of its callers are under `cfg(straumr_bench)`, so it
-can move to `bench.rs` and leave the public API.
-
 ## CON-005 - Who knows the rule of PKCS#7 padding?
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -77,48 +33,10 @@ The envelope also checks for "nonempty and a multiple of 16" before `Cbc` and `p
 and CBC, and the vectors run through what ships. The one deliberate exception, checking the length before
 paying for PBKDF2, stays in `pbes2`.
 
-## CON-006 - Which AArch64 targets have SIMD
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-ChaCha20 gates its kernel on `all(target_arch = "aarch64", target_feature = "neon")`, at some fifteen
-places, plus `mod ops_arm` in `cpu.rs` and `CHACHA_NEON`. The reason given is that soft-float targets reject
-`#[target_feature(enable = "neon")]`. The AES, GHASH, fused GCM, SHA-1, SHA-256 and SHA-512 kernels are
-gated on `target_arch = "aarch64"` alone, and all of their features imply `neon`.
-
-So the two halves disagree, and the careful half achieves nothing: a target that refuses the one refuses
-the others. The target that the comment names has no `std` either, which this crate needs. Drop the
-condition, or decide it once in `cpu.rs` by not declaring any AArch64 token there and have every kernel
-follow. The first is right unless such a target is wanted.
-
-## CON-007 - Which kernels are token-passing
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`entry!` tells them apart by `=>` and `=`. The lint `crypto-token-kernels-import-no-intrinsics` in
-`brokkr.toml`, which enforces the rule that makes them sound, has a hand-written list of four files, all
-of them for GCM. The other token-passing kernels are not in it: `chacha20/{simd,simd512,xmm,neon}.rs`,
-`poly1305/{simd,ifma}.rs`, `chacha20poly1305.rs`, `keccak_batch.rs` and `sha256::xmm`, nor those in `ec/`
-and `bignum/`. They follow the rule today, as far as I read them.
-
-This matters because `cpu.rs` presents the rule as part of the proof. If kernels are filed by kind (STR-014),
-the lint can go by directory.
-
-## CON-008 - What counts as an observed build
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`any(test, straumr_probe)` and `any(test, straumr_bench, straumr_probe)` appear 34 times in four files of
-this scope. Each site decides again which builds can mask the CPU and which can see kernels run. Two
-modules would hold them: `cpu::masked` (the cap, the levels, the environment) and `cpu::observed` (traces
-and counters), each with an empty twin for other builds, as `ct::reveal` already does.
-
 ## CON-009 - Smaller decisions of the symmetric code with two owners
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-- **The kernel label for SHA-1** is worked out in `hash::selected_kernels` with three `cfg` arms. All other
-  digests have `selected_kernel` beside their dispatcher.
 - **SHA padding** is written out by hand in the tests of `sha1.rs`, `sha256.rs` and `sha512.rs`. As oracles
   they are fine. I mention it only so that nobody merges them with `MdBuffer::pad`.
 - **CPU levels in scripts.** `scripts/check_workspace.py` reads `levels.rs` with a regular expression to
@@ -625,14 +543,6 @@ cause, so any caller of `write_refusal(426)` gets it. That should be a property 
 `FrameHeader::decode` and `FrameHeader::encode_to_slice` list the same rules (final control frames, 125 bytes, 2^63 - 1) with two sets of errors. The documentation promises that they are the same. With STR-234 the encoder cannot
 be given an illegal header, and only the decoder decides. The 125 is applied in `ControlRef::new`, `decode`, `encode_to_slice` and, less two as `MAX_CLOSE_REASON`, in `CloseFrame::new`.
 
-## CON-139 - Is this Close payload valid? Two parsers
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`check_close_prefix` and `parse_close` in `conn/recv.rs` each decide on a one-byte payload and on UTF-8, sharing only `close_status`. The early path also repeats the counting (`frames_in`, `closes_in`) that the whole-frame path and
-`Controls::receive` do. They agree now. One incremental `ClosePayload::push(bytes, declared, complete)` over the same UTF-8 stream that text uses would serve both. More generally, "a frame was received" is recorded at three places in
-`poll_inner`, each time as a pair of statements that must not be separated.
-
 ## CON-140 - Which subprotocol lists are valid, and which was chosen?
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -940,27 +850,6 @@ its resolution in the record.
 Eight scripts carry the same `preflight` that starts it with `-h` and only looks at `start_error`; `sftp/open.rs::sftp_server` uses `executable()` and has its own search path. The
 instrument's answer is the one that counts. If the early refusal is worth keeping, it belongs in `benches/lib/sftp.lua`, as the rest of what they
 share does, together with the `--clock tokio` and `--sftp_server` rules that six scripts repeat.
-
-## CON-216 - Does a CONNECT need a port?
-
-*Paths relative to `crates/straumr-http-core/src/`. Read, not run.*
-
-RFC 9110 section 9.3.6 requires one. `RequestTarget::connect` of HTTP/2 (`h2/conn/client.rs`) refuses an authority without
-a port where it is made. `Request::connect` of HTTP/1.1 (`out/request.rs`) takes any `Authority`, so that of a caller who
-forgot the port is found out only when the request is sent.
-
-*Proposal.* A type for an authority with a port, taken by both.
-
-## CON-217 - What becomes of a count larger than what was lent?
-
-*Paths relative to `crates/`.*
-
-`Connection::consume_output(n)` of the HTTP/2 engine cuts a count larger than the output to its length
-(`OutputQueue::consume` in `straumr-http-core/src/h2/conn/buffers.rs`) and says nothing. For input, `commit` of the HTTP/1.1
-connections refuses such a count with a `BadCount`. A driver that reports more bytes written than it was given, such as
-after a writer that returns too large a count, has the engine take output for sent that was not. The drivers of
-`straumr-http` and `straumr-server` call it, so a `Result` reaches both. Tests of the server pass `usize::MAX` to mean all
-of it, and need another way to say that.
 
 ## CON-218 - Who hears of a change of network?
 

@@ -282,10 +282,11 @@ again through `read_past_loss`, with what was left of the timeout of the stream.
 its output is lost, or the known failure could be followed by a wait without end. A parked session of the server does not make it
 either, though its reads never wait: nobody would call it again when the time is over.
 
-A count that cannot be, of more bytes than the buffer had room for, is a broken promise of the stream
+A count that cannot be, of more bytes than the buffer had room for or than there were to write, is a broken promise of the stream
 that said it and no word of its peer. Every layer refuses it before going by it, with one kind and one
 payload: `InvalidInput` with a `straumr_base::BadCount`. `TlsStream` keeps it as the error of its
-transport, and its text says that the stream was at fault.
+transport, and its text says that the stream was at fault. `consume_output` of the HTTP/2 engine returns the
+`BadCount` to whoever calls it, and changes nothing.
 
 This holds for the transport. A body that the application reads from, or a local file, is no stream in this sense.
 If the reader of a request body reports such a count, that is `RequestBodyFailure::ImpossibleCount`, with the
