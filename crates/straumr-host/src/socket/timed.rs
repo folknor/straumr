@@ -396,7 +396,7 @@ impl<S: Socket> Watch for BothWays<S> {
         wait(
             &*socket,
             READABLE | PollFlags::OUT,
-            self.left(end).capped(MAX_WAIT),
+            self.left(end)?.capped(MAX_WAIT),
         )
     }
 }

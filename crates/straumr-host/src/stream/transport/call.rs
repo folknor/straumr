@@ -1,5 +1,5 @@
 //! One call of a blocking transport, from its first attempt to the error that says why it ended.
-use super::{Own, TransportWaits, Until, Vain, Watch, Way, Woke};
+use super::{Own, TransportWaits, Until, Vain, Watch, Way, Woke, WrongClock};
 use crate::stream::Budget;
 use std::{
     io::{self, ErrorKind},
@@ -56,6 +56,7 @@ pub trait Attempts {
     /// Asked before each attempt: when whatever the transport belongs to is over, such as the
     /// connection of a server. Once that has passed this is asked again in place of an attempt,
     /// and has to fail then. An error ends the call as it is.
+    /// A deadline on another time base ends the call with [`InvalidInput`](ErrorKind::InvalidInput) before the attempt.
     fn look(&mut self) -> io::Result<Deadline> {
         Ok(Deadline::Never)
     }
@@ -276,11 +277,11 @@ fn complete<A: Attempts>(
         } else {
             // One sample for all of them, or the attempt could begin after an end that was seen.
             let now = now();
-            if outer.passed(now).expect("one transport clock") {
+            if outer.passed(now).ok_or(WrongClock)? {
                 // It has just passed, and the next look says why.
                 continue;
             }
-            limits.opportunity(now).expect("one transport clock")
+            limits.opportunity(now).ok_or(WrongClock)?
         };
         if turn == Opportunity::Barred {
             return Ok(Ended::NotNow(outer));
@@ -304,10 +305,10 @@ fn complete<A: Attempts>(
         if turn == Opportunity::AttemptOnly {
             return Ok(Ended::NotNow(outer));
         }
-        let end = limits.end.earlier(outer).expect("one transport clock");
+        let end = limits.end.earlier(outer).ok_or(WrongClock)?;
         let left = match end {
             Deadline::Never => Remaining::Unlimited,
-            Deadline::At(_) => end.left(now()).expect("one transport clock"),
+            Deadline::At(_) => end.left(now()).ok_or(WrongClock)?,
         };
         if left.is_zero() {
             continue;

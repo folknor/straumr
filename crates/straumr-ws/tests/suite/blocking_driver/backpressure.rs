@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 use straumr_host::stream::{
-    transport::{TransportWaits, Watch, Way, Woke},
+    transport::{TransportWaits, Watch, Way, Woke, WrongClock},
     without_waiting,
 };
 
@@ -47,8 +47,9 @@ impl Watch for Watching {
     fn now(&self) -> straumr_base::time::Reading {
         self.0.now.time()
     }
-    fn pause(&self, length: Duration) {
+    fn pause(&self, length: Duration) -> Result<(), WrongClock> {
         self.0.now.advance(length);
+        Ok(())
     }
     fn wait(&self, end: straumr_base::time::Deadline) -> io::Result<Woke> {
         if let Some(error) = self.0.broken.take() {
@@ -86,8 +87,8 @@ impl Read for BothWays {
         }
         let piece = self.wire.input.borrow_mut().pop_front();
         let Some(piece) = piece else {
-            let own = straumr_base::time::Deadline::after(self.wire.now.time(), self.read_timeout);
-            let until = self.waits.until(Way::Read, own, &self.wire.now.handle());
+            let own = straumr_base::time::Cutoff::after(self.wire.now.handle(), self.read_timeout);
+            let until = self.waits.until(Way::Read, &own);
             if !self.waits.suspended() {
                 assert!(self.wire.silent.get(), "this waits for input alone");
                 let straumr_base::time::Deadline::At(end) = until.end() else {

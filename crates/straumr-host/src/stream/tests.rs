@@ -1,6 +1,6 @@
 use super::{
     bounds::Own,
-    transport::{Pacing, TransportWaits, Until, Vain, Watch, Way, Woke},
+    transport::{Pacing, TransportWaits, Until, Vain, Watch, Way, Woke, WrongClock},
     *,
 };
 use std::{
@@ -73,13 +73,15 @@ fn at(start: Reading, seconds: u32) -> Deadline {
 fn own(waits: &TransportWaits, end: Deadline) -> Until {
     waits.until(
         Way::Read,
-        end,
-        &asked(
-            match end {
-                Deadline::At(at) => at,
-                Deadline::Never => start_time(),
-            },
-            || panic!("there is no bound"),
+        &Cutoff::from_engine(
+            asked(
+                match end {
+                    Deadline::At(at) => at,
+                    Deadline::Never => start_time(),
+                },
+                || panic!("there is no bound"),
+            ),
+            end,
         ),
     )
 }
@@ -122,7 +124,7 @@ impl Watch for FakeWatch {
     fn now(&self) -> Reading {
         self.0 + Duration::from_secs(1) * self.1.get()
     }
-    fn pause(&self, _: Duration) {
+    fn pause(&self, _: Duration) -> Result<(), WrongClock> {
         panic!("every wait took a second");
     }
     fn wait(&self, _: Deadline) -> io::Result<Woke> {
@@ -130,6 +132,42 @@ impl Watch for FakeWatch {
         self.2.map_or(Ok(Woke::MaybeReady), |kind| Err(kind.into()))
     }
 }
+
+#[test]
+fn a_watch_distinguishes_time_bases_even_at_the_same_instant() {
+    use straumr_base::time::Remaining;
+    let start = start_time();
+    let clock = asked(start, move || start);
+    let other = other(move || start);
+    let seconds = Rc::new(Cell::new(0));
+    let watch = FakeWatch(start, Rc::clone(&seconds), None);
+    let waits = TransportWaits::default();
+    for clock in [clock.clone(), other.clone()] {
+        let unlimited = waits.until(Way::Read, &Cutoff::after(clock, Timeout::Off));
+        assert_eq!(unlimited.end(), Deadline::Never);
+        assert_eq!(watch.left(unlimited.end()), Ok(Remaining::Unlimited));
+    }
+
+    let local = waits.until(Way::Read, &Cutoff::after(clock, PACE));
+    assert_eq!(watch.left(local.end()), Ok(Remaining::For(PACE)));
+    let foreign = waits.until(Way::Read, &Cutoff::after(other, PACE));
+    assert_eq!(watch.left(foreign.end()), Err(WrongClock));
+    for step in [Step::Blocked, Step::Again, Step::Interrupted] {
+        let mut first = Some(step);
+        let result = exchange(&waits.no_room(), |_| {
+            waits.no_input(&foreign, || {
+                Box::new(FakeWatch(start, Rc::clone(&seconds), None))
+            });
+            first.take().expect("a foreign deadline ends the exchange")
+        });
+        let Exchanged::<()>::Failed(error) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(seconds.get(), 0);
+    }
+}
+
 impl Fake {
     fn silent(&self, waits: &TransportWaits, start: Reading, end: u32) {
         waits.no_input(&own(waits, at(start, end)), || {
@@ -304,6 +342,44 @@ fn only_readiness_that_leads_nowhere_twice_costs_a_pause() {
     assert!(!vain.failed());
 }
 
+#[test]
+fn a_foreign_pause_deadline_ends_the_exchange() {
+    struct Immediate(Reading, Deadline);
+    impl Watch for Immediate {
+        fn now(&self) -> Reading {
+            self.0
+        }
+        fn pause(&self, _: Duration) -> Result<(), WrongClock> {
+            self.left(self.1)?;
+            Ok(())
+        }
+        fn wait(&self, _: Deadline) -> io::Result<Woke> {
+            Ok(Woke::MaybeReady)
+        }
+    }
+    let waits = TransportWaits::default();
+    let start = start_time();
+    let foreign = Deadline::At(start_time());
+    let mut turns = 0;
+    let ended = exchange::exchange_measured(
+        &waits.no_room(),
+        || start,
+        |_| {
+            turns += 1;
+            assert!(turns <= 3, "the pause should have failed");
+            waits.no_input(&own(&waits, Deadline::Never), || {
+                Box::new(Immediate(start, foreign))
+            });
+            Step::<()>::Blocked
+        },
+    );
+    let Exchanged::Failed(error) = ended else {
+        panic!("{ended:?}")
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(turns, 3);
+}
+
 /// A transport that waits in short steps is not paused, and after a pause there is a step before
 /// the next wait. Nor is one that has waited while its own clock stood still.
 #[test]
@@ -317,8 +393,9 @@ fn an_exchange_pauses_for_a_lie_alone_and_looks_again_after_it() {
         fn now(&self) -> Reading {
             self.0
         }
-        fn pause(&self, _: Duration) {
+        fn pause(&self, _: Duration) -> Result<(), WrongClock> {
             self.1.log.borrow_mut().push('p');
+            Ok(())
         }
         fn wait(&self, _: Deadline) -> io::Result<Woke> {
             self.1.log.borrow_mut().push('w');
@@ -364,8 +441,9 @@ fn waits_that_lead_nowhere_are_spaced_out() {
         fn now(&self) -> Reading {
             self.0.get()
         }
-        fn pause(&self, length: Duration) {
+        fn pause(&self, length: Duration) -> Result<(), WrongClock> {
             self.0.set(self.now() + length);
+            Ok(())
         }
         fn wait(&self, _: Deadline) -> io::Result<Woke> {
             Ok(Woke::MaybeReady)
@@ -414,7 +492,10 @@ impl Timed {
     fn read(&self) -> io::Error {
         let own = Deadline::after(self.now.get(), self.own);
         let now = self.now.get();
-        let until = self.waits.until(Way::Read, own, &asked(now, move || now));
+        let until = self.waits.until(
+            Way::Read,
+            &Cutoff::from_engine(asked(now, move || now), own),
+        );
         self.now.set(until.end().expect("finite deadline"));
         self.waits.nothing_by(&until)
     }
@@ -469,7 +550,7 @@ fn a_bound_on_the_same_clock_keeps_its_end() {
         let mut read = Operation::default();
         let until = read
             .within(Some(bounded(end, &driver, true, false)), || {
-                waits.until(Way::Read, Deadline::Never, &transport)
+                waits.until(Way::Read, &Cutoff::after(transport.clone(), Timeout::Off))
             })
             .unwrap();
         assert_eq!(
@@ -482,7 +563,10 @@ fn a_bound_on_the_same_clock_keeps_its_end() {
     let (_, clock) = hand(start + PACE);
     let error = Operation::default()
         .within(Some(bounded(start, &clock, true, false)), || {
-            waits.until(Way::Read, Deadline::At(start + PACE), &clock)
+            waits.until(
+                Way::Read,
+                &Cutoff::from_engine(clock.clone(), Deadline::At(start + PACE)),
+            )
         })
         .unwrap();
     assert!(error.bounded());
@@ -502,7 +586,12 @@ fn a_bound_on_another_clock_never_ends_early() {
     let until = Operation::default()
         .within(
             Some(bounded(start + PACE * 4 / 5, &driver, HARD, false)),
-            || waits.until(Way::Write, Deadline::At(start + PACE * 3 / 2), &transport),
+            || {
+                waits.until(
+                    Way::Write,
+                    &Cutoff::from_engine(transport.clone(), Deadline::At(start + PACE * 3 / 2)),
+                )
+            },
         )
         .unwrap();
     assert!(!until.bounded(), "the own timeout is first");
@@ -522,7 +611,7 @@ fn a_bound_across_the_full_clock_range_keeps_its_mark_and_end() {
         let bound = bounded(end, &driver, HARD, false);
         let until = Operation::default()
             .within(Some(bound), || {
-                waits.until(Way::Write, Deadline::Never, &transport)
+                waits.until(Way::Write, &Cutoff::after(transport.clone(), Timeout::Off))
             })
             .unwrap();
         assert!(until.bounded());
@@ -536,7 +625,7 @@ fn the_first_hard_bound_bars_writes_whatever_ends_the_wait() {
     let (waits, start) = (TransportWaits::default(), start_time());
     let clock = asked(start, move || start);
     let at = |n: u32| start + PACE * n;
-    let until = |own| waits.until(Way::Write, own, &clock);
+    let until = |own| waits.until(Way::Write, &Cutoff::from_engine(clock.clone(), own));
     for (own, outer, inner, end, cut) in [
         (Deadline::Never, (15, HARD), (10, true), 10, true),
         (Deadline::At(at(10)), (15, HARD), (20, true), 10, false),
@@ -573,7 +662,12 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
         cutoff: Cutoff::after(clock.clone(), Timeout::Off),
         ..bounded(start, &clock, true, true)
     };
-    let set = |end: u32| waits.until(Way::Write, Deadline::At(at(end)), &clock);
+    let set = |end: u32| {
+        waits.until(
+            Way::Write,
+            &Cutoff::from_engine(clock.clone(), Deadline::At(at(end))),
+        )
+    };
     let given = |end: u32| waits.until_by(Way::Write, Own::given(Deadline::At(at(end))), &clock);
     let soft = || bounded(at(30), &clock, true, true);
     for bound in [&never as &dyn Fn() -> Bound, &soft] {
@@ -712,7 +806,12 @@ fn a_bound_without_an_end_has_no_mark() {
             crate::stream::TransportTimeout::Keep
         },
     };
-    let until = || waits.until(Way::Read, own, &asked(start, move || start));
+    let until = || {
+        waits.until(
+            Way::Read,
+            &Cutoff::from_engine(asked(start, move || start), own),
+        )
+    };
     let (mut outer, mut inner) = (Operation::default(), Operation::default());
 
     let alone = inner.within(Some(never(true)), until).unwrap();
@@ -779,10 +878,12 @@ fn a_read_for_want_of_room_has_the_mark_of_the_write() {
     let (waits, start) = (TransportWaits::default(), start_time());
     let mut write = Operation::default();
     let clock = asked(start, move || start);
-    let read = |waits: &TransportWaits| waits.until(Way::Read, Deadline::Never, &clock);
+    let read = |waits: &TransportWaits| {
+        waits.until(Way::Read, &Cutoff::after(clock.clone(), Timeout::Off))
+    };
     let error = write
         .within(Some(bound(Duration::ZERO)), || {
-            let until = waits.until(Way::Write, Deadline::Never, &clock);
+            let until = waits.until(Way::Write, &Cutoff::after(clock.clone(), Timeout::Off));
             let no_room = waits.no_room_by(&until);
             without_waiting(&no_room, || waits.nothing_by(&read(&waits))).unwrap()
         })
@@ -792,7 +893,10 @@ fn a_read_for_want_of_room_has_the_mark_of_the_write() {
     let mut write = Operation::default();
     let error = write
         .within(Some(bound(PACE * 9)), || {
-            let until = waits.until(Way::Write, Deadline::At(start), &clock);
+            let until = waits.until(
+                Way::Write,
+                &Cutoff::from_engine(clock.clone(), Deadline::At(start)),
+            );
             without_waiting(&waits.no_room_by(&until), || {
                 waits.nothing_by(&read(&waits))
             })
@@ -820,7 +924,9 @@ fn a_read_that_its_output_cuts_keeps_its_own_end() {
             .within(Some(bound(Duration::ZERO)), || {
                 let now = timed.now.get();
                 let clock = asked(now, move || now);
-                let until = timed.waits.until(Way::Write, Deadline::Never, &clock);
+                let until = timed
+                    .waits
+                    .until(Way::Write, &Cutoff::after(clock.clone(), Timeout::Off));
                 let no_room = timed.waits.no_room_by(&until);
                 without_waiting(&no_room, || timed.read()).unwrap()
             })
@@ -850,8 +956,10 @@ fn an_exchange_tells_which_end_it_was() {
                     let last = look == Look::ReadOnly;
                     if !last {
                         let now = start + Duration::from_secs(1) * seconds.get();
-                        let until =
-                            waits.until(Way::Read, at(start, own), &asked(now, move || now));
+                        let until = waits.until(
+                            Way::Read,
+                            &Cutoff::from_engine(asked(now, move || now), at(start, own)),
+                        );
                         waits.no_input(&until, || {
                             Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
                         });
@@ -896,7 +1004,8 @@ fn an_exchange_keeps_the_first_mark_across_equal_observations() {
                     op.within(
                         Some(bounded(start + Duration::from_secs(2), &clock, true, false)),
                         || {
-                            let until = waits.until(Way::Read, Deadline::Never, &clock);
+                            let until =
+                                waits.until(Way::Read, &Cutoff::after(clock.clone(), Timeout::Off));
                             waits.no_input(&until, || {
                                 Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
                             });
@@ -1036,7 +1145,9 @@ fn a_teardown_call_is_bounded_or_refused_before_work() {
         let error = operation
             .within(Some(bound(Duration::ZERO)), || {
                 let clock: straumr_base::Shared<dyn Clock> = Arc::new(crate::SystemClock).into();
-                waits.nothing_by(&waits.until(Way::Read, Deadline::Never, &clock))
+                waits.nothing_by(
+                    &waits.until(Way::Read, &Cutoff::after(clock.clone(), Timeout::Off)),
+                )
             })
             .unwrap();
         LAST.set(Some(Last(tx, operation, error)));
@@ -1057,7 +1168,7 @@ fn early_bounds_pause_once_on_the_drivers_clock() {
             let mut operation = Operation::default();
             let error = operation
                 .within(Some(bounded(end, &clock, last, false)), || {
-                    let until = waits.until(Way::Read, Deadline::Never, &clock);
+                    let until = waits.until(Way::Read, &Cutoff::after(clock.clone(), Timeout::Off));
                     waits.nothing_by(&until)
                 })
                 .unwrap();
@@ -1089,7 +1200,9 @@ fn work_apart_has_no_part_in_the_call_around_it() {
             let aside = apart(|| {
                 // It does not go on with what a call of this transport has left either.
                 let late = Deadline::At(start + PACE * 9);
-                let until = stream.waits.until(Way::Read, late, &clock);
+                let until = stream
+                    .waits
+                    .until(Way::Read, &Cutoff::from_engine(clock.clone(), late));
                 assert!(until.end() == late && !until.bounded());
                 let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
                     apart(|| panic::resume_unwind(Box::new(())))
@@ -1123,7 +1236,7 @@ fn an_exchange_apart_from_another_waits_for_itself() {
             Some(_) => Deadline::Never,
         };
         let silent = || {
-            let until = waits.until(Way::Read, end, &clock);
+            let until = waits.until(Way::Read, &Cutoff::from_engine(clock.clone(), end));
             waits.no_input(&until, || {
                 Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
             });
@@ -1160,7 +1273,7 @@ fn an_exchange_apart_from_another_waits_for_itself() {
     let (own, no_room) = around
         .within(Some(bound(Duration::ZERO)), || {
             let clock = asked(start, move || start);
-            let until = waits.until(Way::Write, Deadline::Never, &clock);
+            let until = waits.until(Way::Write, &Cutoff::after(clock.clone(), Timeout::Off));
             let no_room = waits.no_room_by(&until);
             let own = without_waiting(&no_room, || inner(Some(&mut within))).unwrap();
             (own, no_room)
@@ -1228,8 +1341,8 @@ fn a_watch_that_goes_wrong_as_it_is_dropped_harms_no_exchange() {
         fn now(&self) -> Reading {
             self.0.now()
         }
-        fn pause(&self, length: Duration) {
-            self.0.pause(length);
+        fn pause(&self, length: Duration) -> Result<(), WrongClock> {
+            self.0.pause(length)
         }
         fn wait(&self, end: Deadline) -> io::Result<Woke> {
             self.0.wait(end)
@@ -1255,7 +1368,10 @@ fn a_watch_that_goes_wrong_as_it_is_dropped_harms_no_exchange() {
                 // Twice in a step: the second one takes the place of the first inside of it.
                 for _ in 0..2 {
                     let end = at(start, 2);
-                    let until = waits.until(Way::Read, end, &asked(start, move || start));
+                    let until = waits.until(
+                        Way::Read,
+                        &Cutoff::from_engine(asked(start, move || start), end),
+                    );
                     waits.no_input(&until, || {
                         made += 1;
                         Box::new(Bad(

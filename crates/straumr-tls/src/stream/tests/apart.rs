@@ -16,7 +16,10 @@ impl Seen {
     /// Looks for the marks of the call around, as a socket of its own would, and leaves some.
     fn intrude(&self, what: &'static str) {
         let clock = HandClock::new();
-        let until = TransportWaits::default().until(Way::Read, Deadline::Never, &clock.handle());
+        let until = TransportWaits::default().until(
+            Way::Read,
+            &Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
+        );
         let shows = until.end() != Deadline::Never || waits_past_loss();
         *self.0.lock().unwrap().entry(what).or_default() |= shows;
         put_off();

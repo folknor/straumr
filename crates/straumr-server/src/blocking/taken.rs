@@ -12,7 +12,7 @@ use std::{io, thread, time::Duration};
 use straumr_base::time::Clock;
 use straumr_base::time::Timeout;
 use straumr_host::stream::transport::{
-    Attempt as Came, Attempts, Pacing, TransportWaits, Watch, Woke,
+    Attempt as Came, Attempts, Pacing, TransportWaits, Watch, Woke, WrongClock,
 };
 
 /// What came of an attempt, or what the socket has to be ready for before the next.
@@ -216,10 +216,11 @@ impl Watch for BothWays {
         straumr_base::time::now(self.clock.as_ref())
     }
     /// The step behind it looks at the server too, so it comes as soon as after a wait.
-    fn pause(&self, length: Duration) {
-        let most = self.left(self.outer).capped(self.slice);
+    fn pause(&self, length: Duration) -> Result<(), WrongClock> {
+        let most = self.left(self.outer)?.capped(self.slice);
         // real-time: as above.
         thread::sleep(length.min(most).min(Pacing::LAYERED.length()));
+        Ok(())
     }
     fn wait(&self, end: Deadline) -> io::Result<Woke> {
         self.socket.wait(Self::WANTS, self.step(end))

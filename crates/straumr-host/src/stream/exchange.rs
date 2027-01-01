@@ -2,7 +2,7 @@
 use super::{
     bounds::{self, Mark},
     suspension::{Kind, scoped},
-    transport::{Pacing, Vain},
+    transport::{Pacing, Vain, WrongClock},
     verdict::{nothing, transport},
 };
 use std::io::{self, ErrorKind};
@@ -49,6 +49,10 @@ pub enum Exchanged<T> {
     Failed(straumr_base::IoCause),
 }
 
+fn wrong_clock<T>() -> Exchanged<T> {
+    Exchanged::Failed(crate::stream::conclude(WrongClock.into()).into())
+}
+
 pub(super) fn expired_bound() -> Option<Mark> {
     bounds::find(|bound, call| bound.cutoff.expired().then_some(Mark { call, saved: None }))
 }
@@ -66,6 +70,9 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// and nothing that moves puts it off. Then comes one more step, the last look, which is
 /// [`ReadOnly`](Look::ReadOnly). If that is deferred it gets one retry before returning [`Deferred`](Exchanged::Deferred), and so does a full turn
 /// of interrupted steps in a row. A wait that is interrupted goes on until the same end.
+///
+/// A watch on a different time base from the finite read deadline gives
+/// [`Exchanged::Failed`] with [`InvalidInput`](ErrorKind::InvalidInput).
 ///
 /// A step should do a bounded amount of work, since the time is looked at between the
 /// steps. It has to leave the transport where it is.
@@ -159,31 +166,32 @@ pub(super) fn exchange_measured<T>(
             Step::Blocked => {
                 // Both directions have said something, so the row of interruptions is over.
                 interruptions = crate::stream::Budget::default();
-                let left = || {
-                    watch
-                        .as_ref()
-                        .map_or(straumr_base::time::Remaining::Unlimited, |watch| {
-                            watch.left(end)
-                        })
-                };
                 if let Some(watch) = &watch {
-                    let length = left();
+                    let Ok(length) = watch.left(end) else {
+                        return wrong_clock();
+                    };
                     if length.is_zero() {
                         last = true;
                         continue;
                     }
                     if vain.failed() {
-                        watch.pause(length.capped(Pacing::SOCKET.length()));
+                        if watch.pause(length.capped(Pacing::SOCKET.length())).is_err() {
+                            return wrong_clock();
+                        }
                         // What came meanwhile is found by a step, and not waited for.
-                        last = left().is_zero();
+                        let Ok(left) = watch.left(end) else {
+                            return wrong_clock();
+                        };
+                        last = left.is_zero();
                         continue;
                     }
                     let start = watch.now();
                     let begun = measure();
                     match watch.wait(end) {
                         Ok(woke) => {
-                            let took = watch.now().saturating_duration_since(start);
-                            let took = took.expect("one watch clock");
+                            let Some(took) = watch.now().saturating_duration_since(start) else {
+                                return wrong_clock();
+                            };
                             // It has waited also if the clock of the transport stands still.
                             let real = measure().saturating_duration_since(begun);
                             vain.waited(woke, took.max(real.expect("one measure")));
@@ -201,12 +209,14 @@ pub(super) fn exchange_measured<T>(
         }
         // Before the first silent read there is no transport clock. Consult
         // each enclosing bound on its own clock, outside the thread-local borrow.
-        if watch.is_none() && !last {
+        if let Some(watch) = watch {
+            let Ok(left) = watch.left(end) else {
+                return wrong_clock();
+            };
+            last |= left.is_zero();
+        } else if !last {
             outer = expired_bound();
             last = outer.is_some();
         }
-        last |= watch
-            .as_ref()
-            .is_some_and(|watch| watch.left(end).is_zero());
     }
 }

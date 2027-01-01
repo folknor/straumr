@@ -121,6 +121,24 @@ fn play<T>(
     (result, limits.take())
 }
 
+#[test]
+fn a_foreign_connection_deadline_stops_the_call_before_an_attempt() {
+    for way in [Way::Read, Way::Write] {
+        let (result, _) = play(
+            &[],
+            |_| Ok(Deadline::At(start_time())),
+            |_, clock, script| {
+                let waits = TransportWaits::default();
+                match way {
+                    Way::Read => waits.read(Timeout::Off, clock, script),
+                    Way::Write => waits.write(Timeout::Off, clock, script),
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+}
+
 fn run(timeout: u32, look_again: bool, steps: &[Does]) -> Ran {
     run_as(timeout, look_again, true, steps)
 }

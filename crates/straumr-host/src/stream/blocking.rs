@@ -2,7 +2,7 @@
 use super::{
     Asked, BoundedIo, Confirmation, EndCall, OutputEnd, Punctual, WriteEnd, ask, poll_stream,
     put_off,
-    transport::{Attempt, Attempts, Pacing, TransportWaits, Watch, Woke},
+    transport::{Attempt, Attempts, Pacing, TransportWaits, Watch, Woke, WrongClock},
     verdict::{AfterWrite, after_write},
 };
 use crate::BlockingClock;
@@ -338,9 +338,10 @@ impl Watch for Woken {
         now(self.clock.as_ref())
     }
 
-    fn pause(&self, length: Duration) {
+    fn pause(&self, length: Duration) -> Result<(), WrongClock> {
         // real-time: a clock that stands still must not hold up what has come by now.
         std::thread::sleep(length);
+        Ok(())
     }
 
     fn wait(&self, end: Deadline) -> io::Result<Woke> {

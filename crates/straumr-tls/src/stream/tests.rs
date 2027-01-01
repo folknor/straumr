@@ -26,8 +26,8 @@ use std::{
     vec,
 };
 use straumr_base::entropy::EntropySource;
-use straumr_base::time::Deadline;
-use straumr_host::stream::transport::{TransportWaits, Until, Way};
+use straumr_base::time::{Cutoff, Deadline};
+use straumr_host::stream::transport::{TransportWaits, Until, Way, WrongClock};
 use straumr_test_support::HandClock;
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
@@ -147,7 +147,7 @@ impl straumr_host::stream::transport::Watch for Watching {
     fn now(&self) -> straumr_base::time::Reading {
         self.clock.time()
     }
-    fn pause(&self, _: Duration) {
+    fn pause(&self, _: Duration) -> Result<(), WrongClock> {
         panic!("every wait took a second");
     }
     fn wait(&self, _: Deadline) -> io::Result<straumr_host::stream::transport::Woke> {
@@ -250,7 +250,7 @@ impl Pipe {
     /// How long a call may wait, if this can be asked.
     fn until(&self, way: Way) -> Option<Until> {
         let waits = self.waits.as_ref()?;
-        Some(waits.until(way, self.ends, &self.clock.handle()))
+        Some(waits.until(way, &Cutoff::from_engine(self.clock.handle(), self.ends)))
     }
     /// The error of output that is not taken, as a `TimedSocket` has it: one that could not have
     /// waited knows no bound.
@@ -264,9 +264,10 @@ impl Pipe {
         }
         match &self.waits {
             Some(waits) if waits.suspended() => waits.no_room(),
-            Some(waits) => {
-                waits.no_room_by(&waits.until(Way::Write, self.ends, &self.clock.handle()))
-            }
+            Some(waits) => waits.no_room_by(&waits.until(
+                Way::Write,
+                &Cutoff::from_engine(self.clock.handle(), self.ends),
+            )),
             None if self.numbered => io::Error::new(kind, Refusal(self.refusals)),
             None => kind.into(),
         }

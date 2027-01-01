@@ -21,7 +21,7 @@ use std::{
 use straumr_base::{
     ids::TransportId,
     panics::Contained,
-    time::{Clock, Deadline},
+    time::{Clock, Cutoff, Deadline, Remaining},
 };
 pub use vain::{Vain, Woke};
 
@@ -98,12 +98,39 @@ impl Until {
     }
 }
 
+/// A transport measured time across different time bases.
+/// As an I/O error this is [`InvalidInput`](ErrorKind::InvalidInput).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongClock;
+
+impl fmt::Display for WrongClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the transport used a different clock")
+    }
+}
+
+impl std::error::Error for WrongClock
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for WrongClock {}
+
+impl From<WrongClock> for io::Error {
+    fn from(error: WrongClock) -> Self {
+        Self::new(ErrorKind::InvalidInput, error)
+    }
+}
+
 /// The way to wait for a transport from outside of its calls, see
 /// [`TransportWaits::no_input`]. It is used on the thread it was made on, and not kept.
 pub trait Watch {
     /// The time until `end` on the clock of the transport, as [`Deadline::left`].
-    fn left(&self, end: Deadline) -> straumr_base::time::Remaining {
-        end.left(self.now()).expect("one timer clock")
+    /// A finite deadline on another time base gives [`WrongClock`].
+    /// [`Deadline::Never`] is unlimited on every clock.
+    fn left(&self, end: Deadline) -> Result<Remaining, WrongClock> {
+        end.left(self.now()).ok_or(WrongClock)
     }
 
     /// Time on the transport clock. Override this and [`Self::pause`] together
@@ -115,9 +142,11 @@ pub trait Watch {
 
     /// Lets time pass after repeated immediate wakeups without progress. It may take less than
     /// `length`, for a transport that has something else to look at.
-    fn pause(&self, length: Duration) {
+    /// Return [`WrongClock`] if a deadline used to shorten the pause belongs to another clock.
+    fn pause(&self, length: Duration) -> Result<(), WrongClock> {
         // real-time: as `now`.
         thread::sleep(length);
+        Ok(())
     }
 
     /// Waits until there may be input, or room for output that found none, or until
@@ -168,8 +197,9 @@ impl TransportWaits {
         suspension::suspended(self.0)
     }
 
-    /// Until when a call may wait whose own timeout ends at `own`. `clock` is that of
-    /// the transport. Every read, and every write or flush that waits, asks this first, so
+    /// Until when a call may wait. `own` binds the transport's timeout to its clock.
+    /// Use [`Cutoff::after`] on the same time base for every call of this transport,
+    /// including when the timeout is off. Every read, and every write or flush that waits, asks this first, so
     /// that it returns in time for the driver of an [`Operation`](super::Operation). If the time then runs
     /// out, the error is that of [`no_room_by`](Self::no_room_by) or
     /// [`nothing_by`](Self::nothing_by).
@@ -177,8 +207,8 @@ impl TransportWaits {
     /// [`read`](Self::read) and [`write`](Self::write) do all of it. This and the methods below are
     /// for a transport that cannot be put into [`Attempts`].
     #[must_use]
-    pub fn until(&self, way: Way, own: Deadline, clock: &straumr_base::Shared<dyn Clock>) -> Until {
-        self.until_by(way, Own::set(own), clock)
+    pub fn until(&self, way: Way, own: &Cutoff) -> Until {
+        self.until_by(way, Own::set(own.end()), own.clock())
     }
 
     /// As [`read`](Self::read) until a deadline that the call was given, which no bound leaves
