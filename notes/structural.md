@@ -113,12 +113,9 @@ hash/{digest,registry,merkle_damgard,hmac}.rs
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-It has the containers for exported keys (`SecretBytes`, `SecretPem`) and
-`SharedSecret`, whose comment says "Here because both `ec::x25519` and `mlkem` return it". Make a
-`secret/` module: `export.rs` and `agreement.rs`, with the macro of CON-004. The wiping traits are in `straumr_base::wipe`.
-
-`SharedSecret` also has `DerefMut` to `[u8]`, while its neighbours are read-only so that nothing changes a
-secret in place. Remove it unless a caller turns up that needs it.
+It has the containers for exported keys (`SecretBytes`, `SecretPem`) and `SharedSecret` with the `Agreement`
+behind it, which X25519, ECDH and ML-KEM return. Make a `secret/` module: `export.rs` and `agreement.rs`, with
+the macro of CON-004. The wiping traits are in `straumr_base::wipe`.
 
 ## STR-016 - Dependency edges of the symmetric code that point up
 
@@ -209,62 +206,6 @@ bitwise version would remain as the oracle.
 stores `h` beside the table for the second. The header of `gf_mul_x86.rs` names the benchmark that would
 decide whether it can go. A one-block call of `ghash_chunk::<Xmm>` with the last table entry would do. That
 benchmark is worth running: a file, a kernel, an entry point and a stored secret depend on it.
-
-## STR-028 - RSA modulus sizes and policy
-
-RSA modulus bits are `usize` in `rsa::RsaPolicy` and `u32` in TLS signature policy.
-See `rsa_sizes` and `admits_size` in the TLS signature registry. Empty ranges
-are representable. The same policy carries structural work limits, a caller's
-minimum strength and the generation range, where exponent and prime limits
-do not apply.
-
-Consider a common modulus size type with checked ranges. Separate the parser's
-work limits from the strength a caller requires and from generation bounds.
-Keep today's default minimum for direct users. TLS explicitly selects broader
-parsing limits to apply its own strength checks.
-
-## STR-029 - An ML-DSA signature has a type, and verification does not take it
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`mldsa::Signature` binds a parameter set to checked framing. `PublicKey::verify` takes `&[u8]`, so:
-
-- `Signature::parse` has no caller outside tests.
-- The hints are parsed and thrown away by `parse`, and parsed again by `verify_mu`.
-- Checking a signature of one set under a key of another is found out only through the length.
-
-ECDSA has the right shape: `EcdsaSignature::from_der(der, curve)` and then `verify(msg, &sig)`. Give
-`mldsa::Signature` its unpacked parts (commitment, `z`, hints), let `verify` take it, and keep
-`verify_bytes` for convenience if it is wanted. RSA has no signature type at all, only `&[u8]` and
-`Vec<u8>`.
-
-## STR-030 - The three shared secrets are three types
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-| Agreement | Returns |
-|---|---|
-| `X25519PrivateKey::diffie_hellman` | `SharedSecret<X25519PublicKey, 32>` |
-| ML-KEM `decapsulate` | `SharedSecret<MlKem768EncapsKey, 32>` |
-| `EcdhPrivateKey::diffie_hellman` | `Zeroizing<Vec<u8>>` |
-
-TLS then wraps the last one itself (`P384Secret` in `tls:tls/crypto/kex/ecdhe.rs`), to stop the hybrid
-from mixing its two halves up. The curve is known only at run time in `EcdhPrivateKey`. A
-`SharedSecret` that is tagged with its `CurveId`, or a typed `EcdhPrivateKey<P384>` for callers that
-know, would give TLS what it builds by hand. `SharedSecret` also implements `DerefMut`, which I see a
-use for only in tests.
-
-## STR-036 - `bignum` is a public module for one type
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`bignum` is public so that RSA users can name `BoxedUint` and `WidthError`. With STR-023 the two integer
-types belong to `rsa` as its vocabulary, and `bignum` becomes private. Its opening comment, which tells
-users that most of the module is not for them, goes with it.
-
-Inside, `Uint` and `BoxedUint` are two integer types with separately written `reduce`, `shr_bits`,
-`bit_len`, comparisons and byte codecs. Limb slices could carry both. That is code and not a
-decision, so it is a low priority.
 
 ## STR-037 - ML-KEM and ML-DSA have no common shape
 
@@ -729,89 +670,6 @@ announces, and the counter of an open stream.
 - `ResponseContext` has `From<Method>`, which quietly means "no proxy". For an absolute-form request that ignores
   `Proxy-Connection: close`, as its documentation has to explain. An explicit constructor would make the caller say it.
 
-## STR-119 - The crate root is "shared" and "HTTP/1.1" in one bag
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`h2` is a module; HTTP/1.1 is everything else, flat. So `client.rs`, `server.rs`, `buffer.rs`, `chunked.rs`, `raw.rs` and
-`parse/` are siblings of `status.rs`, `method.rs`, `date.rs`, `scheme.rs` and `grammar/`. `straumr_http_core::ServerConn` is the
-HTTP/1.1 one and `h2::conn::ServerConn` the other. `Limits` is mostly HTTP/1.1, and `limits.rs` has the shared
-`Setting` and `LimitKind` as well. `http_types.rs` imports `h2::hpack::HeaderList`.
-
-Proposed layout:
-
-- `message/`: method, status, target and authority, fields and their table, body declarations, expectation, protocol,
-  date, entity tag.
-- `h1/`: scan, interpret, chunked, buffer, wire, client, server, limits.
-- `h2/`: as now.
-- `error`: per layer, keeping rule and attribution separate.
-
-## STR-120 - Files of the HTTP core that do several jobs
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- **`raw.rs`**: `RawHead`; owned request *and* response heads; editing heads; layout validation; and `ParsedRequest` with
-  `parse_request_head`. The response counterparts of the last two are in `parse/response.rs`. `parse/request.rs` holds only
-  the view. Split into `head/view`, `head/owned`, `head/edit`, `head/stateless`, the same for both directions.
-- **`write.rs`**: the trait `Output`, `BodyPlan`, `ResponseHeadRef`, two methods of `ServerConn`, and tests about body tokens.
-- **`impl ServerConn`** is spread over `server.rs`, `server/plan.rs` and `write.rs`. CON-075 shrinks it to one file.
-- **`body.rs`**: token identities, decoder, chunk line parser, length counter, encoder. Receiving and sending share nothing.
-- **`forward.rs`**: the request half has an owner of the whole decision, `Request::forward_from`. The response half has only
-  `end_to_end_headers`, which yields `content-length`, which `Response::header` then refuses as reserved. The obvious loop
-  fails, and each proxy author has to find out. There should be a `Response::forward_from`.
-- **`tuning.rs`** is the file of private numbers, and also defines the public type `RefusalDrain`. That is a policy of drivers
-  (a timeout and a byte count after a refusal). Its users are `straumr-server` and `straumr-ws`. A sans-IO core that "does no
-  I/O" should not own a linger timeout.
-- `MethodSet`, `fallback_method` and `write_allow` are used by the router of `straumr-server` alone. They are routing and
-  belong there.
-
-## STR-121 - `wire::upgrade_*` are an unguarded side door
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`upgrade_get`, `upgrade_field`, `upgrade_tokens` and `status::write_status_line`, `write_refusal_head` are public for
-`straumr-ws` alone, which builds its opening request, its 101 and its refusals line by line. `upgrade_field` accepts
-`content-length`. The rules that `ClientConn` and `ServerConn` own (one host, no reserved name, the head ends once) are
-rebuilt in ws with `reserved`, `check_extra` and a counting `Output`. With the borrowed heads of CON-074 and CON-075, ws could
-write through the same writer and these functions would go.
-
-## STR-122 - Public surface of the HTTP core without a user in the family
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-Worth a decision each, since every one costs tests and constrains changes:
-
-- Pipelining in `ClientConn`: `Admission::Pipeline`, the queue, `pipeline_depth`, `can_send`, `outstanding`, and parts of
-  `settled` and `progress`. `straumr-http` keeps depth 1. This is the largest source of states in the client engine.
-- `ClientLeniency` and the obs-fold rewrite (`client/scan.rs`), with its own fuzz target and property tests.
-- `ChunkedDecoder` and `remaining_chunk_data`.
-- Reported trailers in either engine: `straumr-http` drops trailers in both protocols.
-- `with_buffer`, `into_buffer`, `HeadStorage`, `ServerConn::requests_served`, `response_body_length`, `length_reached`,
-  `ClientConn::progress`, `ClientConn::shrink_idle`, `send_informational`.
-
-If they stay as offers to others, fine. Pipelining and leniency I would remove.
-
-## STR-123 - Operations that drivers of HTTP/1.1 have to fake
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- `HeadErrors::response` in `straumr-server/src/exchange.rs` answers a head that timed out. The engine refuses to answer a
-  head that has not failed, so the driver calls `feed_eof()` and drops the result of `poll()` to *make* it fail. The engine
-  needs `ServerConn::give_up_on_head()`.
-- `handoff_read_bound` and `reusable_after_drain` on `ClientConn` exist for the proxy handshake. The first knows how a head
-  ends (`4 - suffix`), beside the scanner. That is the scanner's knowledge.
-- `would_hand_off` has to be asked before `prepare_response`, by three drivers. `PreparedResponse` knows the answer: with
-  `prepared.hands_off()` nobody could forget the order.
-
-## STR-124 - `client` as a feature of the HTTP core
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`cfg(feature = "client")` appears about 40 times in 16 files of the scope, on enum variants, match arms and single functions
-(`Message::Response`, `Encoder::Discard`, `Selection::Receive`, five of the `over_*`). It forces shapes, such as
-`Message::response()` returning an `Option`. Only `straumr-server` builds without it. After STR-119 the feature could sit on one
-`mod h1::client` line, or go.
-
 ## STR-125 - The HTTP/1.1 test crate and the tests
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -827,19 +685,9 @@ If they stay as offers to others, fine. Pipelining and leniency I would remove.
 - **Layout by technique, not subject.** `adversarial`, `smuggling`, `conformance`, `rfc_cases` and `prop_*` say how a test was
   written. `Expect: 100-continue` is tested in `interim.rs`, `adversarial/early_responses.rs`, `connection_control.rs`,
   `conformance.rs` and `forwarding.rs`; upgrades in `tests/upgrade.rs` (which is about `UpgradeHeadScan`),
-  `adversarial/upgrade.rs`, `client/tests.rs`, `write.rs` and `connection_control.rs`. Names such as
+  `adversarial/upgrade.rs`, `h1/client/tests.rs`, `h1/server/tests/responses.rs` and `connection_control.rs`. Names such as
   `test_reserved_names_0_4_are_refused_in_any_case` record a release. `alloc.rs` and `redaction.rs` test h2 as well. Directories
   by subject (head, body, expect, upgrade, persistence, forwarding), with the technique in the file name, would show gaps.
-
-## STR-128 - Names used twice and redundant checks in the HTTP core
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- **Names used twice.** `Progress` (public phase, and a private struct in `body.rs`), `Selection` (`grammar.rs`,
-  `server/plan.rs`), `ContinueState` (public in `client.rs`, private in `server.rs`), `State`, `ResponsePhase` (client and
-  server), `Framing`.
-- **Redundant checks.** `is_authority` in `interpret.rs` tests for an empty host before a port, which `authority_parts` refuses
-  already. `Exchange::finish` tests `is_upgraded()` after `!is_keep_alive()`, which includes it.
 
 ## STR-129 - Trailers are written whether or not the request said `TE: trailers`
 
@@ -2583,17 +2431,6 @@ in-memory workloads (`crypto`, `pki`, `hpack-decode`, `http-compress`, `ws-*` an
 - `tls_stream/connect.rs` reads all threads with `threads_with_prefix("")`. A function named for that would say it.
 - `MOST_WORKERS = 4` in `tls-connect.lua` copies `WORKERS`, `TOLERANCE_MS` in `server-idle.lua` copies `TOLERANCE` ("As in the instrument").
 - `http/clock.rs`, `sftp/open.rs::Counted` and `straumr-test-support::clock` each count timers. The first reports fired and cancelled ones, which the SFTP one could use: `timers_armed` alone was not enough for `http-idle`, as its header tells.
-
-## STR-919 - Many textlints have no case that they must reject
-
-`AGENTS.md` asks that a lint has a test case that it must reject. The cases of the textlints are in
-`scripts/tests/test_checks.py`, which names each rule that it has examples for, and most rules of `brokkr.toml` are
-not named there. Among them are `error-impl-says-its-bounds`, `crypto-kernel-report-owner`,
-`crypto-cpu-probe-owner` and `crypto-attributed-kernels-are-safe`. Nothing shows that such a rule still rejects what it
-was written for: a pattern that goes wrong passes everything, and `require_live_paths` looks at the paths alone.
-
-The class rather than the instances: a check that every `[[textlint]]` has at least one line that it must find,
-whether the examples stand beside the rule or in one table of the tests, so that a rule cannot be added without one.
 
 ## STR-920 - A test-only method in the stream core, outside what the lints on test switches cover
 

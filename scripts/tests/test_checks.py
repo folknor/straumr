@@ -639,8 +639,8 @@ class Checks(unittest.TestCase):
             with self.subTest(count=count):
                 self.assertEqual(len(list(required.check_probe(root))), count)
 
-    def test_waits_that_the_text_rules_find(self):
-        """Examples of what they mean. brokkr has another engine, and skips comments and strings itself."""
+    def test_textlint_examples(self):
+        """Check patterns and exceptions with Python re. Brokkr handles paths and Rust regions."""
         config = tomllib.loads((release.ROOT / "brokkr.toml").read_text(encoding="utf-8"))
         rules = {rule["name"]: rule for rule in config["textlint"]}
 
@@ -738,7 +738,135 @@ class Checks(unittest.TestCase):
             ("use tokio::spawn;", 1), ("use std::thread::{self, spawn};", 1),
             ("peers.start(async { Ok(()) });", 0), ("Command::new(ssh).spawn()", 0), ("use std::thread::{self, JoinHandle};", 0),
         ]
+        pumps = [
+            ("for _ in 0..16 {\n    let c = client.write_tls();", 1), ("loop {\n    let mut out = client.pop();", 1),
+            ("for _ in 0..32 {\n    loop {\n        let out = client.pop();", 1), ("while !done {\n    drop(client.drive());", 1),
+            ("loop {\n    match server.drive().unwrap() {", 1), ("for _ in 0..8 {\n    let flight = client.outgoing();", 1),
+            ("for mut peer in peers {\n    peer.pop();", 0), ("for _ in 0..3 {\n    client.send(b\"x\");", 0),
+            ("let c = client.write_tls();", 0),
+        ]
+        drops = [
+            ("drop(client.process_new_packets());", 1), ("drop(ends[from].drive());", 1), ("drop(\n    auto.feed(X),\n);", 1),
+            ("let _ = client.feed(&wire);", 1), ("client.feed(&wire).ok();", 1),
+            ("drop(client.pop());", 0), ("client.feed(&wire).unwrap();", 0), ("let error = client.feed(&wire).err();", 0),
+        ]
+        shares = [
+            ("EcPublicKey::from_sec1(curve, peer)", 1), ("EcPublicKey::from_uncompressed_sec1(curve, peer)", 1),
+            ("ec::EcPublicKey::a_later_decoder(peer)", 1), ("<X25519PublicKey>::from_bytes(peer)", 1),
+            ("peer.map(X25519PublicKey::from_bytes)", 1), ("key.diffie_hellman(&peer)", 1),
+            ("fn compressed(key: &straumr_crypto::ec::EcPublicKey) -> Self {", 0),
+            ("EcdhPublicKey::from_uncompressed_sec1(peer)", 1), ("EcdhPublicKey::<P384>::try_from(&key)", 1),
+            ("<EcdhPublicKey<ec::P384>>::from_uncompressed_sec1(peer)", 1),
+            ("AnyPublicKey::from_spki_der(der)", 0), ("SharedSecret<X25519PublicKey>", 0),
+            ("dh: &SharedSecret<EcdhPublicKey<P384>>,", 0),
+        ]
+        switches = [
+            ("struct Engine {\n    #[cfg(test)]\n    fixture: bool,", 1),
+            ("fn new(#[cfg(test)] limit: u16) {", 1), ("    #[cfg(not(test))]\n    leaf: Key,", 1),
+            ("    #[cfg(all(test, unix))]\n    Fixture,", 1), ("#[cfg_attr(test, derive(Default))]", 1),
+            ("if cfg!(test) {", 1),
+            ("}\n\n#[cfg(test)]\nimpl Engine {\n    fn look(&self) {}", 0), ("}\n#[cfg(test)]\nmod tests;", 0),
+            ("struct Engine {\n    #[cfg(feature = \"ureq\")]\n    role: Role,", 0),
+        ]
+        impls = [
+            ("#[cfg(test)]\nimpl PartialEq for Secret {", 1), ("#[cfg(test)]\n#[expect(x)]\nimpl<W> Deref for Output<W> {", 1),
+            ("#[cfg(all(test, unix))]\nimpl Endpoint for Secret {", 1),
+            ("#[cfg(test)]\nimpl Secret {\n    fn all(&self) { for x in y {} }", 0), ("impl PartialEq for Secret {", 0),
+        ]
+
+        self.assertEqual(len(rules), len(config["textlint"]), "duplicate textlint name")
+        covered = set()
         for names, examples in [
+            (["tls-tests-one-pump"], pumps),
+            (["tls-tests-keep-errors"], drops),
+            (["tls-peer-share-owner"], shares),
+            (["tls-no-test-switches", "pki-no-test-switches"], switches),
+            (["tls-no-test-trait-impls"], impls),
+            (["docs-cite-no-line-numbers"], [("See src/lib.rs:42.", 1)]),
+            (["durable-text-never-cites-notes"], [("See notes/" "design.md.", 1)]),
+            (["build-scripts-set-no-rustc-env"], [('println!("cargo:rustc-env=KEY=value");', 1)]),
+            (["no-constant-cfg-predicates"], [("#[cfg(any())]", 1)]),
+            (["crypto-kernel-report-owner"], [('eprintln!("RUNNING aes");', 1)]),
+            (["crypto-cpu-probe-owner"], [('is_x86_feature_detected!("aes")', 1)]),
+            (["system-entropy-owner"], [("getrandom(&mut bytes)?;", 1)]),
+            (["crypto-system-source-is-a-convenience"], [("generate(&mut OsRng)", 1)]),
+            (["crypto-attributed-kernels-are-safe"], [
+                ('#[target_feature(enable = "aes")]\nunsafe fn encrypt() {}', 1),
+                ('#[target_feature(enable = "aes")]\nfn encrypt() {}', 0),
+            ]),
+            (["ct-barrier-owner"], [("black_box(bit.wrapping_neg())", 1)]),
+            (["tls-limits-owner", "pki-limits-owner", "http-core-tuning-owner", "server-tuning-owner",
+              "sftp-limits-owner", "proxy-tuning-owner", "ws-tuning-owner", "http-client-tuning-owner"],
+             [("const MAX_BYTES: usize = 1024;", 1)]),
+            (["tls-record-size-owner"], [("let size = 1 << 14;", 1)]),
+            (["tls-engine-handshake-framing"], [("out.push(hs_type::CLIENT_HELLO);", 1)]),
+            (["oid-owner"], [("Oid::from_arcs(&[1, 2, 3])", 1)]),
+            (["extension-list-owner"], [("reader.read_boolean()?", 1)]),
+            (["wipe-owner"], [("ptr::write_volatile(p, 0);", 1)]),
+            (["crypto-no-hand-wipe"], [("key.zeroize();", 1)]),
+            (["bignum-limbs-owner"], [("let limbs: Vec<Limb> = vec![];", 1)]),
+            (["private-key-pem-is-secret"], [('pem_encode("PRIVATE KEY", der)', 1)]),
+            (["private-key-readers-decode-secrets"], [("pem_decode(bytes)?", 1)]),
+            (["no-allow-dead-code"], [("#[allow(dead_code)]", 1)]),
+            (["no-audit-labels"], [("// Finding 42", 1)]),
+            (["no-module-wide-casts"], [("#![allow(clippy::cast_possible_truncation)]", 1)]),
+            (["doc-examples-compile"], [("/// ~~~ignore", 1)]),
+            (["conditional-doc-text"], [('#[cfg_attr(unix, doc = "Unix only")]', 1)]),
+            (["test-trust-owner"], [("SystemTrust::new()", 1)]),
+            (["test-trust-owner-roots"], [("RootPlan::from_env()", 1)]),
+            (["test-trust-owner-connectors"], [("HttpConnector::shared_system()", 1)]),
+            # This rule scans this file too.
+            (["test-scratch-outside-build-dir"], [('env!("CARGO_TARGET_' 'TMPDIR")', 1)]),
+            (["no-kernel-timeouts"], [("socket.set_read_timeout(Some(limit))?;", 1)]),
+            (["test-peer-resolution"], [('Command::new("ssh")', 1)]),
+            (["test-environment-owners"], [('env::var("STRAUMR_TEST")', 1)]),
+            (["test-skip-owner"], [('eprintln!("SKIPPED: no peer");', 1)]),
+            (["server-stub-peer", "server-web-test-sockets"], [("TcpStream::connect(addr)?", 1)]),
+            (["diagnostic-facade-owner"], [('log::warn!("failed");', 1)]),
+            (["thread-start-owner"], [("thread::spawn(worker);", 1)]),
+            (["process-kill-owner"], [("child.kill()?;", 1)]),
+            (["panic-stop-owner"], [("panic::catch_unwind(work)", 1)]),
+            (["cutoff-engine"], [("Cutoff::from_engine(engine)", 1)]),
+            (["isolated-repoll"], [("cx.waker().wake_by_ref();", 1)]),
+            (["waker-owner"], [("waker.wake();", 1)]),
+            (["lock-owner", "lock-rank"], [("use std::sync::Mutex;", 1)]),
+            (["error-impl-says-its-bounds"], [("impl std::error::Error for Failure {", 1),
+                                              ("impl de::Error for Failure {", 0)]),
+            (["checked-clock"], [("clock.now()", 1)]),
+            (["real-clock-read"], [("Instant::now()", 1)]),
+            (["clock-owner", "test-clock-owner"], [("impl Clock for LocalClock {", 1)]),
+            (["test-hex-owner"], [("fn unhex(s: &str) -> Vec<u8> {", 1)]),
+            (["test-validity-owner"], [("Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), Time::utc(2030, 1, 1, 0, 0, 0))", 1)]),
+            (["test-rsa-key-owner"], [('include_bytes!("rsa2048_test_a.pem")', 1)]),
+            (["server-test-harness-owner"], [("struct Running {", 1)]),
+            (["no-included-code"], [('include!("generated.rs");', 1)]),
+            (["base64-owner"], [('b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"', 1)]),
+            (["core-foundation-owner"], [("fn CFRelease(value: Ref);", 1)]),
+            (["calendar-owner"], [("let days = days + 719_468;", 1)]),
+            (["proxy-login-status-name"], [("if status == 407 {", 1)]),
+            (["proxy-login-field-names"], [('headers.get("Proxy-Authenticate")', 1)]),
+            (["pem-boundary-owner", "pem-label-owner"], [('"-----BEGIN CERTIFICATE-----"', 1)]),
+            (["http2-preface-owner"], [(r'b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"', 1)]),
+            (["http-continue-owner"], [('"100-continue"', 1)]),
+            (["http1-line-owner"], [('out.extend_from_slice(b": ");', 1)]),
+            (["http1-head-budget-owner"], [("limits.try_with_max_field_line(size)", 1)]),
+            (["http-named-times"], [("Duration::from_secs(30)", 1)]),
+            (["http-named-sizes"], [("Vec::with_capacity(1024)", 1)]),
+            (["http-named-defaults"], [("    max_connections: 16,", 1)]),
+            (["server-capacity-answer-owner"], [("Status::SERVICE_UNAVAILABLE", 1)]),
+            (["server-event-owner"], [("report!(event);", 1)]),
+            (["source-silence-owner"], [("source.heartbeat()", 1)]),
+            (["http2-initial-values-owner", "http2-fixture-codecs", "http2-initial-values-owner-session-tests"],
+             [("Encoder::new(4_096)", 1)]),
+            (["sftp-extension-name-owner"], [('"fsync@openssh.com"', 1)]),
+            (["sftp-message-kind-names"], [("packet.message(3)", 1)]),
+            (["sftp-temporary-name-entropy"], [("RandomState::new()", 1)]),
+            (["proxy-trust-files"], [("fs::read(path)?", 1)]),
+            (["proxy-trust-paths"], [("env::var_os(key)", 1)]),
+            (["lock-emergency-output"], [('eprintln!("poisoned");', 1)]),
+            (["panic-payload-owner"], [("mem::forget(payload);", 1)]),
+            (["platform-owners"], [("const ERROR_CODE: i32 = 1;", 1)]),
+            (["crypto-kernel-tuning-owner", "rsa-work-owner"], [("const WINDOW: usize = 4;", 1)]),
             (["reaper-without-keeper"], [
                 ("use crate::SystemClock as Keeper;", 1), ("crate::system::SystemSleep::until(at)", 1),
                 ("Sleeper::alone(clock)", 1), ("use crate::{NamedThread, SystemClock};", 1),
@@ -900,6 +1028,26 @@ class Checks(unittest.TestCase):
             (["tls-layer-root"], [
                 ("use super::policy;", 1), ("use super::{Error, config};", 1), ("use crate::tls::error::Error;", 0),
             ]),
+            (["http-core-layer-shared"], [
+                ("use crate::h1::ServerConn;", 1), ("use crate::{Error, h2};", 1), ("use crate::{\n    Error,\n    h1::Chunk,\n};", 1),
+                ("use super::super::h2::Conn;", 1), ("fn a(h: crate::OwnedRequestHead) {}", 1), ("use crate::*;", 1),
+                ("use crate as core;", 1), ("use crate::Error;\nlet h1 = 1;", 0), ("use crate::{Error, Status};", 0),
+            ]),
+            (["http-core-layer-h1"], [
+                ("use crate::h2::Settings;", 1), ("use crate::{OwnedRequestHead, Status};", 1), ("use crate::*;", 1),
+                ("use super::super::owned_head::HeadStorage;", 1), ("use crate::h1::lines::Line;", 0), ("use super::raw::Raw;", 0),
+            ]),
+            (["http-core-layer-head"], [
+                ("use crate::h2::Settings;", 1), ("use crate::{Error, h2::Conn};", 1), ("use crate::*;", 1), ("use crate::h1::RequestHead;", 0),
+            ]),
+            (["http-core-layer-h2"], [
+                ("use crate::h1::ServerConn;", 1), ("use crate::{Error, h1};", 1), ("use super::super::super::h1::Chunk;", 1),
+                ("use crate::*;", 1), ("use super::super::*;", 1), ("use super::*;", 0), ("use crate::{Error, OwnedRequestHead};", 0), ("use crate::h2::hpack::Encoder;", 0),
+            ]),
+            (["http-core-layer-root"], [
+                ("use super::h1::ServerConn;", 1), ("pub(crate) use super::Error;", 1), ("    use super::*;", 1),
+                ("use crate::Error;", 0),
+            ]),
             (["pki-layer-documents"], [
                 ("use crate::pki::profile::CaRole;", 1), ("use super::issue::Profile;", 1),
                 ("fn hash(&self) -> crate::CertSha256 {", 1), ("use crate::{x509::Error, pki};", 1),
@@ -942,56 +1090,10 @@ class Checks(unittest.TestCase):
                 for text, count in examples:
                     with self.subTest(rule=name, text=text):
                         self.assertEqual(found(rules[name], text), count)
+                        if count > 0:
+                            covered.add(name)
+        self.assertEqual(set(rules), covered, "each textlint needs an example it rejects")
 
-    def test_handshakes_that_the_text_rules_find(self):
-        config = tomllib.loads((release.ROOT / "brokkr.toml").read_text(encoding="utf-8"))
-        rules = {rule["name"]: rule["pattern"] for rule in config["textlint"]}
-        pumps = [
-            ("for _ in 0..16 {\n    let c = client.write_tls();", 1), ("loop {\n    let mut out = client.pop();", 1),
-            ("for _ in 0..32 {\n    loop {\n        let out = client.pop();", 1), ("while !done {\n    drop(client.drive());", 1),
-            ("loop {\n    match server.drive().unwrap() {", 1), ("for _ in 0..8 {\n    let flight = client.outgoing();", 1),
-            ("for mut peer in peers {\n    peer.pop();", 0), ("for _ in 0..3 {\n    client.send(b\"x\");", 0),
-            ("let c = client.write_tls();", 0),
-        ]
-        drops = [
-            ("drop(client.process_new_packets());", 1), ("drop(ends[from].drive());", 1), ("drop(\n    auto.feed(X),\n);", 1),
-            ("let _ = client.feed(&wire);", 1), ("client.feed(&wire).ok();", 1),
-            ("drop(client.pop());", 0), ("client.feed(&wire).unwrap();", 0), ("let error = client.feed(&wire).err();", 0),
-        ]
-        shares = [
-            ("EcPublicKey::from_sec1(curve, peer)", 1), ("EcPublicKey::from_uncompressed_sec1(curve, peer)", 1),
-            ("ec::EcPublicKey::a_later_decoder(peer)", 1), ("<X25519PublicKey>::from_bytes(peer)", 1),
-            ("peer.map(X25519PublicKey::from_bytes)", 1), ("key.diffie_hellman(&peer)", 1),
-            ("fn compressed(key: &straumr_crypto::ec::EcPublicKey) -> Self {", 0),
-            ("AnyPublicKey::from_spki_der(der)", 0), ("SharedSecret<X25519PublicKey, 32>", 0),
-        ]
-        for name, examples in [("tls-tests-one-pump", pumps), ("tls-tests-keep-errors", drops),
-                               ("tls-peer-share-owner", shares)]:
-            for text, count in examples:
-                with self.subTest(rule=name, text=text):
-                    self.assertEqual(len(re.findall(rules[name], text)), count)
-
-    def test_switches_that_only_tests_would_have(self):
-        config = tomllib.loads((release.ROOT / "brokkr.toml").read_text(encoding="utf-8"))
-        rules = {rule["name"]: rule for rule in config["textlint"]}
-        switches = [
-            ("struct Engine {\n    #[cfg(test)]\n    fixture: bool,", 1),
-            ("fn new(#[cfg(test)] limit: u16) {", 1), ("    #[cfg(not(test))]\n    leaf: Key,", 1),
-            ("    #[cfg(all(test, unix))]\n    Fixture,", 1), ("#[cfg_attr(test, derive(Default))]", 1),
-            ("if cfg!(test) {", 1),
-            ("}\n\n#[cfg(test)]\nimpl Engine {\n    fn look(&self) {}", 0), ("}\n#[cfg(test)]\nmod tests;", 0),
-            ("struct Engine {\n    #[cfg(feature = \"ureq\")]\n    role: Role,", 0),
-        ]
-        impls = [
-            ("#[cfg(test)]\nimpl PartialEq for Secret {", 1), ("#[cfg(test)]\n#[expect(x)]\nimpl<W> Deref for Output<W> {", 1),
-            ("#[cfg(all(test, unix))]\nimpl Endpoint for Secret {", 1),
-            ("#[cfg(test)]\nimpl Secret {\n    fn all(&self) { for x in y {} }", 0), ("impl PartialEq for Secret {", 0),
-        ]
-        for name, examples in [("tls-no-test-switches", switches), ("pki-no-test-switches", switches),
-                               ("tls-no-test-trait-impls", impls)]:
-            for text, count in examples:
-                with self.subTest(rule=name, text=text):
-                    self.assertEqual(len(re.findall(rules[name]["pattern"], text, re.M)), count)
         # The one exception is for the trust of an operating system, and for that whole condition.
         excepted = rules["tls-no-test-switches"]["except"]
         systems = '#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]'

@@ -264,7 +264,15 @@ These have changed as well:
 | `Hmac::verify(expected)` | `finalize().verify(expected)` |
 | `AeadKey::aes_256_gcm(..)` and the like | `AeadAlgorithm::import_key`, or `derive_key` to have it filled |
 | `ChaCha20` with a nonce in bytes and a `u32` | `Nonce96` and `BlockCounter` |
-| `RsaPrivateKey::from_crt_components` with eight numbers | `PrivateComponents`, `SuppliedCrt` and an `RsaPolicy` |
+| `RsaPrivateKey::from_crt_components` with eight numbers | `PrivateComponents`, `SuppliedCrt` and `ModulusSizes` |
+| `RsaPolicy` with `DEFAULT`, `LEGACY` and `GENERATION` | `ModulusSizes` with `DEFAULT`, `SUPPORTED` and `GENERATION`, which `at_least` and `up_to` make smaller. An exponent has at most 256 bits and a key at most eight primes, for everybody |
+| `try_new_with_policy`, `from_pkcs1_der_with_policy`, `from_spki_der_with_rsa_policy`, `rsa_policy` and the like, with a `&RsaPolicy` | `.._with_sizes`, `.._with_rsa_sizes` and `rsa_sizes`, with a `ModulusSizes` |
+| `RsaPrivateKey::try_generate` with a `usize`, and `policy` in `ModulusBits` | A `u32`, and `allowed`. `modulus_bits()` of a public key is new |
+| `mldsa::PublicKey::verify` with the bytes of a signature | With a `mldsa::Signature`, from `Signature::from_bytes(set, bytes)`. It fails with a `VerificationFailed` |
+| `mldsa::PrivateKey::try_sign` returning a `Vec<u8>` | It returns a `mldsa::Signature`, with `as_bytes()` and `into_bytes()` |
+| `EcdhPrivateKey::try_generate(CurveId::P384, rng)`, `diffie_hellman(&EcPublicKey)?` | `EcdhPrivateKey::<P384>::try_generate(rng)` and `diffie_hellman(&EcdhPublicKey)`, which cannot fail. An `EcPublicKey` becomes an `EcdhPublicKey` with `try_from` |
+| `SharedSecret<32>`, and a `Zeroizing<Vec<u8>>` from ECDH | `SharedSecret<K>` from X25519, ECDH and ML-KEM, where `K` is the type of the public key. It cannot be changed, and `into_bytes()` gives a `SecretBytes` |
+| The module `bignum` | Gone. `BoxedUint` and `WidthError` are in `rsa` |
 | `RsaPrivateKey::primes`, `num_primes` | `factors`, `factor_count` |
 | One `Error` for all | `SignError`, `VerifyError`, `VerificationFailed`, `GenerationError`, `EncryptError` and `CurveMismatch` |
 | ML-KEM `from_seeds` taking its `KeySeeds` | It borrows them |
@@ -327,6 +335,7 @@ These have changed as well:
 | `RootsError` with variants for the installed roots | It is `NoSource` or `Installed`, which has the `InstalledRootsError` |
 | `SystemTrust` failing with an `io::Error` | `new` with an `InstalledRootsError`, and `with_extra_roots` with a `SystemTrustError`. As an `io::Error` each failed load of installed roots has a `RootsError` as its payload |
 | `SignaturePolicy::permits(use, id, key)` | `permits(use, pair)` with a fitted pair, and `permits_name` |
+| `subject_public_key_with_rsa_policy` of a certificate | `subject_public_key_with_rsa_sizes` of a `CertificateInspection` |
 
 - `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named.
 - `CertificatePolicy::with_roots` exchanges the roots of a policy and keeps the rest.
@@ -368,13 +377,25 @@ These have changed as well:
 
 ### straumr-http-core
 
+**HTTP/1.1 has a module, `h1`, as HTTP/2 has `h2`.** The root of the crate has what both share.
+
 | Before | Now |
 |---|---|
+| `ServerConn`, `ServerEvent`, `PreparedResponse`, `Progress`, `ResponseHeadRef`, `BodyPlan`, `BodyToken`, `ClientConn`, `ClientEvent`, `Request`, `RequestHead`, `ResponseHead`, `OwnedResponseHead`, `RawHead`, `Parsed`, `ParsedRequest`, `ParsedResponse`, `parse_request_head`, `parse_response_head`, `UpgradeHeadScan`, `ChunkedDecoder`, `ChunkStep`, `BodyFraming`, `Persistence`, `CloseReason`, `Version` and `ParseError` at the root | The same in `h1` |
+| `client` among the features | Gone: the client is always there. Remove it from your manifest |
+| `try_with_pipeline_depth` of `Limits`, and `can_send` and `outstanding` of `ClientConn` | Gone. A client sends one request at a time, and the next one after `ClientEvent::Idle` |
+| `ClientLeniency` | Gone. A response with a folded line is refused, as a request is |
+| `with_buffer` and `into_buffer` of both connections, `ServerConn::requests_served`, `response_body_length` and `length_reached`, `ClientConn::progress` | Gone. `reset` keeps the buffers of a connection for the next one |
+| `ServerConn::would_hand_off(..)` before a response is prepared | `PreparedResponse::hand_off()` |
+| `feed_eof` and `poll` to answer a head whose time is up | `ServerConn::give_up_on_head()`, and then the response |
+| `wire::upgrade_get`, `upgrade_field`, `upgrade_tokens`, `status::write_status_line` and `write_refusal_head` | `h1::UpgradeRequest` and `h1::UpgradeAnswer`, which write whole heads and take no field that they write themselves |
+| A loop over `end_to_end_headers` to pass a response on | `Response::forward_from(&head)?`, which keeps the declared length where the status lets there be one. What is no final answer is refused |
+| `MethodSet` | Gone. It is for routing, and private to the web layer of straumr-server |
 | `PeerError` | `HttpRule` |
 | `RequestHead` for the fields of any request | `RequestMessage`, which HTTP/2 has as well. `RequestHead` is the HTTP/1.1 view of it, and `ResponseMessage` goes with it |
 | `ServerConn::respond_with_date`, `respond_head_only` | `prepare_response` and `commit`, with a `Head` for a response whose body follows |
 | `Response::informational`, `switching_protocols` | A `Head` and a `Response<Handoff>`, so neither can be sent as an ordinary answer |
-| `ClientConn::send_connect` | `send_request` with a `RequestTarget::connect`, which takes a `grammar::TunnelAuthority`: a `WebAuthority` with its port |
+| `ClientConn::send_connect` | `send_request` with a `Request::connect`, which takes a `grammar::TunnelAuthority`: a `WebAuthority` with its port |
 | `consume_output(n)` of HTTP/2, which cut a number larger than the output | A `Result`, with a `BadCount` for such a number. Nothing changes then. For all of it pass `output().len()` |
 | `h2::conn::Config` for both roles | `ClientConfig` and `ServerConfig`. `request_limits` is `message_limits` |
 | `send_data(stream, data, end)`, `send_headers(.., end)` | `DataOffer` and `AfterHeaders` in place of the flag. `send_data` returns a `SendProgress` |
