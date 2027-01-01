@@ -47,6 +47,7 @@ sct | duplicate | known | unsupported | valid
 server_connection | HTTP/1.1 | HTTP/1.1 conversation | HTTP/2 | HTTP/2 conversation | answers behind the end | failed upload | handoff | joined pieces | late credit | out of time | read before write | refused
 sftp | authentication | host key | packet | payload | refusal | reply | version
 ssh_clear | length | payload
+ssh_exchange | identified | negotiated
 ssh_hosts | candidate | import | revoked
 ssh_identification | identified | suffix
 ssh_key | plain | subject revoked

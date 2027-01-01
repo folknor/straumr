@@ -91,3 +91,23 @@ fixtures. Capture RSA host authentication, GCM and P-384 through service
 acceptance, then complete OpenSSH and Go sessions and SFTP with both
 drivers. Check rekey counters in the core. Replaying a valid GCM stream
 cannot establish those counters or current peer acceptance.
+
+### SSH service recordings
+
+On Unix with /usr/sbin/sshd from OpenSSH 10.6p2, run these by hand from the
+checkout root. Each starts one inetd-mode peer over a private socket pair
+with a disposable host key from straumr-ssh. No port is opened. The peer
+uses an empty configuration and a forced host signature and cipher. The
+client closes after encrypted acceptance of ssh-userauth, before login.
+The peer reports pre-authentication EOF (exit 255).
+
+```sh
+brokkr run straumr-live -- record ssh.openssh.aes128-gcm devtools/live/testdata/ssh128.new
+brokkr run straumr-live -- record ssh.openssh.aes256-gcm devtools/live/testdata/ssh256.new
+brokkr run straumr-live -- record ssh.openssh.p384 devtools/live/testdata/sshp384.new
+```
+
+The first two force RSA-SHA-512 and RSA-SHA-256 respectively. The third
+uses P-384 and AES-128-GCM. Review each new recording before replacing
+the corresponding .wire file. The ssh_exchange tests replay all three
+offline with read and write fragments of one, seven and up to 8192 bytes.

@@ -170,6 +170,13 @@ Rules on the wire that an implementer would otherwise have to guess:
 **Decided 2027-01-01: X25519 is allowed inside the ML-KEM hybrid**, as in TLS, and never alone. `docs/crypto-transition.md` has the reasons. The one machine that straumr
 has to reach today is nas, with OpenSSH 10.6p2, which has the hybrid. The order of the ciphers follows straumr-tls and OpenSSH.
 
+The initial exchange runs in `exchange::Exchange`. Start with frozen trust, the intended server
+and the initial reading. Advance time on entry and after waits. `turn` gives one write offer, asks
+for input or lends the evidence of service acceptance. Settle each offer before calling again.
+`input` borrows a marked read and consumes at most one identification or packet. Keep its suffix
+with its mark, including across the outbound NEWKEYS. An accepted exchange owns the authenticated
+transport, session ID and verified host. The evidence alone cannot start a service on another connection.
+
 ## Trust
 
 The application fills a store before anything is sent. There is no callback that says yes, no "accept any", and no "accept new".
@@ -381,8 +388,11 @@ And two for straumr-sftp, before any of its present code goes:
 The tests that straumr-sftp has for this today stay, those in `driver/blocking/state/tests.rs` above all, and get cases for a tag cut at every byte,
 control packets in between, retries, cancelling and an early end.
 
-What the two fixtures do not show: both were made with other host keys or ciphers. They prove the hybrid and the exchange hash. A recording of our own with RSA,
-GCM and P-384 is needed before step 3 is done.
+The two hybrid fixtures have other host keys or ciphers. The additional OpenSSH 10.6p2 recordings in
+devtools/live/testdata cover RSA-SHA-512 with AES-128-GCM, RSA-SHA-256 with AES-256-GCM and
+P-384 with AES-128-GCM through acceptance of ssh-userauth. Only the manual recorder starts sshd.
+The gate replays each recording with three fragment sizes. The ssh_exchange fuzz target drives
+server wire input through the same core.
 
 ## Order of work
 
@@ -392,8 +402,6 @@ family integration. Remaining steps keep their numbers. Each is done when its te
 
 2. Remaining in SSH2b: the key file decoder and its fuzz target. In straumr-crypto: AES-CTR, bcrypt-pbkdf, the two
    parts of an ECDSA signature as numbers, and RSA keys from the fields of OpenSSH's file, which lacks two that ours asks for.
-3. The first exchange whole: negotiation, the hybrid, strict key exchange, the host key judged, `NEWKEYS`, AES-GCM and the first `EXT_INFO`, with
-   every message number in every state. Against the two fixtures, then a recording from OpenSSH up to the accepted login service.
 4. One driver, so that real connections can be tried from here on.
 5. Side by side: renewed keys with traffic that crosses, login, and the channel.
 6. The second driver, and recordings of whole sessions for both.

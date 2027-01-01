@@ -7,6 +7,7 @@ mod pki;
 mod proxy;
 mod required;
 mod server;
+mod ssh_exchange;
 mod tls;
 mod wire;
 mod ws;
@@ -77,6 +78,7 @@ fn main() -> io::Result<()> {
         pki::CASES,
         proxy::CASES,
         server::CASES,
+        ssh_exchange::CASES,
         tls::CASES,
         ws::CASES,
         &[(wire::INPUTS.case, wire::run)],

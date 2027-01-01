@@ -75,6 +75,7 @@ mod resume;
 mod server;
 mod sftp;
 mod ssh_clear;
+mod ssh_exchange;
 mod ssh_hosts;
 mod ssh_identification;
 mod ssh_key;
@@ -115,6 +116,7 @@ fn targets() -> Vec<Target> {
         server::TARGETS,
         sftp::TARGETS,
         ssh_clear::TARGETS,
+        ssh_exchange::TARGETS,
         ssh_hosts::TARGETS,
         ssh_identification::TARGETS,
         ssh_key::TARGETS,

@@ -72,6 +72,16 @@ pub enum Scheme {
     RsaSha256,
 }
 
+impl Scheme {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::P384 => "ecdsa-sha2-nistp384",
+            Self::RsaSha512 => "rsa-sha2-512",
+            Self::RsaSha256 => "rsa-sha2-256",
+        }
+    }
+}
+
 /// The full signing input and public key blobs, borrowed for start only.
 /// The client supplies the host key after verification on this connection.
 pub struct SignRequest<'a> {

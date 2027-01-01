@@ -7,6 +7,7 @@ pub mod packet;
 pub mod settings;
 pub mod wait;
 
+pub mod exchange;
 pub mod identification;
 pub mod trust;
 pub mod wire;

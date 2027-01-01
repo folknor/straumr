@@ -1,0 +1,405 @@
+use super::*;
+use crate::trust::{HostStore, Scope};
+use straumr_test_crypto::{drbg, p384_key};
+
+const METHODS: &str = "mlkem768x25519-sha256,kex-strict-s-v00@openssh.com";
+const EC: &str = "ecdsa-sha2-nistp384";
+const C128: &str = "aes128-gcm@openssh.com";
+const C256: &str = "aes256-gcm@openssh.com";
+const LISTS: [&str; 10] = [
+    METHODS, EC, C256, C128, "mac1", "mac2", "none", "none", "en", "fr",
+];
+fn proposal(lists: [&str; 10], guess: bool) -> Vec<u8> {
+    let mut w = Writer::new(2048).unwrap();
+    w.byte(20).unwrap();
+    w.raw(&[42; 16]).unwrap();
+    for list in lists {
+        w.names(list).unwrap();
+    }
+    w.boolean(guess).unwrap();
+    w.uint32(0).unwrap();
+    w.finish().to_vec()
+}
+#[test]
+fn directional_selection_and_both_guesses() {
+    let choose = |lists, guess| {
+        offer::select(
+            [Scheme::P384, Scheme::RsaSha512, Scheme::RsaSha256].into_iter(),
+            &proposal(lists, guess),
+        )
+    };
+    for (index, value, error) in [
+        (
+            0,
+            "mlkem768x25519-sha256,kex-strict-c-v00@openssh.com",
+            Error::MissingStrict,
+        ),
+        (
+            0,
+            "ext-info-s,kex-strict-s-v00@openssh.com",
+            Error::NoMethod,
+        ),
+        (1, "ssh-rsa", Error::NoHostScheme),
+        (2, "aes128-ctr", Error::NoCipher),
+        (3, "aes128-ctr", Error::NoCipher),
+        (6, "zlib", Error::Compression),
+        (7, "zlib", Error::Compression),
+    ] {
+        let mut lists = LISTS;
+        lists[index] = value;
+        assert_eq!(choose(lists, false), Err(error));
+    }
+    let other = format!("other,{METHODS}");
+    let rsa = format!("rsa-sha2-256,{EC}");
+    let ciphers = format!("{C256},{C128}");
+    for method in [METHODS, &other] {
+        for host in [EC, &rsa] {
+            for guess in [false, true] {
+                let mut lists = LISTS;
+                lists[0] = method;
+                lists[1] = host;
+                lists[3] = &ciphers;
+                let choice = choose(lists, guess).unwrap();
+                assert_eq!(choice.scheme, Scheme::P384);
+                assert_eq!(choice.send, Cipher::Aes256);
+                assert_eq!(choice.receive, Cipher::Aes128);
+                assert_eq!(choice.discard, guess && (method != METHODS || host != EC));
+            }
+        }
+    }
+}
+
+fn key(label: &[u8]) -> PublicKey {
+    let mut w = Writer::new(150).unwrap();
+    w.name(EC).unwrap();
+    w.name("nistp384").unwrap();
+    w.string(&p384_key(label).public_key().to_sec1()).unwrap();
+    PublicKey::parse(&w.finish()).unwrap()
+}
+fn trust(label: &[u8]) -> HostTrust {
+    let mut store = HostStore::new();
+    store.pin(Scope::any(), key(label)).unwrap();
+    store.freeze().unwrap()
+}
+fn start(t: &HostTrust) -> Exchange<'_> {
+    Exchange::start(
+        t,
+        &Server {
+            host: "test".into(),
+            port: 22.try_into().unwrap(),
+        },
+        Reading::system(),
+    )
+    .unwrap()
+}
+
+fn drain(x: &mut Exchange<'_>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while let Turn::Write(w) = x.turn(NonZeroUsize::new(7).unwrap()).unwrap() {
+        bytes.extend(w.wire());
+        let n = w.wire().len();
+        assert_eq!(w.settle(n).unwrap(), 0);
+    }
+    bytes
+}
+
+fn agreement() -> hybrid::Agreement {
+    hybrid::Hybrid::start(&mut drbg(b"hybrid", b""))
+        .unwrap()
+        .finish(Sha256::new(), key(b"host").blob(), &[9; 1120])
+        .unwrap()
+}
+fn reply() -> Reply {
+    Reply {
+        hybrid: hybrid::Hybrid::start(&mut drbg(b"hybrid", b"")).unwrap(),
+        prefix: Sha256::new(),
+        choice: offer::select([Scheme::P384].into_iter(), &proposal(LISTS, false)).unwrap(),
+    }
+}
+fn signed(label: &[u8]) -> Vec<u8> {
+    let mut sig = Writer::new(108).unwrap();
+    for n in p384_key(label)
+        .sign_natural(&agreement().h)
+        .unwrap()
+        .components()
+    {
+        sig.positive(&n).unwrap();
+    }
+    let mut blob = Writer::new(160).unwrap();
+    blob.name(EC).unwrap();
+    blob.string(&sig.finish()).unwrap();
+    let mut w = Writer::new(1600).unwrap();
+    w.string(key(b"host").blob()).unwrap();
+    w.string(&[9; 1120]).unwrap();
+    w.string(&blob.finish()).unwrap();
+    w.finish().to_vec()
+}
+fn verified() -> Box<Verified> {
+    let t = trust(b"host");
+    reply().verify(&start(&t).hosts, &signed(b"host")).unwrap()
+}
+#[test]
+fn possession_and_pin_are_both_required() {
+    for pin in [b"host", b"fake"] {
+        for signer in [b"host", b"fake"] {
+            let t = trust(pin);
+            let mut x = start(&t);
+            drain(&mut x);
+            x.state = State::AwaitReply(Box::new(reply()));
+            let mut rng = drbg(b"packet", b"");
+            let mut payload = vec![31];
+            payload.extend(signed(signer));
+            let packet = clear::encode(&payload, &mut rng).unwrap();
+            let result = x.input(&Marked::new(&packet, ()).unwrap(), &mut rng);
+            if pin == b"host" && signer == b"host" {
+                assert_eq!(result, Ok(packet.len()));
+                assert!(matches!(x.state, State::WriteNewKeys(_)));
+            } else {
+                assert_eq!(
+                    result,
+                    Err(if pin == b"fake" {
+                        Error::Trust(TrustError::Mismatch)
+                    } else {
+                        Error::Signature
+                    })
+                );
+                assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
+            }
+        }
+    }
+}
+#[test]
+fn every_message_in_every_state() {
+    use Action::*;
+    let states = [
+        State::Identification(Identification::default()),
+        State::AwaitOffer(vec![], vec![]),
+        State::DiscardGuess(Box::new(reply())),
+        State::AwaitReply(Box::new(reply())),
+        State::WriteNewKeys(verified()),
+        State::AwaitNewKeys(verified()),
+        State::Service(verified(), true),
+        State::Service(verified(), false),
+        State::Accepted(verified()),
+        State::Closed,
+    ];
+    for (i, state) in states.iter().enumerate() {
+        for n in 0..=255 {
+            let expected = match (i, n) {
+                (2, _) => Ok(Discard),
+                (_, 1) => Ok(Disconnect),
+                (1, 20) => Ok(Offer),
+                (3, 31) => Ok(Reply),
+                (5, 21) => Ok(NewKeys),
+                (6, 7) => Ok(Extensions),
+                (6 | 7, 2) => Ok(Ignore),
+                (6 | 7, 3) => Ok(Unimplemented),
+                (6 | 7, 4) => Ok(Debug),
+                (6 | 7, 6) => Ok(Accept),
+                (6 | 7, 0 | 9..=19 | 22..=29 | 54..=59 | 83..=89 | 101..=191 | 194..=255) => {
+                    Ok(Unknown)
+                }
+                _ => Err(Error::Unexpected),
+            };
+            assert_eq!(state.action(n), expected, "state {i} message {n}");
+        }
+    }
+}
+#[test]
+fn exact_one_discard_and_strict_sequence_switches() {
+    let t = trust(b"host");
+    let mut x = start(&t);
+    let mut rng = drbg(b"packet", b"");
+    drain(&mut x);
+    x.state = State::DiscardGuess(Box::new(reply()));
+    let packet = |body: &[u8]| clear::encode(body, &mut drbg(b"padding", b"")).unwrap();
+    let ignored = packet(&[2]);
+    let mut reply = vec![31];
+    reply.extend(signed(b"host"));
+    let reply = packet(&reply);
+    let new = packet(&[21]);
+    let mut server = Direction::new(Cipher::Aes128, &agreement(), *b"BD").unwrap();
+    let mut client = Direction::new(Cipher::Aes256, &agreement(), *b"AC").unwrap();
+    let unknown = server.seal(&[200], &mut rng).unwrap();
+    let accept = server
+        .seal(b"\x06\0\0\0\x0cssh-userauth", &mut rng)
+        .unwrap();
+    let all = [&ignored[..], &reply, &new, &unknown, &accept].concat();
+    let mut rest = &all[..];
+    let mut feed = |x: &mut Exchange<'_>, expected: usize| {
+        let n = x.input(&Marked::new(rest, 42).unwrap(), &mut rng).unwrap();
+        assert_eq!(n, expected);
+        rest = &rest[n..];
+    };
+    feed(&mut x, ignored.len());
+    assert_eq!(x.received, 1);
+    feed(&mut x, reply.len());
+    assert_eq!((x.sent, x.received), (1, 2));
+    assert_eq!(drain(&mut x)[5], 21);
+    assert_eq!((x.sent, x.received), (0, 2));
+    feed(&mut x, new.len());
+    assert_eq!(x.received, 0);
+    assert_eq!(
+        client.open(&mut drain(&mut x)).unwrap(),
+        b"\x05\0\0\0\x0cssh-userauth"
+    );
+    feed(&mut x, unknown.len());
+    assert_eq!(client.open(&mut drain(&mut x)).unwrap(), [3, 0, 0, 0, 0]);
+    feed(&mut x, accept.len());
+    let State::Accepted(keys) = x.state else {
+        panic!()
+    };
+    assert_eq!((keys.send.sequence, keys.receive.sequence), (2, 2));
+    assert_eq!(keys.receive.bytes, server.bytes);
+}
+#[test]
+fn extensions_at_packet_limit() {
+    let mut w = Writer::new(limits::PACKET - 6).unwrap();
+    w.uint32(1026).unwrap();
+    for i in 0..1024 {
+        w.name(&i.to_string()).unwrap();
+        w.string(&[0, 255]).unwrap();
+    }
+    w.name("server-sig-algs").unwrap();
+    w.string(b"rsa-sha2-256").unwrap();
+    w.name("binary").unwrap();
+    let mut body = w.finish().to_vec();
+    let len = limits::PACKET - 6 - body.len() - 4;
+    body.extend(u32::try_from(len).unwrap().to_be_bytes());
+    body.resize(limits::PACKET - 6, 0);
+    assert_eq!(extensions(&body).unwrap().as_deref(), Some("rsa-sha2-256"));
+    body.pop();
+    assert!(extensions(&body).is_err());
+    assert!(extensions(&[255; 4]).is_err());
+    assert_eq!(extensions(&[0; 4]), Ok(None));
+}
+#[test]
+fn authenticated_before_dispatch() {
+    let t = trust(b"host");
+    let mut rng = drbg(b"packet", b"");
+    for cipher in [Cipher::Aes128, Cipher::Aes256] {
+        let make = || Direction::new(cipher, &agreement(), *b"BD").unwrap();
+        let mut sender = make();
+        let mut receiver = make();
+        for len in (1..=32).chain([32768, limits::PACKET - 5]) {
+            let mut wire = sender.seal(&vec![7; len], &mut rng).unwrap();
+            assert_eq!((wire.len() - 20) % 16, 0);
+            assert_eq!(receiver.open(&mut wire).unwrap(), vec![7; len]);
+        }
+        assert!(sender.seal(&vec![7; limits::PACKET - 4], &mut rng).is_err());
+        let good = make()
+            .seal(b"\x06\0\0\0\x0cssh-userauth", &mut rng)
+            .unwrap();
+        for i in [4, good.len() - 1] {
+            let mut x = start(&t);
+            drain(&mut x);
+            let mut v = verified();
+            v.receive = make();
+            x.state = State::Service(v, true);
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            bad.extend(&good);
+            assert_eq!(
+                x.input(&Marked::new(&bad, ()).unwrap(), &mut rng),
+                Err(Error::Authentication)
+            );
+            assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
+        }
+    }
+}
+#[test]
+fn budget_and_abandoned_offer_are_terminal() {
+    let t = trust(b"host");
+    let mut x = start(&t);
+    let end = x.now + limits::HANDSHAKE;
+    x.advance(end - std::time::Duration::from_nanos(1)).unwrap();
+    assert_eq!(x.advance(end), Err(Error::Timeout));
+    assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
+    let mut x = start(&t);
+    assert!(matches!(x.turn(NonZeroUsize::MAX), Ok(Turn::Write(_))));
+    assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
+    let mut x = start(&t);
+    assert_eq!(
+        x.advance(x.now - std::time::Duration::from_nanos(1)),
+        Err(Error::Clock)
+    );
+}
+
+#[test]
+fn service_requires_exact_accept_and_immediate_extensions() {
+    let t = trust(b"host");
+    let mut rng = drbg(b"packet", b"");
+    for payload in [
+        &b"\x07\0\0\0\0"[..],
+        b"\x06\0\0\0\x03bad",
+        b"\x06\0\0\0\x0cssh-userauth!",
+        b"\x01",
+        b"\x34",
+    ] {
+        let mut x = start(&t);
+        drain(&mut x);
+        x.state = State::Service(verified(), true);
+        let mut peer = Direction::new(Cipher::Aes128, &agreement(), *b"BD").unwrap();
+        for (message, display) in [
+            (&b"\x04\x00\0\0\0\x01x\0\0\0\0"[..], None),
+            (b"\x04\x01\0\0\0\x01\x1b\0\0\0\0", Some("\\u{1b}")),
+        ] {
+            let packet = peer.seal(message, &mut rng).unwrap();
+            x.input(&Marked::new(&packet, ()).unwrap(), &mut rng)
+                .unwrap();
+            assert_eq!(x.take_debug().as_deref(), display);
+        }
+        let packet = peer.seal(payload, &mut rng).unwrap();
+        assert!(
+            x.input(&Marked::new(&packet, ()).unwrap(), &mut rng)
+                .is_err()
+        );
+        assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
+    }
+}
+
+#[test]
+fn exact_initial_offer_and_no_initial_wrap() {
+    let t = trust(b"host");
+    let mut x = start(&t);
+    let mut rng = drbg(b"cookie", b"");
+    assert_eq!(drain(&mut x), b"SSH-2.0-straumr\r\n");
+    let id = b"preline\r\nSSH-1.99-peer comment  \n";
+    x.input(&Marked::new(id, ()).unwrap(), &mut rng).unwrap();
+    let frame = drain(&mut x);
+    let payload = &frame[5..frame.len() - usize::from(frame[4])];
+    assert_eq!(payload[0], 20);
+    assert_ne!(payload[1..17], [0; 16]);
+    let mut fields = &payload[17..];
+    for expected in [
+        "mlkem768x25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com",
+        EC,
+        "aes128-gcm@openssh.com,aes256-gcm@openssh.com",
+        "aes128-gcm@openssh.com,aes256-gcm@openssh.com",
+        "hmac-sha2-256",
+        "hmac-sha2-256",
+        "none",
+        "none",
+        "",
+        "",
+    ] {
+        assert_eq!(
+            fields[..4],
+            u32::try_from(expected.len()).unwrap().to_be_bytes()
+        );
+        assert_eq!(&fields[4..4 + expected.len()], expected.as_bytes());
+        fields = &fields[4 + expected.len()..];
+    }
+    assert_eq!(fields, [0; 5]);
+    let State::AwaitOffer(server, ours) = &x.state else {
+        panic!()
+    };
+    assert_eq!(server, b"SSH-1.99-peer comment  ");
+    assert_eq!(ours, payload);
+    x.received = u32::MAX;
+    let packet = clear::encode(&proposal(LISTS, false), &mut rng).unwrap();
+    assert_eq!(
+        x.input(&Marked::new(&packet, ()).unwrap(), &mut rng),
+        Err(Error::Exhausted)
+    );
+}

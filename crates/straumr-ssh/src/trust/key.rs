@@ -111,12 +111,7 @@ fn fields(name: &str, r: &mut Reader<'_>, opaque: Option<usize>) -> Result<Optio
             if e.len() > 32 || n.len() > 2048 {
                 return Err(Error::Length);
             }
-            let rsa = RsaPublicKey::try_new_with_sizes(
-                BoxedUint::from_be_bytes(n),
-                BoxedUint::from_be_bytes(e),
-                ModulusSizes::SUPPORTED,
-            )
-            .map_err(|_| Error::Invalid)?;
+            let rsa = rsa_key(e, n)?;
             if rsa.modulus_bits() < 3072 {
                 return Ok(None);
             }
@@ -213,4 +208,65 @@ fn certificate_tail(r: &mut Reader<'_>) -> Result<()> {
         }
         Ok(())
     })
+}
+
+fn rsa_key(e: &[u8], n: &[u8]) -> Result<RsaPublicKey> {
+    RsaPublicKey::try_new_with_sizes(
+        BoxedUint::from_be_bytes(n),
+        BoxedUint::from_be_bytes(e),
+        ModulusSizes::SUPPORTED,
+    )
+    .map_err(|_| Error::Invalid)
+}
+
+impl PublicKey {
+    /// Verify an SSH signature blob against this canonical public key.
+    pub(crate) fn verify(&self, scheme: Scheme, message: &[u8], signature: &[u8]) -> Result<()> {
+        use straumr_crypto::{
+            ec::EcdsaSignature,
+            hash::{Sha256, Sha384, Sha512},
+            signature::Signature,
+        };
+        if !self.supports(scheme) {
+            return Err(Error::Invalid);
+        }
+        let payload = wire::decode(signature, |r| {
+            if r.name()? != scheme.name() {
+                return Err(Error::Invalid);
+            }
+            r.string()
+        })?;
+        wire::decode(self.blob(), |r| {
+            r.name()?;
+            match scheme {
+                Scheme::P384 => {
+                    let key = point(r, "nistp384", CurveId::P384)?;
+                    let sig = wire::decode(payload, |s| {
+                        EcdsaSignature::from_components(CurveId::P384, s.positive()?, s.positive()?)
+                            .map_err(|_| Error::Invalid)
+                    })?;
+                    key.verify::<Sha384>(message, &sig)
+                        .map_err(|_| Error::Invalid)
+                }
+                Scheme::RsaSha512 | Scheme::RsaSha256 => {
+                    let e = r.positive()?;
+                    let n = r.positive()?;
+                    let key = rsa_key(e, n)?;
+                    // RFC 8332 §3 permits omission of leading zero octets.
+                    if payload.is_empty() || payload.len() > n.len() {
+                        return Err(Error::Length);
+                    }
+                    let mut padded = vec![0; n.len()];
+                    padded[n.len() - payload.len()..].copy_from_slice(payload);
+                    let sig = Signature(&padded);
+                    if scheme == Scheme::RsaSha512 {
+                        key.verify_pkcs1v15::<Sha512>(message, sig)
+                    } else {
+                        key.verify_pkcs1v15::<Sha256>(message, sig)
+                    }
+                    .map_err(|_| Error::Invalid)
+                }
+            }
+        })
+    }
 }

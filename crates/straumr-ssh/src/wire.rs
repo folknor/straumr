@@ -89,7 +89,7 @@ fn name(s: &[u8]) -> Result<&str> {
     }
     str::from_utf8(s).map_err(|_| Error::Name)
 }
-fn names(s: &[u8]) -> Result<&str> {
+pub(crate) fn names(s: &[u8]) -> Result<&str> {
     if !s.is_empty() {
         for part in s.split(|&b| b == b',') {
             name(part)?;

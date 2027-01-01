@@ -90,6 +90,7 @@ pub const CASES: &[&str] = &[
     "ssh.reconnect",
     "ssh.openssh.aes128-gcm",
     "ssh.openssh.aes256-gcm",
+    "ssh.openssh.p384",
     "ssh.go.aes128-gcm",
     "ssh.go.aes256-gcm",
 ];

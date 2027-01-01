@@ -1,0 +1,16 @@
+testdata/openssh.bin is the unmodified openssh-mlkem768x25519.bin from
+https://github.com/RustCrypto/SSH/tree/5c890923edfde66be3b4e2b699dfe1c57b86df55/ssh-protocol/tests/fixtures
+Copyright (c) 2024-2026 The RustCrypto Project Developers
+MIT (LICENSES/RustCrypto-MIT).
+
+testdata/go.bin contains the two identifications without terminators,
+two KEXINIT payloads, host key and hybrid fields extracted from flows 1–6 of
+https://github.com/golang/crypto/blob/c96bba2ced58241e913463bed27fdb1f43ef21f4/ssh/testdata/Client-KEX-mlkem768x25519-sha256
+Copyright 2009 The Go Authors.
+BSD 3-Clause (LICENSES/Go-BSD).
+
+The last two strings of go.bin (K and H) and go.coins (client seeds)
+are the decoded hex values from
+https://github.com/neotales/rs-ssh/blob/591e219d7142b7b6fe2354c83f950b82ada86a6a/tests/mlkem_vector.rs
+Copyright (c) 2026 [Neotales](https://github.com/neotales) and [x0craft](https://github.com/x0craft)
+MIT (LICENSES/Neotales-MIT).
