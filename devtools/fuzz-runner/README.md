@@ -36,7 +36,8 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
   kernels for these are otherwise never fuzzed here. The workers of a timed run share its
   seconds and its seed, and each replays the corpus. The run passes with the last of
   them. Only `short` and `replay` accept
-  `STRAUMR_TEST_CPU` for a single worker. Unset it for `run` and `minimise`, even if empty. `minimise` counts
+  `STRAUMR_TEST_CPU` for a single worker. The probe checks the mask before running any
+  target. A binary built without `straumr_probe` accepts only an unset mask and runs once. Unset it for `run` and `minimise`, even if empty. `minimise` counts
   the edges of this CPU alone, and so can delete an input that only another one had a use for.
 - The supervisor watches each input, including seed checks and gate replay. A worker
   stuck on an input for over five seconds is killed and reaped. On a timeout or

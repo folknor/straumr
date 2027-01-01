@@ -173,16 +173,10 @@ fn end(initial: usize, left: usize, runs: u64) -> End {
 /// Run the seeds of every target and replay each committed regression, without coverage or
 /// mutation. Each raw input under `regressions/TARGET/NAME` has one line in
 /// `regressions.txt` with that TARGET/NAME and its exact marks (possibly none).
-/// `milestones` lists each target followed by its required marks, sorted and
+/// `milestones.txt` lists each target followed by its required marks, sorted and
 /// separated by ` | `. Change the list only when the coverage goal changes.
 /// The caller supplies the exact libtest name so the worker runs this test alone.
-pub fn smoke(
-    test: &str,
-    targets: &[Target],
-    root: &Path,
-    milestones: &str,
-    regressions: &str,
-) -> io::Result<()> {
+pub fn smoke(test: &str, targets: &[Target], root: &Path) -> io::Result<()> {
     watchdog::supervise(
         root,
         &["--exact", test, "--nocapture"],
@@ -190,8 +184,14 @@ pub fn smoke(
         None,
         |watch| {
             // Libtest uses Debug for a returned error, escaping the diff's newlines.
-            replay(watch, targets, root, milestones, regressions)
-                .inspect_err(|error| eprintln!("{error}"))
+            replay(
+                watch,
+                targets,
+                root,
+                &std::fs::read_to_string(root.join("milestones.txt"))?,
+                &std::fs::read_to_string(root.join("regressions.txt"))?,
+            )
+            .inspect_err(|error| eprintln!("{error}"))
         },
     )
 }

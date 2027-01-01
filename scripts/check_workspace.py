@@ -389,7 +389,7 @@ CPU_PROFILES = "crates/straumr-crypto/src/cpu/levels/profiles.rs"
 def cpu_profiles(source):
     """Read the data rows consumed by profiles!, independent of Rust layout."""
     word = r'"[a-z0-9.-]+"'
-    row = re.compile(rf'\s*(shared|arm|x86)\s+([A-Z0-9_]+)\s*({word})\s*'
+    row = re.compile(rf'\s*(shared|arm|x86|unmasked)\s+([A-Z0-9_]+)\s*({word})\s*'
                      rf'\[\s*(?:{word}(?:\s*,\s*{word})*\s*,?\s*)?\]\s*,')
     table = re.fullmatch(r'\s*profiles\s*!\s*\{(.*?)\s*\}\s*', source, re.S)
     if not table:
@@ -403,6 +403,15 @@ def cpu_profiles(source):
         names[match[3][1:-1]] = match[1]
         pos = match.end()
     return names
+
+
+def mask_errors(mask, levels):
+    # The bench calls the unmasked case "none" and sets "host" to override inherited masks.
+    choices = mask["choices"]
+    shared = {name for name, kind in levels.items() if kind == "shared"}
+    if (levels.get("host") != "unmasked" or mask.get("default") != "sandybridge" or "sandybridge" not in shared
+            or set(choices) != shared | {"none"} or len(set(choices)) != len(choices)):
+        yield "expected one bench mask per shared CPU level and none, default sandybridge"
 
 
 def bench_errors(config):
@@ -436,12 +445,7 @@ def bench_errors(config):
             yield f"{cpu}: wrong bench recipe"
     mask = crypto["bench_params"]["crypto_mask"]["mask"]
     levels = cpu_profiles((ROOT / CPU_PROFILES).read_text(encoding="utf-8"))
-    choices = mask["choices"]
-    if (mask.get("default") != "sandybridge" or "sandybridge" not in choices
-            or choices.count("none") != 1 or len(set(choices)) != len(choices)):
-        yield "invalid bench CPU mask catalogue or default"
-    if any(levels.get(name) != "shared" for name in choices if name != "none"):
-        yield "bench masks must resolve on every architecture"
+    yield from mask_errors(mask, levels)
 
 
 def project_lanes(source, packages, features):
@@ -528,8 +532,8 @@ def environment_errors(config, read_text=lambda path: (ROOT / path).read_text(en
                 yield f"{lane['name']} sweep: unknown variable {name}"
             elif name in SWITCHES and value != "1":
                 yield f"{lane['name']} sweep: {name} is unset or 1, not {value!r}"
-            elif name == "STRAUMR_TEST_CPU" and value not in levels:
-                yield f"{lane['name']} sweep: no CPU level {value!r}"
+            elif name == "STRAUMR_TEST_CPU" and levels.get(value) not in ("shared", "unmasked"):
+                yield f"{lane['name']} sweep: no cross-platform CPU level {value!r}"
             elif name == "STRAUMR_EXPECT_CPU":
                 yield f"{lane['name']} sweep: {name} is for a run by hand on one machine"
 

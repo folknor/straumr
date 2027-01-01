@@ -1,22 +1,34 @@
-"""Called by the engine's runner_protocol test with its own libtest binary."""
+"""Read the stdout and exit codes verified by the engine runner_protocol test."""
 
 from contextlib import redirect_stdout
 from io import StringIO
-import os
 from pathlib import Path
-import subprocess
-import sys
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fuzz_runner
 
 
-def check(binary):
-    command = [binary, "--exact", "cli::tests::runner_protocol", "--nocapture"]
-    os.environ["STRAUMR_REPORT_CASE"] = "inventory"
-    output = subprocess.check_output(command, text=True)
+def check():
+    path = Path(__file__).resolve().parents[1] / "fuzz-engine/tests/protocol.txt"
+    cases = {}
+    for row in path.read_text(encoding="utf-8").splitlines():
+        case, status, *data = row.split(" ", 2)
+        assert case not in cases
+        cases[case] = int(status), "".join(data).replace("\\t", "\t").replace("\\n", "\n")
+    used = {"inventory"}
+    status, output = cases["inventory"]
+    assert status == 0
     (name,), limit = fuzz_runner.inventory("fixture", output)
     assert limit > 0 and name == "example_1"
+
+    def run(case, action="run"):
+        used.add(case)
+        code, text = cases[case]
+        with patch.object(fuzz_runner.subprocess, "Popen") as start, redirect_stdout(StringIO()):
+            start.return_value.stdout = StringIO(text)
+            start.return_value.wait.return_value = code
+            return fuzz_runner.fuzz(["fixture"], name, Path.cwd(), action)
+
     for case, action, expected in [
         ("replay", "replay", "passed"),
         ("minimise", "minimise", "passed"),
@@ -27,9 +39,7 @@ def check(binary):
         ("passed", "replay", "no result"),
         ("duplicate", "replay", "no result"),
     ]:
-        os.environ["STRAUMR_REPORT_CASE"] = case
-        with redirect_stdout(StringIO()):
-            result, notes = fuzz_runner.fuzz(command, name, Path.cwd(), action)
+        result, notes = run(case, action)
         assert result == expected, (case, action, result, notes)
     for case, result, detail in [
         ("passed", "passed", "passed example_1: passed"),
@@ -47,16 +57,8 @@ def check(binary):
         ("truncated", "no result", "invalid or repeated record"),
         ("disagree", "no result", "inconsistent passed record"),
     ]:
-        os.environ["STRAUMR_REPORT_CASE"] = case
-        with redirect_stdout(StringIO()) as diagnostics:
-            actual, notes = fuzz_runner.fuzz(command, name, Path.cwd())
-        if case in ("dead-input", "dead-seed", "idle", "reported"):
-            # A libtest assertion failure also exits nonzero.
-            assert "verified worker artifacts" in diagnostics.getvalue(), diagnostics.getvalue()
+        actual, notes = run(case)
         assert actual == result and detail in notes, (case, actual, notes)
         if case not in ("idle", "first-part", "duplicate", "truncated", "disagree"):
             assert notes.startswith(f"seed={2**64 - 1} "), notes
-
-
-if __name__ == "__main__":
-    check(sys.argv[1])
+    assert used == cases.keys()

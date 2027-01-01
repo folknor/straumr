@@ -1844,6 +1844,7 @@ fn seeds() -> Vec<Seed> {
     let mut seeds: Vec<_> = cases().into_iter().map(of).collect();
     seeds.push(Seed::new(
         "stream data after idle timeout",
+        // embedded: only seed witnessing "stream data after idle timeout" before mutation and regression replay.
         include_bytes!("../regressions/http_pump/more-of-a-stream-behind-its-idle-timeout"),
         &["stream data after idle timeout"],
     ));

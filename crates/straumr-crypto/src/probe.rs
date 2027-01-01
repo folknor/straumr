@@ -10,4 +10,13 @@
 pub use crate::cipher::{GcmBlocks, gcm_at_every_level};
 pub use crate::cpu::levels::Level;
 pub use crate::cpu::observed::probe::at_level;
+pub use crate::cpu::process::cpu_mask;
 pub use crate::rsa::private_op::blinding::observe::assert_fresh_blinding;
+
+impl Level {
+    /// Name accepted by the CPU mask for this target.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+}

@@ -34,16 +34,16 @@ macro_rules! profiles {
     (@collect [$($rows:tt)*] arm $id:ident $name:literal $features:tt, $($tail:tt)*) => {
         profiles!(@collect [$($rows)* #[cfg(target_arch="aarch64")] $id = level($name, &$features),] $($tail)*);
     };
+    (@collect [$($rows:tt)*] unmasked HOST $name:literal [], $($tail:tt)*) => {
+        profiles!(@collect [$($rows)* HOST = Level { name: $name, features: None },] $($tail)*);
+    };
     (@collect [$($(#[$attr:meta])* $id:ident = $row:expr,)+]) => {
         use super::{Level, level};
         impl Level {
-            /// Takes nothing away.
-            pub const HOST: Self = Level { name: "host", features: None };
             $($(#[$attr])* pub const $id: Self = $row;)+
         }
         pub(crate) const LEVELS: &[Level] = &[
             $($(#[$attr])* Level::$id,)+
-            Level::HOST
         ];
     };
 }

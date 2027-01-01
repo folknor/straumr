@@ -307,6 +307,15 @@ mod tests {
                 "t: seed a misses [] and reaches [\"one\"] unexpectedly",
             ),
             (
+                || {
+                    vec![
+                        Seed::new("a", [1], &["read", "one"]),
+                        Seed::new("same bytes", [1], &["read"]),
+                    ]
+                },
+                "t: seed same bytes misses [] and reaches [\"one\"] unexpectedly",
+            ),
+            (
                 || vec![Seed::new("a", [], &[])],
                 "t: no seed reaches anything",
             ),

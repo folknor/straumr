@@ -42,4 +42,5 @@ profiles! {
     arm ARMV8_CRYPTO "armv8-crypto" ["aes", "sha2"],
     arm SHA512_ONLY "sha512-only" ["sha3"],
     arm ARMV8_SHA512 "armv8-sha512" ["aes", "sha3"],
+    unmasked HOST "host" [],
 }

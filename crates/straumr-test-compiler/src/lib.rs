@@ -1,9 +1,13 @@
 //! Rust compiler used by Cargo for this test build.
 use std::{ffi::OsStr, process::Command};
 
+// embedded: Cargo supplies the target triple for queries about other CPU configurations.
 pub const TARGET: &str = include_str!(concat!(env!("OUT_DIR"), "/TARGET"));
+// embedded: query the compiler Cargo selected even if PATH has changed.
 const COMPILER: &str = include_str!(concat!(env!("OUT_DIR"), "/compiler"));
+// embedded: reject a different compiler installed at the same path after the build.
 const IDENTITY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/identity"));
+// embedded: cfg! checks named features in crypto, but cannot enumerate future features.
 const ENABLED: &str = include_str!(concat!(env!("OUT_DIR"), "/CARGO_CFG_TARGET_FEATURE"));
 
 fn output(command: &mut Command) -> Vec<u8> {
@@ -14,7 +18,7 @@ fn output(command: &mut Command) -> Vec<u8> {
     result.stdout
 }
 
-pub fn verify_identity() {
+fn verify_identity() {
     let current = output(Command::new(COMPILER).arg("-vV"));
     assert!(
         current == IDENTITY,
@@ -31,6 +35,8 @@ fn query(compiler: &OsStr, target: &str, option: &str) -> Command {
 }
 
 pub fn features(target: &str, option: &str) -> Vec<String> {
+    static VERIFIED: std::sync::Once = std::sync::Once::new();
+    VERIFIED.call_once(verify_identity);
     let result = output(&mut query(COMPILER.as_ref(), target, option));
     String::from_utf8(result)
         .unwrap()
@@ -49,7 +55,6 @@ fn beyond<'a>(enabled: &'a str, approved: &[String]) -> Vec<&'a str> {
 
 /// Compare all target features of the build, including those without a dispatcher.
 pub fn check_sandy_bridge() {
-    verify_identity();
     let approved = features(TARGET, "-Ctarget-cpu=sandybridge");
     let extra = beyond(ENABLED, &approved);
     assert!(

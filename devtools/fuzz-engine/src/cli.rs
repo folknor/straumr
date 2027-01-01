@@ -145,6 +145,9 @@ fn finish(name: &str, random: u64, part: Part, report: Result<Report, RunError>)
 /// `BINARY replay TARGET FILE`.
 pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
     check_names(targets)?;
+    // Validate before any supervisor or worker can start a target, including
+    // ones which never ask the crypto dispatcher about the CPU.
+    watchdog::cpu_mask()?;
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| {
@@ -265,8 +268,8 @@ mod tests {
     use super::*;
     use crate::execution::{Failed, Failure};
 
-    // Exercise both sides of the protocol on the host that runs coverage.
-    // Python re-enters this one test with a case and reads real stdout and exit status.
+    // The runner script check consumes the same transcripts. Exercise the
+    // actual exits, worker recovery and stdout without starting an interpreter.
     #[cfg(target_os = "linux")]
     #[test]
     fn runner_protocol() {
@@ -275,13 +278,52 @@ mod tests {
             process::{self, Command},
         };
         let Ok(case) = env::var("STRAUMR_REPORT_CASE") else {
-            let status = Command::new("python3")
-                .args(["-IB", "../fuzz-runner/test_protocol.py"])
-                .arg(env::current_exe().unwrap())
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .status()
-                .unwrap();
-            assert!(status.success());
+            let cases = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/protocol.txt"),
+            )
+            .unwrap();
+            for row in cases.lines() {
+                let mut fields = row.splitn(3, ' ');
+                let case = fields.next().unwrap();
+                let status = fields.next().unwrap().parse::<i32>().unwrap();
+                let expected = fields
+                    .next()
+                    .unwrap_or_default()
+                    .replace("\\t", "\t")
+                    .replace("\\n", "\n");
+                let output = Command::new(env::current_exe().unwrap())
+                    .args(["--exact", "cli::tests::runner_protocol", "--nocapture"])
+                    .env("STRAUMR_REPORT_CASE", case)
+                    .env_remove(watchdog::CPU)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(output.status.code(), Some(status), "{case}: {stdout}");
+                if matches!(case, "dead-input" | "dead-seed" | "idle" | "reported") {
+                    assert!(
+                        stdout.contains("verified worker artifacts"),
+                        "{case}: {stdout}"
+                    );
+                }
+                let mut records = String::new();
+                for line in stdout.split_inclusive('\n') {
+                    if line.starts_with("@fuzz-")
+                        || line.starts_with("target:")
+                        || line.starts_with("max-seconds:")
+                    {
+                        if let Some((prefix, path)) = line.split_once(", input in ")
+                            && prefix.contains("worker stopped")
+                        {
+                            assert!(path.ends_with('\n'));
+                            records.push_str(prefix);
+                            records.push_str(", input in FILE\n");
+                        } else {
+                            records.push_str(line);
+                        }
+                    }
+                }
+                assert_eq!(records, expected, "{case}: {stdout}");
+            }
             return;
         };
         const ONLY: Part = Part { index: 0, count: 1 };

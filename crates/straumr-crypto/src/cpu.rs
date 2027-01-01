@@ -637,7 +637,6 @@ mod tests {
     #[test]
     fn implied_features_match_the_compiler() {
         use straumr_test_compiler as compiler;
-        compiler::verify_identity();
         let control = if cfg!(target_arch = "x86_64") {
             "x86_64-unknown-linux-gnu"
         } else {

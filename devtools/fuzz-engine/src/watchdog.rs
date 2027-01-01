@@ -26,10 +26,38 @@ pub(crate) const WORKER: &str = "STRAUMR_FUZZ_CHECKPOINT";
 const PART: &str = "STRAUMR_FUZZ_PART";
 /// The CPU that straumr-crypto takes this for. It reads that once in a process, and only in a
 /// build with `straumr_probe`, as those of the fuzz packages are when started in their directories.
-const CPU: &str = "STRAUMR_TEST_CPU";
+pub(crate) const CPU: &str = "STRAUMR_TEST_CPU";
 /// What chooses between kernels by the CPU has one worker after the other for each of these, so
 /// that a run reaches more than the fastest ones that this machine has.
-pub(crate) const CPUS: &[&str] = &["host", "sandybridge", "portable"];
+#[cfg(straumr_probe)]
+pub(crate) const CPUS: &[&str] = {
+    use straumr_crypto::probe::Level;
+    &[
+        Level::HOST.name(),
+        Level::SANDYBRIDGE.name(),
+        Level::PORTABLE.name(),
+    ]
+};
+// A plain workspace build cannot change the dispatcher. Never report
+// coverage for a mask it would ignore.
+#[cfg(not(straumr_probe))]
+pub(crate) const CPUS: &[&str] = &[];
+
+#[cfg(straumr_probe)]
+pub(crate) fn cpu_mask() -> io::Result<Option<&'static str>> {
+    straumr_crypto::probe::cpu_mask().map_err(io::Error::other)
+}
+
+#[cfg(not(straumr_probe))]
+pub(crate) fn cpu_mask() -> io::Result<Option<&'static str>> {
+    match env::var_os(CPU) {
+        None => Ok(None),
+        Some(value) => Err(io::Error::other(format!(
+            "{CPU}={value:?} requires a probe build"
+        ))),
+    }
+}
+
 // A worker that reported an error can leave a live frame if retiring
 // the input itself failed. Do not issue a second verdict for that frame.
 pub(crate) const REPORTED_ERROR: i32 = 74;
@@ -133,8 +161,10 @@ impl Part {
         self.index + 1 == self.count
     }
     /// The CPU that this worker was given, or the user has asked for.
-    pub(crate) fn cpu() -> String {
-        env::var(CPU).unwrap_or_else(|_| "host".to_owned())
+    pub(crate) fn cpu() -> &'static str {
+        cpu_mask()
+            .expect("worker mask validated before launch")
+            .unwrap_or("host")
     }
 }
 
@@ -444,6 +474,51 @@ mod tests {
         assert!(matches!(result, Err(RunError::Harness(_))));
     }
 
+    // A fresh process per setting, as the dispatcher caches both success and failure.
+    #[test]
+    fn only_an_unset_mask_defaults_to_host() {
+        const CASE: &str = "STRAUMR_FUZZ_MASK_CASE";
+        if let Ok(case) = env::var(CASE) {
+            match case.as_str() {
+                "unset" => assert_eq!(cpu_mask().unwrap(), None),
+                "invalid" => assert!(cpu_mask().unwrap_err().to_string().contains(CPU)),
+                _ => assert_eq!(cpu_mask().unwrap(), Some(case.as_str())),
+            }
+            println!("checked mask");
+            return;
+        }
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "watchdog::tests::only_an_unset_mask_defaults_to_host",
+            "--nocapture",
+        ]);
+        let mut check = |case: &str, value: Option<&std::ffi::OsStr>| {
+            command.env(CASE, case).env_remove(CPU);
+            if let Some(value) = value {
+                command.env(CPU, value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("checked mask"),
+                "{case}: {output:?}"
+            );
+        };
+        check("unset", None);
+        check("invalid", Some("".as_ref()));
+        check("invalid", Some("unknown".as_ref()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            check("invalid", Some(std::ffi::OsStr::from_bytes(b"host\xff")));
+        }
+        #[cfg(straumr_probe)]
+        for mask in ["host", "haswell"] {
+            check(mask, Some(mask.as_ref()));
+        }
+    }
+
     /// Each writes down what it was given, one after the other, and none follows one that fails.
     #[test]
     fn every_cpu_has_a_worker_of_its_own() {
@@ -456,15 +531,23 @@ mod tests {
                     .create(true)
                     .open(root.join("log"))?;
                 let part = watch.part;
-                writeln!(log, "{} {}/{}", Part::cpu(), part.index, part.count)?;
-                if Part::cpu() == "portable" {
+                let label = env::var(CPU).unwrap();
+                #[cfg(straumr_probe)]
+                assert_eq!(label, Part::cpu());
+                writeln!(log, "{label} {}/{}", part.index, part.count)?;
+                if label == "portable" {
                     return Err(io::Error::other("on purpose"));
                 }
                 Ok(())
             })
         };
         if let Some(root) = env::var_os(ROOT) {
-            let done = run(Path::new(&root), CPUS);
+            // Exercise the scheduler even in workspace builds without dispatch overrides.
+            #[cfg(not(straumr_probe))]
+            let labels = &["host", "sandybridge", "portable"][..];
+            #[cfg(straumr_probe)]
+            let labels = CPUS;
+            let done = run(Path::new(&root), labels);
             // The worker of a test says how it went by its own exit alone.
             assert!(done.is_ok(), "{done:?}");
             return;
@@ -477,8 +560,11 @@ mod tests {
         let log = || fs::read_to_string(root.path().join("log")).unwrap();
         assert_eq!(log(), "host 0/3\nsandybridge 1/3\nportable 2/3\n");
         fs::remove_file(root.path().join("log")).unwrap();
-        assert!(command.env(CPU, "haswell").status().unwrap().success());
-        assert_eq!(log(), "haswell 0/1\n");
+        for explicit in ["host", "haswell"] {
+            assert!(command.env(CPU, explicit).status().unwrap().success());
+            assert_eq!(log(), format!("{explicit} 0/1\n"));
+            fs::remove_file(root.path().join("log")).unwrap();
+        }
         assert_eq!(Part::read("3/3"), None);
     }
 

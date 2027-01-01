@@ -1551,6 +1551,7 @@ fn blocking_seeds() -> Vec<Seed> {
     let mut seeds: Vec<_> = cases().into_iter().map(of).collect();
     seeds.push(Seed::new(
         "resume a deferred shutdown",
+        // embedded: only seed witnessing "shutdown resumed" before mutation and regression replay.
         include_bytes!("../regressions/blocking_losses/a-shutdown-that-is-put-off-for-a-turn"),
         &["shutdown resumed"],
     ));

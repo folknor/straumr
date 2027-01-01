@@ -96,6 +96,16 @@ pub(crate) fn resolved() -> Result<&'static Settings, &'static str> {
         .map_err(String::as_str)
 }
 
+/// The explicit CPU mask for a probe worker, including an explicit `host`.
+/// An unset mask lets the supervisor schedule a worker for each test CPU.
+///
+/// # Errors
+/// Returns the same error the dispatcher would raise on first use.
+#[cfg(straumr_probe)]
+pub fn cpu_mask() -> Result<Option<&'static str>, &'static str> {
+    resolved().map(|settings| settings.mask.map(|level| level.name))
+}
+
 /// The settings of this process.
 ///
 /// # Panics

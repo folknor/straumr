@@ -1,0 +1,20 @@
+inventory 0 max-seconds:120\ntarget:example_1\n
+replay 0 @fuzz-v2\treplay\texample_1\t-\tpassed\tdone\n
+minimise 0 @fuzz-v2\tminimise\texample_1\t-\tpassed\tdone\n
+replay-failed 1 @fuzz-v2\treplay\texample_1\t-\tfailed\tfile failed\n
+minimise-error 74 @fuzz-v2\tminimise\texample_1\t-\terror\tcannot read\n
+replay-first 0
+passed 0 @fuzz-v2\trun\texample_1\t18446744073709551615\tpassed\texample_1: passed, 2 runs in 1s, 1 inputs, 1 of 3 whole-build edges example_1: new inputs that reached , cpu=host\n
+both-parts 0 @fuzz-v2\trun\texample_1\t18446744073709551615\tpassed\texample_1: passed, 2 runs in 1s, 1 inputs, 1 of 3 whole-build edges example_1: new inputs that reached , cpu=host\n
+first-part 0
+failed 1 @fuzz-v2\trun\texample_1\t18446744073709551615\tfailed\texample_1: FAILED after 2 runs, the last panicked (0ns), input in file, cpu=host\n
+expired 1 @fuzz-v2\trun\texample_1\t18446744073709551615\texpired\texample_1: time expired, 1 of 3 initial inputs left, no mutations, 2 runs in 1s, 1 inputs, 1 of 3 whole-build edges example_1: new inputs that reached , cpu=host\n
+seeds 74 @fuzz-v2\trun\texample_1\t18446744073709551615\tseeds\ta b c\n
+error 74 @fuzz-v2\trun\texample_1\t18446744073709551615\terror\ta b c\n
+dead-input 1 @fuzz-v2\trun\texample_1\t18446744073709551615\tfailed\texample_1: worker stopped (exit status: 17), input in FILE\n
+dead-seed 1 @fuzz-v2\trun\texample_1\t18446744073709551615\tseeds\texample_1: worker stopped (exit status: 17), input in FILE\n
+idle 1
+reported 1 @fuzz-v2\trun\texample_1\t18446744073709551615\terror\tcheckpoint\n
+duplicate 0 @fuzz-v2\trun\texample_1\t18446744073709551615\tpassed\tfirst\n@fuzz-v2\trun\texample_1\t18446744073709551615\tpassed\texample_1: passed, 2 runs in 1s, 1 inputs, 1 of 3 whole-build edges example_1: new inputs that reached , cpu=host\n
+truncated 0 @fuzz-v2\trun\texample_1\t18446744073709551615\tpassed\tpartial
+disagree 1 @fuzz-v2\trun\texample_1\t18446744073709551615\tpassed\tstopped\n

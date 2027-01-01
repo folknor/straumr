@@ -30,7 +30,6 @@ use std::{
 
 use source::Reader;
 
-const LIST: &str = include_str!("readers.txt");
 /// A package declares its targets here. The workspace check independently
 /// requires a declaration for every binary that uses the engine.
 fn packages() -> Vec<std::path::PathBuf> {
@@ -136,7 +135,13 @@ fn every_reader_is_accounted_for() {
         .map(|dir| std::fs::read_to_string(dir.join("milestones.txt")).unwrap())
         .collect();
     let lists: Vec<_> = lists.iter().map(String::as_str).collect();
-    let faults = faults(LIST, &source::readers(&crates), &marks(&lists));
+    // The AST identifies readers. Only the author can say which mark proves
+    // a reader ran, or why the reader has no target.
+    let list = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inventory/readers.txt"),
+    )
+    .unwrap();
+    let faults = faults(&list, &source::readers(&crates), &marks(&lists));
     assert!(faults.is_empty(), "readers.txt:\n{}", faults.join("\n"));
 }
 

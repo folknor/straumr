@@ -286,8 +286,9 @@ fn the_suites_offered_do_not_vary() {
 }
 
 /// A lesser CPU changes what a client prefers, and is over afterwards, however
-/// it ended.
-#[cfg(straumr_probe)]
+/// it ended. With only portable kernels AES-GCM preference never asks
+/// the detector, so there is no dispatch for at_level to observe.
+#[cfg(all(straumr_probe, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn a_level_ends_with_what_ran_under_it() {
     let before = suites_offered();
