@@ -35,18 +35,24 @@ impl From<io::Result<()>> for Awaited {
     }
 }
 
-/// One optional read beside a signer. Only offered while listening to the peer.
+/// One optional read beside a signer. Only offered while listening to the peer, and always with
+/// room, so a read of nothing is the end of the input.
 pub struct SignerInput<'a> {
-    pub(super) buf: &'a mut [u8],
-    pub(super) filled: &'a mut Option<usize>,
+    buf: &'a mut [u8],
+    filled: &'a mut Option<usize>,
 }
-impl SignerInput<'_> {
+impl<'a> SignerInput<'a> {
+    /// `None` without room.
+    pub(super) fn new(buf: &'a mut [u8], filled: &'a mut Option<usize>) -> Option<Self> {
+        (!buf.is_empty()).then_some(Self { buf, filled })
+    }
+
     /// Store a single read, including EOF. Leaving the slot unused records no input.
     pub fn read_with(self, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {
         let offered = self.buf.len();
         let count = read(self.buf)
             .and_then(|reported| {
-                straumr_base::Transfer::SignerInput
+                straumr_base::Transfer::Read
                     .check(offered, reported)
                     .map_err(io::Error::from)
             })
@@ -124,12 +130,10 @@ mod tests {
     #[test]
     fn an_overreported_read_never_fills_a_slot() {
         let mut filled = None;
-        let error = SignerInput {
-            buf: &mut [0; 3],
-            filled: &mut filled,
-        }
-        .read_with(|_| Ok(4))
-        .unwrap_err();
+        assert!(SignerInput::new(&mut [], &mut filled).is_none());
+        let mut buf = [0; 3];
+        let input = SignerInput::new(&mut buf, &mut filled).unwrap();
+        let error = input.read_with(|_| Ok(4)).unwrap_err();
         let count = crate::transport_error(&error)
             .unwrap()
             .get_ref()

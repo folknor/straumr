@@ -26,9 +26,13 @@ async fn test_async_tcp_echo_and_close_both_roles() {
         .with_header("authorization", b"Bearer t")
         .unwrap();
     let stream = TcpStream::connect(&addr).await.unwrap();
-    let (mut ws, protocol) = ws::connect_with(stream, &addr, "/ws?x=1", &offer)
-        .await
-        .unwrap();
+    let (mut ws, protocol) = ws::connect_with(
+        stream,
+        straumr_ws::Destination::new(&addr, "/ws?x=1").unwrap(),
+        &offer,
+    )
+    .await
+    .unwrap();
     assert_eq!(protocol.as_deref(), Some("jmap"));
     for len in [0, 1, 125, 126, 65_535, 65_536, 3_000_000] {
         let text = "x".repeat(len);
@@ -70,7 +74,14 @@ async fn test_async_refusals_reach_both_ends() {
     let hs = ClientHandshake::template()
         .with_origin("https://evil.example")
         .unwrap();
-    let (s, c) = join_woken!(ws::accept(a), ws::connect_with(b, "a.example", "/", &hs));
+    let (s, c) = join_woken!(
+        ws::accept(a),
+        ws::connect_with(
+            b,
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
+            &hs
+        )
+    );
     assert!(matches!(
         s.unwrap_err(),
         Error::Request(RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin))
@@ -88,14 +99,20 @@ async fn test_async_refusals_reach_both_ends() {
             .await
             .unwrap();
     };
-    let ((), c) = join_woken!(refuse, ws::connect(b, "a.example", "/"));
+    let ((), c) = join_woken!(
+        refuse,
+        ws::connect(b, straumr_ws::Destination::new("a.example", "/").unwrap())
+    );
     assert!(matches!(
         c.unwrap_err(),
         Error::Refused(ref reply) if reply.status() == 401
     ));
     let (a, b) = duplex(4096);
     drop(a);
-    assert!(matches!(ws::connect(b, "a", "/").await, Err(Error::Io(_))));
+    assert!(matches!(
+        ws::connect(b, straumr_ws::Destination::new("a", "/").unwrap()).await,
+        Err(Error::Io(_))
+    ));
 }
 
 /// The opening request and the response one byte at a time.
@@ -108,7 +125,13 @@ async fn test_async_handshake_bytewise() {
             .await
             .unwrap();
     });
-    let (s, c) = join_woken!(ws::accept(server), ws::connect(inner, "a.example", "/"));
+    let (s, c) = join_woken!(
+        ws::accept(server),
+        ws::connect(
+            inner,
+            straumr_ws::Destination::new("a.example", "/").unwrap()
+        )
+    );
     let (mut s, mut c) = (s.unwrap(), c.unwrap());
     let (sent, got) = join_woken!(c.send("hello"), next(&mut s));
     sent.unwrap();
@@ -133,7 +156,9 @@ async fn test_async_client_limits_hold_from_the_first_byte() {
             }
             Ok(())
         }))
-        .with_limits(Limits::new().with_max_message(200));
+        .with_connection(
+            straumr_ws::ConnectionOptions::new().with_limits(Limits::new().with_max_message(200)),
+        );
     let answer = async {
         let mut head = [0; 1024];
         let _ = peer.read(&mut head).await.unwrap();
@@ -144,7 +169,10 @@ async fn test_async_client_limits_hold_from_the_first_byte() {
         response.extend(server_frame(0x1, true, &[b'x'; 201]));
         peer.write_all(&response).await.unwrap();
     };
-    let (connected, ()) = join_woken!(ws::connect_with(stream, "a", "/", &hs), answer);
+    let (connected, ()) = join_woken!(
+        ws::connect_with(stream, straumr_ws::Destination::new("a", "/").unwrap(), &hs),
+        answer
+    );
     let (mut ws, _) = connected.unwrap();
     assert_eq!(next(&mut ws).await, Message::text("first"));
     // The unset frame limit follows the message limit and is checked first.
@@ -164,7 +192,10 @@ async fn test_driver_opening_yields_during_interrupted_reads() {
     assert!(stream.0.lock().unwrap().read_interrupts > 0);
     let mut request = Vec::new();
     ClientHandshake::with_nonce([0; 16])
-        .write_request("example.com", "/", &mut request)
+        .write_request(
+            straumr_ws::Destination::new("example.com", "/").unwrap(),
+            &mut request,
+        )
         .unwrap();
     stream.set(|s| s.input = request);
     accept.await.unwrap();
@@ -202,13 +233,17 @@ async fn test_driver_opening_no_switch_after_deadline() {
     let stream = Eager::default();
     stream.set(|s| {
         ClientHandshake::with_nonce([0; 16])
-            .write_request("example.com", "/", &mut s.input)
+            .write_request(
+                straumr_ws::Destination::new("example.com", "/").unwrap(),
+                &mut s.input,
+            )
             .unwrap();
     });
     let clock = HandClock::new();
     let deadline = straumr_ws::Cutoff::after(clock.handle(), Duration::from_secs(1));
     let result = ws::accept_until(
         LateRead(stream.clone(), clock),
+        straumr_ws::ServerOpening::new(),
         &AcceptPolicy::new(),
         &deadline,
     )
@@ -226,7 +261,12 @@ async fn test_async_plain_openings_have_a_time_limit() {
     assert!(ws::accept(near).await.unwrap_err().is_timeout());
     assert!(begun.elapsed() >= OPENING_TIMEOUT);
     let (near, _far) = tokio::io::duplex(4096);
-    let error = ws::connect(near, "a.example", "/").await.unwrap_err();
+    let error = ws::connect(
+        near,
+        straumr_ws::Destination::new("a.example", "/").unwrap(),
+    )
+    .await
+    .unwrap_err();
     assert!(error.is_timeout());
     let took = begun.elapsed();
     assert!(took >= OPENING_TIMEOUT * 2 && took < OPENING_TIMEOUT * 3);
@@ -241,7 +281,11 @@ fn missing_runtime_is_a_typed_error_at_every_entry() {
         Poll::Ready(Err(Error::Runtime))
     ));
     assert!(matches!(
-        pin!(ws::connect(b, "example.org", "/")).poll(&mut cx),
+        pin!(ws::connect(
+            b,
+            straumr_ws::Destination::new("example.org", "/").unwrap()
+        ))
+        .poll(&mut cx),
         Poll::Ready(Err(Error::Runtime))
     ));
     assert!(matches!(

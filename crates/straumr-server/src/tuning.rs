@@ -277,10 +277,6 @@ pub(crate) const EAGER_COMPRESSION: usize = 16 * 1024;
 
 #[cfg(feature = "tls")]
 pub(crate) mod certificate {
-    const DAY: u64 = 86400;
-    /// Allow skew in the verifier's wall clock.
-    pub(crate) const BACKDATE: u64 = DAY;
-    pub(crate) const LIFETIME: u64 = 365 * DAY;
     /// Warn strictly below this fraction of the original validity.
     pub(crate) const WARNING_DIVISOR: u128 = 10;
 }

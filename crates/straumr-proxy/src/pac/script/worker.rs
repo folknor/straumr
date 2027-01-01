@@ -1,5 +1,16 @@
 //! Worker lifetime, restart and reply delivery.
-use super::*;
+use super::{RUNTIME, Runtime, evaluate, names, program::load};
+use crate::error::{LookupError as Error, LookupResult as Result, ScriptFailure, WorkerFailure};
+use crate::target::Target;
+use crate::telemetry::Event;
+use crate::tuning::pac as limits;
+use crate::work::answer::{NoAnswer, answer};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, Sender},
+};
+use straumr_base::time::Cutoff;
+use straumr_diagnostics::{gather, report};
 pub(super) struct Question {
     url: String,
     host: String,

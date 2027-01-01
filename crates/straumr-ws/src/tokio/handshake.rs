@@ -1,5 +1,7 @@
 use super::*;
-use crate::{Negotiated, driver::opening};
+use crate::driver::opening;
+use crate::opening::Destination;
+use crate::opening::server::{Negotiated, ServerOpening};
 use straumr_base::time::Cutoff;
 
 pub(super) struct TokioStream<'a, S>(pub &'a mut S);
@@ -63,7 +65,7 @@ where
 /// # Examples
 ///
 /// ```
-/// use straumr_ws::{AcceptPolicy, ClientHandshake, tokio as ws};
+/// use straumr_ws::{AcceptPolicy, ClientHandshake, Destination, tokio as ws};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,7 +76,7 @@ where
 ///     .with_header("authorization", b"Bearer t")?;
 /// let (accepted, connected) = tokio::join!(
 ///     ws::accept_with(server, &policy),
-///     ws::connect_with(client, "a.example", "/ws", &offer),
+///     ws::connect_with(client, Destination::new("a.example", "/ws")?, &offer),
 /// );
 /// assert_eq!(accepted?.1.target(), "/ws");
 /// assert_eq!(connected?.1.as_deref(), Some("jmap"));
@@ -88,11 +90,15 @@ pub async fn accept_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_until(stream, policy, &by_default()?).await
+    accept_until(stream, ServerOpening::new(), policy, &by_default()?).await
 }
 
 /// Accepts an upgrade within one absolute deadline, including the reply. The
 /// connection goes on with the clock of the deadline.
+///
+/// `opening` reads the request. So it has the number of the connection, and the most bytes that the
+/// request may have: [`ServerOpening::new`] has those of [`accept`]. It can have read the
+/// beginning already.
 ///
 /// # Errors
 ///
@@ -102,19 +108,20 @@ where
 ///
 /// ```
 /// use std::{sync::Arc, time::Duration};
-/// use straumr_ws::{AcceptPolicy, Cutoff, tokio as ws};
+/// use straumr_ws::{AcceptPolicy, Cutoff, ServerOpening, tokio as ws};
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() {
 /// let (_silent, server) = tokio::io::duplex(1024);
 /// let clock = Arc::new(ws::TokioClock::current());
 /// let deadline = Cutoff::after(clock, Duration::from_millis(10));
-/// let accepted = ws::accept_until(server, &AcceptPolicy::new(), &deadline).await;
+/// let accepted = ws::accept_until(server, ServerOpening::new(), &AcceptPolicy::new(), &deadline).await;
 /// assert!(accepted.unwrap_err().is_timeout());
 /// # }
 /// ```
 pub async fn accept_until<S>(
     mut stream: S,
+    opening: ServerOpening,
     policy: &AcceptPolicy,
     deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Negotiated), Error>
@@ -122,7 +129,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (driver, request) = opening::drive_polled(
-        &mut Session::opening(opening::Server::new(policy), deadline.end()),
+        &mut Session::opening(opening::Server::new(opening, policy), deadline.end()),
         deadline,
         TokioStream(&mut stream),
     )
@@ -134,12 +141,15 @@ where
 }
 
 fn by_default() -> Result<Cutoff, Error> {
-    Ok(Cutoff::after(own_clock()?, crate::OPENING_TIMEOUT))
+    Ok(Cutoff::after(
+        own_clock()?,
+        crate::driver::opening::OPENING_TIMEOUT,
+    ))
 }
 
-/// Opens a WebSocket over `stream` as a client: writes the request for `path`
-/// on `host` with a fresh nonce, verifies the `101`, and returns the
-/// connection. [`WsUrl`](crate::WsUrl) takes both out of a URL. The time for it is that
+/// Opens a WebSocket over `stream` as a client: writes the request for what
+/// [`WsUrl::over`](crate::WsUrl::over) makes of a URL with a fresh nonce, verifies the `101`,
+/// and returns the connection. The time for it is that
 /// of [`accept`].
 ///
 /// # Errors
@@ -151,12 +161,12 @@ fn by_default() -> Result<Cutoff, Error> {
 /// # Examples
 ///
 /// See the [module](crate::tokio).
-pub async fn connect<S>(stream: S, host: &str, path: &str) -> Result<WebSocket<S>, Error>
+pub async fn connect<S>(stream: S, to: Destination<'_>) -> Result<WebSocket<S>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let handshake = ClientHandshake::template();
-    Ok(connect_with(stream, host, path, &handshake).await?.0)
+    Ok(connect_with(stream, to, &handshake).await?.0)
 }
 
 /// As [`connect`] with reusable [`crate::ClientOptions`] (subprotocols, `Origin`,
@@ -172,14 +182,19 @@ where
 /// See [`accept_with`].
 pub async fn connect_with<S>(
     stream: S,
-    host: &str,
-    path: &str,
-    handshake: &crate::ClientOptions,
-) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error>
+    to: Destination<'_>,
+    handshake: &crate::opening::client::ClientOptions,
+) -> Result<
+    (
+        WebSocket<S>,
+        Option<crate::opening::client::SelectedProtocol>,
+    ),
+    Error,
+>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    connect_until(stream, host, path, handshake, &by_default()?).await
+    connect_until(stream, to, handshake, &by_default()?).await
 }
 
 /// Opens a client handshake within one absolute deadline. The connection goes
@@ -194,16 +209,21 @@ where
 /// See [`accept_until`].
 pub async fn connect_until<S>(
     stream: S,
-    host: &str,
-    path: &str,
-    handshake: &crate::ClientOptions,
+    to: Destination<'_>,
+    handshake: &crate::opening::client::ClientOptions,
     deadline: &Cutoff,
-) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error>
+) -> Result<
+    (
+        WebSocket<S>,
+        Option<crate::opening::client::SelectedProtocol>,
+    ),
+    Error,
+>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = stream;
-    let client = opening::client(crate::Destination::new(host, path)?, handshake)?;
+    let client = opening::client(to, handshake)?;
     let (driver, protocol) = opening::drive_polled(
         &mut Session::opening(opening::Client::new(client), deadline.end()),
         deadline,
@@ -255,7 +275,7 @@ async fn test_opening_shares_one_turn_across_write_flush_and_read() {
     }
     let mut stream = Counts(0);
     {
-        let mut opening = pin!(connect(&mut stream, "a", "/"));
+        let mut opening = pin!(connect(&mut stream, Destination::new("a", "/").unwrap()));
         assert!(
             opening
                 .as_mut()

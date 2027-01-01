@@ -1,12 +1,10 @@
 //! Where WPAD looks: the URL in the DHCP lease, then `wpad` in the domains
 //! this machine is in.
-use crate::{
-    FileFailure, HostFile, WpadCandidate, WpadFailure,
-    host::fits_dns,
-    system::{HelperEnvironment, process::execute, query::Query},
-    tuning::files,
-    work::aside::{aside, bounded::read_within},
-};
+use crate::error::{FileFailure, HostFile, WpadCandidate, WpadFailure};
+use crate::helpers::{HelperEnvironment, process::execute, query::Query};
+use crate::host::fits_dns;
+use crate::tuning::files;
+use crate::work::aside::{aside, bounded::read_within};
 use std::io;
 
 static HOST_READS: straumr_base::Capacity = straumr_base::Capacity::new(files::READERS);
@@ -63,13 +61,13 @@ fn scheme(text: &str) -> Option<&str> {
 /// DHCP option 252 in `nmcli -t -f DHCP4,DHCP6 device show`. Administrators
 /// lease a blank or a word to keep Windows from asking on, so only a value
 /// with a scheme names a script. That one may still be unusable.
-fn leased(output: &str) -> Vec<crate::SecretText> {
+fn leased(output: &str) -> Vec<crate::secret::SecretText> {
     output
         .lines()
         .filter_map(|line| {
             let (key, rest) = line.split_once(':')?;
             let (name, value) = rest.split_once('=')?;
-            let value = crate::system::nmcli::unescape(value);
+            let value = crate::helpers::query::unescape(value);
             let field = value.trim();
             let value = field
                 .strip_prefix('"')
@@ -79,14 +77,14 @@ fn leased(output: &str) -> Vec<crate::SecretText> {
             (key.contains(".OPTION[")
                 && known.contains(&name.trim())
                 && scheme(value.trim()).is_some())
-            .then(|| crate::SecretText::from(value))
+            .then(|| crate::secret::SecretText::from(value))
         })
         .collect()
 }
 fn leases(
     end: &straumr_base::time::Cutoff,
     helpers: &HelperEnvironment,
-) -> Result<Vec<crate::SecretText>, WpadFailure> {
+) -> Result<Vec<crate::secret::SecretText>, WpadFailure> {
     // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
     // also what a machine without a message bus gives, which has no lease to
     // read there and never will. Taken for an error it would fail every lookup.
@@ -290,7 +288,7 @@ fn read_name(
         })
     })
 }
-fn guesses(name: Option<&str>) -> Vec<crate::SecretText> {
+fn guesses(name: Option<&str>) -> Vec<crate::secret::SecretText> {
     domains(name.unwrap_or_default())
         .into_iter()
         .map(|d| format!("http://wpad.{d}/wpad.dat").into())
@@ -301,23 +299,23 @@ fn guesses(name: Option<&str>) -> Vec<crate::SecretText> {
 /// named it, and as which one.
 pub(super) struct Candidate {
     at: WpadCandidate,
-    url: Option<crate::ScriptLocation>,
+    url: Option<crate::pac_source::ScriptLocation>,
 }
 impl Candidate {
     fn new(at: WpadCandidate, raw: &str) -> Self {
         Self {
             at,
-            url: crate::ScriptLocation::discovered(raw),
+            url: crate::pac_source::ScriptLocation::discovered(raw),
         }
     }
     #[cfg(test)]
     pub(super) fn fixture(at: WpadCandidate, url: String) -> Self {
-        Self::new(at, &crate::SecretText::from(url))
+        Self::new(at, &crate::secret::SecretText::from(url))
     }
     pub(super) fn at(&self) -> WpadCandidate {
         self.at
     }
-    pub(super) fn url(&self) -> Option<&crate::ScriptLocation> {
+    pub(super) fn url(&self) -> Option<&crate::pac_source::ScriptLocation> {
         self.url.as_ref()
     }
 }
@@ -328,7 +326,7 @@ pub(super) type Found = Result<Candidate, WpadFailure>;
 pub(super) fn discover(
     end: &straumr_base::time::Cutoff,
     helpers: &HelperEnvironment,
-    host: Option<&super::script::HostName>,
+    host: Option<&crate::tuning::HostName>,
 ) -> impl Iterator<Item = Found> {
     let domain = move || {
         match host {
@@ -345,11 +343,11 @@ pub(super) fn discover(
     in_order(|| leases(end, helpers), domain)
 }
 fn in_order(
-    leases: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
-    guesses: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
+    leases: impl FnOnce() -> Result<Vec<crate::secret::SecretText>, WpadFailure>,
+    guesses: impl FnOnce() -> Result<Vec<crate::secret::SecretText>, WpadFailure>,
 ) -> impl Iterator<Item = Found> {
     fn each(
-        read: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
+        read: impl FnOnce() -> Result<Vec<crate::secret::SecretText>, WpadFailure>,
         make: fn(crate::model::CandidateIndex) -> WpadCandidate,
     ) -> impl Iterator<Item = Found> {
         std::iter::once_with(read).flat_map(move |list| {

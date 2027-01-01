@@ -4,6 +4,7 @@ use crate::test_dates::validity;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::fault::{ExtensionsRule, TimeRule};
 use crate::x509::{CertSigner, DistinguishedName, SignatureAlgorithm, ToName};
+use straumr_base::time::UnixSecond;
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::algorithm_identifier;
 use straumr_crypto::der::{
@@ -1116,8 +1117,8 @@ fn a_broken_field_of_a_crl_is_named() {
         assert_eq!(read(&issuer, None), Err(refused));
     }
 
-    let from = Time::from_unix(0);
-    let late = Time::from_unix(Time::LAST_UTC_SECOND + 1);
+    let from = Time::from_unix(UnixSecond::new(0));
+    let late = Time::from_unix(Time::LAST_UTC_SECOND.checked_add(1).unwrap());
     let write = |this_update, next_update, date| {
         let mut list = CrlFixture::new(&issuer_dn(), 1.into(), this_update, next_update).unwrap();
         list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
@@ -1292,8 +1293,8 @@ fn wide_numbers_and_external_serials() {
         CrlFixture::new(
             &issuer_dn(),
             number,
-            Time::from_unix(1),
-            Time::from_unix(100),
+            Time::from_unix(UnixSecond::new(1)),
+            Time::from_unix(UnixSecond::new(100)),
         )
     };
     let number = CrlNumber::from_magnitude(&[0xff; 19]);
@@ -1302,7 +1303,7 @@ fn wide_numbers_and_external_serials() {
     assert_eq!(next.magnitude(), &[&[1][..], &[0; 19]].concat());
     let serial = SerialNumber::from_magnitude(&[0xff; 21]);
     let mut builder = make(next.clone()).unwrap();
-    builder.revoke(serial.clone(), Time::from_unix(1), None);
+    builder.revoke(serial.clone(), Time::from_unix(UnixSecond::new(1)), None);
     let list = builder.sign_with_rng(&signer, &mut signing_rng()).unwrap();
     assert_eq!(list.crl_number(), Some(&next));
     assert!(list.contains_serial(&serial));

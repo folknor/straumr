@@ -2,7 +2,7 @@
 /// The local WebSocket endpoint. Clients mask outgoing frames and servers
 /// require incoming frames to be masked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WsRole {
+pub enum Role {
     /// The accepting end.
     Server,
     /// The connecting end.
@@ -34,7 +34,7 @@ pub enum WsFailure {
 
 /// Why a server policy refused a valid WebSocket opening request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WsRefusal {
+pub enum PolicyRefusal {
     /// The Host was outside the allowed names (403).
     Host,
     /// The Origin or its absence was disallowed (403).

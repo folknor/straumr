@@ -22,12 +22,9 @@ use straumr_dial::{
 };
 use straumr_host::stream::poll_stream;
 
-use crate::{
-    ClientOpening, Refusal,
-    driver::opening,
-    error::{ConfigError, ResponseRejected, UrlError},
-    url::WsUrl,
-};
+use crate::driver::opening;
+use crate::opening::client::{ClientOpening, Refusal, ResponseRejected};
+use crate::opening::{ConfigError, UrlError, WsUrl};
 
 /// Failure of one dial, correlated with connector and WebSocket events.
 #[derive(Debug)]
@@ -136,7 +133,7 @@ fn dialer_debug_hides_override() {
 #[test]
 fn upgrade_io_names_the_failed_operation() {
     let error = UpgradeIo::from_stream(None, std::io::Error::other("peer"));
-    let failure = DialError::Io(crate::IoOperation::Read, error);
+    let failure = DialError::Io(crate::transport::IoOperation::Read, error);
     assert_eq!(failure.to_string(), "reading the WebSocket stream failed");
 }
 
@@ -210,7 +207,7 @@ fn a_refused_login_is_told_also_when_the_time_is_over() {
     let dialer = Dialer::new()
         .with_clock(clock.handle())
         .with_connector(Arc::new(Refusing(clock)));
-    let options = crate::ClientHandshake::template();
+    let options = crate::opening::client::ClientHandshake::template();
     let failure = crate::blocking::dial("ws://a.test/", &options, &dialer).err();
     let reason = failure.unwrap().reason;
     assert_eq!(reason.login_refusal(), Some(LoginRefusal::Rejected));
@@ -248,10 +245,8 @@ impl Dialer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            // budget: fixed
             route: Route::Direct(Box::default()),
             clock: None,
-            // budget: fixed
             entropy: Arc::new(OsRng),
             timeout: Timeout::After(Self::DEFAULT_TIMEOUT),
             options: DialOptions::default(),
@@ -318,7 +313,6 @@ impl Dialer {
         policy
             .check_required()
             .map_err(|e| DialError::TlsSetup(ConnectError::setup(e)))?;
-        // budget: fixed
         self.route = Route::Direct(Box::new(Direct(policy)));
         Ok(self)
     }
@@ -463,7 +457,7 @@ impl Dialer {
     fn prepare(
         &self,
         url: &str,
-        handshake: &crate::ClientOptions,
+        handshake: &crate::opening::client::ClientOptions,
         driver: Driver,
     ) -> Result<Opening, DialFailure> {
         let clock = self
@@ -496,8 +490,8 @@ impl Dialer {
         .map_err(|e| DialFailure {
             connection: Some(context.connection().id),
             reason: match e {
-                crate::client::Preparation::Config(e) => DialError::Config(e),
-                crate::client::Preparation::Setup(e) => DialError::ConnectionSetup(e),
+                crate::opening::client::PreparationError::Config(e) => DialError::Config(e),
+                crate::opening::client::PreparationError::Setup(e) => DialError::ConnectionSetup(e),
             },
         })?;
         let target = Target {
@@ -515,7 +509,7 @@ impl Dialer {
     fn open_blocking(
         &self,
         url: &str,
-        handshake: &crate::ClientOptions,
+        handshake: &crate::opening::client::ClientOptions,
     ) -> Result<Opened, DialFailure> {
         if self
             .clock
@@ -535,7 +529,7 @@ impl Dialer {
     async fn open(
         &self,
         url: &str,
-        handshake: &crate::ClientOptions,
+        handshake: &crate::opening::client::ClientOptions,
     ) -> Result<Opened, DialFailure> {
         let opening = self.prepare(url, handshake, Driver::Tokio)?;
         // A TLS driver wakes who last waited for a read when it is closed, and with the last close
@@ -608,8 +602,8 @@ use guard::DialIo;
 
 /// A server checks our side of a TLS 1.3 handshake only after we are done with it.
 /// So what it says then is a failure of TLS too, unlike an end of the stream.
-fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> DialError {
-    use crate::client::AnswerError;
+fn upgrade_error(peer: Option<TlsPeer>, error: crate::driver::opening::AnswerError) -> DialError {
+    use crate::driver::opening::AnswerError;
     match error {
         AnswerError::Io(operation, e)
         | AnswerError::Stopped(operation, crate::driver::HandBack(e, _)) => {
@@ -663,7 +657,7 @@ struct Opened {
     /// The one it was opened on.
     clock: Arc<dyn Clock>,
     driver: crate::driver::Session,
-    protocol: Option<crate::SelectedProtocol>,
+    protocol: Option<crate::opening::client::SelectedProtocol>,
 }
 
 /// The operation that timed out.
@@ -725,7 +719,7 @@ pub enum DialError {
     /// [`crate::ClientHandshake::max_response_head`] or has too many fields.
     Response(ResponseRejected),
     /// The stream broke during the upgrade, or ended.
-    Io(crate::IoOperation, UpgradeIo),
+    Io(crate::transport::IoOperation, UpgradeIo),
     /// The deadline passed during the HTTP upgrade.
     UpgradeTimeout,
     /// The connector timed out before handing over the stream.
@@ -812,7 +806,7 @@ impl fmt::Display for DialError {
             Self::TlsSetup(_) => f.write_str("no TLS session could be prepared"),
             Self::Connector(_) => f.write_str("the connector failed"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
-            Self::Response(e) => f.write_str(e.kind().message()),
+            Self::Response(e) => f.write_str(e.summary()),
             Self::Io(operation, _) => f.write_str(operation.failure()),
             Self::UpgradeTimeout => f.write_str("timed out waiting for the upgrade"),
             Self::ConnectorTimeout(error) => f.write_str(match error.stage() {
@@ -897,13 +891,9 @@ mod tests;
 /// `ws` URL, normalized as in a browser, while the request carries it as it was given. And every
 /// connector, the direct one too, gets a host that the URL standard admits. [`WsUrl`] cannot judge
 /// that itself, since the crate has no IDNA tables without `dial`.
-fn connector_origin(url: &WsUrl) -> Result<straumr_dial::OriginHost, crate::UrlError> {
-    straumr_dial::OriginHost::from_parts(
-        url.scheme().transport().into(),
-        url.web_authority(),
-        url.target(),
-    )
-    .map_err(|_| crate::UrlError::Connector)
+fn connector_origin(url: &WsUrl) -> Result<straumr_dial::OriginHost, crate::opening::UrlError> {
+    straumr_dial::OriginHost::from_parts(url.transport().into(), url.web_authority(), url.target())
+        .map_err(|_| crate::opening::UrlError::Connector)
 }
 
 #[test]

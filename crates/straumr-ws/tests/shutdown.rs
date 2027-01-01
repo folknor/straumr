@@ -155,14 +155,15 @@ fn a_server_ends_its_stream_after_it_has_read_the_close() {
 /// It keeps the stream open for ever, in either role.
 #[test]
 fn a_peer_that_never_ends_the_stream_is_let_go() {
-    for (conn, answer) in [
+    for (mut conn, answer) in [
         (server(), close()),
         (client(), server_frame(8, true, &close_payload(1000, ""))),
     ] {
         let (near, far, _held) = sockets();
         let (near, mut far) = secured(near, far);
         far.write_all(&answer).unwrap();
-        let conn = conn.with_keepalive(Keepalive::new().with_close_timeout(SHORT));
+        let keepalive = Keepalive::new().with_close_timeout(SHORT);
+        conn.set_keepalive(keepalive, conn.last_sample());
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
         let begun = Instant::now();
         ws.shutdown().unwrap();
@@ -178,7 +179,10 @@ fn a_peer_that_never_ends_the_stream_is_let_go() {
 fn an_unanswered_close_still_ends_the_stream() {
     let (near, far, _held) = sockets();
     let (near, mut far) = secured(near, far);
-    let conn = server().with_keepalive(Keepalive::new().with_close_timeout(SHORT));
+    let keepalive = Keepalive::new().with_close_timeout(SHORT);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(keepalive)
+        .server();
     let mut ws = WebSocket::from_upgraded(near, &[], conn);
     assert!(matches!(
         ws.shutdown(),

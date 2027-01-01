@@ -53,6 +53,7 @@ mod locks;
 pub use gather::{PendingEvents, carry, gather, told_after};
 #[doc(hidden)]
 pub use straumr_base::{
+    OperatorError, WithCauses,
     ids::{ClientConnection, JudgementId},
     nothing_locked,
 };

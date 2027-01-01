@@ -3,13 +3,13 @@ use super::*;
 use crate::{OriginHost, tuning::OFFER_TIME};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
-use straumr_base::Lock;
 use straumr_base::time::Timeout;
 use straumr_test_support::{eventually, patience, paused, watched};
 use tokio::{io::DuplexStream, sync::Semaphore};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 mod crowd;
+mod networks;
 
 type Got = Result<(Reservation, bool)>;
 type Caller = Pin<Box<dyn Future<Output = Got> + Send>>;
@@ -29,11 +29,12 @@ struct Steps {
     go: Semaphore,
     ends: Vec<Ends>,
     dials: AtomicUsize,
-    peers: Lock<Vec<DuplexStream>>,
+    peers: std::sync::Mutex<Vec<DuplexStream>>,
     /// Called in the middle of a poll, once the dial may go on.
-    during: Lock<Option<Box<dyn FnOnce() + Send>>>,
+    during: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Called when the next connection is dropped, while it has its room.
-    closing: Lock<Option<Box<dyn FnOnce() + Send>>>,
+    closing: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    changes: straumr_dial::RouteChanges,
 }
 
 struct Io {
@@ -84,12 +85,15 @@ impl crate::ForwardRequest for Prepared {
 }
 
 impl Connector for Steps {
+    fn routes(&self, _: straumr_dial::RouteOrigin<'_>) -> Option<RouteSource<'_>> {
+        Some(RouteSource::of_origin(&self.changes))
+    }
     fn connect(&self, _: Target) -> Connect<'_> {
         let number = self.dials.fetch_add(1, SeqCst);
         let ends = self.ends[number.min(self.ends.len() - 1)];
         Box::pin(async move {
             self.go.acquire().await.unwrap().forget();
-            let during = self.during.lock().take();
+            let during = self.during.lock().unwrap().take();
             if let Some(during) = during {
                 during();
                 // It wakes itself in the poll that it goes on in.
@@ -103,10 +107,10 @@ impl Connector for Steps {
                 Ends::Connects | Ends::Forwards => {}
             }
             let (io, peer) = tokio::io::duplex(4096);
-            self.peers.lock().push(peer);
+            self.peers.lock().unwrap().push(peer);
             let io = Io {
                 inner: io.compat(),
-                closing: self.closing.lock().take(),
+                closing: self.closing.lock().unwrap().take(),
             };
             let mut transport = Transport::origin(io, HttpProtocol::Http2);
             if matches!(ends, Ends::Forwards) {
@@ -154,9 +158,10 @@ impl Scene {
             go: Semaphore::new(0),
             ends: ends.to_vec(),
             dials: AtomicUsize::new(0),
-            peers: Lock::default(),
-            during: Lock::default(),
-            closing: Lock::default(),
+            peers: std::sync::Mutex::default(),
+            during: std::sync::Mutex::default(),
+            closing: std::sync::Mutex::default(),
+            changes: straumr_dial::RouteChanges::new(),
         });
         let mut cfg = Config {
             connector: Arc::<Steps>::clone(&steps),
@@ -254,6 +259,7 @@ fn a_wake_during_the_last_poll_is_heard() {
             pool.checkout(
                 HttpProtocol::Http2,
                 Way::Recorded(Arc::clone(&key), home.clone(), RoutePartition::Shared),
+                Network::default(),
                 None,
                 &end,
             )
@@ -475,11 +481,11 @@ async fn a_caller_can_go_or_come_back_during_the_poll_in_its_place() {
         let scene = Scene::with(&[Ends::Connects], |cfg| {
             cfg.limits.h2_streams(crate::StreamCount(9)).unwrap();
         });
-        let first = Arc::new(Lock::new(Some(scene.parked().await)));
+        let first = Arc::new(std::sync::Mutex::new(Some(scene.parked().await)));
         let second = scene.parked().await;
         let kept = Arc::clone(&first);
-        *scene.steps.during.lock() = Some(Box::new(move || {
-            let caller = kept.lock().take();
+        *scene.steps.during.lock().unwrap() = Some(Box::new(move || {
+            let caller = kept.lock().unwrap().take();
             let Some(mut caller) = caller.filter(|_| !goes) else {
                 return;
             };
@@ -487,11 +493,11 @@ async fn a_caller_can_go_or_come_back_during_the_poll_in_its_place() {
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()));
             assert!(polled.is_pending(), "its work is out");
-            *kept.lock() = Some(caller);
+            *kept.lock().unwrap() = Some(caller);
         }));
         scene.steps.go.add_permits(2);
         within(2, second).await.unwrap();
-        let first = first.lock().take();
+        let first = first.lock().unwrap().take();
         assert_eq!(first.is_none(), goes);
         if let Some(first) = first {
             within(1, first).await.unwrap();
@@ -549,7 +555,7 @@ async fn the_last_to_leave_closes_what_nobody_took_over() {
     let callers = [scene.parked().await, scene.parked().await];
     scene.go();
     paused::pass(OFFER_TIME * 4).await;
-    let mut peer = scene.steps.peers.lock().pop().unwrap();
+    let mut peer = scene.steps.peers.lock().unwrap().pop().unwrap();
     assert!(poll_once(peer.read(&mut [0])).await.is_none());
     drop(callers);
     assert_eq!(poll_once(peer.read(&mut [0])).await.unwrap().unwrap(), 0);
@@ -559,20 +565,20 @@ async fn the_last_to_leave_closes_what_nobody_took_over() {
 #[tokio::test(start_paused = true)]
 async fn who_comes_as_the_last_one_leaves_waits_for_the_room() {
     let scene = Scene::new(&[Ends::Connects]);
-    let came = Arc::new(Lock::new(None));
+    let came = Arc::new(std::sync::Mutex::new(None));
     let mut newcomer = scene.caller();
     let slot = Arc::clone(&came);
-    *scene.steps.closing.lock() = Some(Box::new(move || {
+    *scene.steps.closing.lock().unwrap() = Some(Box::new(move || {
         let polled = newcomer
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()));
-        *slot.lock() = Some((newcomer, polled.map(|got| got.err().map(|e| e.kind()))));
+        *slot.lock().unwrap() = Some((newcomer, polled.map(|got| got.err().map(|e| e.kind()))));
     }));
     let callers = [scene.parked().await, scene.parked().await];
     scene.go();
     paused::pass(OFFER_TIME * 4).await;
     drop(callers);
-    let (newcomer, polled) = came.lock().take().unwrap();
+    let (newcomer, polled) = came.lock().unwrap().take().unwrap();
     assert_eq!(polled, Poll::Pending);
     scene.go();
     within(0, newcomer).await.unwrap();
@@ -613,6 +619,7 @@ fn a_runtime_that_is_gone_strands_nobody() {
         Box::pin(pool.checkout(
             HttpProtocol::Http2,
             Way::Recorded(Arc::clone(&key), home.clone(), shared),
+            Network::default(),
             None,
             &end,
         ))

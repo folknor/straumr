@@ -1,11 +1,8 @@
 //! The streams that a connector hands out.
-use super::proxy_tls::Heard;
-use crate::{
-    FailedRoute, NetworkStream, RouteTaken,
-    route::Way,
-    tls::TlsStream,
-    unclaimed::{Leave, last_words},
-};
+use super::{proxy_tls::Heard, way::Way};
+use crate::error::{FailedRoute, RouteTaken};
+use crate::network::NetworkStream;
+use crate::unclaimed::{Leave, last_words};
 use futures_lite::{AsyncRead, AsyncWrite};
 #[cfg(test)]
 use std::time::Duration;
@@ -14,6 +11,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
+use straumr_dial::tls::TlsStream;
 use straumr_host::socket::TimedSocket;
 
 pub(crate) enum Inner {

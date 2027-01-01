@@ -5,7 +5,9 @@
 use crate::common;
 
 use common::{Ev, client_frame, close_payload, decode_frames, drive, raw, server_frame};
-use straumr_ws::{CloseCode, Connection, Event, Limits, State, WsError, frame::Opcode};
+use straumr_ws::{
+    CloseCode, Connection, ConnectionOptions, Event, Limits, State, WsError, frame::Opcode,
+};
 
 #[test]
 fn test_close_server_initiated_completes() {
@@ -246,7 +248,7 @@ fn protocol_failures_emit_their_close_code() {
         ),
     ];
     for (wire, error, code) in cases {
-        let mut conn = Connection::server().with_limits(small);
+        let mut conn = ConnectionOptions::new().with_limits(small).server();
         let (events, out) = drive(&mut conn, &[&wire], false);
         assert_eq!(events, [Ev::Err(error)]);
         assert_eq!(out, server_frame(0x8, true, &code.to_be_bytes()));

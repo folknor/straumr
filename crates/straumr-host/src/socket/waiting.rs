@@ -1,7 +1,10 @@
 //! What a single wait for a non-blocking socket takes on each system.
 use super::Socket;
 use crate::{
-    stream::{Budget, transport::Pacing},
+    stream::{
+        Budget,
+        transport::{Pacing, Woke},
+    },
     tuning::WAIT_STEP as STEP,
 };
 use rustix::{
@@ -142,13 +145,13 @@ pub(crate) fn poll_failure(error: io::Error) -> io::Error {
 
 /// Waits until `socket` may be ready for what `flags` name, `limit` at most.
 ///
-/// False means that nothing was seen, and it can come back early with that: after a step
+/// It can come back early with [`NothingSeen`](Woke::NothingSeen): after a step
 /// of [`room_step`] if room is among the flags, and where nothing can wait for room, after
 /// a pause of [`Pacing::SOCKET`]. So whoever calls this tries the socket again in either case, and
 /// has the end of its time itself. No clock ends this, so whoever goes by one that may not keep the
-/// system's time gives a short `limit`, such as [`SAMPLE`](crate::SAMPLE), and asks it again. An error or a hangup of the socket counts as ready: the
-/// next attempt says which. The errors are those of `poll`, an interruption included.
-pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Result<bool> {
+/// system's time gives a short `limit`, such as [`SAMPLE`](crate::SAMPLE), and asks it again. An error or a hangup of the socket counts as
+/// [`MaybeReady`](Woke::MaybeReady): the next attempt says which. The errors are those of `poll`, an interruption included.
+pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Result<Woke> {
     let step = if flags.contains(PollFlags::OUT) {
         S::WRITE_STEP
     } else {
@@ -169,9 +172,13 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
         let pace = Pacing::SOCKET.length();
         // real-time: as above.
         std::thread::sleep(limit.saturating_sub(start.elapsed()).min(pace));
-        return Ok(false);
+        return Ok(Woke::NothingSeen);
     }
-    Ok(ready)
+    Ok(if ready {
+        Woke::MaybeReady
+    } else {
+        Woke::NothingSeen
+    })
 }
 
 // A one-shot signal, local to the thread that must reach the socket poll.

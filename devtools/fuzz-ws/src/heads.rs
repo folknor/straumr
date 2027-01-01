@@ -2,49 +2,80 @@
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, HeadReadError, HeadReader, OriginPolicy, RequestRefusal,
-    ServerHandshake,
+    AcceptPolicy, ClientHandshake, ClientOpening, Destination, Fed, NotOpened, OriginPolicy,
+    RequestRefusal, ServerHandshake, ServerOpening,
 };
 
 use crate::url;
 
-/// The resumable reader agrees with the one-shot one.
+/// An opening agrees with the reader of whole heads, however the head is cut.
 fn server_head(data: &[u8], marks: &mut Marks) {
     let Some((&step, bytes)) = data.split_first() else {
         return;
     };
     let step = usize::from(step % 32) + 1;
-    let mut reader = HeadReader::new();
+    let mut opening = ServerOpening::new();
     let mut end = 0;
     let got = loop {
         straumr_fuzz_engine::turn();
-        end = (end + step).min(bytes.len());
-        let r = reader.server(&bytes[..end]);
-        if !matches!(r, Ok(None)) || end == bytes.len() {
-            break r;
+        let piece = &bytes[end..(end + step).min(bytes.len())];
+        end += piece.len();
+        match opening.feed(piece) {
+            Ok(Fed::More(_)) if end == bytes.len() => break Ok(None),
+            Ok(Fed::More(more)) => opening = more,
+            Ok(Fed::Done(requested)) => break Ok(Some((requested, piece.len()))),
+            Err(refused) => break Err(refused),
         }
     };
-    assert_eq!(
-        got,
-        ServerHandshake::from_head(&bytes[..end]).map_err(HeadReadError::Rejected)
-    );
-    if let Ok(Some((h, len))) = got {
-        assert!(len <= end && !h.host().is_empty());
-        marks.reached("request");
-        let mut out = Vec::new();
-        if let Ok(decision) = AcceptPolicy::new().check(&h) {
-            decision.write_response(&mut out);
-            marks.reached("accepted");
-        }
+    let whole = ServerHandshake::from_head(&bytes[..end]);
+    let (requested, last) = match got {
+        Ok(None) => return assert_eq!(whole, Ok(None)),
+        Err(refused) => return assert_eq!(whole, Err(refused)),
+        Ok(Some(found)) => found,
+    };
+    let (h, len) = whole.unwrap().unwrap();
+    assert!(requested.handshake() == &h);
+    assert!(len <= end && !h.host().is_empty());
+    marks.reached("request");
+    let accepted = requested.accept(&AcceptPolicy::new());
+    assert_eq!(accepted.is_ok(), AcceptPolicy::new().check(&h).is_ok());
+    if let Ok(accepted) = accepted {
+        assert!(accepted.leftover.len() < last);
+        assert_eq!(accepted.leftover, &bytes[len..end]);
+        marks.reached("accepted");
     }
 }
 
 fn client_head(data: &[u8], marks: &mut Marks) {
-    let client = ClientHandshake::with_nonce(*b"the sample nonce")
-        .with_protocols(&["chat", "v2"])
-        .unwrap();
-    let one_shot = client.verify_head(data).map_err(HeadReadError::Rejected);
-    assert_eq!(one_shot, client.reader().read(data));
+    let handshake = || {
+        ClientHandshake::with_nonce(*b"the sample nonce")
+            .with_protocols(&["chat", "v2"])
+            .unwrap()
+    };
+    let client = handshake();
+    let one_shot = client.verify_head(data);
+    let opening = ClientOpening::new(handshake(), Destination::new("a", "/").unwrap()).unwrap();
+    // The first byte tells where it is cut, whatever else it is.
+    let cut = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
+    let fed = match opening.feed(&data[..cut]) {
+        Ok(Fed::More(more)) => more.feed(&data[cut..]).map(|fed| (fed.done(), data.len())),
+        other => other.map(|fed| (fed.done(), cut)),
+    };
+    match (&one_shot, fed) {
+        (Ok(None), Ok((None, _))) => {}
+        (Ok(Some((answer, len))), Ok((Some(opened), end))) => {
+            let straumr_ws::OpeningResponse::Opened { protocol } = answer else {
+                panic!("opened by a refusal")
+            };
+            assert_eq!(opened.protocol.as_deref(), *protocol);
+            assert_eq!(opened.leftover, &data[*len..end]);
+        }
+        (Ok(Some((answer, _))), Err(NotOpened::Refused(refusal))) => {
+            assert_eq!(answer, &straumr_ws::OpeningResponse::Refused(refusal));
+        }
+        (Err(whole), Err(NotOpened::Response(cut))) => assert_eq!(*whole, cut),
+        (whole, cut) => panic!("{whole:?} {cut:?}"),
+    }
     if let Ok(Some((straumr_ws::OpeningResponse::Opened { protocol }, len))) = one_shot {
         assert!(protocol.is_none_or(|p| p == "chat" || p == "v2"));
         let start = data[..len - 4]

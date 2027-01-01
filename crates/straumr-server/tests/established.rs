@@ -203,8 +203,8 @@ straumr_test_support::isolated_test!(
 
 fn run_a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
     let _capture = process_events::listen();
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
-    let stranger = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
+    let stranger = Identity::self_signed_loopback(&["localhost"]).unwrap();
     for kind in [
         Kind::Simple,
         Kind::Threads,
@@ -298,7 +298,7 @@ fn run_a_handshake_that_is_done_too_late_is_not_told() {
     const EDGE: u64 = 40;
     const STRIDE: u64 = 16;
     let _capture = process_events::listen();
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
     let client = trusting(ClientPolicy::public().tls13_only(), &identity);
     for kind in [Kind::Threads, Kind::Tokio] {
         /// How often the clock is still asked before it jumps, and how often it has.

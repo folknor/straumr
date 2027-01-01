@@ -13,8 +13,7 @@ The crate reports nothing and starts no threads.
 
 Use this crate directly for deadlines, randomness and wiping, to mark errors from your own TLS implementation
 as described below, to let your own errors be shown within those of straumr, or to name the types of the numbers in diagnostic events, which are in `ids`.
-The crypto, TLS, HTTP core, HTTP client, server, WebSocket, proxy and SFTP crates also
-re-export `WithCauses` at their roots.
+Every crate of the family with errors exports `OperatorError` and `WithCauses` at its root.
 
 ## Try-only limits
 
@@ -85,16 +84,19 @@ The clock supplies the sleep future. The system and Tokio implementations live i
 
 ## Printing an error with its causes
 
-An error of straumr describes one layer and has its cause in `source()`. `WithCauses` prints
-the whole chain, separated by `: `, for any error:
+An error of straumr describes one layer and has its cause in `source()`. Two types print the whole
+chain of any error, separated by `: `. Who reads it decides which:
 
 ```rust
-fn report(error: &dyn std::error::Error) {
+fn report(error: &(dyn std::error::Error + 'static)) {
+    // A log: one escaped line of bounded length, which quotes nobody.
+    eprintln!("{}", straumr_base::OperatorError::new(error));
+    // Whoever may read all that is in it.
     eprintln!("{}", straumr_base::WithCauses(error));
 }
 ```
 
-Any error in a chain that is not straumr's prints whatever its author wrote.
+In the second, any error that is not straumr's prints whatever its author wrote.
 
 ## An error that the peer explains
 
@@ -148,7 +150,9 @@ release:
   that is taken out of order, or with one of another crate held, ends the process with a message on
   standard error, and so does code of others that would run with one held.
 - `base64` writes Base64 into whatever the caller has for it, and reads the canonical form alone.
-- `calendar` turns a date into days since 1970 and back, and knows which dates exist.
+- `calendar` has types for a date, a time of day and a day counted from 1970, and knows which dates exist.
+  `time::UnixSecond` is a second of that count, and `time::UnixTime` a point within one, as a
+  `time::WallClock` tells it.
 
 ## License
 

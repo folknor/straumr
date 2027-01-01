@@ -1109,7 +1109,7 @@ async fn an_interruption_is_no_error_to_http2() {
         }
     }
     let info = ContextInfo::default();
-    let socket = Socket {
+    let socket = TaskWire {
         tcp: Below::Nothing,
         stream: Fickle(false),
         cfg: &Config::default(),
@@ -1156,7 +1156,7 @@ async fn h2_eviction_is_visible_before_notification() {
     ));
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
-    let socket = Socket {
+    let socket = TaskWire {
         tcp: Below::Nothing,
         stream: tokio::io::duplex(1).0,
         cfg: &cfg,
@@ -1200,7 +1200,7 @@ async fn idle_buffers_go_once_a_read_has_to_wait() {
     use tokio::io::AsyncWriteExt as _;
     let info = ContextInfo::default();
     let (mut peer, stream) = tokio::io::duplex(16);
-    let mut socket = Socket {
+    let mut socket = TaskWire {
         tcp: Below::Nothing,
         stream,
         cfg: &Config::default(),

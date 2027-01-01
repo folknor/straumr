@@ -99,7 +99,7 @@ fn start(at: At, app: App) -> Served {
     start_with(at, app, |_| {})
 }
 fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
-    let identity = tls.then(|| Identity::self_signed(&["localhost"]).unwrap());
+    let identity = tls.then(|| Identity::self_signed_loopback(&["localhost"]).unwrap());
     let acceptor = identity.clone().map(|id| Acceptor::new(id).unwrap());
     let (listener, addr) = support::loopback();
     let (tx, events) = mpsc::sync_channel(256);
@@ -1133,7 +1133,7 @@ fn a_hook_offers_what_its_server_speaks() {
     let all = [By::Opening, By::Itself].map(|by| settings.map(|http2| (by, http2)));
     for (by, http2) in all.into_iter().flatten() {
         let on = http2.is_some();
-        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
         let acceptor = Acceptor::new(identity.clone()).unwrap();
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), |req| async move {

@@ -10,6 +10,7 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::time::UnixSecond;
 use straumr_pki::x509::{Certificate, Time, Validity};
 use straumr_server::model::{ServerIdentityStage as Stage, ServerSecurity, ServerTransport};
 use straumr_server::telemetry::Event;
@@ -74,7 +75,7 @@ fn on_threads(
     let listeners = [(); 2].map(|()| TcpListener::loopback());
     let addrs = [0, 1].map(|at: usize| listeners[at].local_addr().unwrap());
     let [plain, secure] = listeners;
-    let acceptor = Acceptor::new(Identity::self_signed(&[]).unwrap()).unwrap();
+    let acceptor = Acceptor::new(Identity::self_signed_loopback(&[]).unwrap()).unwrap();
     let (tx, events) = mpsc::sync_channel(4);
     let mut server = web::blocking::Server::new(App::default())
         .tcp(plain)
@@ -129,7 +130,7 @@ fn on_tokio(
         let plain = tokio::net::TcpListener::loopback();
         let secure = tokio::net::TcpListener::loopback();
         let addrs = [plain.local_addr().unwrap(), secure.local_addr().unwrap()];
-        let acceptor = Acceptor::new(Identity::self_signed(&[]).unwrap()).unwrap();
+        let acceptor = Acceptor::new(Identity::self_signed_loopback(&[]).unwrap()).unwrap();
         let listeners = [
             runtime::Listener::Tcp(plain),
             runtime::Listener::Tls(secure, acceptor),
@@ -262,13 +263,13 @@ fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
 
 const DAY: u64 = 86400;
 /// Certificates of one test alone, by the end of their validity.
-fn told(not_after: u64) -> Vec<Stage> {
+fn told(not_after: UnixSecond) -> Vec<Stage> {
     seen(|event| match event {
         Event::ServerIdentityAges {
             stage,
             not_after: at,
             ..
-        } if at == i128::from(not_after) => Some(stage),
+        } if at == not_after => Some(stage),
         _ => None,
     })
 }
@@ -281,17 +282,18 @@ straumr_test_support::isolated_test!(
 fn run_an_acceptor_says_that_its_certificate_ages() {
     let _capture = process_events::listen();
     // For a hundred days.
-    let identity = |from: u64| {
-        let end = from + 100 * DAY;
+    let identity = |from: UnixSecond| {
+        let end = from.checked_add(100 * DAY).unwrap();
         let validity = Validity::new(Time::from_unix(from), Time::from_unix(end)).unwrap();
         let (cert, key) = Certificate::loopback_server(&validity, &[]).unwrap();
         let identity = Identity::from_pem(&cert.to_pem(), &key.to_pkcs8_pem()).unwrap();
         (identity, end)
     };
     let clock = HandClock::new();
-    let at = |unix: u64| clock.date(Some(Duration::from_secs(unix)));
-    let begun = 1_800_000_000;
-    let ((first, end), (second, later)) = (identity(begun), identity(begun + DAY));
+    let at = |unix: Option<UnixSecond>| clock.date(Some(unix.unwrap().into()));
+    let begun = UnixSecond::new(1_800_000_000);
+    let next = begun.checked_add(DAY).unwrap();
+    let ((first, end), (second, later)) = (identity(begun), identity(next));
     let config = |identity: &Identity, alpn: &[&[u8]]| {
         let config = ServerConfig::builder(ServerPolicy::public(), identity.clone());
         let config = config.alpn(alpn.iter().map(|name| name.to_vec()).collect());
@@ -317,11 +319,11 @@ fn run_an_acceptor_says_that_its_certificate_ages() {
         assert!(acceptor.accept(socket, Duration::ZERO).is_err());
     };
 
-    at(begun + 50 * DAY);
+    at(begun.checked_add(50 * DAY));
     let acceptor = Acceptor::with_config(&config(&first, both)).unwrap();
     handshake(&acceptor);
     assert_eq!(told(end), []);
-    at(end - 9 * DAY);
+    at(end.checked_sub(9 * DAY));
     handshake(&acceptor);
     handshake(&acceptor.clone());
     assert_eq!(told(end), [Stage::Ending]);
@@ -332,7 +334,7 @@ fn run_an_acceptor_says_that_its_certificate_ages() {
     assert_eq!(told(end), [Stage::Ending]);
 
     // Nobody serves this one: the snapshot is old.
-    at(later + 1);
+    at(later.checked_add(1));
     acceptor.replace(&now, &config(&second, both)).unwrap_err();
     assert_eq!(told(later), []);
     handshake(&acceptor);
@@ -370,7 +372,7 @@ fn run_an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
             })
             .count()
     };
-    let identity = || Identity::self_signed(&[]).unwrap();
+    let identity = || Identity::self_signed_loopback(&[]).unwrap();
     let config = ServerConfig::builder(ServerPolicy::public(), identity());
     #[cfg(feature = "h2")]
     let config = config.alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
@@ -397,13 +399,13 @@ fn run_a_clock_that_fails_is_no_failure_of_the_acceptor() {
     struct Broken(AtomicBool);
     // own clock: its calendar panics.
     impl straumr_server::WallClock for Broken {
-        fn unix(&self) -> Option<Duration> {
+        fn unix(&self) -> Option<straumr_base::time::UnixTime> {
             self.0.store(true, SeqCst);
             panic!("test panic of a clock")
         }
     }
     let _capture = process_events::listen();
-    let identity = Identity::self_signed(&[]).unwrap();
+    let identity = Identity::self_signed_loopback(&[]).unwrap();
     let config = ServerConfig::builder(ServerPolicy::public(), identity.clone());
     let clock = Arc::new(Broken(AtomicBool::new(false)));
     let config = config

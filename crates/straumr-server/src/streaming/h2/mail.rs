@@ -8,7 +8,7 @@ use super::StreamId;
 use crate::{
     BodyError, Phase, UploadLimit,
     exchange::BLOCK,
-    locks::{BellLock, MailLock},
+    locks::{MailBellLock, MailLock},
     pace::{self, Pace},
     streaming::upload::UploadState,
     streaming::{body::Feed, reply::CheckedTrailers},
@@ -29,14 +29,14 @@ use straumr_http_core::h2::conn::ReplyHead;
 
 /// Rung by the mail of each stream that has something for the connection.
 #[derive(Default)]
-pub(super) struct Bell(BellLock<Rung>);
+pub(super) struct MailBell(MailBellLock<Rung>);
 #[derive(Default)]
 struct Rung {
     /// Each at most once, which its mail sees to.
     streams: Vec<StreamId>,
     owner: Option<CallerWaker>,
 }
-impl Bell {
+impl MailBell {
     fn ring(&self, stream: StreamId) {
         let mut rung = self.0.lock();
         rung.streams.push(stream);
@@ -97,7 +97,7 @@ pub(super) struct Look {
 
 pub(super) struct Mail {
     stream: StreamId,
-    bell: Arc<Bell>,
+    bell: Arc<MailBell>,
     pub state: Arc<UploadState>,
     clock: Arc<dyn Clock>,
     inner: MailLock<Inner>,
@@ -161,7 +161,7 @@ impl Inner {
 impl Mail {
     pub fn new(
         stream: StreamId,
-        bell: Arc<Bell>,
+        bell: Arc<MailBell>,
         state: Arc<UploadState>,
         clock: Arc<dyn Clock>,
         pace: straumr_base::time::Timeout,

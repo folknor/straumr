@@ -38,8 +38,8 @@ use straumr_base::time::{Clock, Sleep};
 use straumr_test_support::{join_woken, patience, paused, watched};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message,
-    OwnedCloseFrame, PreparedMessage, RequestRefusal, WsError,
+    AcceptPolicy, ClientHandshake, CloseCode, Connection, ConnectionOptions, Error, Keepalive,
+    Limits, Message, OwnedCloseFrame, PreparedMessage, RequestRefusal, WsError,
     tokio::{self as ws, RecvHalf, SendHalf, WebSocket},
 };
 use tokio::{
@@ -433,7 +433,7 @@ async fn test_async_read_that_says_it_was_put_off_is_no_silence() {
     }
     let (stream, later) = (Eager::default(), Arc::<AtomicBool>::default());
     let idle = Keepalive::new().with_idle_timeout(Duration::from_secs(1));
-    let conn = Connection::server().with_keepalive(idle);
+    let conn = ConnectionOptions::new().with_keepalive(idle).server();
     let io = Later(stream.clone(), Arc::clone(&later));
     let mut ws = WebSocket::from_upgraded(io, &[], conn).unwrap();
     let mut receive = pin!(ws.recv());

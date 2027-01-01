@@ -13,7 +13,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_base::time::{Clock, Sleep, WallClock};
+use straumr_base::time::{Clock, Sleep, UnixSecond, UnixTime, WallClock};
 use straumr_host::SystemClock;
 use straumr_test_wait::{PAUSE, until};
 
@@ -155,8 +155,8 @@ type Asked = Box<dyn Fn(&HandClock) + Send + Sync>;
 
 struct Hand {
     now: Instant,
-    /// The time since 1970, if it knows.
-    unix: Option<Duration>,
+    /// The time by the calendar, if it knows.
+    unix: Option<UnixTime>,
     sleeps: HashMap<usize, (Instant, Arc<Waker>)>,
     readings: usize,
     /// What passes before each reading.
@@ -170,9 +170,9 @@ struct Hand {
 }
 
 impl HandClock {
-    const DATE: Option<Duration> = Some(Duration::from_secs(crate::UnixValidity::CHECK_AT));
+    const DATE: UnixSecond = crate::UnixValidity::CHECK_AT;
 
-    fn made_of(now: Instant, unix: Option<Duration>, asked: Option<Asked>) -> Self {
+    fn made_of(now: Instant, unix: Option<UnixTime>, asked: Option<Asked>) -> Self {
         Self {
             hand: Arc::new(straumr_base::time::TimeSource::new(Mutex::new(Hand {
                 now,
@@ -190,16 +190,16 @@ impl HandClock {
     }
 
     pub fn at(now: Instant) -> Arc<Self> {
-        Arc::new(Self::made_of(now, Self::DATE, None))
+        Arc::new(Self::made_of(now, Some(Self::DATE.into()), None))
     }
 
     pub fn new() -> Arc<Self> {
         Self::at(Instant::now())
     }
 
-    /// Its calendar begins at this time since 1970.
-    pub fn dated(unix: Duration) -> Arc<Self> {
-        Arc::new(Self::made_of(Instant::now(), Some(unix), None))
+    /// Its calendar begins at this time.
+    pub fn dated(unix: impl Into<UnixTime>) -> Arc<Self> {
+        Arc::new(Self::made_of(Instant::now(), Some(unix.into()), None))
     }
 
     /// Its calendar does not know the time.
@@ -227,7 +227,7 @@ impl HandClock {
     pub fn asked(asked: impl Fn(&Self) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self::made_of(
             Instant::now(),
-            Self::DATE,
+            Some(Self::DATE.into()),
             Some(Box::new(asked)),
         ))
     }
@@ -238,7 +238,7 @@ impl HandClock {
     }
 
     /// Set the calendar, or take it away.
-    pub fn date(&self, unix: Option<Duration>) {
+    pub fn date(&self, unix: Option<UnixTime>) {
         self.hand.lock().unwrap().unix = unix;
     }
 
@@ -549,7 +549,7 @@ impl Clock for HandClock {
 }
 
 impl WallClock for HandClock {
-    fn unix(&self) -> Option<Duration> {
+    fn unix(&self) -> Option<UnixTime> {
         self.hand.lock().unwrap().unix
     }
 }
@@ -793,9 +793,12 @@ mod tests {
 
     #[test]
     fn explicit_calendar_and_skew_bounds() {
-        assert_eq!(HandClock::at(Instant::now()).unix(), HandClock::DATE);
+        assert_eq!(
+            HandClock::at(Instant::now()).unix(),
+            Some(HandClock::DATE.into())
+        );
         assert_eq!(HandClock::undated().unix(), None);
-        let clock = HandClock::dated(Duration::MAX);
+        let clock = HandClock::dated(UnixSecond::MAX);
         clock.advance(SECOND);
         assert_eq!(clock.unix(), None);
         assert!(catch_unwind(|| SkewedClock::new(|| Duration::MAX).now()).is_err());
@@ -803,13 +806,13 @@ mod tests {
 
     #[test]
     fn setting_the_hand_moves_the_calendar_too() {
-        let clock = HandClock::dated(SECOND);
+        let clock = HandClock::dated(UnixSecond::new(1));
         let start = clock.time();
         clock.set((start + SECOND).on(clock.base()).unwrap());
-        assert_eq!(clock.unix(), Some(SECOND * 2));
+        assert_eq!(clock.unix(), Some(UnixSecond::new(2).into()));
         clock.set(start.on(clock.base()).unwrap());
-        assert_eq!(clock.unix(), Some(SECOND));
-        clock.date(Some(Duration::MAX));
+        assert_eq!(clock.unix(), Some(UnixSecond::new(1).into()));
+        clock.date(Some(UnixSecond::MAX.into()));
         clock.advance(SECOND);
         assert_eq!(clock.unix(), None);
     }

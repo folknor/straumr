@@ -651,16 +651,18 @@ fn tls12_stapled_ocsp_revoked() {
     stapled_refusal(V12, response, REVOKED, Reason::Revoked);
 }
 
+use straumr_base::time::UnixSecond;
+
 /// A wall clock that reads the scripted seconds in turn, then the last one
 /// for ever.
-struct ScriptedClock(std::sync::Mutex<(Vec<Option<u64>>, usize)>);
+struct ScriptedClock(std::sync::Mutex<(Vec<Option<UnixSecond>>, usize)>);
 
 impl ScriptedClock {
-    fn new(readings: &[Option<u64>]) -> Arc<Self> {
+    fn new(readings: &[Option<UnixSecond>]) -> Arc<Self> {
         Arc::new(Self(std::sync::Mutex::new((readings.to_vec(), 0))))
     }
 
-    fn script(&self, readings: &[Option<u64>]) {
+    fn script(&self, readings: &[Option<UnixSecond>]) {
         *self.0.lock().unwrap() = (readings.to_vec(), 0);
     }
 
@@ -671,11 +673,11 @@ impl ScriptedClock {
 
 // own clock: each reading is one of a list.
 impl crate::tls::WallClock for ScriptedClock {
-    fn unix(&self) -> Option<core::time::Duration> {
+    fn unix(&self) -> Option<straumr_base::time::UnixTime> {
         let mut script = self.0.lock().unwrap();
         let at = script.1.min(script.0.len() - 1);
         script.1 += 1;
-        script.0[at].map(core::time::Duration::from_secs)
+        script.0[at].map(Into::into)
     }
 }
 
@@ -725,8 +727,8 @@ fn client12_before_the_flight(
 
 const STAPLES: [Staple12; 3] = [Staple12::Unannounced, Staple12::LeftOut, Staple12::Sent];
 
-fn valid() -> u64 {
-    fixture_time().to_unix_checked().unwrap()
+fn valid() -> UnixSecond {
+    fixture_time().unix_second()
 }
 
 /// Chain, staple and verifier are judged at one reading of the clock, so
@@ -738,7 +740,7 @@ fn tls12_chain_staple_and_verifier_share_one_reading() {
         let verifier = Arc::new(Seen::default());
         let (mut client, records) = client12_before_the_flight(staple, &clock, &verifier);
         // The clock goes back, then fails.
-        clock.script(&[Some(valid()), Some(valid() - 86_400), None]);
+        clock.script(&[Some(valid()), valid().checked_sub(86_400), None]);
         client.feed(&records.concat()).unwrap();
         assert!(client.pending_output() > 0, "{staple:?}: no answer");
         let time = Some(Time::from_unix(valid()));
@@ -779,7 +781,7 @@ fn tls12_chain_that_expires_before_the_judgement_is_refused() {
         let (mut client, records) = client12_before_the_flight(staple, &clock, &verifier);
         client.feed(&records[..2].concat()).unwrap();
         let expired = crate::test_dates::expired();
-        clock.script(&[Some(expired.to_unix_checked().unwrap())]);
+        clock.script(&[Some(expired.unix_second())]);
         assert_eq!(
             why(client.feed(&records[2..].concat())),
             Fault::positioned(Reason::Expired, crate::tls::ChainIndex(0)),

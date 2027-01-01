@@ -1,8 +1,6 @@
 use super::*;
-use crate::driver::{
-    Goodbye, HandBack, Output,
-    port::{Heard, Input, Port},
-};
+use crate::driver::port::{Heard, Input, Port};
+use crate::driver::{Goodbye, HandBack, Output};
 
 /// The stream supplies its own waits. Session deadlines are still checked
 /// between calls. No optional read is made after losing output.
@@ -64,7 +62,7 @@ impl<S: BoundedIo, F: FnMut(&mut S, Goodbye) -> io::Result<()>> Port for Blockin
                 Input::Watch => read_until_loss(call),
                 Input::Past => read_past_loss(call),
             })
-            .unwrap_or_else(|e| (Err(e), None));
+            .unwrap_or_else(|error| (Err(error.into()), None));
         let read = ReadFeedback::blocked(
             self.calls.interruptions.observe(result),
             &mut self.calls.read,
@@ -83,10 +81,14 @@ impl<S: BoundedIo, F: FnMut(&mut S, Goodbye) -> io::Result<()>> Port for Blockin
         op: OutputOp,
         bytes: &[u8],
     ) -> Result<Output<usize>, HandBack> {
-        let result = self.calls.write.within_io(limit, || match op {
-            OutputOp::Write => self.stream.write(bytes),
-            OutputOp::Flush => self.stream.flush().map(|()| 0),
-        });
+        let result = self
+            .calls
+            .write
+            .within(limit, || match op {
+                OutputOp::Write => self.stream.write(bytes),
+                OutputOp::Flush => self.stream.flush().map(|()| 0),
+            })
+            .unwrap_or_else(|error| Err(error.into()));
         Output::blocked(
             self.calls
                 .interruptions
@@ -98,7 +100,8 @@ impl<S: BoundedIo, F: FnMut(&mut S, Goodbye) -> io::Result<()>> Port for Blockin
         let result = self
             .calls
             .write
-            .within_io(limit, || (self.end)(self.stream, goodbye));
+            .within(limit, || (self.end)(self.stream, goodbye))
+            .unwrap_or_else(|error| Err(error.into()));
         Output::blocked(
             self.calls.interruptions.observe(result),
             &mut self.calls.write,

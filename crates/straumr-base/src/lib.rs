@@ -62,7 +62,7 @@ pub use count::{BadCount, Transfer};
 #[doc(hidden)]
 pub use line::{Line, write_escaped};
 #[doc(hidden)]
-pub use lock::{Lock, Locks, Rank, Ranked, RankedGuard, Signal, nothing_locked};
+pub use lock::{Exclusive, Locks, Rank, Ranked, RankedGuard, Signal, nothing_locked};
 pub use peer::SaidByPeer;
 #[doc(hidden)]
 pub use shown::Vouch;

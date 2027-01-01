@@ -237,7 +237,7 @@ required_tests = [
 lib_tests = true
 tests = ["conformance", "diagnostics", "in_process", "last_answers", "runtime", "suite", "tls"]
 skip = [
-    "admission::", "coding::", "router::", "stub::", "web::compress::", "streaming::concurrency::", "streaming::park::",
+    "admission::", "coding::", "router::", "stub::", "web::compress::", "streaming::concurrency::", "blocking::park::",
 ]
 parallel = { budget = 32 }
 
@@ -595,7 +595,7 @@ name = "tls-no-test-switches"
 pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
 except = ['#\[cfg\(all\(feature = "system-trust", any\(windows, target_os = "macos", test\)\)\)\]']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs"]
 region = "code"
 multiline = true
 message = "put #[cfg(test)] at the left margin, on an item of its own, or tests run another TLS than ships"
@@ -608,7 +608,7 @@ message = "put #[cfg(test)] at the left margin, on an item of its own, or tests 
 name = "tls-no-test-trait-impls"
 pattern = '^#\[cfg\([^\]]*\btest\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:unsafe\s+)?impl\b[^{;]*\bfor\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs"]
 region = "code"
 multiline = true
 message = "give tests an inherent function in place of the impl of a trait that production code does not have"
@@ -1541,7 +1541,7 @@ allow_marker = "// own wake:"
 allow_marker_above = 1
 message = "use wake or wake_all of straumr_base::wakers, or say with // own wake: on the line above why this runs no code of others"
 
-# A lock that is poisoned turns one panic into one of everybody who comes after it. `Lock`
+# A lock that is poisoned turns one panic into one of everybody who comes after it. `Ranked`
 # takes no notice, which is right for what these crates keep in one. The one place where
 # poison means something says so. Those of async-lock know no poison.
 [[textlint]]
@@ -1555,7 +1555,7 @@ region = "code"
 test_code = "skip"
 allow_marker = "// poison:"
 allow_marker_above = 1
-message = "use Lock and Signal of straumr_base, or say with // poison: on the line above what the poison is for"
+message = "use lock_classes! and Signal of straumr_base, or Exclusive for what nobody shares, or say with // poison: on the line above what the poison is for"
 
 # Debug builds check in which order locks are taken, and that code of others runs with none held,
 # but only for locks that have a place in it.
@@ -1949,7 +1949,7 @@ message = "use straumr_base::base64"
 
 [[textlint]]
 name = "core-foundation-owner"
-pattern = '\bfn\s+(?:CFArrayGetCount|CFArrayGetTypeID|CFArrayGetValueAtIndex|CFDataCreate|CFDictionaryGetCount|CFDictionaryGetValue|CFEqual|CFErrorGetCode|CFErrorGetDomain|CFGetTypeID|CFNumberGetTypeID|CFPropertyListCreateWithData|CFRelease|CFStringCreateWithBytes)\s*\('
+pattern = '\bfn\s+(?:CFArrayGetCount|CFArrayGetTypeID|CFArrayGetValueAtIndex|CFBooleanGetTypeID|CFDataCreate|CFDataGetTypeID|CFDictionaryGetCount|CFDictionaryGetTypeID|CFDictionaryGetValue|CFEqual|CFErrorGetCode|CFErrorGetDomain|CFGetTypeID|CFNumberGetTypeID|CFStringGetTypeID|CFPropertyListCreateWithData|CFRelease|CFStringCreateWithBytes)\s*\('
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-base/src/cf.rs"]
@@ -1966,12 +1966,13 @@ region = "code"
 test_code = "skip"
 message = "use straumr_base::calendar"
 
-# Not adopted: a rule that a `cfg` with `target_os` in crates/straumr-proxy/src/pac/ stands
-# only on `mod` lines, enum variants and match arms. pac/mod.rs is where the engine of the
-# system and our own part ways, so its fields, its functions and the statements that choose
-# between the two have one rightly, and all of those would need the marker. Nor can a
-# pattern tell an enum variant from a field. The sweeps for Windows and macOS compile what
-# each `cfg` leaves.
+# Not adopted: a rule that a `cfg` with `target_os` stands only on `mod` lines in the modules of
+# crates/straumr-proxy/src that decide by the platform: `system`, `pac`, `pac_source`, `work`,
+# `helpers` and `environment`. Some of what they have is for one system alone and would be dead code
+# on the others, so a field, a function or a constant has a `cfg` rightly. The modules that go by
+# what these say have none, by `proxy-platform-owners`. Nor is there a build script that gives the
+# conditions names of its own: nobody could tell by those which systems a line is for. The sweeps
+# for Windows and macOS compile what each `cfg` leaves.
 
 # The status that asks for a proxy login has a name. The tests of the login
 # spell the number out.
@@ -2135,6 +2136,141 @@ region = "code"
 test_code = "skip"
 message = "above the root of a layer is the whole crate: name what is used from crate"
 
+# The layers of straumr-proxy, in the order that its lib.rs gives. A module names an item by the module
+# that owns it, one `use` for each, so that a path shows the layer. `proxy-names-the-owner` holds that,
+# and the others can go by `crate::MODULE` alone.
+[[textlint]]
+name = "proxy-names-the-owner"
+pattern = '\bcrate::(?:\{|\*|[A-Z]|(?:entropy|straumr_\w+)\b|[a-z]\w*(?:\(|;|,|::<|\s+as\b))|(?:[^\w\s]|\breturn)\s*\bcrate::[a-z]\w*\s*[)\]}]|\buse crate(?:;|\s+as\b)|\buse (?:super::)+(?:\*|\{[^;]*?\*)|\bsuper::(?:super\b|\{[^;]*?\bsuper::)'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/lib.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs", "crates/straumr-proxy/src/**/tests/**", "crates/straumr-proxy/src/**/*_tests.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "name the module that owns the item, each in a use of its own, and what a file takes from its parent: see the order in crates/straumr-proxy/src/lib.rs"
+
+# Every file that no other layer names, so that a new one is held to the most until it has a place.
+[[textlint]]
+name = "proxy-layer-words"
+pattern = '\bcrate::(?:host|matching|credentials|proxy|target|bypass|routing|pac_source|auth|handshake|drive|environment|work|helpers|system|pac|resolver|network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/host.rs", "crates/straumr-proxy/src/matching.rs", "crates/straumr-proxy/src/matching/**/*.rs", "crates/straumr-proxy/src/credentials.rs", "crates/straumr-proxy/src/proxy.rs", "crates/straumr-proxy/src/target.rs", "crates/straumr-proxy/src/bypass.rs", "crates/straumr-proxy/src/routing.rs", "crates/straumr-proxy/src/pac_source.rs", "crates/straumr-proxy/src/pac_source/**/*.rs", "crates/straumr-proxy/src/auth/**/*.rs", "crates/straumr-proxy/src/handshake.rs", "crates/straumr-proxy/src/handshake/**/*.rs", "crates/straumr-proxy/src/drive.rs", "crates/straumr-proxy/src/environment.rs", "crates/straumr-proxy/src/work.rs", "crates/straumr-proxy/src/work/**/*.rs", "crates/straumr-proxy/src/helpers.rs", "crates/straumr-proxy/src/helpers/**/*.rs", "crates/straumr-proxy/src/system/**/*.rs", "crates/straumr-proxy/src/pac/**/*.rs", "crates/straumr-proxy/src/resolver.rs", "crates/straumr-proxy/src/resolver/**/*.rs", "crates/straumr-proxy/src/network.rs", "crates/straumr-proxy/src/unclaimed.rs", "crates/straumr-proxy/src/logins.rs", "crates/straumr-proxy/src/logins/**/*.rs", "crates/straumr-proxy/src/down.rs", "crates/straumr-proxy/src/down/**/*.rs", "crates/straumr-proxy/src/connector.rs", "crates/straumr-proxy/src/connector/**/*.rs", "crates/straumr-proxy/src/error.rs", "crates/straumr-proxy/src/error/**/*.rs", "crates/straumr-proxy/src/http.rs", "crates/straumr-proxy/src/http/**/*.rs", "crates/straumr-proxy/src/lib.rs", "crates/straumr-proxy/src/testing.rs"]
+region = "code"
+test_code = "skip"
+message = "words and values know nothing of proxies: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-endpoints"
+pattern = '\bcrate::(?:auth|handshake|drive|environment|work|helpers|system|pac|resolver|network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/host.rs", "crates/straumr-proxy/src/matching.rs", "crates/straumr-proxy/src/matching/**/*.rs", "crates/straumr-proxy/src/credentials.rs", "crates/straumr-proxy/src/proxy.rs", "crates/straumr-proxy/src/target.rs", "crates/straumr-proxy/src/bypass.rs", "crates/straumr-proxy/src/routing.rs", "crates/straumr-proxy/src/pac_source.rs", "crates/straumr-proxy/src/pac_source/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "an endpoint knows neither the protocols nor where settings come from: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-protocols"
+pattern = '\bcrate::(?:environment|work|helpers|system|pac|resolver|network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/auth/**/*.rs", "crates/straumr-proxy/src/handshake.rs", "crates/straumr-proxy/src/handshake/**/*.rs", "crates/straumr-proxy/src/drive.rs"]
+region = "code"
+test_code = "skip"
+message = "the protocols with a proxy know no settings, no network and no connector: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-work"
+pattern = '\bcrate::(?:system|pac|resolver|network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/environment.rs", "crates/straumr-proxy/src/work.rs", "crates/straumr-proxy/src/work/**/*.rs", "crates/straumr-proxy/src/helpers.rs", "crates/straumr-proxy/src/helpers/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "blocking work does not know what it is for: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-system"
+pattern = '\bcrate::(?:pac|resolver|network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/system/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/system/**/tests.rs"]
+region = "code"
+test_code = "skip"
+message = "the settings of a platform know neither the engines of scripts nor the resolver: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-pac"
+pattern = '\bcrate::(?:resolver|network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/pac/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/pac/**/tests.rs", "crates/straumr-proxy/src/pac/**/tests/**", "crates/straumr-proxy/src/pac/**/*_tests.rs"]
+region = "code"
+test_code = "skip"
+message = "the engines of scripts do not know the resolver: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-resolver"
+pattern = '\bcrate::(?:network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/resolver.rs", "crates/straumr-proxy/src/resolver/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/resolver/**/tests.rs"]
+region = "code"
+test_code = "skip"
+message = "finding routes knows nothing of taking them: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-memory"
+pattern = '\bcrate::(?:connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/network.rs", "crates/straumr-proxy/src/unclaimed.rs", "crates/straumr-proxy/src/logins.rs", "crates/straumr-proxy/src/logins/**/*.rs", "crates/straumr-proxy/src/down.rs", "crates/straumr-proxy/src/down/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/logins/**/tests.rs", "crates/straumr-proxy/src/down/**/tests.rs"]
+region = "code"
+test_code = "skip"
+message = "what is known of logins, proxies and the network knows no connector: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-connector"
+pattern = '\bcrate::(?:http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/connector.rs", "crates/straumr-proxy/src/connector/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/connector/**/tests.rs"]
+region = "code"
+test_code = "skip"
+message = "the connector knows no HTTP client: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-errors"
+pattern = '\bcrate::(?:auth|handshake|drive|environment|work|helpers|system|pac|resolver|network|unclaimed|logins|down|connector|http)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/error.rs", "crates/straumr-proxy/src/error/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/error/**/tests.rs"]
+region = "code"
+test_code = "skip"
+message = "an error is told in the words of the first two layers: see the order in crates/straumr-proxy/src/lib.rs"
+
+[[textlint]]
+name = "proxy-layer-root"
+pattern = '\bsuper::'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/*.rs", "crates/straumr-proxy/src/auth/mod.rs", "crates/straumr-proxy/src/pac/mod.rs", "crates/straumr-proxy/src/system/mod.rs"]
+exclude = ["crates/straumr-proxy/src/testing.rs"]
+region = "code"
+test_code = "skip"
+message = "above the root of a layer are all of them: name the module that owns the item"
+
+# Which engine or which settings there are is decided in `pac/engine`, `pac_source` and `system`, and
+# whoever goes by the answer does not ask for the platform again.
+[[textlint]]
+name = "proxy-platform-owners"
+pattern = '\bcfg(?:_attr)?\s*!?\s*[\[({][^;{]*?\b(?:target_os|target_family|windows|unix)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/connector.rs", "crates/straumr-proxy/src/connector/**/*.rs", "crates/straumr-proxy/src/logins.rs", "crates/straumr-proxy/src/logins/**/*.rs", "crates/straumr-proxy/src/down.rs", "crates/straumr-proxy/src/down/**/*.rs", "crates/straumr-proxy/src/http.rs", "crates/straumr-proxy/src/http/**/*.rs", "crates/straumr-proxy/src/resolver.rs", "crates/straumr-proxy/src/resolver/**/*.rs", "crates/straumr-proxy/src/handshake.rs", "crates/straumr-proxy/src/handshake/**/*.rs", "crates/straumr-proxy/src/routing.rs"]
+exclude = ["crates/straumr-proxy/src/connector/**/tests.rs", "crates/straumr-proxy/src/logins/**/tests.rs", "crates/straumr-proxy/src/down/**/tests.rs", "crates/straumr-proxy/src/resolver/**/tests.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "let pac_source, pac::engine or system decide by the platform, and go by what they say"
+
 # One byte budget for a whole head takes several limits, and a copy forgets one.
 [[textlint]]
 name = "http1-head-budget-owner"
@@ -2231,6 +2367,29 @@ region = "code"
 test_code = "skip"
 require_live_paths = true
 message = "connection code must use the streaming service contract and cannot depend on the application or router"
+
+# What both servers use, such as the poller, the wait of a socket and the admission, knows
+# nothing of the streaming server above it. Its tests are held to that too. An import of the whole
+# crate would bring the module along without its name.
+[[textlint]]
+name = "server-streaming-boundary"
+pattern = '\b(?:crate|super)\s*::\s*(?:\{\s*(?:[^;]*[\s{,])?)?streaming\b|\bcrate\s*::\s*(?:\{(?:[^;]*[\s{,])?)?\*'
+paths = ["crates/straumr-server/src/**/*.rs"]
+exclude = ["crates/straumr-server/src/lib.rs", "crates/straumr-server/src/streaming.rs", "crates/straumr-server/src/streaming/**/*.rs", "crates/straumr-server/src/web.rs", "crates/straumr-server/src/web/**/*.rs"]
+require_live_paths = true
+region = "code"
+multiline = true
+message = "what the blocking server uses too cannot depend on the streaming one: move the shared part below both"
+
+# The `Debug` of an event is for logs, and an `io::Error` can hold an error of the
+# application with a secret in its text.
+[[textlint]]
+name = "server-event-errors"
+pattern = '^\s+(?:pub )?\w+: (?:Option<|Arc<|std::|sync::)*io::Error\b'
+paths = ["crates/straumr-server/src/events/**/*.rs"]
+require_live_paths = true
+region = "code"
+message = "give the event a Reported, whose Debug shows no text of a foreign error"
 
 # A 503 for want of a worker or a place has to say so to the listener and to layers.
 # `From<Refusal> for Reply` keeps the reason, and `Reply::late` is about time.
@@ -2421,7 +2580,7 @@ message = "a layer uses only those before it, by the module that owns the item: 
 name = "tests-in-modules"
 pattern = '^#\[(?:::tokio::)?test\]'
 require_live_paths = true
-paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
+paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs", "crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
 exclude = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/src/**/*_tests.rs"]
 region = "code"
 message = "put it into `mod tests`, or into a file tests.rs or *_tests.rs"
@@ -2464,8 +2623,84 @@ paths = ["crates/straumr-proxy/src/**/*.rs"]
 exclude = ["crates/straumr-proxy/src/tuning.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs", "crates/straumr-proxy/src/pac/script/cache/tests/*.rs"]
 region = "code"
 test_code = "skip"
-except = ['\bconst (?:UNICODE|REQUEST_TARGET|NTLM|ALWAYS_SIGN|EXTENDED_SESSION_SECURITY|TARGET_INFO|VERSION|KEY_128|KEY_56|FLAGS|ERROR_FILE_NOT_FOUND|ERROR_IO_PENDING|UTF8): u32\b']
+except = ['\bconst (?:UNICODE|REQUEST_TARGET|NTLM|ALWAYS_SIGN|EXTENDED_SESSION_SECURITY|TARGET_INFO|VERSION|KEY_128|KEY_56|FLAGS|ERROR_FILE_NOT_FOUND|ERROR_IO_PENDING|WINHTTP_FOUND_NO_SCRIPT|UTF8): u32\b']
 message = "declare proxy bounds and defaults in crates/straumr-proxy/src/tuning.rs"
+
+# The modules of straumr-ws are layers, and lib.rs has their order: what all share, the engine, the
+# openings, and the drivers. Whatever is not named here as belonging to a later one is shared, so a new
+# file is held to the strictest rule. What lib.rs exports under a short name is not to be used by it.
+[[textlint]]
+name = "ws-layer-shared"
+pattern = '\bcrate::(?:engine|opening|driver|blocking|tokio|dial|locks)\b|\bcrate::(?:\{|\*|[A-Z])|\buse\s+crate\s+as\b|\bcrate::(?:frame\b|[a-z_]+\s*(?:[;,({}]|\bas\b))|\bsuper\b'
+except = ['^\s*use crate::(?:budget|memory|model|reports|telemetry|transport|tuning);$']
+require_live_paths = true
+paths = ["crates/straumr-ws/src/**/*.rs"]
+exclude = [
+    "crates/straumr-ws/src/lib.rs", "crates/straumr-ws/src/engine/**", "crates/straumr-ws/src/opening/**", "crates/straumr-ws/src/driver/**",
+    "crates/straumr-ws/src/blocking.rs", "crates/straumr-ws/src/blocking/**", "crates/straumr-ws/src/tokio.rs", "crates/straumr-ws/src/tokio/**",
+    "crates/straumr-ws/src/dial.rs", "crates/straumr-ws/src/dial/**", "crates/straumr-ws/src/locks.rs",
+]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-ws/src/lib.rs"
+
+# The engine offers the drivers of this crate no more than it offers anybody's, so it makes nothing
+# visible to the crate alone.
+[[textlint]]
+name = "ws-layer-engine"
+pattern = '\b(?:crate|super)::(?:opening|driver|blocking|tokio|dial|locks)\b|\bpub\(\s*(?:in\s+)?crate\s*\)|\bsuper::super\b|\bcrate::(?:\{|\*|[A-Z])|\buse\s+crate\s+as\b|\bcrate::(?:frame\b|[a-z_]+\s*(?:[;,({}]|\bas\b))'
+except = ['^\s*use crate::(?:budget|memory|model|reports|telemetry|transport|tuning|engine);$']
+require_live_paths = true
+paths = ["crates/straumr-ws/src/engine/**/*.rs"]
+exclude = ["crates/straumr-ws/src/**/tests.rs", "crates/straumr-ws/src/**/tests/**"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-ws/src/lib.rs"
+
+[[textlint]]
+name = "ws-layer-opening"
+pattern = '\b(?:crate|super)::(?:driver|blocking|tokio|dial|locks)\b|\bsuper::super\b|\bcrate::(?:\{|\*|[A-Z])|\buse\s+crate\s+as\b|\bcrate::(?:frame\b|[a-z_]+\s*(?:[;,({}]|\bas\b))'
+except = ['^\s*use crate::(?:budget|memory|model|reports|telemetry|transport|tuning|engine|opening);$']
+require_live_paths = true
+paths = ["crates/straumr-ws/src/opening/**/*.rs"]
+exclude = ["crates/straumr-ws/src/**/tests.rs", "crates/straumr-ws/src/**/tests/**"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-ws/src/lib.rs"
+
+# There super is the root of the crate.
+[[textlint]]
+name = "ws-layer-root"
+pattern = '\bsuper\b'
+require_live_paths = true
+paths = ["crates/straumr-ws/src/*/mod.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-ws/src/lib.rs"
+
+[[textlint]]
+name = "ws-names-what-it-uses"
+pattern = '\buse\s+(?:super::)+(?:\*|\{[^}]*\*)'
+require_live_paths = true
+paths = ["crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
+exclude = ["crates/straumr-ws/src/**/tests.rs", "crates/straumr-ws/src/**/tests/**"]
+region = "code"
+test_code = "skip"
+message = "name what the file uses"
+
+# What a peer or a send makes grow is reserved against a limit and wiped where it is given up, in one
+# place. The rule goes by the names of calls.
+[[textlint]]
+name = "ws-growth-owner"
+pattern = '\.(?:try_)?reserve(?:_exact)?\(|\bwith_capacity\(|\.(?:extend|extend_from_slice|append|push|push_str|to_vec|to_owned|to_string|resize|collect|repeat|concat|join)\b|\b(?:String|Vec|Box|Arc)(?:::<[^;=]*>)?::(?:from|extend|extend_from_slice|append|push|push_str|resize)\(|\b(?:format|vec)!'
+require_live_paths = true
+paths = ["crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
+exclude = ["crates/straumr-ws/src/**/tests.rs", "crates/straumr-ws/src/**/tests/**"]
+region = "code"
+test_code = "skip"
+allow_marker = "// configured:"
+allow_marker_above = 1
+message = "grow it by a Grant of crates/straumr-ws/src/memory.rs, or say with // configured: on the line above what bounds it without any peer"
 
 # Wire widths from RFC 6455 stay with the frame codec.
 [[textlint]]

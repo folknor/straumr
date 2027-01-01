@@ -8,9 +8,13 @@ use crate::common;
 
 use common::{Ev, client_frame, drive, server_frame};
 use straumr_ws::{
-    AcceptPolicy, Acceptor, CloseCode, Connection, Event, HeadReader, Keepalive, Limits, Millis,
-    OriginPolicy, RequestRefusal, ServerHandshake, WsError, accept, frame,
+    AcceptPolicy, CloseCode, Connection, ConnectionOptions, Event, Keepalive, Limits, Millis,
+    OriginPolicy, RequestRefusal, ServerHandshake, ServerOpening, SubprotocolFault, WsError, frame,
 };
+
+fn accept(wire: &[u8]) -> Result<Option<straumr_ws::Accepted<'_>>, RequestRefusal> {
+    common::accept(&AcceptPolicy::new(), wire)
+}
 
 trait ReplaceHost {
     fn replace_host(&self, host: &str) -> Vec<u8>;
@@ -85,19 +89,15 @@ fn test_attack_cswsh_same_origin_forms_accepted() {
     assert!(accept(&request("")).unwrap().is_some());
     let strict = AcceptPolicy::new().with_origins(OriginPolicy::same_origin().allow_missing(false));
     assert_eq!(
-        Acceptor::with_policy(strict)
-            .accept(&request(""))
-            .unwrap_err(),
-        straumr_ws::HeadReadError::Rejected(RequestRefusal::Policy(
-            straumr_ws::PolicyRefusal::Origin
-        ))
+        common::accept(&strict, &request("")).unwrap_err(),
+        RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin)
     );
 }
 
 #[test]
 fn test_attack_cswsh_two_origins_refused() {
     let wire = request("Origin: https://chat.example\r\nOrigin: https://evil.example\r\n");
-    assert_eq!(accept(&wire).unwrap_err(), RequestRefusal::InvalidOrigin);
+    assert_eq!(accept(&wire).unwrap_err(), RequestRefusal::RepeatedOrigin);
 }
 
 // T-3: request smuggling through a body on the upgrade request.
@@ -160,48 +160,38 @@ fn test_attack_slow_head_bytewise_matches_one_shot() {
     let mut wire =
         request(&"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n".repeat(200));
     wire.extend_from_slice(b"\x81\x80\x00\x00\x00\x00");
-    let one_shot = ServerHandshake::from_head(&wire).unwrap().unwrap();
-    let mut reader = HeadReader::new();
-    let mut found = None;
-    for end in 1..=wire.len() {
-        if let Some(f) = reader.server(&wire[..end]).unwrap() {
-            found = Some(f);
-            break;
-        }
+    let (one_shot, len) = ServerHandshake::from_head(&wire).unwrap().unwrap();
+    let mut opening = ServerOpening::new();
+    for byte in wire[..len - 1].chunks(1) {
+        opening = common::more(opening.feed(byte).unwrap());
     }
-    assert_eq!(found.unwrap(), one_shot);
+    let requested = opening.feed(&wire[len - 1..]).unwrap().done().unwrap();
+    assert!(requested.handshake() == &one_shot);
+    let accepted = requested.accept(&AcceptPolicy::new()).unwrap();
+    assert_eq!(accepted.leftover, &wire[len..]);
 }
 
 #[test]
 fn test_attack_slow_head_oversized_refused_431() {
     // 16 KiB with no blank line, one byte per read.
     let mut wire = b"GET / HTTP/1.1\r\n".to_vec();
-    while wire.len() < AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD {
+    while wire.len() < straumr_ws::ServerOpening::DEFAULT_MAX_REQUEST_HEAD {
         wire.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
     }
-    let mut acceptor = Acceptor::new();
-    let mut result = Ok(None);
-    for end in 1..=wire.len() {
-        result = acceptor.accept(&wire[..end]);
-        if result.is_err() {
-            break;
+    let mut opening = ServerOpening::new();
+    let mut read = 0;
+    let refused = loop {
+        match opening.feed(&wire[read..=read]) {
+            Ok(fed) => opening = common::more(fed),
+            Err(refused) => break refused,
         }
-    }
-    assert!(matches!(
-        result.unwrap_err(),
-        straumr_ws::HeadReadError::Rejected(RequestRefusal::HeadTooLarge(_))
-    ));
-}
-
-#[test]
-fn test_attack_slow_head_shrunk_buffer_refused() {
-    let wire = request("");
-    let mut reader = HeadReader::new();
-    assert_eq!(reader.server(&wire[..30]).unwrap(), None);
+        read += 1;
+    };
     assert_eq!(
-        reader.server(&wire[..10]).unwrap_err(),
-        straumr_ws::HeadReadError::BufferShrank
+        read,
+        straumr_ws::ServerOpening::DEFAULT_MAX_REQUEST_HEAD - 1
     );
+    assert!(matches!(refused, RequestRefusal::HeadTooLarge(_)));
 }
 
 // T-14: unsolicited Pong flood.
@@ -304,11 +294,7 @@ fn test_attack_dns_rebinding_foreign_host_refused_403() {
         .with_hosts(&["chat.example"])
         .unwrap();
     let wire = request("").replace_host("attacker.example");
-    let straumr_ws::HeadReadError::Rejected(e) =
-        Acceptor::with_policy(policy).accept(&wire).unwrap_err()
-    else {
-        panic!("fresh reader reported buffer misuse");
-    };
+    let e = common::accept(&policy, &wire).unwrap_err();
     assert_eq!(
         (e, e.status()),
         (
@@ -322,10 +308,16 @@ fn test_attack_dns_rebinding_foreign_host_refused_403() {
 
 #[test]
 fn test_attack_header_flood_refused() {
-    let many = "Sec-WebSocket-Protocol: p\r\n".repeat(65);
+    let many: String = (0..1000)
+        .map(|i| format!("Sec-WebSocket-Protocol: {i}\r\n"))
+        .take(ServerHandshake::MAX_PROTOCOLS + 36)
+        .collect();
     assert_eq!(
         accept(&request(&many)).unwrap_err(),
-        RequestRefusal::InvalidProtocol
+        RequestRefusal::InvalidProtocol(SubprotocolFault::TooMany {
+            count: ServerHandshake::MAX_PROTOCOLS + 1,
+            limit: ServerHandshake::MAX_PROTOCOLS
+        })
     );
     // Offers are ignored, so only the head's budget bounds them.
     let offers = "Sec-WebSocket-Extensions: e\r\n".repeat(1000);
@@ -335,7 +327,7 @@ fn test_attack_header_flood_refused() {
     ));
     let huge = format!(
         "X-Pad: {}\r\n",
-        "a".repeat(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD)
+        "a".repeat(straumr_ws::ServerOpening::DEFAULT_MAX_REQUEST_HEAD)
     );
     assert!(matches!(
         accept(&request(&huge)).unwrap_err(),
@@ -439,17 +431,17 @@ fn test_attack_slow_message_idle_and_close_hang_time_out() {
         .with_message_timeout(Duration::from_secs(10))
         .with_idle_timeout(Duration::from_secs(60))
         .with_close_timeout(Duration::from_secs(5));
-    let mut slow = Connection::server().with_keepalive(k);
+    let mut slow = ConnectionOptions::new().with_keepalive(k).server();
     let _on_time_result = slow.on_time(Millis(0));
     let _feed_result = slow.feed(&client_frame(0x2, false, b"1"));
     drop(slow.poll());
     // A driver ticks after every read: the message's clock starts here.
     let _on_time_result = slow.on_time(Millis(1));
     assert_eq!(slow.on_time(Millis(10_001)), Err(WsError::MessageTimeout));
-    let mut idle = Connection::server().with_keepalive(k);
+    let mut idle = ConnectionOptions::new().with_keepalive(k).server();
     let _on_time_result = idle.on_time(Millis(0));
     assert_eq!(idle.on_time(Millis(60_000)), Err(WsError::IdleTimeout));
-    let mut hang = Connection::server().with_keepalive(k);
+    let mut hang = ConnectionOptions::new().with_keepalive(k).server();
     let _on_time_result = hang.on_time(Millis(0));
     hang.close(CloseCode::NORMAL).unwrap();
     let _on_time_result = hang.on_time(Millis(1));
@@ -461,7 +453,9 @@ fn test_attack_slow_message_idle_and_close_hang_time_out() {
 
 #[test]
 fn test_attack_slow_consumer_refused_at_budget_close_still_fits() {
-    let mut conn = Connection::server().with_limits(Limits::new().with_max_output(4096));
+    let mut conn = ConnectionOptions::new()
+        .with_limits(Limits::new().with_max_output(4096))
+        .server();
     while conn.send_binary(&[0; 100]).is_ok() {}
     assert_eq!(
         conn.send_binary(&[0; 100]),
@@ -545,16 +539,18 @@ fn test_attack_invalid_utf8_fails_1007() {
 
 #[test]
 fn test_attack_extreme_arguments_never_panic() {
-    let mut conn = Connection::server().with_limits(
-        Limits::new()
-            .try_with_max_frame(u64::MAX)
-            .unwrap()
-            .with_max_message(u64::MAX)
-            .with_max_output(0)
-            .try_with_input_buffer(Limits::MAX_INPUT_BUFFER)
-            .unwrap()
-            .with_retain(usize::MAX),
-    );
+    let mut conn = ConnectionOptions::new()
+        .with_limits(
+            Limits::new()
+                .try_with_max_frame(u64::MAX)
+                .unwrap()
+                .with_max_message(u64::MAX)
+                .with_max_output(0)
+                .try_with_input_buffer(Limits::MAX_INPUT_BUFFER)
+                .unwrap()
+                .with_retain(usize::MAX),
+        )
+        .server();
     assert!(conn.commit(usize::MAX).is_err());
     assert!(conn.advance_output(usize::MAX).is_err());
     let _on_time_result = conn.on_time(Millis(u64::MAX));
@@ -607,7 +603,7 @@ fn test_attack_debug_and_display_leak_no_payload() {
     ] {
         assert!(!e.contains("secret"));
     }
-    let message = straumr_ws::PreparedMessage::text("secret");
+    let message = straumr_ws::PreparedMessage::new("secret", &Default::default()).unwrap();
     assert!(format!("{message:?}").len() < 200);
 }
 

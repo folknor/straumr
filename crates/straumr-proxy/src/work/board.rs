@@ -5,6 +5,12 @@
 //! be parked for as long as its owner likes, and holds up nobody. A semaphore or an
 //! asynchronous mutex wakes one waiter, and as long as that one does not come, all others sleep
 //! beside what is free.
+//!
+//! The places for blocking calls in `straumr-dial/src/offload.rs` look like the same thing and are
+//! not. There a place that is given back is handed to the first who waits, in the order of asking, and a
+//! future that is not polled keeps it. What a caller holds here it has taken itself, in no order,
+//! which the test `whoever_does_not_come_leaves_it_to_the_others` below is about. One home for both
+//! would have to have both rules.
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct WatchId(u64);
 

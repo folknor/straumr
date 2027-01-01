@@ -1,5 +1,6 @@
 //! Protocol, login and caller errors.
-use super::*;
+use std::fmt;
+use straumr_http_core::HttpRule;
 /// What the proxy sent that breaks its protocol or exceeds a handshake limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

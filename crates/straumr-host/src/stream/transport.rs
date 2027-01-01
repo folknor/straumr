@@ -20,10 +20,11 @@ use std::{
     time::Duration,
 };
 use straumr_base::{
+    ids::TransportId,
     panics::Contained,
     time::{Clock, Deadline},
 };
-pub use vain::Vain;
+pub use vain::{Vain, Woke};
 
 /// The direction of a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +37,7 @@ pub enum Way {
 /// The end of one wait of a transport, from [`TransportWaits::until`].
 #[derive(Clone, Debug)]
 pub struct Until {
-    transport: Arc<()>,
+    transport: TransportId,
     end: Deadline,
     own: Own,
     way: Way,
@@ -51,7 +52,7 @@ impl Until {
         Mark {
             call,
             saved: Some(Kept {
-                transport: Arc::clone(&self.transport),
+                transport: self.transport,
                 way: self.way,
                 own: self.own,
             }),
@@ -66,7 +67,7 @@ impl Until {
 
     fn check(&self, waits: &TransportWaits, way: Way) {
         assert!(
-            self.way == way && Arc::ptr_eq(&self.transport, &waits.0),
+            self.way == way && self.transport == waits.0,
             "a wait belongs to one transport and direction"
         );
     }
@@ -121,11 +122,11 @@ pub trait Watch {
     }
 
     /// Waits until there may be input, or room for output that found none, or until
-    /// `end`. True says that there may be some, and false that nothing but time has passed. It
-    /// may come back before `end` with that, after a while of its own choice, and whoever waits
-    /// tries both again. False without a wait makes the thread spin. An error is final, except
+    /// `end`. It may come back before `end` with [`NothingSeen`](Woke::NothingSeen), after a while
+    /// of its own choice, and whoever waits tries both again. That without a wait makes the
+    /// thread spin. An error is final, except
     /// [`Interrupted`](ErrorKind::Interrupted), which is one more way to come back early.
-    fn wait(&self, end: Deadline) -> io::Result<bool>;
+    fn wait(&self, end: Deadline) -> io::Result<Woke>;
 }
 
 /// The waits of one blocking transport, for whoever makes such a transport. With it a
@@ -136,8 +137,17 @@ pub trait Watch {
 /// [`no_room`](Self::no_room), also while the waits are
 /// [suspended](Self::suspended). What that promises, and what it asks of a stream on
 /// the way, is said at [`without_waiting`](super::without_waiting).
-#[derive(Default)]
-pub struct TransportWaits(Arc<()>);
+///
+/// Each has a number of its own and no other transport of the process ever gets that, so an error
+/// that somebody keeps means no transport made later. It is no `Clone`: two of them that share a
+/// number would be one transport to every call.
+pub struct TransportWaits(TransportId);
+
+impl Default for TransportWaits {
+    fn default() -> Self {
+        Self(TransportId::next())
+    }
+}
 
 impl fmt::Debug for TransportWaits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -149,14 +159,14 @@ impl TransportWaits {
     /// The [`WouldBlock`](ErrorKind::WouldBlock) of a write or a flush.
     #[must_use]
     pub fn no_room(&self) -> io::Error {
-        io::Error::new(ErrorKind::WouldBlock, NoRoom(Arc::clone(&self.0), None))
+        io::Error::new(ErrorKind::WouldBlock, NoRoom(self.0, None))
     }
 
     /// Whether no call may wait now. One that would says `WouldBlock` at once, after a
     /// real attempt.
     #[must_use]
     pub fn suspended(&self) -> bool {
-        suspension::suspended(&self.0)
+        suspension::suspended(self.0)
     }
 
     /// Until when a call may wait whose own timeout ends at `own`. `clock` is that of
@@ -199,7 +209,7 @@ impl TransportWaits {
     pub(super) fn until_by(&self, way: Way, own: Own, clock: &Arc<dyn Clock>) -> Until {
         own.end().check(clock.as_ref());
         let mut until = Until {
-            transport: std::sync::Arc::clone(&self.0),
+            transport: self.0,
             end: own.end(),
             own,
             way,
@@ -207,12 +217,12 @@ impl TransportWaits {
             mark: None,
             inherited: false,
         };
-        if let Some(mark) = suspension::inherited(&self.0) {
+        if let Some(mark) = suspension::inherited(self.0) {
             until.mark = mark;
             until.inherited = true;
             return until;
         }
-        until.own = bounds::goes_on(&self.0, way, until.own);
+        until.own = bounds::goes_on(self.0, way, until.own);
         let mut plan = plan::Plan::new(until);
         bounds::find(|bound, call| {
             let end = bound.cutoff.project(clock).end();
@@ -230,10 +240,7 @@ impl TransportWaits {
     #[must_use]
     pub fn no_room_by(&self, until: &Until) -> io::Error {
         until.check(self, Way::Write);
-        io::Error::new(
-            ErrorKind::WouldBlock,
-            NoRoom(Arc::clone(&self.0), until.mark.clone()),
-        )
+        io::Error::new(ErrorKind::WouldBlock, NoRoom(self.0, until.mark.clone()))
     }
 
     /// The [`WouldBlock`](ErrorKind::WouldBlock) of a read that has found nothing.
@@ -264,13 +271,10 @@ impl TransportWaits {
     /// neither direction can go on, whatever the timeout of the read is.
     pub fn no_input(&self, until: &Until, watch: impl FnOnce() -> Box<dyn Watch>) {
         until.check(self, Way::Read);
-        suspension::leave(&self.0, || Silence {
+        suspension::leave(self.0, || Silence {
             end: until.end,
             mark: until.mark.clone(),
             watch: Contained::new(watch()),
         });
     }
 }
-
-#[cfg(test)]
-pub(super) use call::Opportunity;

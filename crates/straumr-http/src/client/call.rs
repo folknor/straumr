@@ -66,23 +66,26 @@ impl Client {
         let deadline = total.within(cfg.connect_timeout.get());
         let end = deadline.end();
         let preferred = cfg.protocol.preferred(host.scheme());
-        let (address, mut connector, routing): (_, Arc<dyn Connector>, _) = match route {
+        let (address, mut connector, source): (_, Arc<dyn Connector>, _) = match route {
             Route::Configured(addr) => (
                 addr,
                 Arc::clone(&cfg.connector),
-                cfg.connector.router(host.routing_origin()),
+                cfg.connector.routes(host.routing_origin()),
             ),
             Route::Localhost => (None, Arc::new(Tcp), None),
             Route::Loopback(addr) => (Some(addr.socket()), Arc::new(Tcp), None),
         };
+        let changes = source.map(RouteSource::changes);
         let mut way = Way::Recorded(Arc::clone(&origin), home.clone(), RoutePartition::Shared);
         // The first checkout tells the pool what the connector said.
-        if let Some(routing) = routing {
+        if let Some(source) = source
+            && let Some(router) = source.router()
+        {
             call.stage = Some(ConnectStage::Pool);
             let view = host.route_path();
             let question = Question {
                 path: view.url().path().into(),
-                changes: routing.changes(),
+                changes: source.changes(),
             };
             let recalled = self
                 .pool
@@ -100,7 +103,7 @@ impl Client {
             call.stage = Some(ConnectStage::Connector);
             let routed = home
                 .run(async {
-                    held_to(&deadline, routing.router().route(&view, &deadline))
+                    held_to(&deadline, router.route(&view, &deadline))
                         .await
                         .map_err(Error::from)
                 })
@@ -115,9 +118,11 @@ impl Client {
         let (stream, ticket) = loop {
             call.stage = Some(ConnectStage::Pool);
             call.dial = None;
-            let checkout = self
-                .pool
-                .checkout(preferred, way.take_answer(), after, &deadline);
+            // Of this moment, so that it shares no dial from before a change that it came after.
+            let network = Network::of(changes);
+            let checkout =
+                self.pool
+                    .checkout(preferred, way.take_answer(), network, after, &deadline);
             let checkout = in_time(total, &deadline, checkout.await)?;
             let ticket = match checkout {
                 Checkout::Reused(r) => {

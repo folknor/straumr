@@ -20,7 +20,7 @@ use crate::common;
 use common::{Ev, client_frame, drive, split};
 use proptest::prelude::*;
 use straumr_ws::{
-    Connection, Event, Limits, WsError,
+    Connection, ConnectionOptions, Event, Limits, WsError,
     frame::{FrameHeader, Opcode, apply_mask},
 };
 
@@ -231,9 +231,10 @@ proptest! {
         frame_limit in prop_oneof![Just(1u64 << 20), 125u64..400],
     ) {
         let limits = Limits::new().try_with_max_frame(frame_limit).unwrap().try_with_send_frame(frame_limit).unwrap();
-        let mut client = straumr_test_ws::client(seed).with_limits(limits);
+        let mut client = straumr_test_ws::client(seed);
+        client.set_limits(limits);
         let wire = send_all(&mut client, &msgs);
-        let mut server = Connection::server().with_limits(limits);
+        let mut server = ConnectionOptions::new().with_limits(limits).server();
         let (events, _) = drive(&mut server, &split(&wire, &cuts), false);
         prop_assert_eq!(events, expected(&msgs));
     }
@@ -308,7 +309,7 @@ proptest! {
                 break;
             }
         }
-        let mut server = Connection::server().with_limits(limits);
+        let mut server = ConnectionOptions::new().with_limits(limits).server();
         let (events, _) = drive(&mut server, &[&wire], false);
         match verdict {
             Ok(()) => prop_assert_eq!(events, vec![Ev::Binary(vec![7; usize::try_from(total).unwrap()])]),
@@ -363,8 +364,8 @@ proptest! {
             // Lifted entirely: a hostile length must still cost nothing.
             _ => Limits::new().try_with_max_frame(u64::MAX).unwrap().with_max_message(u64::MAX),
         };
-        let mut conn = if client { straumr_test_ws::client([1; 32]) } else { Connection::server() }
-            .with_limits(limits);
+        let mut conn = if client { straumr_test_ws::client([1; 32]) } else { Connection::server() };
+        conn.set_limits(limits);
         let _ = drive(&mut conn, &split(&input, &cuts), eof);
     }
 
@@ -375,7 +376,7 @@ proptest! {
         eof in any::<bool>(),
     ) {
         let limits = Limits::new().try_with_max_frame(u64::MAX).unwrap().with_max_message(u64::MAX);
-        let mut conn = Connection::server().with_limits(limits);
+        let mut conn = ConnectionOptions::new().with_limits(limits).server();
         let _ = drive(&mut conn, &split(&input, &cuts), eof);
     }
 
@@ -386,8 +387,8 @@ proptest! {
         eof in any::<bool>(),
     ) {
         let limits = Limits::new().try_with_max_frame(200).unwrap().with_max_message(600);
-        let mut a = Connection::server().with_limits(limits);
-        let mut b = Connection::server().with_limits(limits);
+        let mut a = ConnectionOptions::new().with_limits(limits).server();
+        let mut b = ConnectionOptions::new().with_limits(limits).server();
         let whole = drive(&mut a, &[&input], eof);
         let pieces = drive(&mut b, &split(&input, &cuts), eof);
         prop_assert_eq!(whole, pieces);
@@ -517,23 +518,28 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(common::MODEL_CASES))]
 
     #[test]
-    fn prop_head_reader_matches_from_head_for_every_cut(
+    fn prop_server_opening_matches_from_head_for_every_cut(
         wire in head_bytes(),
         cuts in prop::collection::vec(1usize..40, 1..20),
     ) {
-        let mut reader = straumr_ws::HeadReader::new();
-        let mut end = 0;
-        let mut got = None;
-        for step in cuts.iter().cycle().take(wire.len() + 1) {
-            end = (end + step).min(wire.len());
-            let r = reader.server(&wire[..end]);
-            if !matches!(r, Ok(None)) || end == wire.len() {
-                got = Some(r);
-                break;
+        let mut opening = straumr_ws::ServerOpening::new();
+        let mut rest = &wire[..];
+        let mut read = 0;
+        let mut steps = cuts.iter().cycle();
+        let got = loop {
+            let (piece, behind) = rest.split_at((*steps.next().unwrap()).min(rest.len()));
+            (rest, read) = (behind, read + piece.len());
+            match opening.feed(piece) {
+                Ok(straumr_ws::Fed::More(_)) if rest.is_empty() => break Ok(None),
+                Ok(straumr_ws::Fed::More(more)) => opening = more,
+                Ok(straumr_ws::Fed::Done(requested)) => {
+                    let taken = read - requested.leftover().len();
+                    break Ok(Some((requested.handshake().clone(), taken)));
+                }
+                Err(refused) => break Err(refused),
             }
-        }
-        let got = got.unwrap();
-        prop_assert_eq!(got, straumr_ws::ServerHandshake::from_head(&wire[..end]).map_err(straumr_ws::HeadReadError::Rejected));
+        };
+        prop_assert_eq!(got, straumr_ws::ServerHandshake::from_head(&wire[..read]));
     }
 
     #[test]
@@ -591,8 +597,8 @@ proptest! {
             straumr_test_ws::client([8; 32])
         } else {
             Connection::server()
-        }
-        .with_limits(limits);
+        };
+        conn.set_limits(limits);
         let ping = if client {
             common::server_frame(0x9, true, &[1; 125])
         } else {
@@ -665,9 +671,9 @@ proptest! {
             straumr_test_ws::client([8; 32])
         } else {
             Connection::server()
-        }
-        .with_limits(Limits::new().with_max_output(budget))
-        .with_keepalive(keepalive);
+        };
+        conn.set_limits(Limits::new().with_max_output(budget));
+        conn.set_keepalive(keepalive, core::time::Duration::ZERO);
         let mut now = 0;
         let _on_time_result = conn.on_time(straumr_ws::Millis(now));
         let mut wire = Vec::new();
@@ -748,7 +754,7 @@ proptest! {
         let k = straumr_ws::Keepalive::new()
             .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_millis(ping)).unwrap())
             .with_idle_timeout(Duration::from_millis(idle));
-        let mut conn = Connection::server().with_keepalive(k);
+        let mut conn = ConnectionOptions::new().with_keepalive(k).server();
         let mut now = 0u64;
         prop_assert_eq!(conn.on_time(straumr_ws::Millis(now)), Ok(straumr_ws::Tick::Nothing));
         for (advance, input) in steps {

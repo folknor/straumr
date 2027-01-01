@@ -1,7 +1,8 @@
 //! Where in a script something went wrong, as two numbers. The engine has the frames of an
 //! exception only as text, next to what was thrown.
 use super::{Code, Context, JsError, JsString, JsValue};
-use crate::{ScriptPosition, tuning::pac::THROWN_TEXT};
+use crate::error::ScriptPosition;
+use crate::tuning::pac::THROWN_TEXT;
 use boa_engine::parser::{self, lexer};
 use std::path::Path;
 

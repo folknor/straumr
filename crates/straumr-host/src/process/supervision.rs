@@ -920,8 +920,7 @@ mod tests {
             ..PRODUCTION
         });
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        use straumr_base::Lock;
-        static GATE: Lock<()> = Lock::new(());
+        static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         static POOL: Capacity = Capacity::new(3);
         let kill = || {
             let end = Arc::new(AtomicBool::new(false));
@@ -933,7 +932,7 @@ mod tests {
             );
             (end, free)
         };
-        let closed = GATE.lock();
+        let closed = GATE.lock().unwrap();
         let _observer = crate::tests::observe(|event| {
             if matches!(
                 event.get::<Event>().unwrap(),
@@ -942,7 +941,7 @@ mod tests {
                 if CALLS.fetch_add(1, SeqCst) == 0 {
                     panic!("the observer");
                 }
-                drop(GATE.lock());
+                drop(GATE.lock().unwrap());
             }
         });
         DESK.start(|run| REAPER.spawn_untold(run).map(drop))
@@ -971,11 +970,16 @@ mod tests {
 #[test]
 fn settings_process_docs() {
     assert_eq!(PRODUCTION.warn, std::time::Duration::from_secs(5));
-    for source in [
-        include_str!("../telemetry.rs"),
+    let telemetry = include_str!("../telemetry.rs");
+    let (telemetry, _) = telemetry.split_once("    ProcessOutlivesKill {").unwrap();
+    let (_, telemetry) = telemetry.rsplit_once("Meta::new").unwrap();
+    let guide = crate::tuning::paragraph_with(
         include_str!("../../../../docs/timeouts-and-errors.md"),
-    ] {
-        assert!(source.contains("five seconds"));
-        assert!(source.contains(&format!("At most {} reports", PRODUCTION.capacity)));
+        "`ProcessOutlivesKill`, at `Warn`",
+    );
+    for text in [telemetry, guide] {
+        assert!(text.contains("five seconds"), "{text}");
+        let reports = format!("At most {} reports", PRODUCTION.capacity);
+        assert!(text.contains(&reports), "{text}");
     }
 }

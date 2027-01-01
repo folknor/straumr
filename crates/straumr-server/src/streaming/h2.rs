@@ -26,7 +26,7 @@ use crate::{
     time::Deadline,
 };
 use job::Job;
-use mail::{Bell, Caller, End, Incoming, Mail};
+use mail::{Caller, End, Incoming, Mail, MailBell};
 use std::{
     cell::Cell,
     collections::{BTreeMap, btree_map::Entry},
@@ -475,7 +475,7 @@ struct Conn<'a> {
     whose: Whose,
     threads: &'a Threads,
     engine: ServerConn,
-    bell: Arc<Bell>,
+    bell: Arc<MailBell>,
     /// Those that can still send and hear of the engine. One that is over goes from here to
     /// `outlived`, so there is no need to ask any whether it is still open. What goes through all of these in each turn needs something of each, and a
     /// count kept beside them would only be one more thing to be wrong.

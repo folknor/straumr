@@ -1,13 +1,20 @@
 use super::super::*;
 use super::*;
-use crate::{FileFailure, PacFetchFailure as Fetch};
+use crate::pac::script::{
+    functions::FUNCTIONS,
+    names::{NAMES, resolve},
+    program::load,
+};
+use crate::{FileFailure, PacFetchFailure as Fetch, matching::glob_within};
 use futures_lite::future::{block_on, poll_once};
-use std::sync::Mutex;
+use std::net::IpAddr;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 #[cfg(test)]
 use std::time::Duration;
 use std::time::Instant;
 use straumr_base::time::Timeout;
+use straumr_diagnostics::gather;
 use straumr_test_support::{HandClock, Server};
 
 // Runs the search corpus against the same controlled origins as the cache.
@@ -669,9 +676,9 @@ fn a_failure_in_a_hurry_is_not_kept() {
     ] {
         assert_eq!(why.says(), says, "{why:?}");
         let failed = Loaded::failed(why);
-        let kept = |budget| {
+        let kept = |budget: Budget| {
             let said = failed.says().unwrap();
-            said.lasts(budget, Timeout::Off) == Timeout::Off
+            budget.keeps(said, Timeout::Off) == Timeout::Off
         };
         assert_eq!(kept(Budget::Shortened), says == Says::Source);
         assert_eq!(
@@ -954,20 +961,28 @@ fn a_network_change_ends_the_scripts_of_every_policy_at_once() {
     let fill = || {
         engines.map(|engine| {
             engine.searched(None);
-            engine.scripts.entries.lock().len()
+            engine.scripts().entries.lock().len()
         })
     };
     for changes in [&resolver, &other] {
         assert_eq!(fill(), [1, 1]);
         changes.network_changed();
-        assert!(engines.iter().all(|e| e.scripts.entries.lock().is_empty()));
+        assert!(
+            engines
+                .iter()
+                .all(|e| e.scripts().entries.lock().is_empty())
+        );
     }
     // What is of this network stays.
     assert_eq!(fill(), [1, 1]);
     for engine in engines {
         engine.retire();
     }
-    assert!(engines.iter().all(|e| e.scripts.entries.lock().len() == 1));
+    assert!(
+        engines
+            .iter()
+            .all(|e| e.scripts().entries.lock().len() == 1)
+    );
 }
 
 /// The entry is gone by then, and with it all that is known of the load but by this thread.

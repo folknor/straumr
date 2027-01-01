@@ -306,8 +306,8 @@ impl Router for ByPath {
     }
 }
 impl Connector for ByPath {
-    fn router(&self, _: RouteOrigin<'_>) -> Option<RouteSource<'_>> {
-        Some(RouteSource::new(self, &self.changes))
+    fn routes(&self, _: RouteOrigin<'_>) -> Option<RouteSource<'_>> {
+        Some(RouteSource::by_path(self, &self.changes))
     }
     fn connect(&self, _: Target) -> Connect<'_> {
         unreachable!("the way is known")

@@ -8,7 +8,7 @@ const MS: Duration = Duration::from_millis(1);
 #[derive(Clone, Copy, Debug)]
 enum Does {
     Attempt(u32, Result<u8, ErrorKind>),
-    Wait(u32, Result<bool, ErrorKind>),
+    Wait(u32, Result<Woke, ErrorKind>),
     /// How much was asked for, and how much came of it.
     Pause(u32, u32),
     PauseFailed(ErrorKind),
@@ -16,6 +16,7 @@ enum Does {
     Gap(u32),
 }
 use Does::{Attempt as Try, Gap, Pause, Wait};
+use Woke::{MaybeReady, NothingSeen};
 
 /// What the transport belongs to, and what becomes of each look at it.
 type Around = Box<dyn FnMut(&Mutex<Reading>) -> io::Result<Deadline>>;
@@ -60,7 +61,7 @@ impl Attempts for Script {
             Err(kind) => Err(kind.into()),
         }
     }
-    fn wait(&mut self, end: Deadline) -> io::Result<bool> {
+    fn wait(&mut self, end: Deadline) -> io::Result<Woke> {
         let step = self.next();
         let Wait(length, result) = step else {
             panic!("a wait in place of {step:?}")
@@ -145,6 +146,19 @@ fn run_as(timeout: u32, look_again: bool, may_wait: bool, steps: &[Does]) -> Ran
     )
 }
 
+#[test]
+fn a_reading_of_another_clock_allows_nothing() {
+    let (now, other) = (Reading::system(), Deadline::At(start_time()));
+    for (end, bar) in [(other, Deadline::Never), (Deadline::Never, other)] {
+        let limits = Limits {
+            end,
+            bar,
+            may_wait: false,
+        };
+        assert_eq!(limits.opportunity(now), None);
+    }
+}
+
 /// Each wait gets what is left of the one timeout.
 #[test]
 fn interruptions_do_not_start_the_time_over() {
@@ -182,19 +196,19 @@ fn input_that_came_while_the_process_was_stopped_is_not_silence() {
         for steps in [
             vec![Try(5000, Err(WouldBlock)), last],
             vec![NOT_NOW, Wait(5000, Err(Interrupted)), last],
-            vec![NOT_NOW, Wait(5000, Ok(false)), last],
+            vec![NOT_NOW, Wait(5000, Ok(NothingSeen)), last],
         ] {
             assert_eq!(run(100, true, &steps).0, expected, "{steps:?}");
         }
     }
     // It was stopped behind the last look but one.
-    let steps = [NOT_NOW, Wait(99, Ok(false)), Gap(1), NOT_NOW, found];
+    let steps = [NOT_NOW, Wait(99, Ok(NothingSeen)), Gap(1), NOT_NOW, found];
     assert_eq!(run(100, true, &steps).0, Ok(7));
 }
 
 #[test]
 fn a_write_by_a_deadline_is_not_begun_after_it() {
-    let steps = [NOT_NOW, Wait(5000, Ok(true))];
+    let steps = [NOT_NOW, Wait(5000, Ok(MaybeReady))];
     assert_eq!(run(100, false, &steps).0, Err(WouldBlock));
     assert_eq!(run(0, false, &[]).0, Err(WouldBlock));
     // Not even if the first attempt came to nothing.
@@ -249,7 +263,7 @@ fn interrupted_waits_end_no_call_that_has_time_left() {
 /// A wait that the system refuses may be refused for good.
 #[test]
 fn a_wait_that_fails_is_no_silence() {
-    let lie = Wait(0, Ok(true));
+    let lie = Wait(0, Ok(MaybeReady));
     for kind in [WouldBlock, ErrorKind::TimedOut] {
         let over = Err(ErrorKind::ConnectionAborted);
         assert_eq!(run(100, true, &[NOT_NOW, Wait(0, Err(kind))]).0, over);
@@ -264,7 +278,7 @@ fn readiness_that_leads_nowhere_does_not_spin() {
     let p = u32::try_from(Pacing::SOCKET.length().as_millis()).unwrap();
     let full = 10 * p;
     let last = 6 * p - 1;
-    let lie = Wait(0, Ok(true));
+    let lie = Wait(0, Ok(MaybeReady));
     let steps = [
         NOT_NOW,
         lie,
@@ -284,11 +298,11 @@ fn readiness_that_leads_nowhere_does_not_spin() {
         Pause(p, p),
         NOT_NOW,
         // Now it did wait.
-        Wait(2 * p, Ok(true)),
+        Wait(2 * p, Ok(MaybeReady)),
         NOT_NOW,
         lie,
         NOT_NOW,
-        Wait(last, Ok(false)),
+        Wait(last, Ok(NothingSeen)),
         NOT_NOW,
     ];
     assert_eq!(
@@ -304,7 +318,7 @@ fn readiness_that_leads_nowhere_does_not_spin() {
 
 #[test]
 fn a_pause_ends_with_the_time() {
-    let lie = Wait(0, Ok(true));
+    let lie = Wait(0, Ok(MaybeReady));
     let steps = [NOT_NOW, lie, NOT_NOW, lie, NOT_NOW, Pause(4, 4), NOT_NOW];
     assert_eq!(run(4, true, &steps), (Err(WouldBlock), vec![4, 4]));
 }
@@ -333,7 +347,7 @@ fn nothing_begins_after_the_end_around_the_transport() {
     // It ends between the look and the attempt, which is not made then.
     assert_eq!(read(&[], &[5], 5), (over, vec![]));
     // It is waited for no longer than that.
-    let steps = [NOT_NOW, Wait(40, Ok(false))];
+    let steps = [NOT_NOW, Wait(40, Ok(NothingSeen))];
     assert_eq!(read(&steps, &[40, 40], 0), (over, vec![40]));
 }
 
@@ -360,8 +374,8 @@ fn an_attempt_goes_by_the_last_reading() {
             assert!(!self.over(), "begun after the end");
             Ok(Attempt::NotNow)
         }
-        fn wait(&mut self, _: Deadline) -> io::Result<bool> {
-            Ok(false)
+        fn wait(&mut self, _: Deadline) -> io::Result<Woke> {
+            Ok(NothingSeen)
         }
         fn pause(&mut self, _: Duration) -> io::Result<()> {
             panic!("it never claimed to be ready")
@@ -430,7 +444,7 @@ fn a_deferral_ends_the_call_as_it_is() {
         fn attempt(&mut self) -> io::Result<Attempt<()>> {
             Err(crate::stream::deferred())
         }
-        fn wait(&mut self, _: Deadline) -> io::Result<bool> {
+        fn wait(&mut self, _: Deadline) -> io::Result<Woke> {
             panic!("it waits")
         }
         fn pause(&mut self, _: Duration) -> io::Result<()> {

@@ -1,6 +1,6 @@
 //! Parse each Proxy-Authenticate field once for every authentication scheme.
 use super::LoginScheme;
-use crate::{HandshakeError as Error, HandshakeResult as Result};
+use crate::error::{HandshakeError as Error, HandshakeResult as Result};
 use straumr_base::base64;
 use straumr_http_core::grammar::{is_tchar, is_token, list_elements, trim_ows};
 
@@ -44,8 +44,8 @@ impl Challenges {
     /// this crate wipes what it makes of a login and sends, not what it receives.
     pub(super) fn token(&self, scheme: LoginScheme) -> Result<Option<Vec<u8>>> {
         let invalid = || {
-            Error::Protocol(crate::ProxyViolation::Http(
-                crate::HttpViolation::LoginToken,
+            Error::Protocol(crate::error::ProxyViolation::Http(
+                crate::error::HttpViolation::LoginToken,
             ))
         };
         // Once an exchange is under way, a broken field cannot masquerade
@@ -98,7 +98,7 @@ enum Scheme {
 }
 impl Scheme {
     fn parse(name: &str) -> Self {
-        if name.eq_ignore_ascii_case(super::BASIC) {
+        if name.eq_ignore_ascii_case(crate::credentials::BASIC) {
             return Self::Basic;
         }
         if name.eq_ignore_ascii_case(super::DIGEST) {

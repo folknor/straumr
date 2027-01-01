@@ -9,6 +9,7 @@ use crate::test_dates::validity;
 use alloc::{string::ToString, vec::Vec};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use straumr_base::time::UnixSecond;
 use straumr_crypto::der::PemError;
 
 fn read_with(
@@ -397,7 +398,11 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
             critical,
             value: [b"\n", good.as_bytes()].concat(),
         };
-        let valid = Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap();
+        let valid = Validity::new(
+            Time::from_unix(UnixSecond::new(1)),
+            Time::from_unix(UnixSecond::new(2)),
+        )
+        .unwrap();
         let name = DistinguishedName::common_name("nested");
         let signer = CertSigner::Ecdsa(&key);
         Certificate::fixture_self(&signer, &name, &valid, 1, &[comment])

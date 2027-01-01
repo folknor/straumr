@@ -1,4 +1,5 @@
 use super::Error;
+use straumr_base::time::UnixSecond;
 use straumr_crypto::rng::{CryptoRng, RngCore, RngError};
 
 #[test]
@@ -71,7 +72,11 @@ fn a_refused_mldsa_key_is_not_called_a_signature() {
             ]
             .concat(),
         );
-        let validity = Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap();
+        let validity = Validity::new(
+            Time::from_unix(UnixSecond::new(1)),
+            Time::from_unix(UnixSecond::new(2)),
+        )
+        .unwrap();
         let tbs = build_tbs_raw(1, &name, &name, &validity, &spki, &algorithm, &[]).unwrap();
         let signature = encode_bit_string(&[1]);
         let der = encode_sequence(&[tbs, algorithm.clone(), signature].concat());

@@ -30,7 +30,7 @@ pub mod cipher;
 mod cpu;
 pub mod ct;
 pub use ct::Choice;
-pub use straumr_base::WithCauses;
+pub use straumr_base::{OperatorError, WithCauses};
 pub mod der;
 pub mod ec;
 pub mod hash;

@@ -17,8 +17,7 @@ use alloc::vec::Vec;
 impl Common {
     /// Stops the calendar at `time`.
     pub(crate) fn date(&mut self, time: Time) {
-        let unix = time.to_unix_checked().unwrap();
-        self.clock = straumr_test_support::HandClock::dated(core::time::Duration::from_secs(unix));
+        self.clock = straumr_test_support::HandClock::dated(time.unix_second());
     }
 }
 

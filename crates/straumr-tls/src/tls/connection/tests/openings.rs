@@ -616,7 +616,7 @@ fn a_read_that_decides_the_version_is_not_charged() {
         // The connection would cut it into chunks that stay below the bound.
         let rest = [&flight[5..hello], &junk].concat();
         assert_eq!(
-            client.session.advance(|engine, _| engine.feed(&rest)),
+            client.session.advance(|engine| engine.feed(&rest)),
             Err(rule.into())
         );
         assert_eq!(client.negotiated_version(), Some(version));
@@ -631,10 +631,7 @@ fn a_read_that_decides_the_version_is_not_charged() {
         server.send_early(&[7; 16384]).unwrap();
         wire.extend(server.pop());
     }
-    assert_eq!(
-        client.session.advance(|engine, _| engine.feed(&wire)),
-        Ok(())
-    );
+    assert_eq!(client.session.advance(|engine| engine.feed(&wire)), Ok(()));
     assert_eq!(client.negotiated_version(), Some(TLSv1_3));
 }
 

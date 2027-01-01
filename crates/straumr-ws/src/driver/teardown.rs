@@ -5,7 +5,7 @@ impl Session {
     /// drop in that case. A failure before accepting any bytes still
     /// permits ending output. A panic disables even that attempt via the connection.
     pub(super) fn can_shut_down(&self) -> bool {
-        self.phase.conn.transport_action() == crate::TransportAction::Shutdown
+        self.phase.conn.transport_action() == crate::engine::TransportAction::Shutdown
     }
 
     pub(super) fn shutdown<const B: bool>(
@@ -90,7 +90,7 @@ impl Session {
             Delivery::Ended(error) => error.take(),
             _ => None,
         };
-        let cut_short = self.phase.cut_short.take().map(Error::Io);
+        let cut_short = self.phase.cut_short.take().map(|e| Error::Io(e.into()));
         held.or(cut_short).map_or(Ok(()), Err)
     }
 

@@ -8,7 +8,8 @@ use super::{
 };
 use crate::{Head, Method, RequestMessage, methods::MethodSet};
 use std::io::{self, Read, Seek};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+use straumr_base::time::{UnixSecond, UnixTime};
 use straumr_http_core::{ContentCoding, StrongTag};
 
 // Check the method before choosing a coding. The resource supports the
@@ -43,17 +44,17 @@ struct Meta<'a> {
     mime: ContentType<'a>,
 }
 impl Meta<'_> {
-    fn plan(&self, h: &RequestMessage<'_>, now: Option<SystemTime>) -> Delivery {
+    fn plan(&self, h: &RequestMessage<'_>, now: Option<UnixTime>) -> Delivery {
         use straumr_http_core::HttpDate;
         let m = self
             .modified
+            .map(UnixTime::from)
             // Use the same date for the field and preconditions even if
             // the publisher's clock runs ahead (RFC 9110 section 8.8.2.1).
             .map(|t| t.min(now.unwrap_or(t)))
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .filter(|&s| s <= HttpDate::MAX_SECONDS);
-        let modified = m.map(HttpDate::from_unix_seconds);
+            .map(UnixTime::second)
+            .filter(|t| (UnixSecond::EPOCH..=HttpDate::MAX).contains(t));
+        let modified = m.map(HttpDate::at);
         let response = |code| {
             let mut r = super::coding::vary(Head::new(code)).header("etag", self.tag);
             if let Some(d) = &modified {
@@ -63,7 +64,7 @@ impl Meta<'_> {
         };
         let selected = conditional::Selected {
             tag: Some(self.tag),
-            modified: m.map(conditional::Modified),
+            modified: m,
             extent: Some(conditional::Extent(self.len)),
         };
         let content = |code| {

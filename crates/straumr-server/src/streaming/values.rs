@@ -1,5 +1,5 @@
 //! What layers and handlers tell each other beside the message.
-use super::Reply;
+use super::{NoValue, Reply};
 use std::{
     any::{Any, type_name},
     fmt, io,
@@ -80,37 +80,6 @@ impl Values {
     }
 }
 
-/// Nobody has attached a value of this type. That is a fault of the application,
-/// such as a route outside of the set whose layer attaches it, so it turns into
-/// a 500, with this error in [`Reply::error`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoValue(&'static str);
-impl NoValue {
-    pub(super) fn of<T>() -> Self {
-        Self(type_name::<T>())
-    }
-    /// The name of the type, as [`type_name`] gives it.
-    pub fn type_name(&self) -> &'static str {
-        self.0
-    }
-}
-impl fmt::Display for NoValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "no value of type {} is attached", self.0)
-    }
-}
-impl std::error::Error for NoValue
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-}
-impl straumr_base::QuotesNobody for NoValue {}
-impl From<NoValue> for io::Error {
-    fn from(error: NoValue) -> Self {
-        Self::other(error)
-    }
-}
 impl From<NoValue> for Reply {
     fn from(error: NoValue) -> Self {
         io::Error::from(error).into()

@@ -1,5 +1,17 @@
 use std::time::Duration;
 
+/// Why a wait for a transport came back.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Woke {
+    /// The transport claims to be ready, or it has failed in a way that the next attempt is to find
+    /// out about. That can be a mistake, which [`Vain`] looks out for.
+    MaybeReady,
+    /// Nothing but time has passed. That need not be all the time there was: whoever waits tries
+    /// again and has the end of it itself.
+    NothingSeen,
+}
+
 /// Tells a transport that says it is ready and is not. One wait proves nothing, since another
 /// reader can be faster. But the second in a row that ended at once and led nowhere has whoever
 /// waits leave the transport alone for a while, or the thread would spin.
@@ -25,12 +37,10 @@ impl Vain {
         }
     }
 
-    /// A wait has ended after so long. `ready` says why: the transport said something, or it
-    /// has failed in a way that the next attempt is to find out about. Otherwise nothing but time
-    /// has passed, which is no lie, however short the wait was. One that was interrupted is
-    /// neither, and is not told here.
-    pub fn waited(&mut self, ready: bool, took: Duration) {
-        self.at_once = ready && took < self.pace;
+    /// A wait has ended after so long. [`NothingSeen`](Woke::NothingSeen) is no lie, however short
+    /// the wait was. One that was interrupted is neither, and is not told here.
+    pub fn waited(&mut self, woke: Woke, took: Duration) {
+        self.at_once = woke == Woke::MaybeReady && took < self.pace;
         if !self.at_once {
             self.in_a_row = 0;
         }

@@ -1,11 +1,11 @@
 //! Negotiate and NTLM from the Windows security support provider.
 #![allow(unsafe_code)]
+use crate::auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof};
+use crate::credentials::Credentials;
 use crate::model::SspiCleanup;
-use crate::system::wide;
-use crate::{
-    Credentials, LoginToken, Proxy,
-    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
-};
+use crate::proxy::Proxy;
+use crate::secret::LoginToken;
+use crate::windows_text::wide;
 use std::{fmt, ptr};
 use straumr_base::wipe::Zeroizing;
 use windows_sys::Win32::{
@@ -77,11 +77,11 @@ impl Sspi {
     }
 }
 impl LoginProvider for Sspi {
-    fn select(&self, proxy: &Proxy) -> Option<crate::LoginIdentity> {
+    fn select(&self, proxy: &Proxy) -> Option<crate::credentials::LoginIdentity> {
         if self.policy.allows(proxy) {
             Some(
-                crate::LoginIdentity::configured(proxy)
-                    .unwrap_or(crate::LoginIdentity::INDEPENDENT),
+                crate::credentials::LoginIdentity::configured(proxy)
+                    .unwrap_or(crate::credentials::LoginIdentity::INDEPENDENT),
             )
         } else {
             None
@@ -120,7 +120,7 @@ impl Client {
     fn new(scheme: LoginScheme, host: &str, login: Option<&Credentials>) -> Result<Self> {
         let text = |bytes| {
             std::str::from_utf8(bytes)
-                .map_err(|_| Error::Invalid(crate::HandshakeInput::WindowsCredentials))
+                .map_err(|_| Error::Invalid(crate::error::HandshakeInput::WindowsCredentials))
         };
         // No character takes more units than bytes, so the buffer never grows, which
         // would leave a copy behind.
@@ -137,7 +137,7 @@ impl Client {
             .transpose()?;
         let length = |len| {
             u32::try_from(len)
-                .map_err(|_| Error::Invalid(crate::HandshakeInput::WindowsCredentials))
+                .map_err(|_| Error::Invalid(crate::error::HandshakeInput::WindowsCredentials))
         };
         let identity = parts
             .as_mut()
@@ -187,10 +187,10 @@ impl Client {
     }
 }
 impl Exchange for Client {
-    fn initial(&mut self) -> Result<crate::LoginOutput> {
+    fn initial(&mut self) -> Result<crate::auth::LoginOutput> {
         self.output(None)
     }
-    fn respond(&mut self, token: &[u8]) -> Result<crate::LoginOutput> {
+    fn respond(&mut self, token: &[u8]) -> Result<crate::auth::LoginOutput> {
         self.output(Some(token))
     }
     fn finish(mut self: Box<Self>, token: &[u8]) -> Result<()> {
@@ -202,13 +202,13 @@ impl Exchange for Client {
     }
 }
 impl Client {
-    fn output(&mut self, challenge: Option<&[u8]>) -> Result<crate::LoginOutput> {
+    fn output(&mut self, challenge: Option<&[u8]>) -> Result<crate::auth::LoginOutput> {
         let token = self.step(challenge)?.ok_or(if challenge.is_some() {
             Error::AuthenticationRejected
         } else {
             Error::AuthenticationRequired
         })?;
-        Ok(crate::LoginOutput {
+        Ok(crate::auth::LoginOutput {
             token,
             proof: self.proof,
         })
@@ -220,8 +220,9 @@ impl Client {
         let mut input = token
             .map(|t| {
                 Ok::<_, Error>(SecBuffer {
-                    cbBuffer: u32::try_from(t.len())
-                        .map_err(|_| Error::Protocol(crate::ProxyViolation::SspiTokenLength))?,
+                    cbBuffer: u32::try_from(t.len()).map_err(|_| {
+                        Error::Protocol(crate::error::ProxyViolation::SspiTokenLength)
+                    })?,
                     BufferType: SECBUFFER_TOKEN,
                     pvBuffer: t.as_ptr().cast_mut().cast(),
                 })
@@ -341,7 +342,7 @@ mod tests {
                 (SEC_E_NO_CREDENTIALS, false),
             ] {
                 let failure = SspiFailure { operation, status };
-                let error = crate::auth::News::none().provider(
+                let error = crate::auth::LastVerdict::none().provider(
                     crate::LoginIdentity::INDEPENDENT,
                     crate::Proof::None,
                     Error::from(failure),

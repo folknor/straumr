@@ -1,8 +1,7 @@
 //! Blocking and polling drivers for the sans-IO handshake.
-use crate::{
-    Handshake, HandshakeError as Error, HandshakeResult as Result, Step,
-    tuning::handshake::HANDSHAKE_READ_SIZE,
-};
+use crate::error::{HandshakeError as Error, HandshakeResult as Result};
+use crate::handshake::{Handshake, Step};
+use crate::tuning::handshake::HANDSHAKE_READ_SIZE;
 use std::{
     io::{self, Read, Write},
     task::{Poll, ready},
@@ -82,7 +81,7 @@ pub(crate) trait Line<E: From<Error>> {
     /// Asked before each step of a login.
     fn before_login(&mut self, handshake: &mut Handshake) -> Poll<std::result::Result<(), E>>;
     /// After what the proxy said was heard, and after each step of a login.
-    fn heard(&mut self, evidence: crate::Observation) -> std::result::Result<(), E>;
+    fn heard(&mut self, evidence: crate::handshake::Observation) -> std::result::Result<(), E>;
 }
 
 pub(crate) fn poll_drive<E: From<Error>>(
@@ -105,7 +104,7 @@ fn advance<E: From<Error>>(
         handshake.before_write()?;
         match handshake.step() {
             Step::Failed => {
-                return Poll::Ready(Err(Error::Misuse(crate::Misuse::OutOfOrder).into()));
+                return Poll::Ready(Err(Error::Misuse(crate::error::Misuse::OutOfOrder).into()));
             }
             Step::Open => return Poll::Ready(Ok(Progress::Open)),
             Step::Reconnect => return Poll::Ready(Ok(Progress::Reconnect)),
@@ -194,7 +193,7 @@ impl<S: Read + Write> Line<Error> for Plain<&mut S> {
     fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
     }
-    fn heard(&mut self, _: crate::Observation) -> Result<()> {
+    fn heard(&mut self, _: crate::handshake::Observation) -> Result<()> {
         Ok(())
     }
 }
@@ -267,8 +266,8 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
         }
     }
 
-    let proxy = crate::Proxy::parse("http://p").unwrap();
-    let target = crate::Target::parse("https://o.x/").unwrap();
+    let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
+    let target = crate::target::Target::parse("https://o.x/").unwrap();
     let mut handshake = Handshake::new(&proxy, &target).unwrap();
     let mut stream = Stream {
         attempt: 0,
@@ -309,8 +308,8 @@ fn a_count_that_cannot_be_ends_the_handshake() {
             Ok(self.says(Transfer::Read, buf.len()))
         }
     }
-    let proxy = crate::Proxy::parse("http://p").unwrap();
-    let target = crate::Target::parse("https://o.x/").unwrap();
+    let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
+    let target = crate::target::Target::parse("https://o.x/").unwrap();
     for transfer in [Transfer::Write, Transfer::Read] {
         let mut handshake = Handshake::new(&proxy, &target).unwrap();
         let ended = drive(&mut Stream(transfer), &mut handshake);
@@ -379,8 +378,8 @@ fn a_read_of_a_dead_connection_is_no_timeout() {
         }
     }
     let code = if cfg!(target_os = "linux") { 110 } else { 60 };
-    let proxy = crate::Proxy::parse("http://p").unwrap();
-    let target = crate::Target::parse("https://o.x/").unwrap();
+    let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
+    let target = crate::target::Target::parse("https://o.x/").unwrap();
     let mut handshake = Handshake::new(&proxy, &target).unwrap();
     let ended = drive(&mut Dead(code), &mut handshake);
     let Err(Error::Io(error)) = ended else {

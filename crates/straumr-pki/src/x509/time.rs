@@ -6,14 +6,14 @@ use core::ops::Bound;
 
 use super::Error;
 use super::fault::{TimeField, TimeRule};
-use straumr_base::calendar;
+use straumr_base::{calendar, time::UnixSecond};
 use straumr_crypto::der::{Reader, encode_sequence, tag};
 
 /// A validated UTC instant with one-second precision. The signed offset
-/// preserves pre-epoch dates and the full range of an unsigned clock.
+/// preserves pre-epoch dates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Time {
-    seconds: i128,
+    second: UnixSecond,
 }
 
 impl Time {
@@ -25,10 +25,11 @@ impl Time {
             any(feature = "test-support", windows, target_os = "macos")
         )
     ))]
-    pub(crate) const LAST_UTC_SECOND: u64 = calendar::LAST_FOUR_DIGIT_SECOND;
+    pub(crate) const LAST_UTC_SECOND: UnixSecond = calendar::LAST_FOUR_DIGIT_SECOND;
 
     const UTC_YEARS: core::ops::RangeInclusive<i64> = 1950..=2049;
-    const LAST_YEAR: i64 = 9999;
+    /// Those that can be written with four digits, and read.
+    const YEARS: core::ops::RangeInclusive<i64> = 1..=9999;
 
     /// A known UTC calendar date.
     ///
@@ -59,43 +60,34 @@ impl Time {
         [month, day, hour, minute, second]: [u8; 5],
     ) -> Result<Self, TimeRule> {
         let year = u16::try_from(year).map_err(|_| TimeRule::Year)?;
-        if !(1..=Self::LAST_YEAR).contains(&i64::from(year)) {
+        if !Self::YEARS.contains(&i64::from(year)) {
             return Err(TimeRule::Year);
         }
+        let month = calendar::Month::new(month).ok_or(TimeRule::Month)?;
         let date =
             calendar::CivilDate::new(i64::from(year), month, day).map_err(|error| match error {
-                calendar::InvalidDate::Month => TimeRule::Month,
                 calendar::InvalidDate::Day => TimeRule::Day,
                 calendar::InvalidDate::Range => TimeRule::Year,
             })?;
         let time = calendar::TimeOfDay::new(hour, minute, second).ok_or(TimeRule::TimeOfDay)?;
-        let seconds = date.epoch().at(time);
-        Ok(Self { seconds })
+        let second = date.at(time).ok_or(TimeRule::Year)?;
+        Ok(Self { second })
     }
 
-    /// Seconds since 1970-01-01 UTC. Clock readings beyond year 9999
-    /// compare after all wire dates and cannot be issued in DER.
-    pub fn from_unix(secs: u64) -> Self {
-        Self {
-            seconds: i128::from(secs),
-        }
+    /// What a clock says. Readings beyond the years 1 to 9999 compare with
+    /// all wire dates and cannot be issued in DER.
+    pub fn from_unix(second: UnixSecond) -> Self {
+        Self { second }
     }
 
-    fn calendar(self) -> (i64, u8, u8, (u8, u8, u8)) {
-        let (days, time) =
-            calendar::EpochDay::split(self.seconds).expect("days of a clock reading fit i64");
-        let (year, month, day) = days.civil().fields();
-        (year, month, day, time.fields())
+    fn calendar(self) -> (calendar::CivilDate, calendar::TimeOfDay) {
+        let (day, time) = calendar::EpochDay::split(self.second);
+        (day.civil(), time)
     }
 
-    /// Signed seconds from 1970-01-01 UTC, including pre-epoch dates.
-    pub fn unix_seconds(self) -> i128 {
-        self.seconds
-    }
-
-    /// Unsigned Unix seconds, or None for a date before 1970.
-    pub fn to_unix_checked(&self) -> Option<u64> {
-        u64::try_from(self.seconds).ok()
+    /// As a second of Unix time, which is negative before 1970.
+    pub fn unix_second(self) -> UnixSecond {
+        self.second
     }
 
     fn from_repr(b: &[u8]) -> Result<Self, TimeRule> {
@@ -134,20 +126,21 @@ impl Time {
     }
 
     fn encode(self, field: TimeField, allow_short: bool) -> Result<Vec<u8>, Error> {
-        let (year, month, day, (hour, minute, second)) = self.calendar();
-        if year > Self::LAST_YEAR {
+        let (date, time) = self.calendar();
+        let year = date.year();
+        if !Self::YEARS.contains(&year) {
             return Err(field.breaks(TimeRule::Year));
         }
         let mut text = [b'0'; 15];
         text[14] = b'Z';
         for (pair, n) in text[..14].as_chunks_mut::<2>().0.iter_mut().zip([
-            i128::from(year / 100),
-            i128::from(year % 100),
-            i128::from(month),
-            i128::from(day),
-            i128::from(hour),
-            i128::from(minute),
-            i128::from(second),
+            year / 100,
+            year % 100,
+            i64::from(date.month().number()),
+            i64::from(date.day()),
+            i64::from(time.hour()),
+            i64::from(time.minute()),
+            i64::from(time.second()),
         ]) {
             *pair = two_digits(n);
         }
@@ -163,13 +156,16 @@ impl Time {
 /// UTC with a full year, including for instants written as UTCTime on the wire.
 impl fmt::Display for Time {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (year, month, day, (hour, minute, second)) = self.calendar();
+        let (date, time) = self.calendar();
         write!(
             f,
-            "{year:04}{month:02}{day:02}{:02}{:02}{:02}Z",
-            i128::from(hour),
-            i128::from(minute),
-            i128::from(second)
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            date.year(),
+            date.month().number(),
+            date.day(),
+            time.hour(),
+            time.minute(),
+            time.second()
         )
     }
 }
@@ -187,25 +183,26 @@ fn two(b: &[u8], i: usize) -> Option<u8> {
 }
 
 /// The digits of a number below 100: half of a year up to 9999, or a part of a day.
-fn two_digits(n: i128) -> [u8; 2] {
+fn two_digits(n: i64) -> [u8; 2] {
     let n = u8::try_from(n).expect("below 100");
     [b'0' + n / 10, b'0' + n % 10]
 }
 
 /// A time window with an inclusive start and an explicit upper bound.
-pub(crate) struct Window<T> {
-    start: T,
-    end: Bound<T>,
+pub(crate) struct Window {
+    start: UnixSecond,
+    end: Bound<UnixSecond>,
 }
 
-impl<T: Ord> Window<T> {
-    pub(crate) fn check(&self, now: &T) -> Result<(), ValidityError> {
-        if now < &self.start {
+impl Window {
+    pub(crate) fn check(&self, now: &Time) -> Result<(), ValidityError> {
+        let now = now.second;
+        if now < self.start {
             return Err(ValidityError::NotYetValid);
         }
         match &self.end {
-            Bound::Included(end) if now > end => Err(ValidityError::Expired),
-            Bound::Excluded(end) if now >= end => Err(ValidityError::Expired),
+            Bound::Included(end) if now > *end => Err(ValidityError::Expired),
+            Bound::Excluded(end) if now >= *end => Err(ValidityError::Expired),
             _ => Ok(()),
         }
     }
@@ -221,31 +218,33 @@ pub(crate) enum MissingNextUpdate {
 // can revoke, but cannot vouch for a missing serial (see Expiry). RFC 6960
 // requires OCSP nextUpdate to be later than now. Without it the caller
 // supplies an inclusive maximum age, 24 hours by default.
-impl Window<i128> {
+impl Window {
     fn certificate(validity: &Validity) -> Self {
         Self {
-            start: validity.not_before.seconds,
-            end: Bound::Included(validity.not_after.seconds),
+            start: validity.not_before.second,
+            end: Bound::Included(validity.not_after.second),
         }
     }
     pub(crate) fn crl(start: &Time, end: Option<&Time>) -> Self {
         Self {
-            start: start.seconds,
-            end: end.map_or(Bound::Unbounded, |t| Bound::Included(t.seconds)),
+            start: start.second,
+            end: end.map_or(Bound::Unbounded, |t| Bound::Included(t.second)),
         }
     }
-}
-
-impl Window<u64> {
-    pub(crate) fn ocsp(start: u64, next: Option<u64>, age: MissingNextUpdate) -> Self {
+    pub(crate) fn ocsp(start: &Time, next: Option<&Time>, age: MissingNextUpdate) -> Self {
         let end = match (next, age) {
-            (Some(next), _) => Bound::Excluded(next),
+            (Some(next), _) => Bound::Excluded(next.second),
             (None, MissingNextUpdate::AtMostSeconds(limit)) => {
-                Bound::Included(start.saturating_add(limit))
+                // An age that leads beyond all times leaves none out.
+                let end = start.second.checked_add(limit);
+                end.map_or(Bound::Unbounded, Bound::Included)
             }
             (None, MissingNextUpdate::Unbounded) => Bound::Unbounded,
         };
-        Self { start, end }
+        Self {
+            start: start.second,
+            end,
+        }
     }
 }
 
@@ -270,7 +269,7 @@ pub enum ValidityError {
 impl Validity {
     /// Check both inclusive bounds and distinguish early from late.
     pub fn check(&self, now: &Time) -> Result<(), ValidityError> {
-        Window::certificate(self).check(&now.seconds)
+        Window::certificate(self).check(now)
     }
 
     /// Creates an inclusive period, rejecting an inverted range.
@@ -366,30 +365,34 @@ mod tests {
     use alloc::string::ToString;
     use straumr_crypto::der::encode_string;
 
+    fn unix(second: i64) -> Time {
+        Time::from_unix(UnixSecond::new(second))
+    }
+
     #[test]
     fn window_respects_each_upper_bound() {
         let closed = Window {
-            start: 10,
-            end: Bound::Included(20),
+            start: UnixSecond::new(10),
+            end: Bound::Included(UnixSecond::new(20)),
         };
         let exclusive = Window {
-            start: 10,
-            end: Bound::Excluded(20),
+            start: UnixSecond::new(10),
+            end: Bound::Excluded(UnixSecond::new(20)),
         };
         let unbounded = Window {
-            start: 10,
+            start: UnixSecond::new(10),
             end: Bound::Unbounded,
         };
 
         for window in [&closed, &exclusive, &unbounded] {
-            assert!(!window.check(&9).is_ok());
-            assert!(window.check(&10).is_ok());
-            assert!(window.check(&19).is_ok());
+            assert!(!window.check(&unix(9)).is_ok());
+            assert!(window.check(&unix(10)).is_ok());
+            assert!(window.check(&unix(19)).is_ok());
         }
-        assert!(closed.check(&20).is_ok());
-        assert!(!closed.check(&21).is_ok());
-        assert!(!exclusive.check(&20).is_ok());
-        assert!(unbounded.check(&21).is_ok());
+        assert!(closed.check(&unix(20)).is_ok());
+        assert!(!closed.check(&unix(21)).is_ok());
+        assert!(!exclusive.check(&unix(20)).is_ok());
+        assert!(unbounded.check(&unix(21)).is_ok());
     }
 
     #[test]
@@ -445,50 +448,32 @@ mod tests {
 
     #[test]
     fn from_unix_epoch_and_known_dates() {
-        assert_eq!(Time::from_unix(0).to_string(), "19700101000000Z");
+        assert_eq!(unix(0).to_string(), "19700101000000Z");
         // 2021-01-01 00:00:00 UTC = 1609459200.
-        assert_eq!(
-            Time::from_unix(1_609_459_200).to_string(),
-            "20210101000000Z"
-        );
+        assert_eq!(unix(1_609_459_200).to_string(), "20210101000000Z");
         // 2024-02-29 (leap day) 23:59:59 UTC = 1709251199.
-        assert_eq!(
-            Time::from_unix(1_709_251_199).to_string(),
-            "20240229235959Z"
-        );
+        assert_eq!(unix(1_709_251_199).to_string(), "20240229235959Z");
     }
 
     #[test]
     fn to_unix_roundtrips() {
         for s in [
-            0u64,
+            0,
             1_609_459_200,
             1_709_251_199,
             2_524_608_000,
-            Time::LAST_UTC_SECOND,
+            Time::LAST_UTC_SECOND.get(),
         ] {
-            let time = Time::from_unix(s);
+            let time = unix(s);
             let der = time.to_der_choice(TimeField::Time).unwrap();
             let parsed = read_time(TimeField::Time, &mut Reader::new(&der)).unwrap();
             assert_eq!(parsed, time);
-            assert_eq!(parsed.to_unix_checked(), Some(s));
+            assert_eq!(parsed.unix_second().get(), s);
         }
         // GeneralizedTime path: 4-digit year reaches beyond the UTCTime
         // window.
-        assert_eq!(
-            Time::from_repr(b"20210101000000Z")
-                .unwrap()
-                .to_unix_checked()
-                .unwrap(),
-            1_609_459_200
-        );
-        assert_eq!(
-            Time::from_repr(b"20500101000000Z")
-                .unwrap()
-                .to_unix_checked()
-                .unwrap(),
-            2_524_608_000
-        );
+        assert_eq!(Time::from_repr(b"20210101000000Z"), Ok(unix(1_609_459_200)));
+        assert_eq!(Time::from_repr(b"20500101000000Z"), Ok(unix(2_524_608_000)));
     }
 
     #[test]
@@ -541,7 +526,7 @@ mod tests {
         assert_eq!(der[0], tag::GENERALIZED_TIME);
         assert_eq!(der[1] as usize, 15);
         let parsed = read_time(TimeField::Time, &mut Reader::new(&der)).unwrap();
-        assert_eq!(parsed.to_unix_checked(), t.to_unix_checked());
+        assert_eq!(parsed, t);
         assert_eq!(parsed.to_string(), "20800131120000Z");
         // 1900 (below the UTCTime window) also takes the GeneralizedTime form.
         assert_eq!(
@@ -663,8 +648,8 @@ mod tests {
         assert_eq!(read(&[&good]), missing(TimeField::NotAfter));
 
         // One that is written, and one that is made from numbers.
-        let late = Time::from_unix(Time::LAST_UTC_SECOND + 1);
-        let early = Time::from_unix(0);
+        let after = |by| Time::from_unix(Time::LAST_UTC_SECOND.checked_add(by).unwrap());
+        let (early, late) = (unix(0), after(1));
         for (validity, field) in [
             (Validity::new(late, late).unwrap(), TimeField::NotBefore),
             (Validity::new(early, late).unwrap(), TimeField::NotAfter),
@@ -708,10 +693,10 @@ mod tests {
             .is_err()
         );
         let t = read_time(TimeField::Time, &mut Reader::new(&ok_utc)).unwrap();
-        assert_eq!(t.to_unix_checked(), Some(1_704_067_200)); // 2024-01-01
+        assert_eq!(t, unix(1_704_067_200)); // 2024-01-01
         let ok_gen = encode_string(tag::GENERALIZED_TIME, "20240101000000Z");
         let t = read_time(TimeField::Time, &mut Reader::new(&ok_gen)).unwrap();
-        assert_eq!(t.to_unix_checked(), Some(1_704_067_200));
+        assert_eq!(t, unix(1_704_067_200));
         // ...a 13-byte (UTCTime-shaped) body under the GeneralizedTime tag is
         // rejected up front - otherwise the century rule would silently apply
         // to a GeneralizedTime, shifting the year by ±100...
@@ -765,18 +750,24 @@ mod tests {
     #[test]
     fn only_real_instants_reach_unix_conversion() {
         assert!(Time::from_repr(b"garbage").is_err());
-        assert_eq!(Time::utc(1969, 12, 31, 23, 59, 59).to_unix_checked(), None);
-        assert_eq!(Time::from_unix(0).to_unix_checked(), Some(0));
-        for seconds in [253_402_300_800, u64::MAX] {
-            let t = Time::from_unix(seconds);
-            assert_eq!(t.to_unix_checked(), Some(seconds));
-            assert!(t.to_der_choice(TimeField::Time).is_err());
-            assert!(t.to_generalized_time(TimeField::Time).is_err());
+        assert_eq!(Time::utc(1969, 12, 31, 23, 59, 59), unix(-1));
+        // The first second of the year 1, and the last of 9999.
+        let first = Time::utc(1, 1, 1, 0, 0, 0).unix_second().get();
+        let last = Time::LAST_UTC_SECOND.get();
+        for seconds in [i64::MIN, -100_000_000_000, first - 1, last + 1, i64::MAX] {
+            let year = Err(TimeField::Time.breaks(TimeRule::Year));
+            assert_eq!(unix(seconds).to_der_choice(TimeField::Time), year);
+            assert_eq!(unix(seconds).to_generalized_time(TimeField::Time), year);
+        }
+        for seconds in [first, last] {
+            let der = unix(seconds).to_der_choice(TimeField::Time).unwrap();
+            let read = read_time(TimeField::Time, &mut Reader::new(&der));
+            assert_eq!(read, Ok(unix(seconds)));
         }
         // A clock can say it all the same, and then a year has more than four digits.
         let last = Time::from_unix(Time::LAST_UTC_SECOND);
         assert_eq!(last.to_string(), "99991231235959Z");
-        let next = Time::from_unix(Time::LAST_UTC_SECOND + 1);
+        let next = unix(Time::LAST_UTC_SECOND.get() + 1);
         assert_eq!(next.to_string(), "100000101000000Z");
     }
 
@@ -789,7 +780,7 @@ mod tests {
         let cert = Certificate::fixture_self_hosts(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("epoch"),
-            &Validity::new(before(50), Time::from_unix(10)).unwrap(),
+            &Validity::new(before(50), unix(10)).unwrap(),
             1,
             crate::x509::DeclaredRole::EndEntity,
             &[],
@@ -801,9 +792,9 @@ mod tests {
                 (before(49), false),
                 (before(50), true),
                 (before(59), true),
-                (Time::from_unix(0), true),
-                (Time::from_unix(10), true),
-                (Time::from_unix(11), false),
+                (unix(0), true),
+                (unix(10), true),
+                (unix(11), false),
             ] {
                 assert_eq!(validity.accepts(&now), valid, "{now}");
             }

@@ -287,7 +287,7 @@ fn stub_uses_driver_expectation_policy_and_date() {
                 },
                 transport: straumr_server::TransportConfig {
                     clocks: Clocks {
-                        wall: HandClock::dated(std::time::Duration::ZERO),
+                        wall: HandClock::dated(straumr_base::time::UnixSecond::EPOCH),
                         ..Clocks::default()
                     },
                     ..Default::default()
@@ -473,7 +473,7 @@ fn a_stub_is_dropped_during_a_scripted_delay() {
 #[test]
 fn a_server_that_knows_no_time_sends_no_date() {
     use straumr_server::blocking::Config;
-    for unix in [None, Some(std::time::Duration::ZERO)] {
+    for unix in [None, Some(straumr_base::time::UnixSecond::EPOCH.into())] {
         let clock = HandClock::new();
         clock.date(unix);
         let mut config = Config::default();

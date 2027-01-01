@@ -31,7 +31,8 @@ straumr-base.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 straumr-diagnostics.workspace = true
 futures-lite = { workspace = true, optional = true }
-socket2 = { workspace = true, optional = true }
+# "all" has the options that not every system knows, such as the TCP user timeout.
+socket2 = { workspace = true, optional = true, features = ["all"] }
 rustix = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

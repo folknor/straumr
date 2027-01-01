@@ -4,6 +4,7 @@
 //!
 //! An input is the clock and the text: a byte that is 0 for no clock, five for its seconds, and
 //! what follows.
+use straumr_base::time::UnixSecond;
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit};
 use straumr_http_core::{HttpDate, RetryAfter};
 use straumr_test_support::http_date::{
@@ -25,14 +26,19 @@ fn join(now: Option<u64>, text: &str) -> Vec<u8> {
     input
 }
 
+/// A second that fits: the clock has five bytes, and a year at most four digits.
+fn at(second: u64) -> UnixSecond {
+    UnixSecond::new(second.try_into().expect("a clock or a date"))
+}
+
 fn http_date(data: &[u8], marks: &mut Marks) {
     let (now, text) = split(data);
     let text = crate::text::text(text);
     let expected = date(text.as_bytes(), now);
     let seconds = expected.map(|(_, seconds)| seconds);
-    assert_eq!(HttpDate::parse_unix_seconds(text, now), seconds);
+    assert_eq!(HttpDate::parse(text, now.map(at)), seconds.map(at));
     let clockless = date(text.as_bytes(), None).map(|(_, seconds)| seconds);
-    assert_eq!(HttpDate::parse_unix_seconds(text, None), clockless);
+    assert_eq!(HttpDate::parse(text, None), clockless.map(at));
 
     if let Some((form, seconds)) = expected {
         marks.reached(match form {
@@ -54,14 +60,14 @@ fn http_date(data: &[u8], marks: &mut Marks) {
             marks.reached("delay");
             Some(RetryAfter::DelaySeconds(delay))
         }
-        (None, date) => date.map(|(_, seconds)| RetryAfter::UnixSeconds(seconds)),
+        (None, date) => date.map(|(_, seconds)| RetryAfter::At(at(seconds))),
     };
-    assert_eq!(RetryAfter::parse(text, now), answer);
+    assert_eq!(RetryAfter::parse(text, at(now)), answer);
 
     for second in [now, seconds.unwrap_or(0)] {
         let shown = second.min(LAST);
         let shown = write(Form::Fixdate, shown / DAY, &clock(shown % DAY));
-        assert_eq!(HttpDate::from_unix_seconds(second).as_str(), shown);
+        assert_eq!(HttpDate::at(at(second)).as_str(), shown);
     }
 }
 

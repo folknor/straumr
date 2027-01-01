@@ -1,17 +1,26 @@
 //! Keeps a rejected password from being sent again until the account locks.
-use crate::{
-    Credentials, HandshakeError as Error, HandshakeResult as Result, Proxy,
-    auth::{LoginVerdict, Nonces},
-    locks::LoginsLock,
-    proxy::ProxyAddress,
-    work::board::Board,
-};
+mod delivery;
+#[cfg(feature = "http-connector")]
+mod forwarded;
+mod turn;
+
+use delivery::{Delivery, sending};
+#[cfg(feature = "http-connector")]
+pub(crate) use delivery::{Watched, Writing};
+#[cfg(feature = "http-connector")]
+pub(crate) use forwarded::{Admitted, Assessment, Forwarded};
+pub(crate) use turn::{Helped, PasswordTurn};
+use turn::{Notify, TurnId};
+
+use crate::auth::{LoginVerdict, Nonces};
+use crate::credentials::Credentials;
+use crate::error::{HandshakeError as Error, HandshakeResult as Result};
+use crate::locks::LoginsLock;
+use crate::proxy::{Proxy, ProxyAddress};
+use crate::work::board::Board;
 use std::{
     ops::ControlFlow::{Break, Continue},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
+    sync::{Arc, Weak, atomic::Ordering::SeqCst},
     task::Poll,
     time::Duration,
 };
@@ -90,7 +99,6 @@ impl Acquisition<'_> {
     }
 }
 
-use crate::work::grant::{Helped, Notify, Turn, TurnId};
 impl Notify for Entry {
     fn call(&self) {
         self.login.call();
@@ -244,7 +252,7 @@ impl Logins {
                     Admission::Proven => None,
                     Admission::Held(holder) => {
                         if let Some(attempt) = holder.attempt.as_ref().and_then(Weak::upgrade) {
-                            attempt.serve(Some(Turn {
+                            attempt.serve(Some(PasswordTurn {
                                 board: Arc::<Entry>::clone(&entry),
                                 number: holder.turn,
                             }));
@@ -258,7 +266,7 @@ impl Logins {
                     max_backoff,
                     entry: Arc::clone(&entry),
                     holder,
-                    delivery: Delivery::Local(AtomicBool::new(false)),
+                    delivery: Delivery::none(),
                 }
             });
             if Arc::ptr_eq(&self.entry(key)?, &entry) {
@@ -326,7 +334,7 @@ impl Logins {
                     Continue(Waits::Until(end)) => pause.set(end),
                     Continue(Waits::For(number, attempt)) => {
                         let entry = Arc::clone(entry);
-                        let turn = Turn {
+                        let turn = PasswordTurn {
                             board: entry,
                             number,
                         };
@@ -357,36 +365,6 @@ pub(crate) struct Permit {
     holder: Option<Holder>,
     delivery: Delivery,
 }
-enum Delivery {
-    Local(AtomicBool),
-    #[cfg(feature = "http-connector")]
-    Forward(Arc<AtomicBool>),
-}
-impl Delivery {
-    fn flag(&self) -> &AtomicBool {
-        match self {
-            Self::Local(flag) => flag,
-            #[cfg(feature = "http-connector")]
-            Self::Forward(flag) => flag,
-        }
-    }
-}
-
-/// A layer may take plaintext before failing or unwinding. Only pending
-/// and an explicit zero establish that this poll took nothing. Neither
-/// cancels evidence from a previous poll of the message.
-pub(crate) fn sending<E>(
-    flag: &AtomicBool,
-    write: impl FnOnce() -> Poll<std::result::Result<usize, E>>,
-) -> Poll<std::result::Result<usize, E>> {
-    let previous = flag.swap(true, SeqCst);
-    let written = write();
-    if matches!(written, Poll::Pending | Poll::Ready(Ok(0))) {
-        flag.store(previous, SeqCst);
-    }
-    written
-}
-
 impl Permit {
     /// Asked right before the password goes out, as another attempt may have
     /// been refused since this one was admitted.
@@ -422,22 +400,15 @@ impl Permit {
         self.check()?;
         sending(self.delivery.flag(), write)
     }
-    /// Only this exchange owns the registration. Dropping or answering it
-    /// invalidates the stream's weak reference before another can register.
+    /// The stream of `slot` sees from here on what it takes of this message.
     #[cfg(feature = "http-connector")]
-    pub fn watch(&mut self, slot: &crate::forward::Writing) -> Result<()> {
-        let mut current = slot.lock();
-        if current.upgrade().is_some() {
-            return Err(Error::Misuse(crate::Misuse::OutOfOrder));
-        }
-        let flag = Arc::new(AtomicBool::new(false));
-        *current = Arc::downgrade(&flag);
-        self.delivery = Delivery::Forward(flag);
+    pub fn watch(&mut self, slot: &Writing) -> Result<()> {
+        self.delivery = Delivery::registered(slot)?;
         Ok(())
     }
     /// A complete reply settles this particular message.
     pub fn answered(&mut self) {
-        self.delivery = Delivery::Local(AtomicBool::new(false));
+        self.delivery = Delivery::none();
     }
     pub fn record(&mut self, verdict: LoginVerdict) {
         match verdict {
@@ -490,7 +461,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let pending = self.delivery.flag().load(SeqCst);
         // Ends the registration of a forwarded request before the turn is passed on.
-        self.delivery = Delivery::Local(AtomicBool::new(false));
+        self.delivery = Delivery::none();
         if !pending {
             return self.pass_turn();
         }
@@ -551,6 +522,7 @@ mod tests {
     use super::*;
     use crate::tuning::login::{LOGIN_BACKOFF, LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
+    use std::sync::atomic::AtomicBool;
 
     fn system() -> Logins {
         Logins::new(Arc::new(straumr_host::SystemClock))

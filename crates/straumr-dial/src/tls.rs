@@ -478,6 +478,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "blocking")]
     use std::{net::TcpListener, sync::mpsc, thread};
+    use straumr_base::time::UnixSecond;
     use straumr_pki::x509::{Certificate, Time, Validity};
     #[cfg(feature = "blocking")]
     use straumr_tls::tls::{
@@ -492,7 +493,11 @@ mod tests {
 
     /// One that nobody here has a certificate of.
     fn root_store() -> RootCertStore {
-        let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32)).unwrap();
+        let valid = Validity::new(
+            Time::from_unix(UnixSecond::new(0)),
+            Time::from_unix(UnixSecond::new(1 << 32)),
+        )
+        .unwrap();
         let (root, _) = Certificate::loopback_server(&valid, &[]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_der(root.to_der()).unwrap();
@@ -704,7 +709,11 @@ mod tests {
     #[test]
     fn a_key_that_nobody_can_ask_is_refused_before_there_is_a_peer() {
         use straumr_tls::tls::{HandshakeSigner, LocalSigner};
-        let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32)).unwrap();
+        let valid = Validity::new(
+            Time::from_unix(UnixSecond::new(0)),
+            Time::from_unix(UnixSecond::new(1 << 32)),
+        )
+        .unwrap();
         let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
         let chain = vec![cert.to_der().to_vec()];
         let signer = LocalSigner::new(SigningKey::Ecdsa(key.clone())).unwrap();

@@ -17,7 +17,7 @@
 //!     Ok::<(), straumr_ws::Error>(())
 //! });
 //!
-//! let mut ws = ws::connect(client, "a.example", "/").await?;
+//! let mut ws = ws::connect(client, straumr_ws::Destination::new("a.example", "/")?).await?;
 //! ws.send("hello").await?;
 //! assert_eq!(ws.recv().await.transpose()?, Some(Message::text("hello")));
 //! ws.close(CloseFrame::new(CloseCode::NORMAL, "bye")?).await?;
@@ -59,7 +59,7 @@
 //! nothing about the peer, so an idle timeout waits for one that was made.
 //!
 //! A send to a peer that has stopped reading waits for as long as the stream does. Give the
-//! connection a [write timeout](crate::Connection::with_write_timeout), in the
+//! connection a [write timeout](crate::ConnectionOptions::with_write_timeout), in the
 //! [`AcceptPolicy`] or the [`ClientHandshake`], and it ends with
 //! [`crate::WsError::WriteTimeout`] instead, whichever half finds out. That
 //! is no `timeout` around a [`send`](WebSocket::send), which would leave the message queued. It covers what
@@ -76,7 +76,7 @@
 //! this end's Close, the peer's, and a failure. Past it nothing more is handed
 //! to the stream, though a TLS stream may still send what it took before;
 //! receiving drops messages and looks only for the peer's Close, within
-//! [`Limits::close_search`](crate::Limits::close_search). If shutdown could flush abandoned
+//! its [search](crate::ConnectionOptions::with_close_search). If shutdown could flush abandoned
 //! bytes, drop the stream to tear it down. Otherwise the driver can still
 //! try shutdown at expiry.
 //!
@@ -136,10 +136,8 @@ use straumr_base::{
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::driver::{
-    HandBack, Output,
-    port::{Input, Polled, Port, Stream as _},
-};
+use crate::driver::port::{Input, Polled, Port, Stream as _};
+use crate::driver::{HandBack, Output};
 use handshake::TokioStream;
 #[cfg(test)]
 use std::pin::pin;
@@ -150,16 +148,15 @@ pub use straumr_host::socket::tokio::UnixStream;
 use straumr_host::stream::EndCall;
 use sync_wrapper::SyncWrapper;
 
-use crate::locks::{ParkedLock, SlotsLock};
-use crate::reports::Reports;
-use crate::{
-    AcceptPolicy, ClientHandshake, Connection, Limits, Role, State, Stats,
-    close::CloseCode,
-    driver::{Attempts, ReadFeedback, ReadPlan, Request, Session, Step, Suspension},
-    error::Error,
-    keepalive::{Keepalive, Millis},
-    message::{Message, Received},
+use crate::driver::{Attempts, Error, ReadFeedback, ReadPlan, Request, Session, Step, Suspension};
+use crate::engine::{
+    CloseCode, Connection, Keepalive, Limits, Message, Millis, Received, State, Stats,
 };
+use crate::locks::{ParkedLock, SlotsLock};
+use crate::model::Role;
+use crate::opening::client::ClientHandshake;
+use crate::opening::server::AcceptPolicy;
+use crate::reports::Reports;
 
 #[cfg(feature = "dial")]
 pub use crate::dial::tokio::{Stream, dial};
@@ -279,9 +276,9 @@ struct Core<S> {
     refusal: Option<Error>,
     output_end: straumr_host::stream::OutputEnd,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
-    panicked: Option<crate::DriverAborted>,
+    panicked: Option<crate::driver::DriverAborted>,
     clock: Arc<dyn Clock>,
-    start: crate::keepalive::Epoch,
+    start: crate::driver::epoch::Epoch,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
     wanted: [Option<straumr_base::time::Reading>; 2],
@@ -296,7 +293,7 @@ impl<S> Core<S> {
         }
     }
 
-    fn abort(&mut self, cause: crate::DriverAborted) -> Option<Timer> {
+    fn abort(&mut self, cause: crate::driver::DriverAborted) -> Option<Timer> {
         if self.panicked.is_some() {
             return None;
         }
@@ -475,7 +472,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     }
                 },
                 Step::Need(Request::Exchange(e, _)) => {
-                    return Poll::Ready(Err(Error::transport(crate::IoOperation::Write, e)));
+                    return Poll::Ready(Err(Error::transport(
+                        crate::transport::IoOperation::Write,
+                        e,
+                    )));
                 }
                 Step::Need(Request::Wait(at)) => {
                     ready!(self.poll_sleep(at, turn));
@@ -588,7 +588,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             let conn = &mut driver.phase.conn;
             if let Some(item) = item {
                 match conn.send_ahead(item) {
-                    Err(crate::SendRefusal::Busy) => {}
+                    Err(crate::engine::SendRefusal::Busy) => {}
                     result => return Ok(result.map_err(Error::from)),
                 }
             } else if conn.buffered_output() == 0 {
@@ -612,7 +612,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn poll_close(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        frame: crate::CloseFrame<'_>,
+        frame: crate::engine::CloseFrame<'_>,
     ) -> Poll<Result<(), Error>> {
         self.pump(turn, |driver, now, attempts| {
             driver.close(now, attempts, frame)
@@ -624,14 +624,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 }
 
-use crate::Outgoing;
+use crate::engine::Outgoing;
 
 mod handshake;
 pub use handshake::{accept, accept_until, accept_with, connect, connect_until, connect_with};
 
 /// That of the runtime this is called in.
 fn own_clock() -> Result<Arc<dyn Clock>, Error> {
-    // budget: fixed: one clock handle
     Ok(Arc::new(
         TokioClock::try_current().map_err(|_| Error::Runtime)?,
     ))
@@ -758,10 +757,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     }
     pub(crate) fn opened(stream: S, driver: Session, clock: Arc<dyn Clock>) -> Self {
         Self {
-            // budget: fixed: the connection, inline in its box
             core: Box::new(Core {
                 stream,
-                start: crate::keepalive::Epoch::new(
+                start: crate::driver::epoch::Epoch::new(
                     &driver.phase.conn,
                     straumr_base::time::now(clock.as_ref()),
                 ),
@@ -804,7 +802,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// let server = recv.reunite(send).unwrap();
     /// let (mut recv, mut send) = server.split();
     /// let sender = tokio::spawn(async move {
-    ///     send.send(&PreparedMessage::text("tick")).await
+    ///     send.send(&PreparedMessage::new("tick", &Default::default()).unwrap()).await
     /// });
     /// let receiver = tokio::spawn(async move { recv.recv().await });
     ///
@@ -817,7 +815,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # }
     /// ```
     pub fn split(self) -> (RecvHalf<S>, SendHalf<S>) {
-        // budget: fixed: one allocation
         let shared = Arc::new(Shared::new(self));
         (RecvHalf(Arc::clone(&shared)), SendHalf(shared))
     }
@@ -1130,7 +1127,7 @@ macro_rules! sending {
             /// See the [module](self).
             pub async fn close<'a>(
                 &mut self,
-                frame: impl Into<crate::CloseFrame<'a>>,
+                frame: impl Into<crate::engine::CloseFrame<'a>>,
             ) -> Result<(), Error> {
                 let frame = frame.into();
                 let mut started = false;
@@ -1283,8 +1280,9 @@ fn observer_can_access_the_other_half_after_a_turn() {
                 .unwrap();
             let _entered = runtime.enter();
             let (stream, _peer) = ::tokio::io::duplex(64);
-            let conn = Connection::server()
-                .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(60)));
+            let conn = crate::engine::ConnectionOptions::new()
+                .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(60)))
+                .server();
             let (mut recv, send) = WebSocket::from_upgraded_with_clock(
                 join(Nested(false), stream),
                 &[],
@@ -1304,7 +1302,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
                 }]
             ));
             assert!(!DROPPED.get());
-            let number = crate::conn::Id::next();
+            let number = straumr_base::ids::ConnectionId::next();
             let ready = recv.access().receive(&mut cx, |_, _| {
                 for &report in Reports::ALL {
                     report.send(number);

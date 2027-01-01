@@ -284,15 +284,16 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
-| `with_write_timeout` on `AcceptPolicy`, `ClientOptions` or `Connection` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
+| `ConnectionOptions::with_write_timeout` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
 | `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
 
 The engine rounds finite keepalive and write delays up to whole milliseconds.
 A write timeout ends the connection when another attempt still finds no room.
 Elapsed time alone cannot tell whether the stream is writable again.
 
-The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
-`AcceptPolicy`, `ClientOptions` or `Connection`.
+The WebSocket `Limits` setters use bytes. Pass the result to `ConnectionOptions::with_limits`, beside
+`with_keepalive` and `with_write_timeout`, and the options to `with_connection` of `AcceptPolicy` or
+`ClientOptions`. `Connection::set_limits` changes them later.
 
 | Setter | Default | Controls |
 |---|---:|---|
@@ -303,10 +304,12 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 | `try_with_input_buffer` | 64 KiB | Input buffer (256 B to 1 MiB) |
 | `with_retain` | 64 KiB | Capacity that the input, reassembly and output buffers each keep after use |
 | `with_send_ahead` | 64 KiB | Tokio queued message allowance |
-| `with_close_search` | 1 MiB | Late Close search, charging at least 1 KiB per read |
+
+Past the close timeout the peer's Close is still looked for in 1 MiB of input
+(`ConnectionOptions::with_close_search`), charged at least 1 KiB per read.
 
 The HTTP heads of the opening have budgets of their own, from 256 B to 16 MiB. A server reads a
-request of 16 KiB (`AcceptPolicy::try_with_max_request_head`), and so much does a client send
+request of 16 KiB (`ServerOpening::try_new`, and `accept_until` takes one), and so much does a client send
 (`ClientOptions::try_with_max_request_head`). For the answer a client has 64 KiB, with all
 informational responses in front of it (`ClientOptions::try_with_max_response_head`). A larger
 one is rejected with `ResponseRejected::HeadTooLarge` whatever its status, also a refusal that
@@ -458,8 +461,8 @@ blocking timers, waits and socket adapters live in `straumr_host`.
   blocking code, and `straumr_host::TokioClock` (with the `tokio` feature) for Tokio. A
   blocking driver needs a clock whose timers advance while its thread is
   blocked; do not pass a Tokio runtime's clock to a blocking client or session.
-- **`WallClock`** tells the time by the calendar (`unix`, the time since 1970), or that it
-  has none. `SystemClock` is one too. Without a time a certificate is refused, a server
+- **`WallClock`** tells the time by the calendar (`unix`, a `UnixTime`: a second since 1970
+  and the part of it that has passed), or that it has none. `SystemClock` is one too. Without a time a certificate is refused, a server
   adds no `Date` to a response that has none, and the NTLM login of a proxy that sends no
   time of its own bears 1970.
 - **`Cutoff`** pairs a `Deadline` with its `Arc<dyn Clock>` so deadlines cross
@@ -581,21 +584,26 @@ All crates follow [the error model](../reference/error-model.md):
 
 - **`Display` describes one layer only.** The underlying cause lives in
   `std::error::Error::source()`, with no repeated text. So `{error}` or
-  `error.to_string()` alone leaves the reason out. To log or display an error, print it
-  with its causes:
+  `error.to_string()` alone leaves the reason out. Print an error with its causes, and choose
+  the printer by who reads it:
 
 ```rust
-use straumr_http::WithCauses;
+use straumr_http::{OperatorError, WithCauses};
 
 fn report(error: &straumr_http::Error) {
+    // For a log.
+    eprintln!("sending the report: {}", OperatorError::new(error));
+    // For the person whose own request it was.
     eprintln!("sending the report: {}", WithCauses(error));
 }
 ```
 
-`WithCauses` takes any error and writes `{}` of it and of each `source()`, separated by
-`: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. The crypto, TLS, HTTP core,
-HTTP client, server, WebSocket, proxy and SFTP crates all re-export
-`straumr_base::WithCauses` at their roots. What is not a cause is not in the text: the origin of an
+`OperatorError` writes one escaped line of at most 512 bytes. It shows errors by their `Debug`, and only
+those whose type promises that this quotes nobody, and the kinds and codes of I/O errors. Anything else is
+`(not shown)`. It can name a cause twice. `WithCauses` writes the sentences: `{}` of the error and of each
+`source()`, separated by `: `, whatever they say and however long they are. For a `Box<dyn Error>`, write
+`WithCauses(&*boxed)` and `OperatorError::new(&*boxed)`. Every crate with errors exports both at its root,
+from `straumr_base`. What is not a cause is not in the text: the origin of an
 HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
 `others()`). SFTP has no structured host field in the error, but SSH messages
 can name the account, host and key files. Use `error.metadata()` for a log without this text.
@@ -606,7 +614,7 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
   one of your application or of a library: of a request handler, a body reader, a TLS
   factory, a login provider, or a certificate verifier that could not do its check. Such an
   error prints whatever its author wrote, line breaks included, and an `io::Error` around it
-  prints the same. Print the chain only where all of that may go. The outer straumr
+  prints the same. So use `WithCauses` only where all of that may go. The outer straumr
   error alone, as `{error}`, can include escaped SSH and SFTP messages.
 - **Review the destination before logging errors.** SFTP Debug can include SSH text. The shared formatter shows a foreign
   payload inside an `io::Error` (up to sixteen levels), as its `io::ErrorKind` only, unless its type is a
@@ -1196,8 +1204,8 @@ events during a poll and delivers them after the outermost poll returns the conn
 Every event of a WebSocket has the number of its connection, which `straumr_ws::Connection::id()` gives
 as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id` of the HTTP server's
 connection (`req.info().connection.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
-WebSocket go on under the number that the server's have. `None` there, and every opening on a stream of your own,
-gives a new number. The Tokio driver keeps up to 64 reports of a turn, including those of nested
+WebSocket go on under the number that the server's have. `None` there gives a new number, and so does an opening on a
+stream of your own, unless you make the `ServerOpening` or the `ClientOpening` with one. The Tokio driver keeps up to 64 reports of a turn, including those of nested
 connections, and sends one `ReportsOmitted` for those that it had to drop.
 `WsEntropyUnavailable` identifies a failed mask refill on a live connection.
 
@@ -1215,7 +1223,7 @@ Some events say what no error does:
   number of connections that had any is how often that happened. A connection that a lookup of a proxy
   opened can be told as retired first, since the events of a lookup come after it.
 - `HttpDialFailed`: a dial of the client's pool gave no connection, with the `stage` if the connector
-  said one, and the `cause`. It comes once, however many requests waited for that dial. Each of the others has a
+  said one, and the `cause`. It comes once, however many requests waited for that dial. Each of the others that fail with it has a
   `HttpDialFailureReused`, with the same number. A dial that is given up, as when the time of its only
   request is over, can end without an event.
 - `straumr_dial::telemetry::Event::DialTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
@@ -1335,7 +1343,7 @@ work on a request of HTTP/2 still has to tell when its connection is over.
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};
-use straumr_server::{FailureCause, ListenerEvent, WithCauses, web::{App, blocking::Server}};
+use straumr_server::{FailureCause, ListenerEvent, OperatorError, web::{App, blocking::Server}};
 
 # fn main() -> std::io::Result<()> {
 let (tx, events) = mpsc::sync_channel(64);
@@ -1345,7 +1353,7 @@ let server = Server::new(App::default())
 std::thread::spawn(move || {
     for event in events {
         if let ListenerEvent::Failure { info, phase, cause: FailureCause::Application, error, .. } = event {
-            eprintln!("connection {:?}, {phase:?}: {}", info.id, WithCauses(&error));
+            eprintln!("connection {:?}, {phase:?}: {}", info.id, OperatorError::new(&*error));
         }
     }
 });
@@ -1379,7 +1387,8 @@ reported in redacted form to `straumr-diagnostics` (`ServerListening`, one for e
 there is a `ServerEvicted` for each of them. `ServerNoThread` identifies the pool by server once per streak.
 `ThreadStartFailed` still reports individual failed starts. Use `straumr-diagnostics` for unified
 stack-wide metrics and logs, and `with_events` when you need the server's
-`Peer`, `FailureCause`, or full `io::Error` cause chain.
+`Peer`, `FailureCause`, or full `io::Error` cause chain. The error in an event is a `Reported`: dereference it to get
+the `io::Error`. Its `Debug` leaves out the text of an error that may be anybody's, so an event can be logged with `{:?}`.
 
 Some things only the diagnostics hear. `ServerAccepted` comes for each connection that got a
 place, and in a small channel would take the room of the failures. The same goes for `ServerTlsEstablished`, which
@@ -1424,7 +1433,8 @@ admission queue. If they cannot check or clear it, they drop the socket and repo
 does not count towards `ServerStats::rejected()`.
 
 `Stopping` says that the server takes nobody any more, and with `forced` that it cuts off whoever is left.
-The second can follow the first, or come alone, as after an `abort()`. `Drained` comes last of what
+The second can follow the first, or come alone, as after an `abort()`. A server that is stopped or aborted before it
+serves tells it once as it begins, with `forced` if there was an abort, and then ends. `Drained` comes last of what
 the run of a server tells: how many connections there still were as it stopped waiting for them. A Tokio server has ended the tasks of those by then, so their failures come
 before it. The threads of a blocking server can go on, and have more to report. A server whose run
 was dropped or has panicked has no `Drained`. Peers that still waited for a place are each

@@ -1,12 +1,18 @@
 //! Settings, discovery and lookup report the cause at the layer that failed.
-use super::*;
-use crate::Origin;
+use super::{
+    FileFailure, InvalidInput, LookupError, NativeSettingsFailure, PacFailureCause, PacUnreachable,
+    Says, SettingsProgramFailure, WorkerFailure, script::WINHTTP_FOUND_NO_SCRIPT,
+};
+#[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
+use super::{PacFetchFailure, WpadFailure};
 #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
 use crate::model::DiscoveryStage;
 use crate::model::{
     DiscoveryCause, ProxyLookupFailure as Lookup, ProxySettingsFailure as Failure,
     ProxySettingsOrigin,
 };
+use crate::routing::Origin;
+use std::io;
 
 impl LookupError {
     /// The one judgement of a failed lookup. The HTTP client goes by it as well.
@@ -74,10 +80,10 @@ impl LookupError {
             Self::WinHttpSettings(cause) => (Origin::Windows, of_native(cause)),
             Self::InvalidSystemSettings(problem) => {
                 let cause = match problem.cause {
-                    crate::SettingCause::Encoding => Failure::Unreadable,
-                    crate::SettingCause::Malformed
-                    | crate::SettingCause::Invalid(_)
-                    | crate::SettingCause::Unsupported(_) => Failure::Other,
+                    crate::routing::SettingCause::Encoding => Failure::Unreadable,
+                    crate::routing::SettingCause::Malformed
+                    | crate::routing::SettingCause::Invalid(_)
+                    | crate::routing::SettingCause::Unsupported(_) => Failure::Other,
                 };
                 (problem.origin, cause)
             }
@@ -143,11 +149,11 @@ impl PacUnreachable {
     pub(crate) fn diagnostic(&self) -> DiscoveryCause {
         match self {
             #[cfg(feature = "pac")]
-            crate::PacUnreachable::Http(_) => DiscoveryCause::Unreachable,
+            crate::error::PacUnreachable::Http(_) => DiscoveryCause::Unreachable,
             // Only a search ends so, and on most networks each does. It is no warning.
-            crate::PacUnreachable::WinHttp(crate::tuning::NOTHING_FOUND) => DiscoveryCause::Empty,
-            crate::PacUnreachable::WinHttp(_) => DiscoveryCause::WinHttp,
-            crate::PacUnreachable::CfNetwork { .. } => DiscoveryCause::CfNetwork,
+            crate::error::PacUnreachable::WinHttp(WINHTTP_FOUND_NO_SCRIPT) => DiscoveryCause::Empty,
+            crate::error::PacUnreachable::WinHttp(_) => DiscoveryCause::WinHttp,
+            crate::error::PacUnreachable::CfNetwork { .. } => DiscoveryCause::CfNetwork,
         }
     }
 }

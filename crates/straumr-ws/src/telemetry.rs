@@ -39,7 +39,7 @@ straumr_diagnostics::events! {Event {
         /// Connection that owns the WebSocket.
         connection: ConnectionId,
         /// Local endpoint role.
-        role: WsRole,
+        role: Role,
         /// Reason for this outcome.
         cause: WsFailure,
     } => Meta::new(
@@ -55,7 +55,7 @@ straumr_diagnostics::events! {Event {
         /// Connection that owns the WebSocket.
         connection: ConnectionId,
         /// Reason for this outcome.
-        cause: WsRefusal,
+        cause: PolicyRefusal,
     } => Meta::new(Debug, Some(Subject::Connection(connection))),
     /// The engine suppressed a Pong.
     WsPongSuppressed {

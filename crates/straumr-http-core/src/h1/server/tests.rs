@@ -1,4 +1,5 @@
 use super::*;
+use straumr_base::time::UnixSecond;
 
 mod responses;
 
@@ -556,7 +557,7 @@ fn test_rewritten_upgrade_requires_both_fields_and_can_be_retried() {
     let response = Response::new(crate::FinalStatus::NO_CONTENT)
         .header("Date", "old")
         .without_header("date");
-    let date = HttpDate::from_unix_seconds(0);
+    let date = HttpDate::at(UnixSecond::new(0));
     let plan = conn
         .prepare_response(&response)
         .unwrap()

@@ -1,14 +1,12 @@
-//! What there is to tell about the settings that a resolver reads again and again.
-use super::Snapshot;
-use crate::model::{
-    ProxyBypassList, ProxySettingsFailure as Failure, ProxySettingsNews, ProxySettingsOrigin,
+//! Tells of the settings that a resolver reads again and again, in the order of the reads.
+use super::{
+    changes::{Changes, TooMany},
+    snapshot::Snapshot,
 };
+use crate::error::LookupError as Error;
 use crate::network_change::NetworkCount;
-use crate::telemetry::Event;
-use crate::tuning::news::{CAUSES, QUEUED};
-use crate::{LookupError as Error, SystemSettings};
+use crate::tuning::news::QUEUED;
 use async_lock::Mutex as Gate;
-use std::sync::Arc;
 use straumr_diagnostics::{Event as Report, queue::Queue};
 
 #[derive(Default)]
@@ -22,10 +20,9 @@ pub(super) struct News {
 
 #[derive(Default)]
 struct Known {
-    /// What the last read gave that did not fail.
-    settings: Option<Read>,
-    /// The ways in which reading them has failed since then.
-    failures: Vec<(ProxySettingsOrigin, Failure)>,
+    /// Under the same lock as the numbers and the queue, or two reads could be told in another
+    /// order than they were compared in.
+    changes: Changes,
     reads: u64,
     /// Up to this read a logger that hears of it can ask for the settings without waiting for
     /// that one: its result is there, or a change of the network has put another read in its place.
@@ -35,42 +32,11 @@ struct Known {
     /// Each with its read.
     queue: Inbox,
 }
-/// There can be none.
-type Read = Option<Arc<SystemSettings>>;
 
 struct Inbox(Queue<(u64, Report)>);
 impl Default for Inbox {
     fn default() -> Self {
         Self(Queue::new("resolver", QUEUED))
-    }
-}
-fn summary(settings: Option<&Snapshot>) -> crate::model::ProxySettingsState {
-    use crate::model::{ProxySettingsState as State, ProxySourceProblem as Problem};
-    let Some(s) = settings else {
-        return State::Absent;
-    };
-    let origin = s.settings.origin().into();
-    if let SystemSettings::Unreadable { cause, .. } = &*s.settings {
-        let problem = match cause {
-            crate::SettingCause::Encoding => Problem::Encoding,
-            crate::SettingCause::Malformed => Problem::Malformed,
-            crate::SettingCause::Invalid(_) => Problem::Invalid,
-            crate::SettingCause::Unsupported(_) => Problem::Unsupported,
-        };
-        return State::Unreadable(origin, problem);
-    }
-    let detect = s.stages.iter().any(super::Stage::automatic);
-    let script = s.stages.iter().any(|stage| !stage.automatic());
-    let proxies = s.settings.rules().is_ok_and(|r| !r.proxies.is_empty());
-    if detect || script || proxies {
-        State::Configured {
-            origin,
-            detect,
-            script,
-            proxies,
-        }
-    } else {
-        State::Direct(origin)
     }
 }
 
@@ -104,53 +70,15 @@ impl News {
         if overtaken {
             return None;
         }
-        let settings = match result {
-            Ok(settings) => settings,
-            Err(error) => {
-                let failure = error.settings_summary();
-                if !known.failures.contains(&failure) {
-                    if known.failures.len() == CAUSES {
-                        known.queue.0.omit(straumr_diagnostics::Level::Warn);
-                        return Some(read);
-                    }
-                    known.failures.push(failure);
-                    let (origin, cause) = failure;
-                    let event = Event::ProxySettingsReadFailed { origin, cause };
-                    known.queue.0.push((read, Report::new(event)));
-                }
-                return Some(read);
-            }
-        };
-        let failed = !std::mem::take(&mut known.failures).is_empty();
-        let before = known.settings.as_ref();
-        let same = before.is_some_and(|before| before.as_ref() == settings.map(|s| &s.settings));
-        let news = match before {
-            None => ProxySettingsNews::First,
-            Some(_) if !same => ProxySettingsNews::Changed,
-            Some(_) if failed => ProxySettingsNews::Recovered,
-            Some(_) => return Some(read),
-        };
-        let event = Event::ProxySettingsRead {
-            news,
-            state: summary(settings),
-        };
-        known.queue.0.push((read, Report::new(event)));
-        if same {
-            return Some(read);
-        }
-        if let Some(new) = settings.and_then(|s| s.settings.rules().ok())
-            && !new.bypass.skipped().is_empty()
-        {
-            let old = before.and_then(Option::as_ref).and_then(|s| s.rules().ok());
-            if !old.is_some_and(|old| old.origin == new.origin && old.bypass.skips_as(&new.bypass))
-            {
-                let list = ProxyBypassList::System(new.origin.into());
-                for event in new.bypass.skip_events(list) {
+
+        match known.changes.read(result) {
+            Ok(events) => {
+                for event in events {
                     known.queue.0.push((read, Report::new(event)));
                 }
             }
+            Err(TooMany) => known.queue.0.omit(straumr_diagnostics::Level::Warn),
         }
-        known.settings = Some(settings.map(|s| Arc::clone(&s.settings)));
         Some(read)
     }
 
@@ -198,86 +126,7 @@ impl Known {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Origin, SettingsProgramFailure};
-    use std::io;
-
-    #[test]
-    fn an_unreadable_source_warns_once_until_it_changes() {
-        use crate::model::{ProxySettingsState as State, ProxySourceProblem};
-        use straumr_diagnostics::Level;
-        let news = News::default();
-        let s = Snapshot::new(
-            crate::SystemRules::new(Origin::Application).into(),
-            Default::default(),
-        );
-        let origin = s.settings.origin().into();
-        assert_eq!(summary(None), State::Absent);
-        assert_eq!(summary(Some(&s)), State::Direct(origin));
-        let s = Snapshot::new(
-            SystemSettings::Unreadable {
-                origin: Origin::Application,
-                cause: crate::SettingCause::Malformed,
-            },
-            Default::default(),
-        );
-        for _ in 0..2 {
-            news.read(Default::default(), &Default::default(), Ok(Some(&s)));
-        }
-        let known = news.known.lock();
-        assert_eq!(known.queue.0.entries().len(), 1);
-        let event = known.queue.0.entries()[0].1.get::<Event>().unwrap();
-        assert_eq!(event.level(), Level::Warn);
-        assert_eq!(
-            event,
-            Event::ProxySettingsRead {
-                news: ProxySettingsNews::First,
-                state: State::Unreadable(origin, ProxySourceProblem::Malformed),
-            }
-        );
-    }
-
-    #[test]
-    fn nested_read_failures_keep_their_settings_summary() {
-        let kind = io::ErrorKind::PermissionDenied;
-        let windows = Error::InvalidSystemSettings(crate::SystemProblem {
-            origin: Origin::Windows,
-            field: crate::SettingField::Source,
-            cause: crate::SettingCause::Encoding,
-            index: None,
-        });
-        for (error, origin, cause) in [
-            (windows, Origin::Windows, Failure::Unreadable),
-            (
-                Error::SettingsThread(kind.into()),
-                Origin::Application,
-                Failure::WorkerStart(kind),
-            ),
-            (
-                Error::LookupCapacity,
-                Origin::Application,
-                Failure::ReaderCapacity,
-            ),
-        ] {
-            let nested = Error::SystemRead(error.into());
-            assert_eq!(nested.settings_summary(), (origin.into(), cause));
-        }
-    }
-
-    /// The remedy is another one than for a pipe that failed: `SIGCHLD` is not to be ignored.
-    #[test]
-    fn a_program_that_somebody_else_reaped_is_told_as_that() {
-        let gone = || io::Error::from(io::ErrorKind::NotFound);
-        let told = |cause| {
-            let program = crate::SettingsHelper::Gsettings;
-            Error::SettingsProgram { program, cause }
-                .settings_summary()
-                .1
-        };
-        let reaped = told(SettingsProgramFailure::Reaped(gone()));
-        assert_eq!(reaped, Failure::Reaped(io::ErrorKind::NotFound));
-        let waited = told(SettingsProgramFailure::Wait(gone()));
-        assert_eq!(waited, Failure::Io(io::ErrorKind::NotFound));
-    }
+    use crate::{Origin, model::ProxySettingsFailure as Failure, telemetry::Event};
 
     #[test]
     fn a_stalled_reporter_keeps_bounded_news() {
@@ -361,7 +210,10 @@ mod tests {
         {
             let known = news.known.lock();
             assert_eq!((known.published, known.queue.0.entries().len()), (0, 3));
-            assert!(known.failures.is_empty() && known.settings == Some(None));
+            drop(known);
+            // Of a failure that was told nobody would hear again.
+            let mut known = news.known.lock();
+            assert!(known.changes.read(Ok(None)).unwrap().is_empty());
         }
         news.deliver(latest);
         let is_empty = || news.known.lock().queue.0.entries().is_empty();

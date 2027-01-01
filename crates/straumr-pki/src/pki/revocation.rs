@@ -244,7 +244,7 @@ pub(super) fn check_revocation(
         };
         let this_update = crl.this_update();
         if crate::x509::Window::crl(&this_update, next_update.as_ref())
-            .check(&rules.time.unix_seconds())
+            .check(rules.time)
             .is_err()
         {
             skipped(work, CrlRejection::OutsideValidity);

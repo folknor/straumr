@@ -1,24 +1,23 @@
 //! The settings that GNOME, MATE and others share, and those of KDE and
 //! NetworkManager.
-use super::query::Query;
 use super::{Origin, PacSource, SystemSettings};
-use crate::RouteSlot;
-use crate::{Bypass, Dialect, LookupResult as Result};
-use std::collections::BTreeMap;
+use crate::error::LookupResult as Result;
+use crate::helpers::query::Query;
 use straumr_base::wipe::Zeroizing;
 
+mod desktop;
 mod gnome;
 mod kde;
 mod network_manager;
+use desktop::Desktop;
+#[cfg(all(unix, not(target_os = "macos")))]
+use desktop::DesktopEnvironment;
+#[cfg(test)]
+use desktop::kde_variables;
 use gnome::*;
 use kde::*;
 use network_manager::*;
 
-#[cfg(all(unix, not(target_os = "macos")))]
-use crate::input::DesktopEnvironment;
-#[cfg(test)]
-use crate::input::kde_variables;
-use crate::input::{Desktop, KdeEnvironment};
 #[cfg(all(unix, not(target_os = "macos")))]
 static KDE_READS: straumr_base::Capacity =
     straumr_base::Capacity::new(crate::tuning::files::READERS);
@@ -27,18 +26,16 @@ static KDE_READS: straumr_base::Capacity =
 /// left behind, since nothing interrupts the read of a file whose server is gone.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_kde(
-    dirs: &[(crate::DesktopRoot, std::path::PathBuf)],
+    dirs: &[(crate::error::DesktopRoot, std::path::PathBuf)],
     end: &straumr_base::time::Cutoff,
 ) -> Result<Option<KdeValues>> {
-    use crate::{
-        FileFailure as Failure,
-        work::aside::{aside, bounded::read_within},
-    };
+    use crate::error::FileFailure as Failure;
+    use crate::work::aside::{aside, bounded::read_within};
     if dirs.is_empty() {
         return Ok(None);
     }
     if end.expired() {
-        return Err(crate::LookupError::KdeSettings {
+        return Err(crate::error::LookupError::KdeSettings {
             root: None,
             cause: Failure::Deadline,
         });
@@ -70,7 +67,7 @@ fn read_kde(
         };
         merge_kde(dirs.iter().filter_map(|(root, dir)| {
             text(dir)
-                .map_err(|cause| crate::LookupError::KdeSettings {
+                .map_err(|cause| crate::error::LookupError::KdeSettings {
                     root: Some(*root),
                     cause,
                 })
@@ -78,22 +75,48 @@ fn read_kde(
         }))
     })
     .unwrap_or_else(|why| {
-        Err(crate::LookupError::KdeSettings {
+        Err(crate::error::LookupError::KdeSettings {
             root: None,
             cause: why.into(),
         })
     })
 }
 
+/// The settings of the desktop that the environment named when this was made. Helpers get
+/// what was captured for them then.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn read(
-    end: &straumr_base::time::Cutoff,
-    env: &DesktopEnvironment,
-    helpers: &super::HelperEnvironment,
-) -> Result<Option<SystemSettings>> {
-    read_with(end, env, |query, end| {
-        super::process::execute(query, helpers, end)
-    })
+pub(crate) struct DesktopReader {
+    environment: DesktopEnvironment,
+    helpers: crate::helpers::HelperEnvironment,
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+impl DesktopReader {
+    pub(crate) const SUPPORTED: bool = true;
+
+    /// The helpers can have an environment of their own, which is not that of the desktop.
+    pub(crate) fn new(
+        environment: crate::environment::EnvironmentSnapshot,
+        helpers: crate::helpers::HelperEnvironment,
+    ) -> Self {
+        Self {
+            environment: DesktopEnvironment::from_snapshot(environment),
+            helpers,
+        }
+    }
+    /// Of the process as it is now.
+    pub(super) fn standalone() -> Self {
+        let environment = crate::environment::EnvironmentSnapshot::process();
+        let helpers = crate::helpers::HelperEnvironment::session(&environment);
+        Self::new(environment, helpers)
+    }
+    pub(crate) fn issues(&self) -> &[crate::error::DesktopIssue] {
+        &self.environment.issues
+    }
+    pub(crate) fn read(&self, end: &straumr_base::time::Cutoff) -> Result<Option<SystemSettings>> {
+        read_with(end, &self.environment, |query, end| {
+            crate::helpers::process::execute(query, &self.helpers, end)
+        })
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -103,11 +126,13 @@ fn read_with(
     execute: impl Fn(
         Query<'_>,
         &straumr_base::time::Cutoff,
-    )
-        -> std::result::Result<Option<Zeroizing<String>>, crate::SettingsProgramFailure>,
+    ) -> std::result::Result<
+        Option<Zeroizing<String>>,
+        crate::error::SettingsProgramFailure,
+    >,
 ) -> Result<Option<SystemSettings>> {
     let run = |query: Query<'_>| {
-        execute(query, end).map_err(|cause| crate::LookupError::SettingsProgram {
+        execute(query, end).map_err(|cause| crate::error::LookupError::SettingsProgram {
             program: query.program(),
             cause,
         })

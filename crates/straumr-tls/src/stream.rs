@@ -243,14 +243,6 @@ impl<S> TlsStream<S> {
         }
         n
     }
-    #[cfg(test)]
-    fn feed(&mut self, input: &[u8]) -> io::Result<()> {
-        let result = self
-            .quiet
-            .accept(input)
-            .and_then(|input| input.feed(&mut self.conn));
-        self.fed(result)
-    }
     fn fed(&mut self, result: FeedResult) -> io::Result<()> {
         match result {
             Ok(_) => {

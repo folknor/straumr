@@ -200,7 +200,10 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   The same goes for the turn to dial, of which there is one at a time where the
   connection could be shared. A dial that others wait for goes on without its
   caller: if that one does not poll it when it could go on, a task on the Tokio
-  runtime does, and the connection is for whoever is there first.
+  runtime does, and the connection is for whoever is there first. A request that comes
+  after a change of network does not wait for a dial from before it, and has nothing of
+  its failure. If the limits leave no room for a second dial, it does wait for the first one to
+  end, and then uses a connection that there is or asks for room again.
 - **Idle connections**: `IdlePool::max_per_host` is how many an origin keeps. Those beyond that
   stay for a second, for the next of several requests at once. Bursts that come closer than
   that can keep more connections open for as long as they go on.
@@ -273,11 +276,13 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   stream that reaches the origin, or `Forward` with a `ForwardProxy` for a proxy that takes
   requests in absolute form. That one stays with the connection and gives a `ForwardRequest` (and its
   `ForwardExchange`) for each request.
-  If the way to an origin depends on the path of a request, return a `RouteSource` from
-  `Connector::router`, with a `Router` and the `RouteChanges` of the connector. The router sees only the origin and path, without a query or fragment. Requests
+  If the connector hears of changes of the network, return a `RouteSource` with its `RouteChanges` from
+  `Connector::routes`. If the way to an origin depends on the path of a request, give that a `Router`
+  too (`RouteSource::by_path`). The router sees only the origin and path, without a query or fragment. Requests
   with the same `RouteId` share their connections, and the client remembers the ids of recent paths.
   Call `RouteChanges::advance` when the answers are void, as on another network, and the client asks
-  again for each path. Open connections stay, for the paths that are found to go their way.
+  again for each path, and shares no dial from before that with later requests. Open connections stay,
+  for the paths that are found to go their way. A connector around another one passes `routes` on.
 
 ## Errors
 
@@ -302,7 +307,7 @@ before deduplication. An inconclusive lookup gives `DialKind::UnknownName`.
 Connectors, routers and forward
 hooks return `ConnectResult`. Only the client adds request evidence.
 `error.connector()` exposes the connector's reason, including the TLS setup
-error or the owner of a timeout. Only `ConnectLimit::Connector` can end a
+error or the owner of a timeout. Of the timeouts only `ConnectLimit::Connector` can end a
 shared dial for all its waiters. `error.dial()` distinguishes a silent peer
 from an unreachable one. `is_timeout()` reports a client or connector limit.
 `ran_out()` also includes system and resolver timeouts.
@@ -321,16 +326,16 @@ Errors produced by this crate omit URLs, header values, and bodies, and `Debug`
 on `Request` and `Response` shows up to eight header names and a count of
 omitted entries. A sensitive value or a name longer than 64 bytes makes the
 name appear as `..`. `Display` describes one
-layer; `WithCauses` prints it with every cause behind it:
+layer. `OperatorError` prints it for a log, with every cause behind it on one short line:
 
 ```rust
 fn report(error: &straumr_http::Error) {
-    eprintln!("{}", straumr_http::WithCauses(error));
+    eprintln!("{}", straumr_http::OperatorError::new(error));
 }
 ```
 
-An error of somebody else in the chain, such as that of a TLS factory, prints whatever its
-author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
+`WithCauses` prints the sentences of the whole chain, for whoever may read all of them: an error of
+somebody else in it, such as that of a TLS factory, prints whatever its author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
 says more about that.
 
 ## Guides

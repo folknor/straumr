@@ -1,10 +1,8 @@
 //! Proxy endpoints, scheme vocabularies.
-use crate::{
-    Credentials, LookupError as Error, LookupResult as Result,
-    auth::{HttpLogin, Login, SocksPassword},
-    host::{HostName, parse_host, parse_port, split_port},
-    secret::SecretBuf,
-};
+use crate::credentials::{Credentials, HttpLogin, Login, SocksPassword, SocksUser};
+use crate::error::{LookupError as Error, LookupResult as Result};
+use crate::host::{HostName, parse_host, parse_port, split_port};
+use crate::secret::SecretBuf;
 use std::{fmt, str::FromStr};
 /// The protocol a proxy speaks, and who resolves the name of the origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,7 +24,10 @@ pub enum Scheme {
 pub(crate) enum Vocabulary {
     ProxyUrl,
     Pac,
-    System(crate::Origin),
+    /// Of settings that go by a version of SOCKS of their own where none is named.
+    System {
+        socks: Scheme,
+    },
 }
 
 /// What the wire protocol permits, independently of the vocabulary
@@ -117,10 +118,8 @@ impl Scheme {
             (Pac, "https") => Some(Self::Https),
             (Pac, "socks" | "socks4") => Some(Self::Socks4),
             (Pac, "socks5") => Some(Self::Socks5h),
-            (System(origin), "socks") => Some(origin.default_scheme(crate::RouteSlot::Fallback)),
-            (System(origin), "http" | "https") => {
-                Some(origin.default_scheme(crate::RouteSlot::Http))
-            }
+            (System { socks }, "socks") => Some(socks),
+            (System { .. }, "http" | "https") => Some(Self::Http),
             _ => None,
         }
     }
@@ -189,11 +188,12 @@ impl Proxy {
 
     pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self> {
         let port = std::num::NonZeroU16::new(port)
-            .ok_or(Error::Invalid(crate::InvalidInput::ProxyPort))?;
+            .ok_or(Error::Invalid(crate::error::InvalidInput::ProxyPort))?;
         Ok(Self {
             address: ProxyAddress {
                 scheme,
-                host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::ProxyHost))?,
+                host: parse_host(host)
+                    .ok_or(Error::Invalid(crate::error::InvalidInput::ProxyHost))?,
                 port,
             },
             login: match scheme.protocol() {
@@ -241,7 +241,7 @@ impl Proxy {
                         Vocabulary::ProxyUrl
                     },
                 )
-                .ok_or(Error::Invalid(crate::InvalidInput::ProxyScheme))?,
+                .ok_or(Error::Invalid(crate::error::InvalidInput::ProxyScheme))?,
                 rest,
             ),
             None => (default, text),
@@ -250,19 +250,21 @@ impl Proxy {
         // `user:12#34@proxy` would name port 12 of the host `user`, and the
         // address of a proxy is shown in errors.
         if path.contains('@') {
-            return Err(Error::Invalid(crate::InvalidInput::ProxyLogin));
+            return Err(Error::Invalid(crate::error::InvalidInput::ProxyLogin));
         }
         if separate_port.is_some() && !matches!(path, "" | "/") {
-            return Err(Error::Invalid(crate::InvalidInput::ProxyHost));
+            return Err(Error::Invalid(crate::error::InvalidInput::ProxyHost));
         }
         if scheme.is_socks() && !matches!(path, "" | "/") {
-            return Err(Error::Unsupported(crate::UnsupportedFeature::SocksPath));
+            return Err(Error::Unsupported(
+                crate::error::UnsupportedFeature::SocksPath,
+            ));
         }
         let (login, host_port) = match authority.rsplit_once('@') {
             Some((login, host)) => (Some(login), host),
             None => (None, authority),
         };
-        let bad_port = || Error::Invalid(crate::InvalidInput::ProxyPort);
+        let bad_port = || Error::Invalid(crate::error::InvalidInput::ProxyPort);
         let (host, embedded) = split_port(host_port).ok_or_else(bad_port)?;
         // A separate port never becomes part of a URL or IPv6 address.
         let port = match (embedded, separate_port) {
@@ -281,7 +283,7 @@ impl Proxy {
                     .get(..2)
                     .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
             }) {
-                return Err(Error::Invalid(crate::InvalidInput::ProxyLogin));
+                return Err(Error::Invalid(crate::error::InvalidInput::ProxyLogin));
             }
             // Decoding only shortens, so the buffer never grows, which would leave a copy.
             let decode = |s: &str| {
@@ -299,10 +301,10 @@ impl Proxy {
     pub fn with_credentials(mut self, credentials: Credentials) -> Result<Self> {
         self.login = match self.login {
             Login::Http(HttpLogin::Header(_)) => {
-                return Err(Error::Invalid(crate::InvalidInput::ConflictingLogin));
+                return Err(Error::Invalid(crate::error::InvalidInput::ConflictingLogin));
             }
             Login::Http(_) => Login::Http(HttpLogin::Password(std::sync::Arc::new(credentials))),
-            Login::Socks4(_) => Login::Socks4(Some(crate::auth::SocksUser::new(credentials)?)),
+            Login::Socks4(_) => Login::Socks4(Some(SocksUser::new(credentials)?)),
             Login::Socks5(_) => Login::Socks5(Some(SocksPassword::new(credentials)?)),
         };
         Ok(self)
@@ -319,7 +321,9 @@ impl Proxy {
         };
 
         let Login::Http(login) = &mut self.login else {
-            return Err(Error::Unsupported(crate::UnsupportedFeature::SocksHeaders));
+            return Err(Error::Unsupported(
+                crate::error::UnsupportedFeature::SocksHeaders,
+            ));
         };
         let value = value.as_ref();
         let at = FieldSection::Connect.field(self.connect_headers.len());
@@ -339,7 +343,7 @@ impl Proxy {
         if role == Some(ReservedHeader::ProxyCredential) {
             if matches!(login, HttpLogin::Header(_)) {
                 return Err(Error::Invalid(
-                    crate::InvalidInput::DuplicateProxyAuthorization,
+                    crate::error::InvalidInput::DuplicateProxyAuthorization,
                 ));
             }
             *login = HttpLogin::Header(value);
@@ -376,6 +380,12 @@ impl Proxy {
             Login::Http(HttpLogin::Password(c)) => Some(c),
             _ => None,
         }
+    }
+    /// The `Proxy-Authorization: Basic` value of these credentials, for a
+    /// client that sends absolute-form requests to the proxy itself.
+    /// Returns `None` unless this HTTP(S) proxy has a configured password.
+    pub fn basic_authorization(&self) -> crate::error::HandshakeResult<Option<http::HeaderValue>> {
+        self.http_password().map(Credentials::basic).transpose()
     }
     /// Includes a SOCKS 4 username. A caller-supplied header is a separate login.
     pub fn has_credentials(&self) -> bool {
@@ -503,10 +513,10 @@ mod tests {
         for (vocabulary, https, socks) in [
             (ProxyUrl, Https, Socks4),
             (Pac, Https, Socks4),
-            (System(crate::Origin::Windows), Http, Socks4),
-            (System(crate::Origin::MacOs), Http, Socks5h),
-            (System(crate::Origin::Gnome), Http, Socks5h),
-            (System(crate::Origin::Kde), Http, Socks5h),
+            (crate::Origin::Windows.vocabulary(), Http, Socks4),
+            (crate::Origin::MacOs.vocabulary(), Http, Socks5h),
+            (crate::Origin::Gnome.vocabulary(), Http, Socks5h),
+            (crate::Origin::Kde.vocabulary(), Http, Socks5h),
         ] {
             for (word, scheme) in [("HTTP", Http), ("HTTPS", https), ("SoCkS", socks)] {
                 assert_eq!(Scheme::from_vocabulary(word, vocabulary), Some(scheme));

@@ -115,8 +115,7 @@ mod polled {
             .unwrap()
             .block_on(straumr_ws::tokio::connect_with(
                 stream,
-                "a.example",
-                "/",
+                straumr_ws::Destination::new("a.example", "/").unwrap(),
                 handshake,
             ))
             .unwrap_err()
@@ -195,7 +194,12 @@ mod polled {
         cut.store(BROKEN, Ordering::Relaxed);
         let handshake = ClientHandshake::template();
         let near = near.unwrap();
-        let error = straumr_ws::tokio::connect_with(near, "localhost", "/", &handshake).await;
+        let error = straumr_ws::tokio::connect_with(
+            near,
+            straumr_ws::Destination::new("localhost", "/").unwrap(),
+            &handshake,
+        )
+        .await;
         let error = io_error(error.unwrap_err());
         assert_eq!(cut.load(Ordering::Relaxed), FOUND_BROKEN);
         assert_eq!(
@@ -232,8 +236,7 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
         let expected = fault();
         let error = blocking::connect_until(
             blocked,
-            "a.example",
-            "/",
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::from_engine(
                 std::sync::Arc::clone(straumr_host::SystemClock::shared()),
@@ -432,8 +435,7 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
         let handshake = ClientHandshake::template();
         let error = blocking::connect_until(
             near,
-            "localhost",
-            "/",
+            straumr_ws::Destination::new("localhost", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::from_engine(
                 std::sync::Arc::clone(straumr_host::SystemClock::shared()),

@@ -1,12 +1,16 @@
 //! Manual routing and the redacted evidence for failed settings.
-use crate::{LookupError as Error, Origin, Proxy, ProxyVariable, Route, Target};
+use crate::bypass::Dialect;
+use crate::error::LookupError as Error;
+use crate::proxy::{Proxy, Route, Scheme, Vocabulary};
+use crate::target::{Target, TargetScheme};
+use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingCause {
     Encoding,
     Malformed,
-    Invalid(crate::InvalidInput),
-    Unsupported(crate::UnsupportedFeature),
+    Invalid(crate::error::InvalidInput),
+    Unsupported(crate::error::UnsupportedFeature),
 }
 impl From<Error> for SettingCause {
     fn from(error: Error) -> Self {
@@ -89,30 +93,159 @@ macro_rules! slots {
             pub fn field(self) -> &'static str {
                 match self { $(Self::$slot => stringify!($field),)+ }
             }
-            pub(crate) fn explicit(self, config: &crate::ProxyConfig) -> Option<(ConfigField, &str)> {
-                match self { $(Self::$slot => slots!(@input config $($name $explicit)?),)+ }
+            /// None for a slot that only the settings of a system have.
+            pub(crate) fn explicit(self) -> Option<ConfigField> {
+                match self { $(Self::$slot => slots!(@input $($name)?),)+ }
             }
         }
-        impl<F> crate::ManualProxies<F> {
-            pub(crate) fn get(&self, key: RouteSlot) -> &crate::ProxySlot<F> {
+        impl<F> crate::routing::ManualProxies<F> {
+            pub(crate) fn get(&self, key: RouteSlot) -> &crate::routing::ProxySlot<F> {
                 match key { $(RouteSlot::$slot => &self.$field,)+ }
             }
-            pub(crate) fn get_mut(&mut self, key: RouteSlot) -> &mut crate::ProxySlot<F> {
+            pub(crate) fn get_mut(&mut self, key: RouteSlot) -> &mut crate::routing::ProxySlot<F> {
                 match key { $(RouteSlot::$slot => &mut self.$field,)+ }
             }
-            pub(crate) fn set(&mut self, key: RouteSlot, value: crate::ProxySlot<F>) {
+            pub(crate) fn set(&mut self, key: RouteSlot, value: crate::routing::ProxySlot<F>) {
                 *self.get_mut(key) = value;
             }
         }
     };
-    (@input $config:ident $name:ident $field:ident) => {Some((ConfigField::$name, &$config.$field))};
-    (@input $config:ident) => {None};
+    (@input $name:ident) => {Some(ConfigField::$name)};
+    (@input) => {None};
 }
 slots! {
     Http => http, Some("HTTP_PROXY"), Http http;
     Https => https, Some("HTTPS_PROXY"), Https https;
     Ftp => ftp, None, ;
     Fallback => fallback, Some("ALL_PROXY"), All all;
+}
+
+impl RouteSlot {
+    /// Of a destination with this scheme.
+    fn of(scheme: &TargetScheme) -> Self {
+        match scheme {
+            TargetScheme::Web(scheme) => match scheme.transport() {
+                straumr_http_core::Transport::Plain => Self::Http,
+                straumr_http_core::Transport::Tls => Self::Https,
+            },
+            // In lower case, as `parse` leaves it. No system has a field for
+            // `ftps`.
+            TargetScheme::Other(scheme) if scheme.is("ftp") => Self::Ftp,
+            TargetScheme::Other(_) => Self::Fallback,
+        }
+    }
+}
+
+/// Of the longest name.
+const fn variable_bytes() -> usize {
+    let mut max = 0;
+    let mut i = 0;
+    while i < RouteSlot::ALL.len() {
+        if let Some(name) = RouteSlot::ALL[i].variable()
+            && name.len() > max
+        {
+            max = name.len();
+        }
+        i += 1;
+    }
+    max
+}
+
+/// An environment variable that selects a proxy, in the spelling that was found.
+/// Padded with zeros to the longest of the names, so that it can be copied.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProxyVariable([u8; variable_bytes()]);
+
+impl ProxyVariable {
+    #[cfg(test)]
+    pub(crate) fn new(name: &str) -> Self {
+        RouteSlot::ALL
+            .iter()
+            .find_map(|slot| Self::matched(*slot, name))
+            .unwrap()
+    }
+    pub(crate) fn matched(slot: RouteSlot, name: &str) -> Option<Self> {
+        if !slot.variable()?.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        let mut bytes = [0; variable_bytes()];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Some(Self(bytes))
+    }
+
+    /// The name of the variable, such as `https_proxy`.
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.0)
+            .expect("ASCII variable")
+            .trim_end_matches(char::from(0))
+    }
+}
+
+impl fmt::Debug for ProxyVariable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ProxyVariable({})", self.name())
+    }
+}
+
+impl fmt::Display for ProxyVariable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Where the selected proxy settings came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Origin {
+    Windows,
+    MacOs,
+    /// The GSettings schema `org.gnome.system.proxy`, which MATE and other
+    /// desktops share with GNOME.
+    Gnome,
+    Kde,
+    NetworkManager,
+    Application,
+}
+
+impl Origin {
+    pub(crate) fn default_scheme(self, slot: RouteSlot) -> Scheme {
+        match slot {
+            // Destination keys, including FTP gateways without an explicit scheme.
+            RouteSlot::Http | RouteSlot::Https | RouteSlot::Ftp => Scheme::Http,
+            RouteSlot::Fallback => match self {
+                Self::Windows | Self::Application => Scheme::Socks4,
+                Self::Gnome | Self::Kde | Self::NetworkManager | Self::MacOs => Scheme::Socks5h,
+            },
+        }
+    }
+    /// What its words for a scheme mean.
+    pub(crate) fn vocabulary(self) -> Vocabulary {
+        Vocabulary::System {
+            socks: self.default_scheme(RouteSlot::Fallback),
+        }
+    }
+    pub(crate) fn dialect(self) -> Dialect {
+        match self {
+            Self::Windows => Dialect::WinInet,
+            Self::MacOs => Dialect::MacOs,
+            Self::Gnome => Dialect::GSettings,
+            Self::Kde => Dialect::Kde,
+            Self::Application | Self::NetworkManager => Dialect::NoProxy,
+        }
+    }
+}
+
+impl From<Origin> for crate::model::ProxySettingsOrigin {
+    fn from(origin: Origin) -> Self {
+        match origin {
+            Origin::Windows => Self::Windows,
+            Origin::MacOs => Self::MacOs,
+            Origin::Gnome => Self::Gnome,
+            Origin::Kde => Self::Kde,
+            Origin::NetworkManager => Self::NetworkManager,
+            Origin::Application => Self::Application,
+        }
+    }
 }
 
 /// A configured but unreadable proxy must prevent fallback.
@@ -202,11 +335,11 @@ impl<F: Copy> ManualProxies<F> {
 
     pub(crate) fn routes(
         &self,
-        bypass: &crate::Bypass,
+        bypass: &crate::bypass::Bypass,
         context: crate::bypass::Context,
         target: &Target,
     ) -> std::result::Result<Vec<Route>, (RouteSlot, F)> {
-        let mut slot = target.scheme().slot();
+        let mut slot = RouteSlot::of(target.scheme());
         if self.get(slot).is_unset() {
             slot = RouteSlot::Fallback;
         }
@@ -239,7 +372,7 @@ mod tests {
 
     #[test]
     fn manual_routes_select_only_the_applicable_slot() {
-        use crate::{Bypass, Dialect};
+        use crate::Bypass;
         let proxy = |name| Proxy::parse(name).unwrap();
         let bypass = Bypass::parse("direct.test", Dialect::NoProxy);
         let mut table = ManualProxies {
@@ -253,7 +386,7 @@ mod tests {
             table
                 .routes(&bypass, crate::bypass::Context::Standalone, &target)
                 .map_err(|(slot, failure)| {
-                    assert_eq!(slot, target.scheme().slot());
+                    assert_eq!(slot, RouteSlot::of(target.scheme()));
                     Error::InvalidSystemSettings(SystemProblem::slot(
                         crate::Origin::Application,
                         slot,

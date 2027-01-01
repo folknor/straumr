@@ -67,6 +67,8 @@ pub struct KeyLogRecord<'a> {
     value: Logged<'a>,
 }
 
+use crate::locks::KeyLogLock;
+
 use super::crypto::{ApplicationSecrets, ExporterSecret, HandshakeSecrets, TrafficSecret};
 
 enum Logged<'a> {
@@ -113,9 +115,16 @@ impl dyn KeyLog {
         random: &crate::tls::codec::ClientRandom,
         master: &crate::tls::crypto::MasterSecret,
     ) {
-        self.log(KeyLogRecord {
-            random: &random.0,
-            value: Logged::Master(master.bytes()),
+        self.tell(random, Logged::Master(master.bytes()));
+    }
+
+    /// The sink is the application's, and its marks are none of the stream that shakes hands.
+    fn tell(&self, random: &crate::tls::codec::ClientRandom, value: Logged<'_>) {
+        straumr_base::ambient::foreign(|| {
+            self.log(KeyLogRecord {
+                random: &random.0,
+                value,
+            });
         });
     }
 
@@ -128,10 +137,7 @@ impl dyn KeyLog {
             Logged::ClientHandshake(&secrets.client),
             Logged::ServerHandshake(&secrets.server),
         ] {
-            self.log(KeyLogRecord {
-                random: &random.0,
-                value,
-            });
+            self.tell(random, value);
         }
     }
 
@@ -145,10 +151,7 @@ impl dyn KeyLog {
             Logged::ServerApplication(&secrets.server),
             Logged::Exporter(&secrets.exporter),
         ] {
-            self.log(KeyLogRecord {
-                random: &random.0,
-                value,
-            });
+            self.tell(random, value);
         }
     }
 }
@@ -162,8 +165,8 @@ impl dyn KeyLog {
 /// I/O failures produce a `TlsKeyLogFailed` diagnostic when the errors change.
 /// Exhaustion and unwinding each produce one final diagnostic.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
-    // unranked: only bookkeeping is locked, never the writer's code.
-    writer: straumr_base::Lock<Output<W>>,
+    /// Only the bookkeeping is locked, never the writer's code.
+    writer: KeyLogLock<Output<W>>,
 }
 
 /// Snapshot of one writer, with no destination or secret material.
@@ -207,8 +210,7 @@ impl<W> Output<W> {
 /// An unwind while the writer is out leaves no reliable record boundary.
 /// Stop permanently and wipe any outstanding lines.
 struct Batch<'a, W> {
-    // unranked: borrows the same bookkeeping lock as WriterKeyLog.
-    shared: &'a straumr_base::Lock<Output<W>>,
+    shared: &'a KeyLogLock<Output<W>>,
     phase: Phase,
 }
 
@@ -284,8 +286,7 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
 
     fn with_allowance(w: W, remaining: Option<u64>) -> Self {
         Self {
-            // unranked: as above.
-            writer: straumr_base::Lock::new(Output {
+            writer: KeyLogLock::new(Output {
                 sink: Some(w),
                 admitted: 0,
                 pending: alloc::collections::VecDeque::new(),
@@ -305,7 +306,7 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
 #[cfg(test)]
 impl<W: std::io::Write + Send> WriterKeyLog<W> {
     /// The inner writer, to look at the key material that it was given.
-    pub(crate) fn writer_lock_for_test(&self) -> std::sync::MutexGuard<'_, Output<W>> {
+    pub(crate) fn writer_lock_for_test(&self) -> straumr_base::RankedGuard<'_, Output<W>> {
         self.writer.lock()
     }
 }
@@ -344,10 +345,12 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
                 out.status.remaining = Some(remaining);
             }
             drop(out);
-            let write = write_line(&mut sink, line.as_bytes(), &mut partial)
-                .err()
-                .map(|e| e.kind());
-            let flush = sink.flush().err().map(|e| e.kind());
+            // The errors are the writer's as well, and so is their drop.
+            let (write, flush) = straumr_base::ambient::foreign(|| {
+                let write = write_line(&mut sink, line.as_bytes(), &mut partial);
+                let write = write.err().map(|e| e.kind());
+                (write, sink.flush().err().map(|e| e.kind()))
+            });
             drop(line);
             out = self.writer.lock();
             out.partial = partial;

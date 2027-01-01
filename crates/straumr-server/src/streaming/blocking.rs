@@ -6,8 +6,7 @@ use super::{
     body::Feed,
     drive::{Found, Sources, Wire, drive},
     established::Http2,
-    outbox::{Outbox, Owner, Rest},
-    park::{Interest, Poller, Reason, Times},
+    link::Link,
     reply::{Opening, Takeover},
 };
 pub use crate::events::ServeFailure;
@@ -19,8 +18,10 @@ use crate::{
     BodyError, Phase, ServerConn,
     blocking::{
         Stream as _, endpoint,
-        link::Link,
-        listener::{Events, Listen, Slot, Startup},
+        listener::{Events, Listen, Slot, Startup, Unopened},
+        outbox::{Outbox, Owner, Rest},
+        park::{Interest, Poller, SystemWake, Times, WakeReason},
+        source::Source,
         taken::{Attempt, ReadNow, Taken},
         transport::Transport,
     },
@@ -46,7 +47,10 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::time::Clock;
-use straumr_host::stream::{BoundedIo, transport::TransportWaits};
+use straumr_host::stream::{
+    BoundedIo,
+    transport::{TransportWaits, Woke},
+};
 
 mod asks;
 use asks::{Ask, ParkCell};
@@ -83,17 +87,13 @@ pub(crate) struct Engine {
     pub poll_retry: crate::NonZeroDuration,
     pub session_output: usize,
     // The listeners go before their paths.
-    pub places: Vec<endpoint::Source>,
+    pub sources: Vec<Source>,
     #[cfg(unix)]
     pub paths: Paths,
     pub events: Events,
 }
 impl Engine {
     pub fn serve(self) -> io::Result<crate::DrainReport> {
-        self.events.stop.configure(
-            Arc::clone(self.config.transport.clocks.clock()),
-            self.admission,
-        );
         // On error the listeners must close before their paths are tested for cleanup, so
         // whoever has the ones has the others.
         #[cfg(unix)]
@@ -103,13 +103,13 @@ impl Engine {
         let events = self.events.sink.weak();
         let threads = Threads::of_server(self.worker_idle_timeout, events);
         // Before the poller, which can have something to report.
-        let listen = Listen {
+        let ready = Listen {
             startup: self.startup,
             behind,
             threads: threads.clone(),
-            sources: self.places,
+            sources: self.sources,
             first: self.listener,
-            events: self.events.clone(),
+            events: self.events,
             transport: self.config.transport.clone(),
             admission: self.admission,
         }
@@ -120,20 +120,7 @@ impl Engine {
             threads.clone(),
             self.poll_retry.get(),
         )?;
-        let told = Arc::downgrade(&poller);
-        self.events.stop.on_stop(move || {
-            if let Some(poller) = told.upgrade() {
-                poller.stopping();
-            }
-        });
-        // An evicted connection that waits on the poller runs again and sees
-        // that it is closing, whether or not its shut socket reads as ready.
-        let told = Arc::downgrade(&poller);
-        self.events.stop.on_evict(move |id| {
-            if let Some(poller) = told.upgrade() {
-                poller.notify(id);
-            }
-        });
+        let ready = ready.with_poller(&poller);
         let worker = Arc::new(Worker {
             poller: std::sync::Arc::<_>::clone(&poller),
             threads,
@@ -142,10 +129,8 @@ impl Engine {
             admission: self.admission,
             session_output: self.session_output,
         });
-        // Its sender would hold the channel open.
-        drop(self.events);
-        listen.serve(move |slot, origin| {
-            let connection = worker.start(slot, origin.start);
+        ready.serve(move |unopened, origin| {
+            let connection = worker.start(unopened, origin.start);
             move || connection.run()
         })
     }
@@ -164,18 +149,19 @@ struct Worker {
 impl Worker {
     /// A connection that was just admitted, to be run on its first thread. It
     /// holds the slot itself from here on, wherever it goes.
-    fn start(self: &Arc<Self>, slot: &Arc<Slot>, start: straumr_base::time::Reading) -> Exec {
+    fn start(self: &Arc<Self>, unopened: Unopened, start: straumr_base::time::Reading) -> Exec {
         let cell = Arc::new(ParkCell::default());
+        let slot = Arc::clone(unopened.slot());
         let (worker, owned, inner) = (
             std::sync::Arc::<_>::clone(self),
-            std::sync::Arc::<_>::clone(slot),
+            std::sync::Arc::<_>::clone(&slot),
             std::sync::Arc::<_>::clone(&cell),
         );
-        let life = Life::attached(&self.config.transport, start, slot);
+        let life = Life::attached(&self.config.transport, start, &slot);
         let limits = life.limits().clone();
         let future = Box::pin(async move {
             let mut ending = crate::life::Guard::new(&life);
-            let ran = worker.run(&owned, &life, &inner).await;
+            let ran = worker.run(unopened, &owned, &life, &inner).await;
             ending.finish(ran);
         });
         Exec {
@@ -190,12 +176,18 @@ impl Worker {
             leave: super::sync::Scope::new(),
             limits,
             crowd: Crowd::default(),
-            slot: Arc::clone(slot),
+            slot,
         }
     }
 
-    async fn run(&self, slot: &Arc<Slot>, life: &Life, cell: &ParkCell) -> Result<(), Failed> {
-        let (link, known) = Link::open(slot, self.admission, life.clone(), &self.config)?;
+    async fn run(
+        &self,
+        unopened: Unopened,
+        slot: &Slot,
+        life: &Life,
+        cell: &ParkCell,
+    ) -> Result<(), Failed> {
+        let (link, known) = Link::open(unopened, self.admission, life.clone(), &self.config)?;
         let mut info = ContextInfo {
             #[cfg(feature = "tls")]
             tls: known.tls().cloned(),
@@ -247,8 +239,7 @@ impl Worker {
                     life.limits().clone(),
                     (self.session_output, stream.pace.timeout()),
                 );
-                stream.link.stream = stream.link.stream.queue(Arc::clone(&outbox));
-                stream.outbox = Some(Arc::clone(&outbox));
+                stream.link.stream.queue(Arc::clone(&outbox));
                 let rung = Arc::new(AtomicBool::new(false));
                 let notify = Notify {
                     key: slot.seat.key.id,
@@ -479,12 +470,13 @@ impl Default for Crowd {
 impl Crowd {
     /// Whether to wait for room, or else for [`PACE`](endpoint::PACE) at most.
     /// After a pause the socket gets another chance.
-    fn waits(&mut self, now: Instant, reason: Option<Reason>) -> bool {
+    fn waits(&mut self, now: Instant, reason: Option<WakeReason>) -> bool {
         if let Some(since) = self.since.take() {
-            self.vain.waited(
-                reason == Some(Reason::Ready),
-                now.saturating_duration_since(since),
-            );
+            let woke = match reason {
+                Some(WakeReason::Ready) => Woke::MaybeReady,
+                _ => Woke::NothingSeen,
+            };
+            self.vain.waited(woke, now.saturating_duration_since(since));
             if self.vain.failed_after(VAIN_WAITS) {
                 return false;
             }
@@ -540,12 +532,17 @@ impl Exec {
         self.go(None);
     }
     /// Once the poller has ended it cannot wait any more, so this is the last time.
-    fn resume(self, reason: Reason) {
+    fn resume(self, reason: WakeReason) {
         self.go(Some(reason));
     }
     /// What to wait for, and until when at most, if the socket may be one that
     /// only says it has room.
-    fn pace(&mut self, interest: Interest, times: &mut Times, reason: Option<Reason>) -> Interest {
+    fn pace(
+        &mut self,
+        interest: Interest,
+        times: &mut Times,
+        reason: Option<WakeReason>,
+    ) -> Interest {
         let Interest::Duplex { input, room: true } = interest else {
             self.crowd = Crowd::default();
             return interest;
@@ -555,10 +552,10 @@ impl Exec {
         if self.crowd.waits(now, reason) {
             return interest;
         }
-        times.look_at(super::park::SystemWake::at(now + endpoint::PACE));
+        times.look_at(SystemWake::at(now + endpoint::PACE));
         Interest::Duplex { input, room: false }
     }
-    fn go(mut self, reason: Option<Reason>) {
+    fn go(mut self, reason: Option<WakeReason>) {
         let waker = Waker::from(Arc::clone(&self.call));
         let mut cx = Context::from_waker(&waker);
         loop {
@@ -602,15 +599,15 @@ impl Exec {
                     return;
                 }
                 // The server has cut it off, and that was the time to say so.
-                _ if reason == Some(Reason::Finished) => return,
+                _ if reason == Some(WakeReason::Finished) => return,
                 Some(Ask::Idle { times, room }) => {
                     let interest = if room {
                         Interest::Duplex { input: true, room }
                     } else {
                         Interest::Input
                     };
-                    let (id, handle) = (self.slot.seat.key.id, self.slot.handle());
-                    return self.park(interest, times, reason, || handle.woken(id));
+                    let (id, hall) = (self.slot.seat.key.id, Arc::clone(self.slot.hall()));
+                    return self.park(interest, times, reason, || hall.woken(id));
                 }
                 Some(Ask::Session {
                     times,
@@ -618,11 +615,11 @@ impl Exec {
                     outbox,
                     told,
                 }) => {
-                    let (id, handle) = (self.slot.seat.key.id, self.slot.handle());
+                    let (id, hall) = (self.slot.seat.key.id, Arc::clone(self.slot.hall()));
                     return self.park(Interest::Input, times, reason, || {
                         rung.load(Ordering::Acquire)
                             || outbox.check().is_err()
-                            || (!told && handle.woken(id))
+                            || (!told && hall.woken(id))
                     });
                 }
                 _ if self.call.made.load(Ordering::Acquire) => continue,
@@ -644,8 +641,8 @@ impl Exec {
                 }
             };
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
-            let handle = self.slot.handle();
-            self.park(interest, times, reason, || !told && handle.woken(call.key));
+            let hall = Arc::clone(self.slot.hall());
+            self.park(interest, times, reason, || !told && hall.woken(call.key));
             // As there.
             if call.made.load(Ordering::Acquire) {
                 poller.rouse(call.key);
@@ -659,7 +656,7 @@ impl Exec {
         mut self,
         interest: Interest,
         mut times: Times,
-        reason: Option<Reason>,
+        reason: Option<WakeReason>,
         ended: impl FnOnce() -> bool,
     ) {
         let interest = self.pace(interest, &mut times, reason);
@@ -758,11 +755,7 @@ struct Direct<'a> {
     link: Link<Transport>,
     cell: &'a ParkCell,
 }
-impl Direct<'_> {
-    fn slot(&self) -> &Slot {
-        self.link.slot()
-    }
-}
+
 /// What takes a connection over here.
 enum Handoff {
     Takeover(Takeover),
@@ -788,7 +781,7 @@ impl<'a> Wire for Direct<'a> {
         shrink: &mut (dyn FnMut() + Send),
     ) -> Transfer<usize> {
         loop {
-            if self.slot().called_back() {
+            if self.link.io.called_back() {
                 return Err(Halt::CalledBack);
             }
             let link = &mut self.link;
@@ -923,7 +916,7 @@ impl<'a> Wire for Direct<'a> {
         http2: Self::Http2,
         start: h2::Start<'_>,
     ) -> impl Future<Output = Result<(), Failed>> {
-        self.slot().never_waits();
+        self.link.io.life().never_waits();
         h2::serve(line::Line::new(self), http2, start)
     }
     #[cfg(not(feature = "h2"))]
@@ -1403,8 +1396,6 @@ pub struct Stream {
     told: bool,
     read_slice: Duration,
     waits: TransportWaits,
-    /// That of a parked session, whose reads never wait for input.
-    outbox: Option<Arc<Outbox>>,
 }
 impl Stream {
     fn new(link: Link<Transport>, limits: crate::tuning::StreamTimeouts) -> Self {
@@ -1415,8 +1406,14 @@ impl Stream {
             read_timeout: limits.read,
             told: false,
             waits: TransportWaits::default(),
-            outbox: None,
         }
+    }
+    /// That of a parked session, whose reads never wait for input.
+    fn outbox(&self) -> Option<Arc<Outbox>> {
+        self.link.stream.outbox()
+    }
+    fn is_parked(&self) -> bool {
+        self.link.stream.is_queued()
     }
     /// Bound every later read. The default is a day, and [`straumr_base::time::Timeout::Off`] is
     /// no limit. With zero it only looks for input. A parked session's reads wait for nothing to arrive, so this
@@ -1435,15 +1432,15 @@ impl Stream {
     ) -> io::Result<()> {
         self.link.io.write_policy(timeout)?;
         self.pace.set_timeout(timeout);
-        if let Some(outbox) = &self.outbox {
+        if let Some(outbox) = self.outbox() {
             outbox.set_timeout(timeout);
         }
         Ok(())
     }
     /// End the write side, with close_notify on TLS. Reading remains possible.
     pub fn close(&mut self) -> io::Result<()> {
-        self.paced(|s, timeout| match &s.outbox {
-            Some(outbox) => s.output(outbox, |stream, left| {
+        self.paced(|s, timeout| match s.outbox() {
+            Some(outbox) => s.output(&outbox, |stream, left| {
                 crate::time::attempt(stream.finish_writing(left))
             }),
             None => s.put_out(timeout, || s.link.finish_at_once()),
@@ -1454,7 +1451,7 @@ impl Stream {
         let clock = Arc::clone(self.link.io.clock());
         Taken {
             waits: &self.waits,
-            socket: self.link.slot().socket().clone(),
+            socket: self.link.stream.endpoint(),
             slice: crate::clock::look(&*clock).capped(self.read_slice),
             clock,
         }
@@ -1478,7 +1475,7 @@ impl Stream {
             .timeout();
         let done = if left.is_zero()
             && !self.pace.timeout().is_zero()
-            && self.outbox.is_none()
+            && !self.is_parked()
             && !self.waits.suspended()
         {
             Err(self.waits.no_room())
@@ -1547,7 +1544,8 @@ fn over(outbox: &Outbox, error: Halt) -> io::Error {
 }
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(outbox) = &self.outbox {
+        if let Some(outbox) = self.outbox() {
+            let outbox = &*outbox;
             // It looks at nothing, so it is no read that was owed.
             if buf.is_empty() {
                 return Ok(0);
@@ -1605,14 +1603,14 @@ impl Read for Stream {
 /// once the time to wait for input is over.
 impl BoundedIo for Stream {
     fn bounded(&self) -> bool {
-        self.outbox.is_none()
+        !self.is_parked()
     }
 }
 impl Write for Stream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = self.paced(|s, timeout| {
-            if let Some(outbox) = &s.outbox {
-                return s.output(outbox, |stream, left| {
+            if let Some(outbox) = s.outbox() {
+                return s.output(&outbox, |stream, left| {
                     let data = if data.is_empty() {
                         data
                     } else {
@@ -1633,8 +1631,8 @@ impl Write for Stream {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.paced(|s, timeout| match &s.outbox {
-            Some(outbox) => s.output(outbox, |stream, left| {
+        self.paced(|s, timeout| match s.outbox() {
+            Some(outbox) => s.output(&outbox, |stream, left| {
                 crate::time::attempt(stream.flush_within(left))
             }),
             None => s.put_out(timeout, || s.link.flush_at_once()),
@@ -1653,7 +1651,7 @@ impl straumr_host::stream::Punctual for Stream {
         Ok(straumr_host::stream::WriteEnd::Sent)
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-        if self.outbox.is_some() {
+        if self.is_parked() {
             return self.read(chunk);
         }
         self.call()

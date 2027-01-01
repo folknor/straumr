@@ -1,6 +1,11 @@
 //! Typed payloads that can cross the application boundary inside an I/O
 //! error. Keep their safe formatting and cloning independent of the code
 //! that produces them.
+mod capacity;
+mod reply;
+pub use capacity::{NoPlace, NoWorker, Refusal};
+pub use reply::{InvalidField, MetadataOnly, NoValue, SettledErrorTooLarge};
+
 /// A rejected intermediate path or a request head that could not hold the final path.
 #[derive(Debug, Clone)]
 pub struct RewriteError {
@@ -275,18 +280,18 @@ use std::error::Error;
 crate::failure::copied_types! {
     #[cfg(any(feature = "json", feature = "form", feature = "multipart", feature = "extract"))]
     crate::ContentError,
-    crate::streaming::NoPlace,
-    crate::streaming::NoValue,
-    crate::streaming::MetadataOnly,
-    crate::streaming::SettledErrorTooLarge,
-    crate::streaming::sse::InvalidField,
+    NoPlace,
+    NoValue,
+    MetadataOnly,
+    SettledErrorTooLarge,
+    InvalidField,
     crate::FieldError,
     CookieError,
     RewriteError,
     #[cfg(feature = "compression")]
     ZstdStalled,
-    crate::streaming::NoWorker,
-    crate::streaming::Refusal,
+    NoWorker,
+    Refusal,
     WalkError,
     #[cfg(feature = "extract")]
     PathError,

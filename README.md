@@ -184,9 +184,9 @@ excepted. Events carry typed fields (connection IDs, stages,
 counts, error kinds) and no peer-provided text, credentials, URLs, paths, or
 bodies.
 
-**Errors.** An error describes one layer, and what caused it is in its `source()`. Log it
-as `WithCauses(&error)`, which every crate with errors exports, and which prints the whole
-chain. See
+**Errors.** An error describes one layer, and what caused it is in its `source()`. Every
+crate with errors exports two printers of the whole chain: `OperatorError::new(&error)` for
+a log, which quotes nobody, and `WithCauses(&error)` for whoever may read all that is in it. See
 [Reading errors](docs/timeouts-and-errors.md#reading-errors).
 
 ## Platforms and Rust version

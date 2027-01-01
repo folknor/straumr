@@ -3,9 +3,9 @@
     doc = include_str!("../README.md")
 )]
 #![forbid(unsafe_code)]
-pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_base::entropy;
+pub use straumr_base::{OperatorError, WithCauses};
 /// The connections: the connector and the options of a `Config`, the TLS policy, and what an
 /// `Error` says of them. A connector of your own is written against this.
 pub use straumr_dial;
@@ -110,7 +110,7 @@ driver_items! {
     use straumr_dial::{
         BeforeWrite, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
         InvalidOrigin, OriginHost, PreparedForward, HttpProtocol, RouteEpoch, RouteId,
-        RouteRequirement, RouteWatch,
+        RouteRequirement, RouteSource, RouteWatch,
         Security, Target, Tcp, Transport, TransportRoute, UnsentHead, WeakRouteId,
     };
     pub use url::Url;

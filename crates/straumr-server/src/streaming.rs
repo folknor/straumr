@@ -28,19 +28,17 @@ mod producer;
 pub(crate) mod quiet;
 mod refusal;
 pub(crate) mod reply;
-mod reports;
+pub(crate) mod request;
 mod stage;
 mod upload;
-pub(crate) use reports::Reports;
-pub(crate) mod request;
+pub use crate::issues::{MetadataOnly, NoPlace, NoValue, NoWorker, Refusal, SettledErrorTooLarge};
 pub use crate::{Peer, threads::Threads};
 pub use body::{BlockingBody, Body, BodyWatch};
 use body::{Demand, Incoming, Packet, Piece};
-pub use concurrency::{Concurrency, ManualQueueClock, NoPlace, Place};
+pub use concurrency::{Concurrency, ManualQueueClock, Place};
 pub use filter::BodyFilter;
-pub use refusal::Refusal;
-pub use reply::{MetadataOnly, Reply, SettledErrorTooLarge, Trailers};
 use reply::{Producer, Reader, SyncReader, Upgrade};
+pub use reply::{Reply, Trailers};
 pub use request::ContextInfo;
 pub mod blocking;
 pub(crate) mod drive;
@@ -49,16 +47,15 @@ pub(crate) mod established;
 mod h2;
 #[cfg(feature = "h2")]
 pub use h2::Http2;
+mod link;
 #[cfg(unix)]
 mod local;
-pub(crate) mod outbox;
-pub(crate) mod park;
 pub(crate) mod sync;
 mod values;
 pub use drive::{Config, Handoff, OnDisconnect, Resources, Upgraded};
 pub use established::OpeningError;
-pub use sync::{NoWorker, Workers};
-pub use values::{NoValue, Values};
+pub use sync::Workers;
+pub use values::Values;
 
 #[cfg(feature = "tokio")]
 pub mod runtime;
@@ -79,3 +76,6 @@ pub(crate) trait Service: Send + Sync + 'static {
     /// What every answer of the application has, for one that the driver makes in its place.
     fn decorate(&self, reply: Reply) -> Reply;
 }
+
+#[cfg(test)]
+mod tests;

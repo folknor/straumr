@@ -1,5 +1,10 @@
 //! The JavaScript functions provided to PAC scripts.
-use super::*;
+use super::{RUNTIME, fell_short, names::resolve, spend};
+use crate::matching::{Prefix, glob_within};
+use crate::model::ProxyPacShortage as Shortage;
+use crate::tuning::pac as limits;
+use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 pub(super) type Function = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 fn arg(args: &[JsValue], i: usize, context: &mut Context) -> JsResult<String> {
     Ok(args

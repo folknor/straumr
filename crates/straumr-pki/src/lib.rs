@@ -83,6 +83,8 @@ pub use roots::{
 pub use roots::{PemIndex, PemRoots, PemRootsError, RootsError, SkippedPem};
 #[cfg(feature = "webpki-roots")]
 pub use roots::{SkippedRoot, WebpkiRoots};
+/// The printers of an error with its causes: for whoever may read all of it, and for a log.
+pub use straumr_base::{OperatorError, WithCauses};
 /// The cryptography, for the keys and digests that this crate takes and returns.
 pub use straumr_crypto;
 #[cfg(feature = "system-trust")]

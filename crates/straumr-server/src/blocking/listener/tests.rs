@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(feature = "web")]
 use std::task::Wake;
 use straumr_base::time::Reading;
 
@@ -42,24 +41,25 @@ use straumr_test_support::{AskedClock, patience};
 #[test]
 fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     thread_local! {
-        static HANDLE: std::cell::OnceCell<ShutdownHandle> = const { std::cell::OnceCell::new() };
+        static HANDLE: std::cell::OnceCell<Arc<Hall<Blocking>>> = const { std::cell::OnceCell::new() };
     }
     let clock = AskedClock::new(|| {
-        HANDLE.with(|handle| assert!(!handle.get().unwrap().0.is_locked()));
+        HANDLE.with(|handle| assert!(!handle.get().unwrap().is_locked()));
     });
-    let stop = Events::default().stop;
-    stop.configure(clock, crate::Admission::default());
-    HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
+    let stop = Hall::detached_on(clock);
+    HANDLE.with(|handle| assert!(handle.set(Arc::clone(&stop)).is_ok()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let seat = stop
-        .0
         .enter(crate::test_key(1, 0), Reading::system(), busy(socket))
         .unwrap();
     assert!(seat.claim());
     stop.shutdown();
     assert_eq!(
-        stop.wait(straumr_base::time::Timeout::After(Duration::ZERO)),
+        stop.wait_on(
+            stop.clock(),
+            straumr_base::time::Timeout::After(Duration::ZERO)
+        ),
         1
     );
 }
@@ -67,25 +67,28 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
 #[cfg(test)]
 fn busy(socket: TcpStream) -> Entry {
     Entry::new(
-        &Endpoint::Tcp(Arc::new(socket), Security::Plain),
+        &Inbound::Plain(Endpoint::Tcp(Arc::new(socket))),
         Whose::default(),
     )
 }
 /// As a server that listens nowhere has it.
 #[cfg(test)]
-fn term(stop: &ShutdownHandle) -> Term<Blocking> {
-    Term::begin(Arc::clone(&stop.0), EventSink::default(), Vec::new())
+fn term(stop: &Arc<Hall<Blocking>>) -> Term<Blocking> {
+    Term::begin(Arc::clone(stop), EventSink::default(), Vec::new())
 }
 /// With one connection, which has a request.
 #[cfg(test)]
-fn draining() -> (ShutdownHandle, straumr_test_support::Peer, Seat<Blocking>) {
+fn draining() -> (
+    Arc<Hall<Blocking>>,
+    straumr_test_support::Peer,
+    Seat<Blocking>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let peer = straumr_test_support::Peer::connect(address, patience());
     let socket = listener.accept().unwrap().0;
-    let stop = ShutdownHandle::detached();
+    let stop = Hall::detached();
     let seat = stop
-        .0
         .enter(crate::test_key(1, 0), Reading::system(), busy(socket))
         .unwrap();
     assert!(seat.claim());
@@ -131,10 +134,10 @@ fn everybody_hears_the_first_reason() {
 #[test]
 fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
     let (stop, _peer, _seat) = draining();
-    let listener = stop.clone();
+    let listener = Arc::clone(&stop);
     let (tx, told) = mpsc::channel();
     let listens = std::thread::spawn(move || {
-        let mut sleeper = listener.sleeper(listener.0.clock());
+        let mut sleeper = listener.sleeper(listener.clock());
         let first = std::cell::Cell::new(true);
         // The lock is free again only once it sleeps.
         let _late = sleeper.sleep(Deadline::Never, None, |_| {
@@ -158,28 +161,22 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
 #[test]
 fn a_worker_that_left_after_expiry_is_not_counted() {
     let (stop, _peer, seat) = draining();
-    let stats = stop.stats();
-    assert_eq!(stats.connections().open, 1);
+    assert_eq!(stop.left(), 1);
     let late = Reading::system() + Duration::from_secs(3600);
     assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
-    assert_eq!(stats.connections().open, 1);
+    assert_eq!(stop.left(), 1);
     drop(seat);
     assert_eq!(stop.drained(&term(&stop)).survivors, 0);
 }
 
-#[cfg(all(test, feature = "web"))]
 #[test]
 fn nobody_is_cut_off_after_a_clean_drain() {
-    use std::sync::atomic::AtomicU64;
-    let told = Arc::new(AtomicU64::new(0));
     let (stop, _peer, seat) = draining();
-    let count = Arc::clone(&told);
-    stop.on_stop(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-    });
     drop(seat);
-    let term = term(&stop);
+    let (tx, events) = mpsc::sync_channel(8);
+    let term = Term::begin(Arc::clone(&stop), EventSink::new(tx), Vec::new());
     let over = stop.drained(&term);
+    stop.abort();
     assert_eq!(
         term.finish(Ok(()), over).unwrap(),
         crate::DrainReport {
@@ -187,60 +184,229 @@ fn nobody_is_cut_off_after_a_clean_drain() {
             survivors: 0
         }
     );
-    stop.abort();
-    assert_eq!(told.load(Ordering::Relaxed), 0);
+    let told: Vec<_> = events.try_iter().collect();
+    assert!(
+        matches!(
+            told[..],
+            [
+                ListenerEvent::Listening { .. },
+                ListenerEvent::Stopping { forced: false },
+                ListenerEvent::Drained { .. }
+            ]
+        ),
+        "{told:?}"
+    );
 }
 
-/// Whoever is told by the token finds the server stopped, and the server is done with its part.
-#[cfg(all(test, feature = "web"))]
+/// Whoever is told by the token finds the server stopped, and the server is done with its part:
+/// it has rung for its accept loop.
 #[test]
 fn the_application_hears_of_a_stop_after_the_server() {
-    struct Asks(ShutdownHandle, AtomicBool);
+    struct Asks(Arc<Hall<Blocking>>, Arc<Bell>, AtomicBool);
     impl Wake for Asks {
         fn wake(self: Arc<Self>) {
             assert!(self.0.lock().stopped());
-            assert!(self.0.token().stopping());
-            self.1.store(true, Ordering::Relaxed);
+            assert!(self.0.stopped());
+            let mut rung = [self.1.poll_fd()];
+            let now = super::super::endpoint::timespec(patience());
+            assert_eq!(rustix::event::poll(&mut rung, Some(&now)).unwrap(), 1);
+            self.2.store(true, Ordering::Relaxed);
         }
     }
     for forced in [false, true] {
-        let stop = ShutdownHandle::detached();
-        let asks = Arc::new(Asks(stop.clone(), AtomicBool::new(false)));
-        let mut stopped = stop.token().stopped();
+        let bell = Arc::new(Bell::new().unwrap());
+        let source = crate::StopSource::new();
+        let token = source.token();
+        let stop = Arc::new(Hall::new(
+            Blocking::new(Arc::downgrade(&bell)),
+            Arc::new(straumr_host::SystemClock),
+            &Admission::default(),
+            Before {
+                stop: source,
+                ..Before::default()
+            },
+        ));
+        let asks = Arc::new(Asks(Arc::clone(&stop), bell, AtomicBool::new(false)));
+        let mut stopped = token.stopped();
         let waker = Arc::clone(&asks).into();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(std::pin::Pin::new(&mut stopped).poll(&mut cx).is_pending());
-        let (told, token) = (Arc::clone(&asks), stop.token());
-        stop.on_stop(move || {
-            assert!(token.stopping() && !told.1.load(Ordering::Relaxed));
-        });
         if forced {
             stop.abort();
         } else {
             stop.shutdown();
         }
-        assert!(asks.1.load(Ordering::Relaxed));
+        assert!(asks.2.load(Ordering::Relaxed));
     }
 }
 
-/// None before the server serves and none after it, however long somebody keeps a handle.
-#[cfg(test)]
+/// And none after it, however long somebody keeps the registry.
 #[test]
 fn a_server_keeps_some_bells_while_it_serves() {
-    let stop = Events::default().stop;
+    let stop = Hall::detached();
+    let driver = &stop.driver;
     let bell = || Arc::new(Bell::new().unwrap());
-    let kept = || std::iter::from_fn(|| stop.spare_bell()).count();
-    stop.keep_bell(bell());
-    assert_eq!(kept(), 0);
-    let open = Bells::open(&stop.0.driver);
+    let kept = || std::iter::from_fn(|| driver.spare_bell()).count();
+    let open = Bells(driver);
     for _ in 0..=crate::tuning::SPARE_BELLS {
-        stop.keep_bell(bell());
+        driver.keep_bell(bell());
     }
     assert_eq!(kept(), crate::tuning::SPARE_BELLS);
-    stop.keep_bell(bell());
+    driver.keep_bell(bell());
     drop(open);
-    stop.keep_bell(bell());
+    driver.keep_bell(bell());
     assert_eq!(kept(), 0);
+}
+
+fn served(server: Server) -> crate::DrainReport {
+    server
+        .serve(|_| -> Decision { panic!("nobody connects") })
+        .unwrap()
+}
+/// What a server tells that nobody has connected to, and that was stopped once.
+#[track_caller]
+fn told(events: &mpsc::Receiver<ListenerEvent>, report: crate::DrainReport, forced: bool) {
+    let reason = if forced {
+        crate::DrainReason::Forced
+    } else {
+        crate::DrainReason::Clean
+    };
+    assert_eq!((report.reason, report.survivors), (reason, 0));
+    let told: Vec<_> = events.try_iter().collect();
+    assert!(
+        matches!(
+            told[..],
+            [
+                ListenerEvent::Listening { .. },
+                ListenerEvent::Stopping { forced: f },
+                ListenerEvent::Drained { survivors: 0, reason: r }
+            ] if f == forced && r == reason
+        ),
+        "{told:?}"
+    );
+}
+
+/// The handle is all that anybody has of it then, and another of its clones says the same.
+#[test]
+fn a_stop_before_the_server_serves_is_told_once_it_does() {
+    let histories: &[&[bool]] = &[
+        &[false],
+        &[true],
+        &[false, true],
+        &[true, false],
+        &[false, false, true, true],
+    ];
+    for history in histories {
+        let (tx, events) = mpsc::sync_channel(8);
+        let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
+        let server = server.with_events(tx);
+        let (handle, other) = (server.shutdown_handle(), server.shutdown_handle());
+        for (at, abort) in history.iter().enumerate() {
+            let handle = if at % 2 == 0 { &handle } else { &other };
+            if *abort {
+                handle.abort();
+            } else {
+                handle.shutdown();
+            }
+            assert!(other.token().stopping());
+        }
+        assert!(events.try_recv().is_err(), "it does not serve yet");
+        told(&events, served(server), history.contains(&true));
+    }
+}
+
+/// Whoever hears of the stop aborts what has yet to serve, and that counts.
+#[test]
+fn a_waker_can_abort_a_server_that_has_yet_to_serve() {
+    struct Aborts(ShutdownHandle);
+    impl Wake for Aborts {
+        fn wake(self: Arc<Self>) {
+            self.0.abort();
+        }
+    }
+    let (tx, events) = mpsc::sync_channel(8);
+    let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
+    let server = server.with_events(tx);
+    let handle = server.shutdown_handle();
+    let waker = Arc::new(Aborts(handle.clone())).into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut stopped = handle.token().stopped();
+    assert!(std::pin::Pin::new(&mut stopped).poll(&mut cx).is_pending());
+    handle.shutdown();
+    told(&events, served(server), true);
+}
+
+/// Wherever the stop comes as the server begins, it is heard, and told once.
+#[test]
+fn a_stop_while_the_server_begins_is_not_lost() {
+    for _ in 0..32 {
+        let (tx, events) = mpsc::sync_channel(8);
+        let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
+        let server = server.with_events(tx);
+        let handle = server.shutdown_handle();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let other = Arc::clone(&gate);
+        let stops = std::thread::spawn(move || {
+            other.wait();
+            handle.abort();
+        });
+        gate.wait();
+        let report = served(server);
+        stops.join().unwrap();
+        told(&events, report, true);
+    }
+}
+
+/// The clock is the application's, and can have a handle. The first look at it is the accept
+/// loop's.
+#[test]
+fn the_clock_of_a_server_can_abort_it() {
+    let handle = Arc::new(std::sync::OnceLock::<ShutdownHandle>::new());
+    let asked = Arc::clone(&handle);
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let once = Arc::clone(&aborted);
+    let clock = AskedClock::new(move || {
+        // To abort asks the clock too.
+        if let Some(handle) = asked.get()
+            && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            handle.abort();
+        }
+    });
+    let mut config = Config::default();
+    config.transport.clocks.monotonic = Some(clock.handle());
+    let (tx, events) = mpsc::sync_channel(8);
+    let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
+    assert!(handle.set(server.shutdown_handle()).is_ok());
+    told(&events, served(server), true);
+    assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// Of a server that is over a handle keeps the numbers alone.
+#[test]
+fn a_handle_keeps_nothing_of_a_server_that_is_over() {
+    let clock = AskedClock::new(|| {});
+    let kept = Arc::downgrade(&clock);
+    let mut config = Config::default();
+    config.transport.clocks.monotonic = Some(clock);
+    let (tx, events) = mpsc::sync_channel(8);
+    let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
+    let address = server.local_addr().unwrap();
+    let handle = server.shutdown_handle();
+    handle.shutdown();
+    told(&events, served(server), false);
+    assert!(handle.hall().is_none());
+    assert_eq!(kept.strong_count(), 0);
+    assert!(matches!(
+        events.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    drop(TcpListener::bind(address).unwrap());
+    // None of these has anything left to do.
+    handle.shutdown();
+    handle.abort();
+    assert_eq!(handle.wait(straumr_base::time::Timeout::Off), 0);
+    assert_eq!(handle.stats().connections().open, 0);
 }
 
 #[test]
@@ -248,9 +414,8 @@ fn graceful_wake_follows_head_idle_resume_and_claim() {
     for step in 0..5 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let stop = ShutdownHandle::detached();
+        let stop = Hall::detached();
         let seat = stop
-            .0
             .enter(
                 crate::test_key(1, 0),
                 Reading::system(),

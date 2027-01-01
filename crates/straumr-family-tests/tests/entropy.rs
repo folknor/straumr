@@ -128,7 +128,13 @@ fn exercise() {
     };
     let request = || Request::get("http://a.test/").unwrap();
     let template = ClientHandshake::template();
-    let open = || ClientOpening::with_entropy(&template, "a.test", "/", Arc::clone(&source));
+    let open = || {
+        ClientOpening::with_entropy(
+            &template,
+            straumr_ws::Destination::new("a.test", "/").unwrap(),
+            Arc::clone(&source),
+        )
+    };
 
     let sent = request().multipart(form()).unwrap();
     let boundary = format!("boundary=straumr-{}", "07".repeat(16));
@@ -156,7 +162,9 @@ fn exercise() {
         told(),
         [straumr_diagnostics::EntropyEvent::EntropyUnavailable]
     );
-    let masks = straumr_ws::Connection::try_client_with_entropy(Arc::clone(&source)).unwrap_err();
+    let masks = straumr_ws::ConnectionOptions::new()
+        .client_numbered(straumr_ws::ConnectionId::next(), Arc::clone(&source))
+        .unwrap_err();
     assert_eq!(
         told(),
         [straumr_diagnostics::EntropyEvent::EntropyUnavailable]

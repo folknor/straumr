@@ -24,8 +24,8 @@ use straumr_host::socket::TimedSocket;
 use straumr_test_support::{HandClock, Peer};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, OwnedCloseFrame,
-    WsError, WsUrl,
+    ClientHandshake, CloseCode, Connection, ConnectionOptions, Error, Keepalive, Limits, Message,
+    OwnedCloseFrame, WsError, WsUrl,
     blocking::{self, WebSocket},
 };
 
@@ -235,16 +235,17 @@ fn test_blocking_stream_deadline_ends_the_read() {
         until: None,
         then_soon: None,
     };
-    let hs = ClientHandshake::template().with_limits(
-        Limits::new()
-            .try_with_max_frame(1 << 30)
-            .unwrap()
-            .with_max_message(1 << 30),
+    let hs = ClientHandshake::template().with_connection(
+        ConnectionOptions::new().with_limits(
+            Limits::new()
+                .try_with_max_frame(1 << 30)
+                .unwrap()
+                .with_max_message(1 << 30),
+        ),
     );
     let (mut ws, _) = blocking::connect_until(
         stream,
-        url.authority(),
-        url.target(),
+        straumr_ws::Destination::new(url.authority(), url.target()).unwrap(),
         &hs,
         &straumr_base::time::Cutoff::from_engine(
             std::sync::Arc::clone(straumr_host::SystemClock::shared()),
@@ -516,8 +517,9 @@ fn test_blocking_unanswered_close_times_out() {
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let mut stream = Peer::accept(&listener, Timeout::Off);
     stream.set_read_timeout(Timeout::After(Duration::from_millis(20)));
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(200)));
+    let conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(200)))
+        .server();
     let mut ws = WebSocket::from_upgraded(stream.into_timed(), &[], conn);
     let start = Instant::now();
     let error = loop {
@@ -536,7 +538,9 @@ const CLOSING: Duration = Duration::from_secs(5);
 fn closing<S: straumr_host::stream::BoundedIo>(stream: S) -> (WebSocket<S>, Arc<HandClock>) {
     let clock = HandClock::new();
     let time = Arc::clone(&clock);
-    let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
+    let conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_close_timeout(CLOSING))
+        .server();
     let ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, time.handle());
     (ws, clock)
 }
@@ -697,8 +701,7 @@ fn test_blocking_client_head_cut_anywhere() {
         let script = Script::reads([a.to_vec(), b.to_vec()]);
         let (mut ws, protocol) = blocking::connect_until(
             script,
-            "a",
-            "/",
+            straumr_ws::Destination::new("a", "/").unwrap(),
             &hs,
             &straumr_base::time::Cutoff::from_engine(
                 std::sync::Arc::clone(straumr_host::SystemClock::shared()),
@@ -712,7 +715,7 @@ fn test_blocking_client_head_cut_anywhere() {
     }
     let script = Script::reads([b"HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n".to_vec()]);
     assert!(matches!(
-        blocking::connect_until(script, "a", "/", &hs, &straumr_base::time::Cutoff::from_engine(std::sync::Arc::clone(straumr_host::SystemClock::shared()),straumr_ws::Deadline::Never)),
+        blocking::connect_until(script, straumr_ws::Destination::new("a", "/").unwrap(), &hs, &straumr_base::time::Cutoff::from_engine(std::sync::Arc::clone(straumr_host::SystemClock::shared()),straumr_ws::Deadline::Never)),
         Err(Error::Refused(ref reply)) if reply.status() == 503
     ));
 }

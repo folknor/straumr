@@ -1,16 +1,19 @@
 //! Destination schemes, routing slots and the URL exposed to PAC.
-use crate::{
-    LookupError as Error, LookupResult as Result,
-    host::{HostName, parse_host},
-};
+use crate::error::{LookupError as Error, LookupResult as Result};
+use crate::host::{HostName, parse_host};
 use std::{fmt, net::IpAddr};
 use url::Url;
 
-use crate::RouteSlot;
 /// A normalized scheme outside the four web schemes. Only constructed
 /// through the same validation used for targets and bypass rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtherScheme(String);
+impl OtherScheme {
+    /// `name` is in lower case, as `TargetScheme::parse` leaves it.
+    pub(crate) fn is(&self, name: &str) -> bool {
+        self.0 == name
+    }
+}
 
 /// The destination scheme, independent of the protocol spoken by the proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +34,7 @@ pub(crate) fn valid_scheme(scheme: &str) -> bool {
 impl TargetScheme {
     pub(crate) fn parse(scheme: &str) -> Result<Self> {
         if !valid_scheme(scheme) {
-            return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
+            return Err(Error::Invalid(crate::error::InvalidInput::TargetScheme));
         }
         let scheme = scheme.to_ascii_lowercase();
         Ok(straumr_http_core::WebScheme::parse(&scheme)
@@ -42,19 +45,6 @@ impl TargetScheme {
         match self {
             Self::Web(scheme) => scheme.as_str(),
             Self::Other(scheme) => &scheme.0,
-        }
-    }
-
-    pub(crate) fn slot(&self) -> RouteSlot {
-        match self {
-            Self::Web(scheme) => match scheme.transport() {
-                straumr_http_core::Transport::Plain => RouteSlot::Http,
-                straumr_http_core::Transport::Tls => RouteSlot::Https,
-            },
-            // In lower case, as `parse` leaves it. No system has a field for
-            // `ftps`.
-            Self::Other(scheme) if scheme.0 == "ftp" => RouteSlot::Ftp,
-            Self::Other(_) => RouteSlot::Fallback,
         }
     }
 }
@@ -90,10 +80,10 @@ impl Target {
     fn at_path(scheme: &str, host: &str, port: u16, path: &str) -> Result<Self> {
         let scheme = TargetScheme::parse(scheme)?;
         let port = std::num::NonZeroU16::new(port)
-            .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?;
+            .ok_or(Error::Invalid(crate::error::InvalidInput::TargetPort))?;
         Ok(Self {
             scheme,
-            host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
+            host: parse_host(host).ok_or(Error::Invalid(crate::error::InvalidInput::TargetHost))?,
             port,
             path: path.into(),
         })
@@ -110,19 +100,19 @@ impl Target {
         Self::at_path(
             url.scheme(),
             url.host_str()
-                .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
+                .ok_or(Error::Invalid(crate::error::InvalidInput::TargetHost))?,
             match straumr_http_core::WebScheme::parse(url.scheme()) {
                 Some(web) => url.port().unwrap_or(web.transport().default_port()),
                 None => url
                     .port_or_known_default()
-                    .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?,
+                    .ok_or(Error::Invalid(crate::error::InvalidInput::TargetPort))?,
             },
             path,
         )
     }
     pub fn parse(url: &str) -> Result<Self> {
         Self::from_url(
-            &Url::parse(url).map_err(|_| Error::Invalid(crate::InvalidInput::TargetUrl))?,
+            &Url::parse(url).map_err(|_| Error::Invalid(crate::error::InvalidInput::TargetUrl))?,
         )
     }
     pub fn scheme(&self) -> &TargetScheme {
@@ -146,7 +136,7 @@ impl Target {
     }
     pub(crate) fn at_address(&self, address: std::net::SocketAddr) -> Result<Self> {
         let port = std::num::NonZeroU16::new(address.port())
-            .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?;
+            .ok_or(Error::Invalid(crate::error::InvalidInput::TargetPort))?;
         Ok(Self {
             host: address.ip().into(),
             port,
@@ -228,7 +218,7 @@ mod tests {
     use super::*;
     #[test]
     fn isolated_tests_clear_every_route_variable() {
-        let mut names: Vec<_> = super::RouteSlot::ALL
+        let mut names: Vec<_> = crate::RouteSlot::ALL
             .iter()
             .filter_map(|slot| slot.variable())
             .collect();

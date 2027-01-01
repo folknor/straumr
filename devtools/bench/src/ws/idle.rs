@@ -19,7 +19,7 @@ use std::{
 use straumr_bench::figure::field;
 use straumr_bench::procfs::{cpu_ticks as cpu, resident_kib as resident};
 
-use straumr_ws::{AcceptPolicy, Keepalive, PreparedMessage, tokio as ws};
+use straumr_ws::{AcceptPolicy, ConnectionOptions, Keepalive, PreparedMessage, tokio as ws};
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::broadcast,
@@ -117,7 +117,9 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     let keepalive = Keepalive::new()
         .with_ping_interval(straumr_ws::NonZeroDuration::new(PING).unwrap())
         .with_idle_timeout(TIMEOUT);
-    let policy = Arc::new(AcceptPolicy::new().with_keepalive(keepalive));
+    let policy = Arc::new(
+        AcceptPolicy::new().with_connection(ConnectionOptions::new().with_keepalive(keepalive)),
+    );
     let (send, _) = broadcast::channel(16);
     let open = Arc::new(AtomicUsize::new(0));
     let before = resident()?;
@@ -174,7 +176,7 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     report.measure(field::KEEPALIVE_TICKS, cpu()?.saturating_sub(ticks));
     let _ = phases.close_window();
     for sequence in 0..BROADCASTS {
-        let update = PreparedMessage::text(&payload(sequence));
+        let update = PreparedMessage::new(&payload(sequence), &Default::default())?;
         if send.send(update)? != count {
             return Err("a connection closed before the broadcast".into());
         }
@@ -260,7 +262,11 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
         let stream = socket.connect(addr).await?;
         #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
-        let mut ws = ws::connect(stream, &addr.to_string(), "/").await?;
+        let mut ws = ws::connect(
+            stream,
+            straumr_ws::Destination::new(&addr.to_string(), "/")?,
+        )
+        .await?;
         ws.send("hello").await?;
         let expected = Arc::clone(&expected);
         let _task = tasks.spawn(async move {

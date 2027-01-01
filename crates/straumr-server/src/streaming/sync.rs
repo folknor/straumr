@@ -3,7 +3,7 @@
 //! them to a worker, and what is nested in one stays there.
 use super::held::Held;
 use super::{
-    Reader, Reply, Whose,
+    NoWorker, Reader, Reply, Whose,
     blocks::Owed,
     drive::BLOCK,
     filter::{self, BodySink, Chain},
@@ -12,7 +12,7 @@ use crate::locks::BlockLock;
 use crate::{
     Phase,
     events::Owing,
-    streaming::reports::{Reading, Writing},
+    reports::{Reading, Writing},
     threads::{Reserved, Threads},
 };
 #[cfg(test)]
@@ -213,69 +213,6 @@ pub(crate) struct Admitted {
     permit: Permit,
     whose: Whose,
     ambient: Ambient,
-}
-/// There is no worker for synchronous code. It is the cause of the
-/// [`io::Error`] from [`Reply::into_reader`] and
-/// [`Reply::into_blocking_reader`], and a handler or layer that returns that
-/// error answers 503.
-#[derive(Clone)]
-#[non_exhaustive]
-pub enum NoWorker {
-    /// As many run as [`App::max_workers`](crate::web::App::max_workers) or the limit of the [`Workers`] allows.
-    Full,
-    /// The system has no thread to give.
-    NoThread(Arc<io::Error>),
-    /// The result channel closed without delivering a result.
-    NoResult,
-}
-impl NoWorker {
-    fn thread(error: io::Error) -> Self {
-        Self::NoThread(Arc::new(error))
-    }
-}
-impl std::fmt::Debug for NoWorker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Full => f.write_str("Full"),
-            Self::NoResult => f.write_str("NoResult"),
-            Self::NoThread(error) => f
-                .debug_tuple("NoThread")
-                .field(&straumr_base::Shown::new(error))
-                .finish(),
-        }
-    }
-}
-impl std::fmt::Display for NoWorker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Full => "every worker under the limit is taken",
-            Self::NoResult => "the worker returned no result",
-            Self::NoThread(_) => "no thread could be started for a worker",
-        })
-    }
-}
-impl std::error::Error for NoWorker
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Full | Self::NoResult => None,
-            Self::NoThread(error) => Some(&**error),
-        }
-    }
-}
-impl straumr_base::QuotesNobody for NoWorker {}
-impl From<NoWorker> for io::Error {
-    fn from(error: NoWorker) -> Self {
-        let kind = match &error {
-            NoWorker::Full => io::ErrorKind::WouldBlock,
-            NoWorker::NoResult => io::ErrorKind::BrokenPipe,
-            NoWorker::NoThread(error) => error.kind(),
-        };
-        Self::new(kind, error)
-    }
 }
 /// A 503 with this as its [`refusal`](Reply::refusal).
 impl From<NoWorker> for Reply {

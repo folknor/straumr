@@ -1,4 +1,7 @@
-use super::*;
+use super::{Origin, PacSource, SystemSettings};
+use crate::error::LookupResult as Result;
+use crate::helpers::query::Query;
+use straumr_base::wipe::Zeroizing;
 enum Method {
     Inactive,
     Auto,
@@ -45,10 +48,10 @@ pub(super) fn network_manager(output: &str) -> Option<SystemSettings> {
         Method::Unknown => return Some(SystemSettings::unreadable(Origin::NetworkManager)),
     }
     let unescape = |value: &str| {
-        let text = crate::system::nmcli::unescape(value);
+        let text = crate::helpers::query::unescape(value);
         (!text.trim().is_empty() && &*text != "--").then_some(text)
     };
-    let mut s = crate::SystemRules::new(Origin::NetworkManager);
+    let mut s = crate::system::SystemRules::new(Origin::NetworkManager);
     // NetworkManager can report both. Its URL takes precedence.
     // Only two explicitly empty fields request discovery. Let the
     // engine decide whether a configured script defines the entry point.
@@ -60,9 +63,9 @@ pub(super) fn network_manager(output: &str) -> Option<SystemSettings> {
         },
     };
     s.discovery = if s.pac.is_none() {
-        crate::Discovery::Search
+        crate::system::Discovery::Search
     } else {
-        crate::Discovery::Off
+        crate::system::Discovery::Off
     };
     Some(s.into())
 }
@@ -118,8 +121,8 @@ pub(super) fn active_proxy(
     loop {
         match lookup() {
             Err(
-                error @ crate::LookupError::SettingsProgram {
-                    cause: crate::SettingsProgramFailure::Vanished { helper, pid, code },
+                error @ crate::error::LookupError::SettingsProgram {
+                    cause: crate::error::SettingsProgramFailure::Vanished { helper, pid, code },
                     ..
                 },
             ) => {

@@ -45,6 +45,9 @@ use std::{error::Error, fmt};
 /// assert!(SaidByPeer::marks(&MyTls::Alert(40)));
 /// assert!(!SaidByPeer::marks(&MyTls::BadRecord));
 /// ```
+// It is here and not with TLS or the streams: an error type has it without one dependency more, and
+// who asks for it may be a protocol that knows neither.
+//
 // To keep it out of anybody's hands it is neither `Clone` nor `Default`, and nothing returns
 // one by value. A `Box<dyn Error>` can hold a reference to it, which is another type.
 pub struct SaidByPeer(fn(&(dyn Error + 'static)) -> bool);

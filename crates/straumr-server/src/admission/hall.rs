@@ -1,13 +1,13 @@
 //! Who is connected to a server, and how the server ends. This is one for every driver: a stop,
 //! a cut, an eviction and the end of the drain are decided here, under one lock, and told to the
 //! others in one order. A driver has only the means to reach a connection and to wake whoever
-//! waits, see [`Driver`].
+//! waits, see [`Reaches`].
 use super::{ConnectionKey, Demand, Places, Stage};
 use crate::{
-    Admission, Cancelled, EventSink, ListenerEvent, ListensOn, StopSource, events::Counts,
-    locks::RegistryLock, time::Deadline,
+    Admission, Cancelled, DrainReason, EventSink, ListenerEvent, ListensOn, StopSource,
+    events::Counts, locks::RegistryLock, time::Deadline,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use straumr_base::time::Clock;
 use straumr_base::{RankedGuard, panics::contain};
 
@@ -35,7 +35,7 @@ pub(crate) enum Change {
 
 /// How the threads or the tasks of a server are reached. What to tell them, and when, is none of
 /// its business.
-pub(crate) trait Driver {
+pub(crate) trait Reaches {
     /// By what a connection is reached.
     type Holder;
     #[cfg(all(feature = "web", feature = "tokio"))]
@@ -82,42 +82,62 @@ struct News {
 #[derive(Clone, Copy)]
 pub(crate) enum Stop {
     No,
-    /// Stopped before configuration or while abandoning startup. No connection
-    /// could have registered, and none can register now, so there is no drain deadline.
-    BeforeStart,
     /// Since then.
     Draining(straumr_base::time::Reading),
     /// A worker noticed the deadline under another lock. The listener
     /// still owes everyone the interruption.
     ExpiryPending,
-    Cut(Reason),
+    Cut(Cutoff),
+    /// Nobody is left, or nobody could come.
     Clean,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Reason {
+pub(crate) enum Cutoff {
     Expired,
     Forced,
 }
-impl From<Reason> for Cancelled {
-    fn from(reason: Reason) -> Self {
-        match reason {
-            Reason::Expired => Self::DrainExpired,
-            Reason::Forced => Self::Forced,
+impl From<Cutoff> for Cancelled {
+    fn from(cutoff: Cutoff) -> Self {
+        match cutoff {
+            Cutoff::Expired => Self::DrainExpired,
+            Cutoff::Forced => Self::Forced,
         }
+    }
+}
+
+/// What has been asked of a server before it serves. There is nobody to tell of it and nobody to
+/// drain yet, so only what it comes to counts, and no clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Pending {
+    #[default]
+    Running,
+    Stopped,
+    Aborted,
+}
+impl Pending {
+    pub fn shutdown(self) -> Self {
+        match self {
+            Self::Running | Self::Stopped => Self::Stopped,
+            Self::Aborted => Self::Aborted,
+        }
+    }
+    pub fn abort(self) -> Self {
+        Self::Aborted
+    }
+    /// How the registry of such a server begins. Nobody can come in after a stop, so the end of
+    /// it is there already.
+    fn begins(self) -> (Stop, News) {
+        let (stop, stopping, forced) = match self {
+            Self::Running => (Stop::No, false, false),
+            Self::Stopped => (Stop::Clean, true, false),
+            Self::Aborted => (Stop::Cut(Cutoff::Forced), false, true),
+        };
+        (stop, News { stopping, forced })
     }
 }
 
 impl<W> Registry<W> {
-    fn new(counts: Arc<Counts>) -> Self {
-        Self {
-            places: Places::new(counts),
-            drain: Admission::default().drain_timeout,
-            stop: Stop::No,
-            news: News::default(),
-        }
-    }
-
     pub fn count(&self) -> usize {
         self.places.len()
     }
@@ -136,7 +156,7 @@ impl<W> Registry<W> {
     /// Never while there is no stop. This looks at no clock.
     pub fn deadline(&self) -> Result<Deadline, Cancelled> {
         match self.stop {
-            Stop::No | Stop::BeforeStart | Stop::Clean => Ok(Deadline::Never),
+            Stop::No | Stop::Clean => Ok(Deadline::Never),
             Stop::Draining(start) => Ok(Deadline::after(start, self.drain)),
             Stop::ExpiryPending => Err(Cancelled::DrainExpired),
             Stop::Cut(reason) => Err(reason.into()),
@@ -148,57 +168,63 @@ impl<W> Registry<W> {
     fn check(&mut self, now: straumr_base::time::Reading) -> Result<Deadline, Cancelled> {
         let end = self.deadline()?;
         if end.passed(now).expect("one server clock") {
-            let reason = Reason::Expired;
             self.stop = Stop::ExpiryPending;
-            return Err(reason.into());
+            return Err(Cutoff::Expired.into());
         }
         Ok(end)
     }
 }
 
-/// The registry of a server, with its stop and its clock.
-pub(crate) struct Hall<D: Driver> {
+/// What there is of a server before it serves: whom it counts, who stops it, and whether somebody
+/// has.
+#[derive(Default)]
+pub(crate) struct Before {
+    pub counts: Arc<Counts>,
+    /// Marked already unless `pending` is [`Running`](Pending::Running).
+    pub stop: StopSource,
+    pub pending: Pending,
+}
+
+/// The registry of a server that serves, with its stop and its clock.
+pub(crate) struct Hall<D: Reaches> {
     state: RegistryLock<Registry<D::Holder>>,
-    clock: OnceLock<Arc<dyn Clock>>,
+    clock: Arc<dyn Clock>,
     /// The same stop for the application, which it hears of without this registry. It has its
     /// mark whenever `state` says that the server stops, for whoever hears of it there may ask
     /// here next.
     stop: StopSource,
     pub driver: D,
-    pub counts: Arc<Counts>,
 }
 
-impl<D: Driver> Hall<D> {
-    /// How many connections there are is told to `counts`.
-    pub fn new(driver: D, counts: Arc<Counts>) -> Self {
-        Self {
-            state: RegistryLock::new(Registry::new(Arc::clone(&counts))),
+impl<D: Reaches> Hall<D> {
+    /// How many connections there are is told to the counts. This asks no clock and runs no code
+    /// of others.
+    pub fn new(driver: D, clock: Arc<dyn Clock>, admission: &Admission, before: Before) -> Self {
+        let Before {
             counts,
-            clock: OnceLock::new(),
-            stop: StopSource::new(),
+            stop: source,
+            pending,
+        } = before;
+        let (stop, news) = pending.begins();
+        debug_assert_eq!(source.is_marked(), pending != Pending::Running);
+        Self {
+            state: RegistryLock::new(Registry {
+                places: Places::new(counts, admission.head_grace),
+                drain: admission.drain_timeout,
+                stop,
+                news,
+            }),
+            clock,
+            stop: source,
             driver,
         }
     }
 
-    /// Publish the clock and both budgets before admitting anyone. A server
-    /// can hand out handles while all three are still mutable.
-    pub fn configure(&self, clock: Arc<dyn Clock>, admission: Admission) {
-        let mut state = self.lock();
-        state.drain = admission.drain_timeout;
-        state.places.grace = admission.head_grace;
-        let set = self.clock.set(clock).is_ok();
-        assert!(set, "listener configured twice");
-    }
-
-    /// None before [`configure`](Self::configure).
-    pub fn configured(&self) -> Option<&Arc<dyn Clock>> {
-        self.clock.get()
-    }
     pub fn clock(&self) -> &Arc<dyn Clock> {
-        self.configured().expect("configured before admission")
+        &self.clock
     }
     pub fn now(&self) -> straumr_base::time::Reading {
-        straumr_base::time::now(self.clock().as_ref())
+        straumr_base::time::now(self.clock.as_ref())
     }
     pub fn lock(&self) -> RankedGuard<'_, Registry<D::Holder>> {
         self.state.lock()
@@ -207,79 +233,52 @@ impl<D: Driver> Hall<D> {
     pub fn is_locked(&self) -> bool {
         self.state.try_lock().is_none()
     }
+    #[cfg(any(test, feature = "web"))]
     pub fn token(&self) -> crate::StopToken {
         self.stop.token()
     }
 
-    /// An untimed stop holds the lock continuously from the clock lookup
-    /// through the stop, so configuration and admission cannot pass it.
-    /// A configured clock can itself call back into the registry.
-    fn stopping_at(
-        &self,
-    ) -> (
-        RankedGuard<'_, Registry<D::Holder>>,
-        Option<straumr_base::time::Reading>,
-    ) {
-        let state = self.lock();
-        let Some(clock) = self.configured() else {
-            return (state, None);
-        };
-        drop(state);
-        let now = straumr_base::time::now(clock.as_ref());
-        (self.lock(), Some(now))
-    }
-
-    /// Take nobody any more, and give those that are there the drain time from now on.
+    /// Take nobody any more, and give those that are there the drain time from now on. The
+    /// clock can itself call back in here, so it is asked with nothing locked. Of several stops
+    /// the first one that gets here counts, with its time.
     pub fn shutdown(&self) {
-        let (state, now) = self.stopping_at();
-        self.stop_at(state, now);
-    }
-
-    /// No admission and no drain. In particular a server dropped during setup
-    /// need not call the application's clock from its destructor.
-    pub fn never_started(&self) {
-        self.stop_at(self.lock(), None);
-    }
-
-    fn stop_at(
-        &self,
-        mut state: RankedGuard<'_, Registry<D::Holder>>,
-        now: Option<straumr_base::time::Reading>,
-    ) {
+        if self.stopped() {
+            return;
+        }
+        let now = self.now();
+        let mut state = self.lock();
         if state.stopped() {
             return;
         }
-        state.stop = now.map_or(Stop::BeforeStart, Stop::Draining);
+        state.stop = Stop::Draining(now);
         state.news.stopping = true;
         self.tell(state, Why::Stop);
     }
 
     /// Cut off everybody at once, unless the drain time has ended before.
     pub fn abort(&self) {
-        let (mut state, now) = self.stopping_at();
+        // That is settled, and needs no clock.
+        if matches!(self.lock().stop, Stop::Clean | Stop::Cut(_)) {
+            return;
+        }
+        let now = self.now();
+        let mut state = self.lock();
         // If it has, that is what ended them. One that ends as this comes may
         // be either, but the same for everybody.
-        if let Some(now) = now {
-            let _end = state.check(now);
-        }
-        self.cut(state, Reason::Forced);
+        let _end = state.check(now);
+        self.cut(state, Cutoff::Forced);
     }
 
     /// Cut off everybody, for `reason` if there is none yet. That is settled, and done as far as
-    /// [`Driver::wake`] does it, before any code of the application runs, which the server may
-    /// be unwinding over.
-    fn cut(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, reason: Reason) {
-        let late = state.stopped();
+    /// [`Reaches::wake`] does it, before any code of the application runs, which the server may
+    /// be unwinding over. It is told also if nobody was left, for the report names it then.
+    fn cut(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, reason: Cutoff) {
         let reason = match state.stop {
             Stop::Clean | Stop::Cut(_) => return,
-            Stop::ExpiryPending => Reason::Expired,
-            Stop::No | Stop::BeforeStart | Stop::Draining(_) => reason,
+            Stop::ExpiryPending => Cutoff::Expired,
+            Stop::No | Stop::Draining(_) => reason,
         };
         state.stop = Stop::Cut(reason);
-        // Nobody is left to cut off, and nobody comes after a stop.
-        if late && state.places.len() == 0 {
-            return;
-        }
         state.news.forced = true;
         self.tell(state, Why::Cut);
     }
@@ -418,19 +417,18 @@ impl<D: Driver> Hall<D> {
         {
             return Drain::Wait { until, count };
         }
-        use crate::DrainReason;
         let reason = match state.stop {
-            Stop::ExpiryPending | Stop::Cut(Reason::Expired) => DrainReason::Expired,
-            Stop::Cut(Reason::Forced) => DrainReason::Forced,
-            Stop::Draining(_) | Stop::BeforeStart | Stop::Clean | Stop::No => {
+            Stop::ExpiryPending | Stop::Cut(Cutoff::Expired) => DrainReason::Expired,
+            Stop::Cut(Cutoff::Forced) => DrainReason::Forced,
+            Stop::Draining(_) | Stop::Clean | Stop::No => {
                 state.stop = Stop::Clean;
                 DrainReason::Clean
             }
         };
         if matches!(state.stop, Stop::ExpiryPending) {
-            self.cut(state, Reason::Expired);
+            self.cut(state, Cutoff::Expired);
         }
-        Drain::Over(crate::DrainReport {
+        Drain::Over(DrainReport {
             survivors: count,
             reason,
         })
@@ -438,14 +436,14 @@ impl<D: Driver> Hall<D> {
 }
 
 /// The place of a connection, until this is dropped.
-pub(crate) struct Seat<D: Driver> {
+pub(crate) struct Seat<D: Reaches> {
     #[cfg(all(feature = "web", feature = "tokio"))]
     pub handle: D::Handle,
     pub hall: Arc<Hall<D>>,
     pub key: ConnectionKey,
 }
 #[cfg(all(test, feature = "web", feature = "tokio"))]
-impl<D: Driver> Seat<D> {
+impl<D: Reaches> Seat<D> {
     /// That of a connection without a server. Nobody waits for it, and nobody stops it here.
     pub fn alone(
         driver: D,
@@ -453,14 +451,14 @@ impl<D: Driver> Seat<D> {
         clock: Arc<dyn Clock>,
         holder: D::Holder,
     ) -> Self {
-        let hall = Arc::new(Hall::new(driver, Arc::default()));
-        hall.configure(clock, Admission::default());
+        let admission = Admission::default();
+        let hall = Arc::new(Hall::new(driver, clock, &admission, Before::default()));
         let seat = hall.enter(whose, hall.now(), holder);
         seat.expect("nobody knows of the hall yet")
     }
 }
 /// What the connection does, for every driver. False if the place is another's: the connection has to close.
-impl<D: Driver> Seat<D> {
+impl<D: Reaches> Seat<D> {
     /// A stop or an eviction, including one whose notification is still on its way.
     pub fn woken(&self) -> bool {
         self.hall.lock().woken(self.key.id)
@@ -539,7 +537,7 @@ impl<D: Driver> Seat<D> {
         true
     }
 }
-impl<D: Driver> Drop for Seat<D> {
+impl<D: Reaches> Drop for Seat<D> {
     fn drop(&mut self) {
         let holder = self.hall.lock().places.remove(self.key.id);
         // Closing a socket is none of the registry's business.
@@ -548,6 +546,13 @@ impl<D: Driver> Drop for Seat<D> {
     }
 }
 
+/// How a server finished. The count is taken when the drain ends, before
+/// lingering work can leave or be cancelled by the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainReport {
+    pub reason: DrainReason,
+    pub survivors: usize,
+}
 /// How a drain goes.
 pub(crate) enum Drain {
     /// For this many connections. Ask again then, or when there is a [`Change`].
@@ -555,17 +560,17 @@ pub(crate) enum Drain {
         until: Deadline,
         count: usize,
     },
-    Over(crate::DrainReport),
+    Over(DrainReport),
 }
 /// A server from the time it listens until it has ended, which this tells of. The channel is
 /// open for as long as this is there. If it is dropped before the end, then whoever ran the
 /// server was dropped or has panicked: that cuts off everybody, and there is no
 /// [`Drained`](ListenerEvent::Drained).
-pub(crate) struct Term<D: Driver> {
+pub(crate) struct Term<D: Reaches> {
     hall: Arc<Hall<D>>,
     sink: EventSink,
 }
-impl<D: Driver> Term<D> {
+impl<D: Reaches> Term<D> {
     pub fn begin(hall: Arc<Hall<D>>, sink: EventSink, listeners: Vec<ListensOn>) -> Self {
         let term = Self { hall, sink };
         term.sink.emit(ListenerEvent::Listening { listeners });
@@ -590,8 +595,8 @@ impl<D: Driver> Term<D> {
     pub fn finish(
         self,
         admission: std::io::Result<()>,
-        report: crate::DrainReport,
-    ) -> std::io::Result<crate::DrainReport> {
+        report: DrainReport,
+    ) -> std::io::Result<DrainReport> {
         let sink = self.sink.clone();
         // With the clock, whose drop may panic as well. There is no news any more.
         drop(self);
@@ -617,10 +622,10 @@ impl<D: Driver> Term<D> {
         }
     }
 }
-impl<D: Driver> Drop for Term<D> {
+impl<D: Reaches> Drop for Term<D> {
     /// This asks no clock, which may be what has panicked.
     fn drop(&mut self) {
-        contain(|| self.hall.cut(self.hall.lock(), Reason::Forced));
+        contain(|| self.hall.cut(self.hall.lock(), Cutoff::Forced));
         while let Some(event) = self.hall.news() {
             contain(|| self.sink.emit(event));
         }

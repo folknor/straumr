@@ -196,7 +196,7 @@ fn a_response_is_judged_in_unix_time() {
     let signer = CertSigner::Rsa(&key);
     let policy = SignaturePolicy::modern();
     let ancient = Time::utc(1969, 12, 31, 23, 59, 59);
-    let at = |seconds| Time::from_unix(seconds);
+    let at = |second| Time::from_unix(straumr_base::time::UnixSecond::new(second));
     let respond = |this_update, next_update| {
         let mut builder = ResponseData::good(&leaf, &issuer, at(1), None).unwrap();
         // The builder would refuse these. A responder need not be one of ours.
@@ -220,12 +220,14 @@ fn a_response_is_judged_in_unix_time() {
         assert_eq!(status, *expected);
     }
 
-    // One second of age more than there is until the last second that a clock can say.
-    let (response, last) = (respond(at(1), None), at(u64::MAX));
+    // An age that ends with the last second that a clock can say, and one less. Beyond it none is
+    // too old.
+    let (response, last) = (respond(at(1), None), at(i64::MAX));
+    const SPAN: u64 = i64::MAX.unsigned_abs() - 1;
     for (max_age, expected) in [
         (u64::MAX, good.clone()),
-        (u64::MAX - 1, good),
-        (u64::MAX - 2, Err(OcspCheckError::MaxAgeExceeded)),
+        (SPAN, good),
+        (SPAN - 1, Err(OcspCheckError::MaxAgeExceeded)),
     ] {
         let options = OcspCheckOptions::new(&policy, &last).with_max_age(max_age);
         let status = response

@@ -16,7 +16,7 @@ use crate::{
     body::Reader,
     held_to,
     scheduler::{
-        Claim, Stamp, Waiter, Waiting,
+        Claim, Network, Stamp, Waiter, Waiting,
         slots::{Slot, Slots},
     },
     session::{self, Entry, Home, Reservation},

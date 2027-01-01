@@ -1,16 +1,17 @@
 //! CONNECT login over the HTTP/1 client. The driver lends us a stream and
 //! must get it back at exactly the first byte of the tunnel.
-use crate::{
-    HandshakeError as Error, HandshakeResult as Result, HttpViolation, Invariant, Limits, Proxy,
-    ProxyViolation, Target,
-    auth::{
-        Active, Attempt, Challenges, Change, FollowUp, LoginVerdict, News, Nonces, Plan,
-        PreparedStep, Selected, Unsent,
-    },
-    handshake::Phase,
-    secret::SecretBuf,
-    tuning::handshake::HANDSHAKE_READ_SIZE,
+use crate::auth::{
+    Active, Challenges, Change, FollowUp, LastVerdict, LoginAction, LoginVerdict, Nonces,
+    PreparedStep, RequestLogin, Selected, Unsent,
 };
+use crate::error::{
+    HandshakeError as Error, HandshakeResult as Result, HttpViolation, Invariant, ProxyViolation,
+};
+use crate::handshake::{Limits, Phase};
+use crate::proxy::Proxy;
+use crate::secret::SecretBuf;
+use crate::target::Target;
+use crate::tuning::handshake::HANDSHAKE_READ_SIZE;
 use std::sync::Arc;
 use straumr_base::entropy::EntropySource;
 use straumr_http_core::{
@@ -25,8 +26,8 @@ pub(super) struct Connect {
     conn: ClientConn,
     requests_left: usize,
     pub entropy: Arc<dyn EntropySource>,
-    pub login: Attempt,
-    pub news: News,
+    pub login: RequestLogin,
+    pub news: LastVerdict,
     /// What is known of the proxy's Digest nonces, together with everybody else
     /// who has this login.
     nonces: Arc<Nonces>,
@@ -42,7 +43,7 @@ pub(super) enum Retry {
 }
 pub(super) enum Due {
     Answer {
-        plan: Plan,
+        plan: LoginAction,
         retry: Retry,
     },
     Finish {
@@ -83,18 +84,19 @@ impl Connect {
         proxy: &Proxy,
         target: &Target,
         limits: Limits,
-        http: crate::auth::HttpLogin<Selected>,
+        http: crate::credentials::HttpLogin<Selected>,
         entropy: Arc<dyn EntropySource>,
         nonces: Arc<Nonces>,
     ) -> Result<(Self, Phase)> {
         let authority = WebAuthority::parse_owned(format!("{}:{}", target.host, target.port()))
             .and_then(|authority| TunnelAuthority::try_from(authority).ok());
-        let authority = authority.ok_or(Error::Invalid(crate::HandshakeInput::TargetHost))?;
+        let authority =
+            authority.ok_or(Error::Invalid(crate::error::HandshakeInput::TargetHost))?;
         let requests_left = limits.login_requests() - 1;
         let crate::auth::Prepared {
             login,
             authorization,
-        } = Attempt::initial(
+        } = RequestLogin::initial(
             http,
             &nonces,
             unsent(&authority, requests_left),
@@ -108,7 +110,7 @@ impl Connect {
             requests_left,
             entropy,
             login,
-            news: News::none(),
+            news: LastVerdict::none(),
             nonces,
             retry: None,
             exchanges: false,
@@ -286,7 +288,7 @@ impl Connect {
                 );
                 match answer? {
                     PreparedStep::Started(active) => Ok(Phase::Login(Box::new(Due::Answer {
-                        plan: Plan::Initial(active),
+                        plan: LoginAction::Initial(active),
                         retry,
                     }))),
                     PreparedStep::Send(login, header) => {
@@ -323,6 +325,7 @@ mod tests {
         Exchange, Handshake, HandshakeError, HttpViolation, Limits, LoginError, LoginIdentity,
         LoginProvider, LoginScheme, Proxy, ProxyViolation, Step, Target,
         auth::{Nonces, RouteLogin},
+        credentials::HttpLogin,
     };
     use std::sync::Arc;
     use straumr_http_core::HttpRule;
@@ -519,7 +522,7 @@ mod tests {
     /// try.
     #[test]
     fn a_login_that_does_not_fit_its_limits_is_not_asked_twice() {
-        use crate::{HandshakeBudget, auth::HttpLogin};
+        use crate::HandshakeBudget;
         type Ends = fn(&HandshakeError) -> bool;
         let ample = HandshakeBudget {
             head_bytes: 1024,
@@ -569,7 +572,7 @@ mod tests {
                 let login = RouteLogin::select(&proxy, None);
                 assert!(matches!(
                     login,
-                    crate::auth::Login::Http(HttpLogin::Password(_))
+                    crate::credentials::Login::Http(HttpLogin::Password(_))
                 ));
                 Handshake::selected(
                     &proxy,

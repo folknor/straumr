@@ -73,6 +73,11 @@ fn logs(version: ProtocolVersion) -> [Arc<WriterKeyLog<Vec<u8>>>; 2] {
     sinks
 }
 
+/// The locks of two logs are never held together.
+fn said(log: &WriterKeyLog<Vec<u8>>) -> Vec<u8> {
+    log.writer_lock_for_test().sink().clone()
+}
+
 #[test]
 fn keylog_tls13_loopback_agrees() {
     let [client, server] = logs(V13);
@@ -83,21 +88,11 @@ fn keylog_tls13_loopback_agrees() {
         "SERVER_TRAFFIC_SECRET_0",
         "EXPORTER_SECRET",
     ];
-    check_logs(
-        client.writer_lock_for_test().sink(),
-        server.writer_lock_for_test().sink(),
-        &want_labels,
-        64,
-    );
+    check_logs(&said(&client), &said(&server), &want_labels, 64);
 }
 
 #[test]
 fn keylog_tls12_loopback_agrees() {
     let [client, server] = logs(V12);
-    check_logs(
-        client.writer_lock_for_test().sink(),
-        server.writer_lock_for_test().sink(),
-        &["CLIENT_RANDOM"],
-        96,
-    );
+    check_logs(&said(&client), &said(&server), &["CLIENT_RANDOM"], 96);
 }

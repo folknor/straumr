@@ -6,8 +6,8 @@
 //! run one after another in one child process.
 
 use straumr_ws::{
-    CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, SendRefusal,
-    ServerHandshake, Tick, WsError,
+    CloseCode, Connection, ConnectionOptions, Event, Keepalive, Limits, Millis, PreparedMessage,
+    SendRefusal, ServerHandshake, Tick, WsError,
 };
 
 use straumr_test_support::Heap;
@@ -70,7 +70,7 @@ fn run_test_memory_per_connection_matches_formula() {
         frame_into(&mut wire, b0, &piece);
     }
     let base = GLOBAL.begin();
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = ConnectionOptions::new().with_limits(limits).server();
     drive(&mut conn, &wire, 1, "reassembly");
     let peak = GLOBAL.peak_since(base);
     let bound = limits.input_buffer() + (4 << 20);
@@ -84,7 +84,7 @@ fn run_test_memory_per_connection_matches_formula() {
     //    has been written, so no compaction allowance applies here.
     let limits = Limits::new().with_max_output(1 << 20);
     let base = GLOBAL.begin();
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = ConnectionOptions::new().with_limits(limits).server();
     let chunk = [7u8; 1000];
     // An unmasked 1000-byte frame has a four-byte header.
     let sent = usize::try_from(limits.max_output()).unwrap() / (chunk.len() + 4);
@@ -100,6 +100,29 @@ fn run_test_memory_per_connection_matches_formula() {
         "output peak {peak} > {bound} after {sent} sends"
     );
     drop(conn);
+
+    //    What is refused is not copied first, in whatever form it comes.
+    let text = "x".repeat(1 << 20);
+    let mut narrow = ConnectionOptions::new()
+        .with_limits(Limits::new().with_max_output(2))
+        .server();
+    let mut closing = Connection::server();
+    closing.close(CloseCode::NORMAL).unwrap();
+    for (conn, refused) in [
+        (&mut narrow, None),
+        (&mut closing, Some(SendRefusal::CloseAlreadySent)),
+    ] {
+        let before = GLOBAL.allocations();
+        let results = [conn.send(text.as_str()), conn.send(text.as_bytes())];
+        assert_eq!(GLOBAL.allocations(), before);
+        for result in results {
+            match refused {
+                Some(refused) => assert_eq!(result, Err(refused)),
+                None => assert!(matches!(result, Err(SendRefusal::TooLarge { .. }))),
+            }
+        }
+    }
+    drop((text, narrow, closing));
 
     // 3. Idle after release_memory: no heap held at all.
     let mut small = Vec::new();
@@ -178,10 +201,12 @@ fn run_test_memory_per_connection_matches_formula() {
         frame_into(&mut fragments, 0x89, b"ping");
         frame_into(&mut fragments, 0x80, b"part two");
     }
-    let prepared = PreparedMessage::text("broadcast");
-    let mut conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(
-        straumr_ws::NonZeroDuration::new(core::time::Duration::from_secs(60)).unwrap(),
-    ));
+    let prepared = PreparedMessage::new("broadcast", &Default::default()).unwrap();
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_ping_interval(
+            straumr_ws::NonZeroDuration::new(core::time::Duration::from_secs(60)).unwrap(),
+        ))
+        .server();
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
     drive(&mut conn, &fragments, 200, "fragments and pings");
     for _ in 0..100 {
@@ -224,7 +249,7 @@ fn run_test_memory_per_connection_matches_formula() {
     //    aborting the process (try_reserve on every reassembly growth).
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use straumr_diagnostics::Level;
-    use straumr_ws::model::{WsFailure, WsRole};
+    use straumr_ws::model::{Role, WsFailure};
     use straumr_ws::telemetry::Event as Diagnostic;
     static PING_FAILURES: AtomicUsize = AtomicUsize::new(0);
     static FAILURES: AtomicUsize = AtomicUsize::new(0);
@@ -237,7 +262,7 @@ fn run_test_memory_per_connection_matches_formula() {
         assert!(matches!(
             event,
             Diagnostic::WsFailed {
-                role: WsRole::Server,
+                role: Role::Server,
                 cause: WsFailure::AllocationFailed,
                 ..
             }
@@ -252,8 +277,10 @@ fn run_test_memory_per_connection_matches_formula() {
         .with_max_message(64 << 20);
     let mut big = Vec::new();
     frame_into(&mut big, 0x82, &vec![1u8; 8 << 20]);
-    let mut conn = Connection::server().with_limits(limits);
-    let mut sender = Connection::server().with_limits(limits.with_max_output(32 << 20));
+    let mut conn = ConnectionOptions::new().with_limits(limits).server();
+    let mut sender = ConnectionOptions::new()
+        .with_limits(limits.with_max_output(32 << 20))
+        .server();
     sender.send_binary(b"prior").unwrap();
     let previous = sender.output().to_vec();
     GLOBAL.fail_above(512 * 1024);
@@ -304,7 +331,7 @@ fn run_test_memory_per_connection_matches_formula() {
         let before = FAILURES.load(Relaxed);
         let mut conn = Connection::server();
         conn.send_binary(&[0; 300]).unwrap();
-        let mut conn = conn.with_limits(Limits::new().with_max_output(2));
+        conn.set_limits(Limits::new().with_max_output(2));
         conn.feed_all(&common::client_frame(9, true, &[1; 125]));
         assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
         GLOBAL.fail_above(400);
@@ -354,7 +381,10 @@ fn run_test_memory_per_connection_matches_formula() {
     let reason = straumr_ws::OwnedCloseFrame::try_from(close);
     let payload = straumr_ws::frame::ControlPayload::new(b"ping");
     let frame = straumr_ws::OwnedCloseFrame::new(CloseCode::NORMAL, "bye");
-    let prepared = PreparedMessage::try_text("text", &Limits::new(), 10);
+    let prepared = PreparedMessage::new(
+        "text",
+        &straumr_ws::PreparationLimits::from(&Limits::new()).with_max_encoded(10),
+    );
     GLOBAL.fail_above(usize::MAX);
     assert_eq!(ping, Err(straumr_ws::AllocationFailed));
     assert_eq!(pong, Err(straumr_ws::AllocationFailed));
@@ -373,10 +403,11 @@ fn run_test_memory_per_connection_matches_formula() {
     result.unwrap();
     assert_eq!(conn.output().len(), 308);
 
-    let mut conn =
-        Connection::server().with_keepalive(straumr_ws::Keepalive::new().with_ping_interval(
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(straumr_ws::Keepalive::new().with_ping_interval(
             straumr_ws::NonZeroDuration::new(std::time::Duration::from_millis(1)).unwrap(),
-        ));
+        ))
+        .server();
     conn.on_time(Millis(0)).unwrap();
     GLOBAL.fail_above(0);
     let tick = conn.on_time(Millis(1));
@@ -387,7 +418,7 @@ fn run_test_memory_per_connection_matches_formula() {
     assert_eq!(conn.next_deadline(), None);
 
     // Every other way to send is refused alike, and can be tried again.
-    let prepared = PreparedMessage::text("abc");
+    let prepared = PreparedMessage::new("abc", &Default::default()).unwrap();
     type Send = fn(&mut Connection, &PreparedMessage) -> Result<(), SendRefusal>;
     let sends: [Send; 3] = [
         |conn, _| conn.send_ping(b"abc"),
@@ -412,22 +443,20 @@ fn run_test_memory_per_connection_matches_formula() {
         )
         .unwrap()
     };
-    let mut opening = open();
     let mut first = b"HTTP/1.1 403 Forbidden\r\nX-Pad: ".to_vec();
     first.resize(300, b'a');
-    assert!(opening.feed(&first).unwrap().is_none());
+    let opening = common::more(open().feed(&first).unwrap());
     GLOBAL.fail_above(400);
     let retry = opening.feed(&[b'x'; 50]);
     GLOBAL.fail_above(usize::MAX);
-    assert!(retry.unwrap().is_none());
+    let opening = common::more(retry.unwrap());
     GLOBAL.fail_above(400);
     let failed = opening.feed(&[b'x'; 100]);
     GLOBAL.fail_above(usize::MAX);
     assert!(matches!(
         failed,
-        Err(straumr_ws::Error::Response(
+        Err(straumr_ws::NotOpened::Response(
             straumr_ws::ResponseRejected::AllocationFailed
         ))
     ));
-    assert!(matches!(opening.feed(b""), Err(straumr_ws::Error::Closed)));
 }

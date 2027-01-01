@@ -165,6 +165,9 @@ a VPN goes up or a laptop has moved, says so with `Resolver::network_changed()`.
 - Which proxies did not answer is forgotten, for the [order of the routes](#failover-between-routes).
 - What an HTTP client remembers of the [routes of its paths](#pooled-connections) is void. It looks each path
   up again with the next request for it.
+- A later request of an HTTP client does not share a dial from before the call, over `https` too, and so has
+  nothing of its failure. Only if the limits on connections leave no room for a second dial does it wait for the
+  first one to end.
 - On Windows WinHTTP gets a new session, without what it had cached in this process. The service that
   it shares with the whole machine is left to notice a change of address itself. What CFNetwork keeps
   on macOS is up to that system.

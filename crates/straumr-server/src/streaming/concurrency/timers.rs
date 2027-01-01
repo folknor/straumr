@@ -117,7 +117,8 @@ impl Shared {
                 at.on(straumr_base::time::TimeBase::System)
                     .ok_or_else(|| io::Error::other("foreign queue deadline"))?,
                 wake,
-            );
+            )
+            .map_err(io::Error::from);
         };
         let mut state = clock.0.lock();
         #[cfg(test)]

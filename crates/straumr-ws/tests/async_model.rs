@@ -178,7 +178,7 @@ fn run(seed: u64, constrained: bool) -> bool {
     if constrained {
         script.push_front(Message::text("before close"));
         outgoing.extend([Message::text("a".repeat(256)), Message::text("b")]);
-        connection = connection.with_limits(straumr_ws::Limits::new().with_send_ahead(0));
+        connection.set_limits(straumr_ws::Limits::new().with_send_ahead(0));
     }
     // Allow a drain and wake per byte plus polls for framing, automatic
     // replies and shutdown, even if every transfer is as short as possible.

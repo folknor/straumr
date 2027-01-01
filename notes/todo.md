@@ -107,7 +107,7 @@ straumr-proxy:
 
 straumr-server:
 
-- [ ] `src/streaming/park/kqueue.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
+- [ ] `src/blocking/park/kqueue.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
   unsafe because of the lifetime of descriptors. `poll` is the safe alternative, and
   costs more with many idle connections.
   Bench: NONE - needs macOS or a BSD, and server-idle runs on Linux alone.

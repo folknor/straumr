@@ -27,9 +27,11 @@ knows both. Most faults this model was made for were in such conversions.
 5. **`Display` is a sentence about this layer. The cause is in `source()` and nowhere
    else.** Whoever prints a chain of our errors reads no sentence twice. A number that is
    part of a kind, such as the proxy's status or the code of a reset, is in the sentence of
-   that kind, and can be in the one of its cause as well. The one printer of a chain is
-   `straumr_base::WithCauses`, which the crates with errors export at their root. It adds
-   nothing and leaves nothing out. An outer type that only passes an inner one on, as
+   that kind, and can be in the one of its cause as well. The one printer of these sentences is
+   `straumr_base::WithCauses`. It adds nothing and leaves nothing out, so it is for whoever is entitled
+   to the whole chain, such as the person at a terminal. A log gets `straumr_base::OperatorError`: one
+   escaped line of bounded length, made of `Debug` by the rules [below](#debug), which can name a cause twice and
+   says nothing that somebody else wrote. The crates with errors export both at their root. An outer type that only passes an inner one on, as
    `tls::Error::Certificate` does, takes its sentence and its source, and is no link of
    its own.
 6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
@@ -44,8 +46,9 @@ knows both. Most faults this model was made for were in such conversions.
    files included, loses its middle if it is long. A path given as a setting is no exception: the name of the
    setting says which it is. This is about what we write. An error of somebody else, such as
    a TLS factory's, is kept as a cause, and `source()` gives it with whatever it says. So a
-   printed chain is no safer than the foreign errors in it, and `WithCauses` says so. It has
-   no `Debug`, since it cannot answer for that of the error it is given.
+   chain printed by `WithCauses` is no safer than the foreign errors in it. It has
+   no `Debug`, since it cannot answer for that of the error it is given. `OperatorError` asks no
+   foreign error for its text.
    The address of a PAC script can hold a token, or name a host inside a network that the
    application never asked for, so the HTTP error of its fetch is kept
    without its `origin()`.
@@ -54,7 +57,7 @@ knows both. Most faults this model was made for were in such conversions.
    has the same code of the operating system, which says all that there was.
 8. **A stream says "go on" in one way**, see below.
 9. **An error type that can grow is `#[non_exhaustive]`, and every one that ships, public or
-   not, is `Send`, `Sync` and `'static`**, one with a parameter whenever that is. `Dispatch`, `HeadReadError`,
+   not, is `Send`, `Sync` and `'static`**, one with a parameter whenever that is. `Dispatch`,
    `VerifierError`, `PublicKeyError` and `PssParamsError` are closed on purpose:
    whoever matches them has to deal with every case. So is `straumr_proxy::Step`, since
    a caller that passes over a step gets no further. Settings and other enums that are no errors are not
@@ -274,7 +277,9 @@ connection in its `poll_read` and does not do so can have a loss there taken for
 Four things are so known to a call and not to its arguments: that it was put off, that output was lost, which transport may
 not wait, and the bounds of whoever drives it. The thread carries them, and only for the work that
 they were said for. `apart` takes all four away, and so does `straumr_base::ambient::foreign`, by which the crates call a waker, a clock, a logger or an
-observer and drop what is somebody else's. So a logger with a `TimedSocket` of its own waits by the timeout of that
+observer and drop what is somebody else's. A TLS engine has no transport, so every step of its protocol runs so, and its drop, with the signer, the certificate
+verifier, the key log and the source of randomness that it asks, and so does the wait of an asynchronous handshake for the descriptor of a signer. Only the callback of
+a blocking one (`TlsStream::new_awaiting`, `new_awaiting_on`) is a part of the call, since it uses the transport. So a logger with a `TimedSocket` of its own waits by the timeout of that
 socket in the middle of a bounded read, and what was left for the call around it is there afterwards. In return nobody
 may use the transport of the call around it in there: that would wait, although the call promised not to.
 `straumr_base::ambient::within` tells the work apart, and the two lists that `stream` keeps, of bounds and of suspended transports, show
@@ -471,7 +476,8 @@ forbidden, so it is never called a malformed message. A full output queue has a 
 the same call can be made again. Too many certificates are a reason to refuse the certificate. A connect timeout is shared with
 the requests that wait for the same dial only if the connector says that the limit was its
 own (`ConnectLimit::Connector`). Otherwise it is about the time of one request, and the others
-dial themselves. A total timeout is never shared. A failure that it came with is its source,
+dial themselves. No failure is shared with a request that came after a change of network if the dial
+began before that, and a request goes by the newest dial that it can share. A total timeout is never shared. A failure that it came with is its source,
 except a connect timeout about the very same end, which becomes the total timeout itself.
 
 A timeout of straumr-proxy names the last step that began in time, whose limit it was, and
@@ -596,7 +602,9 @@ it: a thread that stops the server may get no further before the server has ende
 retired and told of as `AcceptFailed`, while the others go on. Only if it was the last one, or
 could not be made ready, does that end the server, as a `ListenerError`: it names the listener and what that
 could not do, and has the system's own error, with its code, as its source. A failure of the
-wait for all listeners is nobody's in particular and stays the system's error. A server that had begun to
+wait for all listeners is nobody's in particular and stays the system's error. A stop from before the server
+serves is found as the run begins: there it becomes the outcome of the run, a shutdown a clean one and an abort a
+forced one, and is told once. A server that had begun to
 serve has drained its connections by the time it returns either of them. So both go into a `ServeFailure` with
 the `DrainReport` (`Term::finish`, for every driver), since the event that has the same is best effort. An
 error from before that is returned as it is.
@@ -823,5 +831,5 @@ for X where Self: Send + Sync + 'static`. The compiler refuses that for a type t
 to it, in every build that has the type. The rule `error-impl-says-its-bounds` in `brokkr.toml` finds an
 impl without the clause. It goes by text, so it knows neither an alias of the trait whose name does not end in
 `Error` nor an impl that a macro writes with the trait as its argument. For a type with
-parameters the clause would only make the impl conditional. Such a one has an assertion beside it, for every
-parameter that qualifies, as `HeadReadError` of straumr-ws does.
+parameters the clause would only make the impl conditional. Such a one says in its marker what the bounds
+rest on, and an assertion beside it can prove them for every parameter that qualifies.

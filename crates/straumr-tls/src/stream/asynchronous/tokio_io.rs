@@ -13,22 +13,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
     /// Use the caller's reactor for descriptor waits. The handshake keeps
     /// listening to the peer while this future is pending. An error fails
     /// the signer. Timer-only retries still use the supplied clock.
-    pub async fn new_async_awaiting<F: Future<Output = io::Result<()>>>(
+    pub fn new_async_awaiting<F: Future<Output = io::Result<()>>>(
         io: S,
         conn: Connection,
         clock: &dyn Clock,
-        mut wait: impl FnMut(Readiness) -> F,
-    ) -> Result<Self, StreamError> {
-        Self::handshake_with::<Tokio, _>(io, conn, clock, |ready| {
-            let waiting = wait(ready);
-            async move {
-                waiting
-                    .await
-                    .map_err(|e| crate::tls::SignerFailure::new(e).into())
-            }
-        })
-        .await
-        .map_err(StreamError)
+        wait: impl FnMut(Readiness) -> F,
+    ) -> impl Future<Output = Result<Self, StreamError>> {
+        Self::handshake_awaiting::<Tokio, _>(io, conn, clock, wait)
     }
 
     /// Complete a client or server handshake over a tokio stream. The

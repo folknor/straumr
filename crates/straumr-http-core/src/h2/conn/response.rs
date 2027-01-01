@@ -140,6 +140,7 @@ impl ReplyHead {
 mod tests {
     use super::*;
     use crate::{FinalStatus, Method};
+    use straumr_base::time::UnixSecond;
     fn token(method: &Method) -> ReplyTo {
         ReplyTo {
             stream: crate::h2::tests::sid(1),
@@ -154,7 +155,7 @@ mod tests {
     }
 
     fn date() -> HttpDate {
-        HttpDate::from_unix_seconds(784_111_777)
+        HttpDate::at(UnixSecond::new(784_111_777))
     }
     fn fields(head: &ReplyHead) -> Vec<(String, String)> {
         let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();

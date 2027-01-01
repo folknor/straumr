@@ -4,7 +4,7 @@
 //! same source. So none is cloned, woken or dropped here with anything locked.
 use crate::{
     Clocks,
-    locks::{StopLineLock, StopPlaceLock},
+    locks::{StopLineLock, StopWaiterLock},
     time::Deadline,
 };
 #[cfg(test)]
@@ -60,12 +60,12 @@ struct Shared {
 struct Line {
     /// How many have ever waited, which numbers them.
     joined: u64,
-    waiting: BTreeMap<u64, Arc<Place>>,
+    waiting: BTreeMap<u64, Arc<StopWaiter>>,
 }
 /// The waker of one who waits. It has a lock of its own, so that a poll holds up nobody else.
 #[derive(Default)]
-struct Place(StopPlaceLock<Option<Waker>>);
-impl Place {
+struct StopWaiter(StopWaiterLock<Option<Waker>>);
+impl StopWaiter {
     fn take(&self) -> Option<Waker> {
         self.0.lock().take()
     }
@@ -80,18 +80,18 @@ impl Place {
     }
 }
 impl Shared {
-    fn join(&self) -> Option<(u64, Arc<Place>)> {
+    fn join(&self) -> Option<(u64, Arc<StopWaiter>)> {
         let mut line = self.line.lock();
         if self.state.end().is_some() {
             return None;
         }
         let id = line.joined;
         line.joined += 1;
-        let place = Arc::<Place>::default();
+        let place = Arc::<StopWaiter>::default();
         line.waiting.insert(id, Arc::clone(&place));
         Some((id, place))
     }
-    fn leave(&self, (id, place): (u64, Arc<Place>)) {
+    fn leave(&self, (id, place): (u64, Arc<StopWaiter>)) {
         let listed = self.line.lock().waiting.remove(&id);
         drop(listed);
         discard(place.take());
@@ -258,7 +258,7 @@ impl fmt::Debug for StopToken {
 pub struct Stopped {
     token: StopToken,
     /// In the line, from the first poll until there is nothing to wait for any more.
-    place: Option<(u64, Arc<Place>)>,
+    place: Option<(u64, Arc<StopWaiter>)>,
 }
 impl Stopped {
     fn leave(&mut self) {

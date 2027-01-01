@@ -122,15 +122,16 @@ none of them under this family's prefix on that day. That is no promise that the
 - **straumr-ureq** (STR-107): without the feature nobody pays. Under one version for the family it protects nobody from ureq's changes. It would need
   public contracts for reuse, identity and transport errors. Instead: the predicate for reuse loses its `ureq` gates, which now go down to
   the record layer, and a lint keeps the name out of everything but `connector/`.
-- **straumr-ws-core** (STR-237): its drivers are the only ones on top, TLS and dialling are features, and 21k lines can be held.
-  Instead: a directory `engine/` with `pub(in crate::engine)`, its own errors, and reports made by the drivers.
+- **straumr-ws-core**: its drivers are the only ones on top, TLS and dialling are features, and 21k lines can be held.
+  Instead: a directory `engine/` with its own errors, which makes nothing visible to the crate alone, held by a lint. Reports stay with whoever
+  finds the fact. To hand them to the drivers would give every caller of the engine a queue to empty, and an external driver could lose them.
 - **straumr-proxy-protocol** (STR-287): it would spare a user of SOCKS alone the TLS, and nobody in the family is one. Logins, nonces and
   forwarding are shared with the connector. Instead: a directory that does not name routes, discovery, dialling or `ConnectError`.
   `auth/mod.rs` does so today.
 - **A crate for HTTP/2**: it reads private heads, budgets and grammar of http-core. A feature gives the saving.
 - **A crate for names and public suffixes** (CON-050): names are used by dial and server too, which have pki anyway. Suffixes are used outside
   of validation by the proxy alone (`pac/wpad.rs`), which has it through TLS.
-- **A crate for Core Foundation** (STR-322): 68 lines, with two users, pki and proxy. It stays in base, on macOS only.
+- **A crate for Core Foundation**: one file, with two users, pki and proxy. It stays in base, on macOS only.
 - **A fetcher for PAC scripts given from outside**: it would hand direct connection, cutoff, bounds and the meaning of errors to every user.
 - **Dividing crypto**: large, but what it is made of shares dispatch, wiping and vectors, and after the move of entropy nobody
   is left who takes it for something trivial, but ws without `tls` (SHA-1) and server with `web` alone (SHA-256 for

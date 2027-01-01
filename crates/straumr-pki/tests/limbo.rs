@@ -14,7 +14,7 @@ use corpus::{Expected, PIN, hex, instant};
 use judge::{Ledger, Refusal, Report, compare, input};
 use run::{Cause, Input};
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 use straumr_base::entropy::OsRng;
 use straumr_crypto::{
     der,
@@ -80,8 +80,8 @@ fn limbo_unpinned() {
 fn limbo_live() {
     let bytes = supplied();
     let digest = PIN.check(&bytes).unwrap_or_else(|error| panic!("{error}"));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let now = Time::from_unix(now.expect("the clock is after 1970").as_secs());
+    let now = straumr_base::time::UnixTime::from(SystemTime::now());
+    let now = Time::from_unix(now.second());
     run_corpus(
         "the pinned corpus at the PRESENT TIME, no evidence for a release",
         &bytes,

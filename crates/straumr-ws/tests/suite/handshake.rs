@@ -7,8 +7,9 @@ use crate::common;
 
 use proptest::prelude::*;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, ConfigError, HeadReader, HttpRule, OriginPolicy, RequestRefusal,
-    ResponseRejected, ServerHandshake, accept_key,
+    AcceptPolicy, ClientHandshake, ConfigError, ConnectionId, ConnectionOptions, HeaderFault,
+    HttpRule, OriginPolicy, RequestRefusal, ResponseRejected, ServerHandshake, ServerOpening,
+    SubprotocolFault, accept_key,
 };
 
 #[test]
@@ -22,7 +23,7 @@ fn entropy_failure_is_reported_at_construction() {
         Err(error) if error == cause
     ));
     assert!(matches!(
-        straumr_ws::Connection::try_client_with_entropy(fail),
+        ConnectionOptions::new().client_numbered(straumr_ws::ConnectionId::next(), fail),
         Err(error) if error == cause
     ));
 }
@@ -32,11 +33,11 @@ fn configured_protocol_lists_match_wire_constraints() {
     let policy = AcceptPolicy::new();
     assert_eq!(
         policy.clone().with_required_protocols(&[]),
-        Err(ConfigError::EmptyProtocols)
+        Err(ConfigError::InvalidProtocol(SubprotocolFault::Empty))
     );
     assert_eq!(
         policy.with_protocols(&["chat", "chat"]),
-        Err(ConfigError::DuplicateProtocol(1))
+        Err(ConfigError::InvalidProtocol(SubprotocolFault::Repeated(1)))
     );
     let names: Vec<_> = (0..=ServerHandshake::MAX_PROTOCOLS)
         .map(|i| format!("v{i}"))
@@ -47,16 +48,17 @@ fn configured_protocol_lists_match_wire_constraints() {
         .with_protocols(&tokens[1..])
         .unwrap();
     let mut wire = Vec::new();
-    full.write_request("a", "/", &mut wire).unwrap();
+    full.write_request(straumr_ws::Destination::new("a", "/").unwrap(), &mut wire)
+        .unwrap();
     let (parsed, _) = ServerHandshake::from_head(&wire).unwrap().unwrap();
     assert!(parsed.protocols().eq(tokens[1..].iter().copied()));
     assert!(AcceptPolicy::new().with_protocols(&tokens).is_ok());
     assert_eq!(
         client.with_protocols(&tokens).unwrap_err(),
-        ConfigError::TooManyProtocols {
+        ConfigError::InvalidProtocol(SubprotocolFault::TooMany {
             count: tokens.len(),
             limit: ServerHandshake::MAX_PROTOCOLS
-        }
+        })
     );
 }
 
@@ -72,17 +74,25 @@ fn request_budget_excludes_prefix_and_rolls_back_on_overflow() {
     ] {
         assert_eq!(client.max_request_head(), most);
         let mut out = vec![42];
-        client.write_request("a", "/", &mut out).unwrap();
+        client
+            .write_request(straumr_ws::Destination::new("a", "/").unwrap(), &mut out)
+            .unwrap();
         let path = format!("/{}", "x".repeat(most - (out.len() - 1)));
         out.truncate(1);
-        client.write_request("a", &path, &mut out).unwrap();
+        client
+            .write_request(straumr_ws::Destination::new("a", &path).unwrap(), &mut out)
+            .unwrap();
         assert_eq!(out.len(), most + 1);
         // A server with the same budget reads it.
-        let mut reader = HeadReader::new().try_with_max_request_head(most).unwrap();
-        assert_eq!(reader.server(&out[1..]).unwrap().unwrap().1, most);
+        let server = ServerOpening::try_new(ConnectionId::next(), most).unwrap();
+        let requested = server.feed(&out[1..]).unwrap().done().unwrap();
+        assert_eq!(requested.leftover(), b"");
         out.truncate(1);
         assert_eq!(
-            client.write_request("a", &(path + "x"), &mut out),
+            client.write_request(
+                straumr_ws::Destination::new("a", &(path + "x")).unwrap(),
+                &mut out
+            ),
             Err(ConfigError::RequestTooLarge {
                 bytes: most + 1,
                 limit: most
@@ -92,53 +102,43 @@ fn request_budget_excludes_prefix_and_rolls_back_on_overflow() {
     }
 }
 
-/// Every reader of a raw request goes by the budget it was given, also after a reset, and the
+/// Whoever reads a raw request goes by the budget it was given, and the
 /// bounds are inclusive.
 #[test]
 fn the_request_budget_can_be_set() {
-    use straumr_ws::{Acceptor, HeadReadError};
     let mut wire = REQUEST.as_bytes().to_vec();
     wire.extend_from_slice(b"X-Pad: ");
     wire.resize(40_000 - 4, b'p');
     wire.extend_from_slice(b"\r\n\r\n");
-    let policy = |most| AcceptPolicy::new().try_with_max_request_head(most).unwrap();
+    let opening = |most| ServerOpening::try_new(ConnectionId::next(), most);
 
     assert!(
-        Acceptor::with_policy(policy(40_000))
-            .accept(&wire)
+        opening(40_000)
             .unwrap()
+            .feed(&wire)
+            .unwrap()
+            .done()
             .is_some()
     );
-    for small in [policy(39_999), AcceptPolicy::new()] {
+    for small in [opening(39_999).unwrap(), ServerOpening::new()] {
         let budget = small.max_request_head();
-        let refused = Acceptor::with_policy(small).accept(&wire).unwrap_err();
-        let HeadReadError::Rejected(RequestRefusal::HeadTooLarge(limit)) = refused else {
+        let refused = small.feed(&wire).unwrap_err();
+        let RequestRefusal::HeadTooLarge(limit) = refused else {
             panic!("expected size refusal")
         };
         assert_eq!(limit.max(), budget as u64);
-        assert!(
-            RequestRefusal::HeadTooLarge(limit)
-                .to_string()
-                .contains(&budget.to_string())
-        );
-    }
-    let mut reader = HeadReader::new().try_with_max_request_head(40_000).unwrap();
-    for _ in 0..2 {
-        assert_eq!(reader.server(&wire).unwrap().unwrap().1, wire.len());
-        reader.reset();
+        assert!(refused.to_string().contains(&budget.to_string()));
     }
 
     let client = ClientHandshake::template();
     let largest = 16 * 1024 * 1024;
     for bytes in [256, largest] {
-        assert_eq!(policy(bytes).max_request_head(), bytes);
+        assert_eq!(opening(bytes).unwrap().max_request_head(), bytes);
         let client = client.clone().try_with_max_response_head(bytes).unwrap();
         assert_eq!(client.max_response_head(), bytes);
     }
     for bytes in [0, 255, largest + 1, usize::MAX] {
-        let request = AcceptPolicy::new()
-            .try_with_max_request_head(bytes)
-            .unwrap_err();
+        let request = opening(bytes).unwrap_err();
         assert_eq!(
             client.clone().try_with_max_request_head(bytes),
             Err(ConfigError::Limit(request))
@@ -248,20 +248,19 @@ fn test_origin_absent_accepted_repeated_refused() {
         .unwrap()
         .unwrap();
     assert_eq!(hs.origin(), None);
-    for bad in [
-        "Origin: http://evil.example\r\n", // a second Origin
-        "",
+    for (bad, refusal) in [
+        (
+            "Origin: http://evil.example\r\n", // a second Origin
+            RequestRefusal::RepeatedOrigin,
+        ),
+        ("", RequestRefusal::InvalidOrigin),
     ] {
         let wire = if bad.is_empty() {
             request_with("Origin: http://a b\r\n", "origin")
         } else {
             request_with(bad, "")
         };
-        assert_eq!(
-            ServerHandshake::from_head(&wire),
-            Err(RequestRefusal::InvalidOrigin),
-            "{bad:?}"
-        );
+        assert_eq!(ServerHandshake::from_head(&wire), Err(refusal), "{bad:?}");
     }
 }
 
@@ -269,7 +268,7 @@ fn test_origin_absent_accepted_repeated_refused() {
 fn test_host_missing_or_repeated_refused() {
     assert_eq!(
         ServerHandshake::from_head(&request_with("", "host")),
-        Err(RequestRefusal::InvalidHost)
+        Err(RequestRefusal::MissingHost)
     );
     assert_eq!(
         ServerHandshake::from_head(&request_with("Host: other\r\n", "")),
@@ -309,7 +308,7 @@ fn test_from_head_malformed_heads_refused() {
         assert!(
             matches!(
                 ServerHandshake::from_head(bad),
-                Err(RequestRefusal::MalformedHead | RequestRefusal::HttpHead(_))
+                Err(RequestRefusal::UnsupportedHttpVersion | RequestRefusal::HttpHead(_))
             ),
             "{bad:?}"
         );
@@ -326,25 +325,23 @@ fn test_from_head_malformed_heads_refused() {
 #[test]
 fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
     let plain = ServerHandshake::from_head(RFC_REQUEST).unwrap().unwrap().0;
-    let room = (AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD - RFC_REQUEST.len()) / 2;
+    let room = (ServerOpening::DEFAULT_MAX_REQUEST_HEAD - RFC_REQUEST.len()) / 2;
     for lines in [1, 2, room] {
         let wire = [&b"\r\n".repeat(lines), RFC_REQUEST, b"\x89\x80\0\0\0\0"].concat();
         let head = 2 * lines + RFC_REQUEST.len();
-        let mut reader = HeadReader::new();
-        for end in 0..head {
-            assert_eq!(reader.server(&wire[..end]), Ok(None), "{end}");
+        let mut opening = ServerOpening::new();
+        for byte in wire[..head - 1].chunks(1) {
+            opening = common::more(opening.feed(byte).unwrap());
         }
-        assert_eq!(reader.server(&wire), Ok(Some((plain.clone(), head))));
+        let requested = opening.feed(&wire[head - 1..]).unwrap().done().unwrap();
+        assert!(requested.handshake() == &plain);
         assert_eq!(
             ServerHandshake::from_head(&wire),
             Ok(Some((plain.clone(), head)))
         );
         let policy =
             AcceptPolicy::new().with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap());
-        let mut accepted = straumr_ws::Acceptor::with_policy(policy)
-            .accept(&wire)
-            .unwrap()
-            .unwrap();
+        let mut accepted = requested.accept(&policy).unwrap();
         assert_eq!(accepted.leftover.as_ptr(), wire[head..].as_ptr());
         accepted.connection.feed_all(accepted.leftover);
         assert!(matches!(
@@ -358,7 +355,7 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
         Err(RequestRefusal::HeadTooLarge(_))
     ));
     // A peer that sends nothing else is not waited for without end.
-    let lines = b"\r\n".repeat(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD / 2);
+    let lines = b"\r\n".repeat(ServerOpening::DEFAULT_MAX_REQUEST_HEAD / 2);
     assert!(matches!(
         ServerHandshake::from_head(&lines),
         Err(RequestRefusal::HeadTooLarge(_))
@@ -378,13 +375,13 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
 #[test]
 fn test_head_over_budget_refused_431() {
     let mut big = b"GET / HTTP/1.1\r\nHost: a\r\nX-Pad: ".to_vec();
-    big.resize(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD, b'p');
+    big.resize(ServerOpening::DEFAULT_MAX_REQUEST_HEAD, b'p');
     assert!(matches!(
         ServerHandshake::from_head(&big),
         Err(RequestRefusal::HeadTooLarge(_))
     ));
     assert_eq!(ServerHandshake::from_head(&big).unwrap_err().status(), 431);
-    big.truncate(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD - 1);
+    big.truncate(ServerOpening::DEFAULT_MAX_REQUEST_HEAD - 1);
     assert_eq!(ServerHandshake::from_head(&big), Ok(None));
 }
 
@@ -411,7 +408,7 @@ connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\r\n"
         b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
     );
     out.clear();
-    ServerHandshake::from_head(&vec![b'a'; AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD])
+    ServerHandshake::from_head(&vec![b'a'; ServerOpening::DEFAULT_MAX_REQUEST_HEAD])
         .unwrap_err()
         .write_response(&mut out);
     assert!(out.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
@@ -432,7 +429,10 @@ fn test_client_handshake_raw_heads_round_trip() {
     assert_eq!(client.key(), "dGhlIHNhbXBsZSBub25jZQ==");
     let mut request = Vec::new();
     client
-        .write_request("server.example.com", "/chat", &mut request)
+        .write_request(
+            straumr_ws::Destination::new("server.example.com", "/chat").unwrap(),
+            &mut request,
+        )
         .unwrap();
     let (server, len) = ServerHandshake::from_head(&request).unwrap().unwrap();
     assert_eq!(len, request.len());
@@ -481,7 +481,7 @@ fn test_client_verify_head_bad_responses_refused() {
     );
     assert_eq!(
         client.verify_head(b"HTTP/1.0 101 OK\r\n\r\n"),
-        Err(ResponseRejected::MalformedHead)
+        Err(ResponseRejected::UnsupportedHttpVersion)
     );
     assert_eq!(
         client.verify_head(b"HTTP/1.1 1O1 OK\r\n\r\n"),
@@ -561,7 +561,7 @@ proptest! {
     fn prop_any_16_byte_nonce_is_accepted(nonce in any::<[u8; 16]>()) {
         let client = ClientHandshake::with_nonce(nonce);
         let mut request = Vec::new();
-        client.write_request("h", "/", &mut request).unwrap();
+        client.write_request(straumr_ws::Destination::new("h", "/").unwrap(), &mut request).unwrap();
         let (server, _) = ServerHandshake::from_head(&request).unwrap().unwrap();
         let mut response = Vec::new();
         AcceptPolicy::new().check(&server).unwrap().write_response(&mut response);
@@ -646,7 +646,7 @@ fn protocol_contract_invalid_extensions_refused_before_negotiation() {
         let wire = request("/", &format!("Sec-WebSocket-Extensions: {offer}"));
         assert_eq!(
             ServerHandshake::from_head(&wire),
-            Err(RequestRefusal::MalformedHead),
+            Err(RequestRefusal::InvalidExtension),
             "{offer}"
         );
         let mut fields = base_fields();
@@ -654,7 +654,7 @@ fn protocol_contract_invalid_extensions_refused_before_negotiation() {
         fields.push(("Sec-WebSocket-Extensions", offer.as_bytes()));
         assert_eq!(
             ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields),
-            Err(RequestRefusal::MalformedHead),
+            Err(RequestRefusal::InvalidExtension),
             "{offer}"
         );
     }
@@ -713,27 +713,37 @@ fn a_content_length_on_an_informational_response_has_no_effect() {
 
 #[test]
 fn protocol_contract_unique_nonempty_offers() {
-    for fields in [
-        "Sec-WebSocket-Protocol:",
-        "Sec-WebSocket-Protocol: , ,",
-        "Sec-WebSocket-Protocol: a, b, a",
-        "Sec-WebSocket-Protocol: a, b\r\nsec-websocket-protocol: a",
+    for (fields, fault) in [
+        ("Sec-WebSocket-Protocol:", SubprotocolFault::Empty),
+        ("Sec-WebSocket-Protocol: , ,", SubprotocolFault::Empty),
+        (
+            "Sec-WebSocket-Protocol: a, b c",
+            SubprotocolFault::Malformed(1),
+        ),
+        (
+            "Sec-WebSocket-Protocol: a, b, a",
+            SubprotocolFault::Repeated(2),
+        ),
+        (
+            "Sec-WebSocket-Protocol: a, b\r\nsec-websocket-protocol: a",
+            SubprotocolFault::Repeated(2),
+        ),
     ] {
         assert_eq!(
             ServerHandshake::from_head(&request("/", fields)),
-            Err(RequestRefusal::InvalidProtocol)
+            Err(RequestRefusal::InvalidProtocol(fault))
         );
     }
     let client = ClientHandshake::with_nonce([3; 16]);
     assert_eq!(
         ClientHandshake::with_nonce([3; 16]).with_protocols(&["a", "b", "a"]),
-        Err(ConfigError::DuplicateProtocol(2))
+        Err(ConfigError::InvalidProtocol(SubprotocolFault::Repeated(2)))
     );
     let mut wire = Vec::new();
     client
         .with_protocols(&["a", "A"])
         .unwrap()
-        .write_request("a", "/", &mut wire)
+        .write_request(straumr_ws::Destination::new("a", "/").unwrap(), &mut wire)
         .unwrap();
     let (request, _) = ServerHandshake::from_head(&wire).unwrap().unwrap();
     assert!(request.protocols().eq(["a", "A"]));
@@ -863,15 +873,15 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
         ("x-ok", b" padded"),
     ] {
         let h = straumr_ws::ClientHandshake::with_nonce([0; 16]).with_header(name, value);
-        assert_eq!(
-            h,
-            Err(if matches!(name, "bad name" | "x-ok") {
-                ConfigError::InvalidExtraHeader
-            } else {
-                ConfigError::ReservedHeader
-            }),
-            "{name}"
-        );
+        let Err(ConfigError::Header { index: 0, fault }) = h else {
+            panic!("{name}: {h:?}")
+        };
+        let expected = match name {
+            "bad name" | "x-ok" => matches!(fault, HeaderFault::Field(_)),
+            "SEC-WEBSOCKET-PROTOCOL" => fault == HeaderFault::Handshake,
+            _ => matches!(fault, HeaderFault::Reserved(_)),
+        };
+        assert!(expected, "{name}: {fault:?}");
     }
     assert!(out.is_empty());
     let (server, _) = straumr_ws::ServerHandshake::from_head(
@@ -883,7 +893,10 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     let decision = AcceptPolicy::new().check(&server).unwrap();
     assert_eq!(
         decision.write_response_with(&[("Sec-WebSocket-Accept", b"x")], &mut out),
-        Err(ConfigError::ReservedHeader)
+        Err(ConfigError::Header {
+            index: 0,
+            fault: HeaderFault::Handshake
+        })
     );
     assert!(out.is_empty());
     decision
@@ -917,7 +930,9 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
         .with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap())
         .with_required_protocols(&["superchat", "chat"])
         .unwrap()
-        .with_limits(straumr_ws::Limits::new().with_max_message(8192));
+        .with_connection(
+            ConnectionOptions::new().with_limits(straumr_ws::Limits::new().with_max_message(8192)),
+        );
     let (response, connection) = policy.upgrade(&request, None).unwrap().into_state();
     assert_eq!(response.status(), 101);
     assert_eq!(response.upgrade_protocol(), Some(b"websocket".as_slice()));
@@ -939,29 +954,13 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
 }
 
 #[test]
-fn shrinking_after_an_interim_response_is_a_sticky_reader_error() {
-    use straumr_ws::HeadReadError;
-
-    let client = ClientHandshake::with_nonce([1; 16]);
-    let mut reader = client.reader();
-    let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 ";
-    assert_eq!(reader.read(bytes), Ok(None));
-    assert_eq!(reader.read(&[]), Err(HeadReadError::BufferShrank));
-    assert_eq!(reader.read(bytes), Err(HeadReadError::BufferShrank));
-    reader.reset();
-    assert_eq!(reader.read(bytes), Ok(None));
-}
-
-#[test]
 fn core_target_rules_apply_to_urls_writers_and_external_headers() {
     let client = ClientHandshake::with_nonce([7; 16]);
     for target in ["/a%zz", "/a%0", "/a%", "/[a]", "/x#f", "/a\\b", "/x?y=|"] {
-        let mut out = Vec::new();
         assert_eq!(
-            client.write_request("a", target, &mut out),
-            Err(ConfigError::InvalidTarget)
+            straumr_ws::Destination::new("a", target).unwrap_err(),
+            ConfigError::InvalidTarget
         );
-        assert!(out.is_empty());
         assert!(straumr_ws::WsUrl::parse(&format!("ws://a{target}")).is_err());
         assert_eq!(
             ServerHandshake::from_request(&straumr_ws::Method::GET, target, base_fields()),
@@ -1022,16 +1021,19 @@ fn test_server_target_origin_form_only() {
     assert!(ServerHandshake::accepts_target("/x%20y"));
     let mut wire = Vec::new();
     ClientHandshake::with_nonce([0; 16])
-        .write_request(url.authority(), url.target(), &mut wire)
+        .write_request(
+            straumr_ws::Destination::new(url.authority(), url.target()).unwrap(),
+            &mut wire,
+        )
         .unwrap();
     assert!(wire.starts_with(b"GET //x%20y HTTP/1.1"));
     assert_eq!(
         ServerHandshake::from_head(&wire),
-        Err(RequestRefusal::MalformedHead)
+        Err(RequestRefusal::UnsupportedTarget)
     );
     // An absolute-form target carries its own authority, which would
     // override the Host the policy checked.
-    let form = RequestRefusal::MalformedHead;
+    let form = RequestRefusal::UnsupportedTarget;
     let syntax = RequestRefusal::HttpHead(HttpRule::InvalidTarget);
     for (target, refusal) in [
         ("http://evil.example/chat", form),
@@ -1082,29 +1084,6 @@ fn test_debug_omits_targets_subprotocols_and_header_values() {
     );
 }
 
-#[test]
-fn test_head_reader_error_sticky_until_reset() {
-    // After an error the reader must not resume scanning mid-stream and
-    // parse what follows as a fresh head.
-    let mut reader = HeadReader::new();
-    let bad = request("http://evil.example/", "");
-    assert_eq!(
-        reader.server(&bad).err(),
-        Some(straumr_ws::HeadReadError::Rejected(
-            RequestRefusal::MalformedHead
-        ))
-    );
-    let good = request("/chat", "");
-    assert_eq!(
-        reader.server(&good).err(),
-        Some(straumr_ws::HeadReadError::Rejected(
-            RequestRefusal::MalformedHead
-        ))
-    );
-    reader.reset();
-    assert!(reader.server(&good).unwrap().is_some());
-}
-
 /// A client fails a response whose `Upgrade` names more than
 /// `websocket` (RFC 6455 section 4.1).
 #[test]
@@ -1143,21 +1122,20 @@ fn test_driver_opening_debug_omits_wire_values() {
             .unwrap()
     };
     let client = prepared();
-    let mut opening = straumr_ws::ClientOpening::new(
+    let opening = straumr_ws::ClientOpening::new(
         prepared(),
         straumr_ws::Destination::new("private.example", "/").unwrap(),
     )
     .unwrap();
     let policy = AcceptPolicy::new().with_protocols(&["token42"]).unwrap();
-    let accepted = straumr_ws::Acceptor::with_policy(policy.clone())
-        .accept(opening.request())
+    let accepted = common::accept(&policy, opening.request())
         .unwrap()
         .unwrap()
         .buffered();
     assert_eq!(accepted.handshake.selected_protocol(), Some("token42"));
     let decision = policy.check(&accepted.handshake).unwrap();
     let (answer, _) = client.verify_head(&accepted.response).unwrap().unwrap();
-    let opened = opening.feed(&accepted.response).unwrap().unwrap();
+    let opened = opening.feed(&accepted.response).unwrap().done().unwrap();
     assert_eq!(opened.protocol.as_deref(), Some("token42"));
     for text in [
         format!("{client:?}"),
@@ -1198,13 +1176,10 @@ fn test_accepted_request_preserves_server_preference() {
     ClientHandshake::with_nonce([0; 16])
         .with_protocols(&["a", "b"])
         .unwrap()
-        .write_request("a", "/", &mut wire)
+        .write_request(straumr_ws::Destination::new("a", "/").unwrap(), &mut wire)
         .unwrap();
     let policy = AcceptPolicy::new().with_protocols(&["b", "a"]).unwrap();
-    let accepted = straumr_ws::Acceptor::with_policy(policy)
-        .accept(&wire)
-        .unwrap()
-        .unwrap();
+    let accepted = common::accept(&policy, &wire).unwrap().unwrap();
     assert_eq!(accepted.handshake.protocols().next(), Some("a"));
     assert_eq!(accepted.handshake.selected_protocol(), Some("b"));
 }
@@ -1225,41 +1200,33 @@ fn test_configuration_entries_are_indexed_and_redacted() {
         [
             ConfigError::HostEntry(1),
             ConfigError::OriginEntry(1),
-            ConfigError::InvalidProtocol(1)
+            ConfigError::InvalidProtocol(SubprotocolFault::Malformed(1))
         ]
     );
     for error in errors {
-        let text = error.to_string();
-        assert!(text.contains("index 1"));
+        let text = straumr_ws::WithCauses(error).to_string();
+        assert!(text.contains("index 1"), "{text}");
         assert!(!text.contains("private"));
     }
 }
 
 #[test]
 fn test_server_opening_borrows_large_suffix_only_from_final_chunk() {
-    let mut strict = straumr_ws::ServerOpening::new(AcceptPolicy::new());
-    for bytes in [RFC_REQUEST, &[][..]] {
-        assert!(matches!(
-            strict.feed(bytes),
-            Err(straumr_ws::HeadReadError::Rejected(RequestRefusal::Policy(
-                straumr_ws::PolicyRefusal::Origin
-            )))
-        ));
-    }
+    assert_eq!(
+        common::accept(&AcceptPolicy::new(), RFC_REQUEST).unwrap_err(),
+        RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin)
+    );
     let policy = AcceptPolicy::new()
         .with_origins(straumr_ws::OriginPolicy::allow(&["http://example.com"]).unwrap());
-    let mut opening = straumr_ws::ServerOpening::new(policy);
+    let mut opening = ServerOpening::new();
     let (last, head) = RFC_REQUEST.split_last().unwrap();
-    for byte in head {
-        assert!(opening.feed(std::slice::from_ref(byte)).unwrap().is_none());
+    for byte in head.chunks(1) {
+        opening = common::more(opening.feed(byte).unwrap());
     }
-    let mut chunk = vec![0; AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD * 2];
+    let mut chunk = vec![0; ServerOpening::DEFAULT_MAX_REQUEST_HEAD * 2];
     chunk[0] = *last;
-    let accepted = opening.feed(&chunk).unwrap().unwrap();
+    let requested = opening.feed(&chunk).unwrap().done().unwrap();
+    let accepted = requested.accept(&policy).unwrap();
     assert_eq!(accepted.leftover.as_ptr(), chunk[1..].as_ptr());
     assert_eq!(accepted.leftover.len(), chunk.len() - 1);
-    assert!(matches!(
-        opening.feed(&[]),
-        Err(straumr_ws::HeadReadError::Accepted)
-    ));
 }

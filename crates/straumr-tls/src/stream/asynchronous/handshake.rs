@@ -1,6 +1,11 @@
 //! Handshake polling and verifier jobs.
 use super::*;
 use crate::model::TlsWorkerFailure;
+use alloc::boxed::Box;
+use straumr_base::{
+    ambient::foreign,
+    panics::{Contained, discard},
+};
 
 /// The share of a turn that one poll of a handshake may take: how many steps it has begun or gone
 /// on with. Every poll has all of it, whatever the one before was waiting for.
@@ -39,9 +44,9 @@ impl Turn {
 
 /// Waits as a signer has it: a pause if it gives nothing to wait on, or for its
 /// descriptor through the supplied wait. The default wait uses a worker.
-async fn wait_for_signer<F: Future<Output = Result<(), Error>>>(
+async fn wait_for_signer<W: FnMut(Readiness) -> F, F: Future<Output = Result<(), Error>>>(
     schedule: Schedule<'_>,
-    wait: impl FnOnce(Readiness) -> F,
+    descriptors: &mut Descriptors<W, F>,
 ) -> Result<(), Error> {
     match schedule {
         Schedule::RetryAt(next, clock) => {
@@ -53,7 +58,39 @@ async fn wait_for_signer<F: Future<Output = Result<(), Error>>>(
             arm.retire();
             Ok(())
         }
-        Schedule::Descriptor(readiness) => wait(readiness).await,
+        Schedule::Descriptor(readiness) => descriptors.wait(readiness).await,
+    }
+}
+
+/// How to wait for the descriptor of a signer, and the wait that is under way. Both can be the
+/// application's, and the transport is read in the same poll. So they run apart from that
+/// poll, and a wait goes apart from it too: one that is put off says nothing of the input. What the
+/// application owns in `wait` is contained by [`TlsStream::handshake_awaiting`].
+struct Descriptors<W, F> {
+    under_way: Option<Pin<Box<F>>>,
+    wait: W,
+}
+
+impl<W: FnMut(Readiness) -> F, F: Future<Output = Result<(), Error>>> Descriptors<W, F> {
+    fn new(wait: W) -> Self {
+        Self {
+            under_way: None,
+            wait,
+        }
+    }
+
+    async fn wait(&mut self, readiness: Readiness) -> Result<(), Error> {
+        let future = foreign(|| Box::pin((self.wait)(readiness)));
+        let under_way = self.under_way.insert(future);
+        let done = poll_fn(|cx| foreign(|| under_way.as_mut().poll(cx))).await;
+        discard(self.under_way.take());
+        done
+    }
+}
+impl<W, F> Drop for Descriptors<W, F> {
+    fn drop(&mut self) {
+        // Given up, since the peer has ended the handshake or nobody polls it any more.
+        discard(self.under_way.take());
     }
 }
 
@@ -88,7 +125,30 @@ impl<S> TlsStream<S> {
     ) -> io::Result<Self> {
         Self::handshake_with::<W, _>(io, conn, clock, |r| wait_ready(r, straumr_host::SAMPLE)).await
     }
-    pub(super) async fn handshake_with<W: Wire<S>, F: Future<Output = Result<(), Error>>>(
+    /// With a wait of the application for the descriptor of the signer. What that owns goes apart from
+    /// whatever is around, also if nobody ever polls this.
+    pub(in crate::stream) fn handshake_awaiting<W: Wire<S>, F: Future<Output = io::Result<()>>>(
+        io: S,
+        conn: Connection,
+        clock: &dyn Clock,
+        wait: impl FnMut(Readiness) -> F,
+    ) -> impl Future<Output = Result<Self, StreamError>> {
+        let mut wait = Contained::new(wait);
+        async move {
+            let descriptor = move |ready| {
+                let waiting = (*wait)(ready);
+                async move {
+                    waiting
+                        .await
+                        .map_err(|e| crate::tls::SignerFailure::new(e).into())
+                }
+            };
+            Self::handshake_with::<W, _>(io, conn, clock, descriptor)
+                .await
+                .map_err(StreamError)
+        }
+    }
+    async fn handshake_with<W: Wire<S>, F: Future<Output = Result<(), Error>>>(
         io: S,
         conn: Connection,
         clock: &dyn Clock,
@@ -103,10 +163,10 @@ impl<S> TlsStream<S> {
         self,
         turn: &Turn,
         clock: &dyn Clock,
-        mut descriptor: impl FnMut(Readiness) -> F,
+        descriptor: impl FnMut(Readiness) -> F,
     ) -> io::Result<Self> {
         let mut stream = self;
-
+        let mut descriptors = Descriptors::new(descriptor);
         let mut shaking = Shaking::default();
         loop {
             let next = poll_fn(|cx| {
@@ -128,7 +188,7 @@ impl<S> TlsStream<S> {
                 Ok(Next::Signer(readiness)) => {
                     let wait = wait_for_signer(
                         Schedule::new(readiness, &mut shaking.backoff, clock),
-                        &mut descriptor,
+                        &mut descriptors,
                     );
                     let signed;
                     (stream, signed) = stream
@@ -161,15 +221,16 @@ impl<S> TlsStream<S> {
         storage: &mut Vec<u8>,
     ) -> io::Result<(Self, Result<(), Error>)> {
         let mut wait = core::pin::pin!(wait);
-        let mut signed = None;
         loop {
             let room = self.signer_room();
-            let read = poll_fn(|cx| {
+            // It has what the signer said from the first, also if the transport panics after that.
+            let mut all = Shaking::news(None, None);
+            poll_fn(|cx| {
                 ready!(turn.step(cx));
-                if signed.is_none()
+                if all.signed.is_none()
                     && let Poll::Ready(result) = wait.as_mut().poll(cx)
                 {
-                    signed = Some(result);
+                    all.signed = Some(result);
                 }
                 if room > 0 {
                     storage.resize(room, 0);
@@ -178,21 +239,24 @@ impl<S> TlsStream<S> {
                             straumr_base::panics::discard(e);
                             straumr_base::time::repoll(cx.waker());
                         }
-                        Poll::Ready(result) => return Poll::Ready(Some(result)),
+                        Poll::Ready(result) => {
+                            all.peer = Some(result);
+                            return Poll::Ready(());
+                        }
                         Poll::Pending => {}
                     }
                 }
-                if signed.is_some() {
-                    Poll::Ready(None)
+                if all.signed.is_some() {
+                    Poll::Ready(())
                 } else {
                     Poll::Pending
                 }
             })
             .await;
-            for news in Shaking::news(read, signed.take()) {
+            for news in all {
                 let result = match news {
                     drive::News::Peer(result) => result.and_then(|n| {
-                        straumr_base::Transfer::SignerInput
+                        straumr_base::Transfer::Read
                             .check(room, n)
                             .map_err(io::Error::from)
                     }),

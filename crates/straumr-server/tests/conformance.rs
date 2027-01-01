@@ -722,7 +722,7 @@ impl Row {
 fn transport(row: &Row) -> TransportConfig {
     TransportConfig {
         clocks: Clocks {
-            wall: HandClock::dated(Duration::ZERO),
+            wall: HandClock::dated(straumr_base::time::UnixSecond::EPOCH),
             monotonic: Some(SkewedClock::new(|| {
                 Duration::from_secs(SKEW.load(Ordering::SeqCst))
             })),

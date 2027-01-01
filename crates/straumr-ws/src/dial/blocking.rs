@@ -45,12 +45,12 @@ use straumr_host::{BlockingClock, stream::SelfDriven};
 /// ```
 pub fn dial(
     url: &str,
-    handshake: &crate::ClientOptions,
+    handshake: &crate::opening::client::ClientOptions,
     dialer: &Dialer,
 ) -> Result<
     (
         WebSocket<Blocking<Dialled>>,
-        Option<crate::SelectedProtocol>,
+        Option<crate::opening::client::SelectedProtocol>,
     ),
     DialFailure,
 > {

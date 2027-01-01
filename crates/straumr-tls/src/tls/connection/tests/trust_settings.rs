@@ -13,7 +13,6 @@ use crate::tls::{
 use crate::x509::{CertSigner, Certificate, DeclaredRole, Time, extension};
 use alloc::{sync::Arc, vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::time::Duration;
 use straumr_pki::issue::Profile;
 use straumr_test_support::HandClock;
 
@@ -34,9 +33,9 @@ impl CertificateVerifier for Nobody {
 struct Counting(AtomicUsize);
 // own clock: it says whether anybody asked it.
 impl WallClock for Counting {
-    fn unix(&self) -> Option<Duration> {
+    fn unix(&self) -> Option<straumr_base::time::UnixTime> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        now().to_unix_checked().map(Duration::from_secs)
+        Some(now().unix_second().into())
     }
 }
 

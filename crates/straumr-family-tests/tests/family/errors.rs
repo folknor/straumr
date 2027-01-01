@@ -76,6 +76,13 @@ fn reads_well(error: &(dyn StdError + 'static)) {
     assert!(!all.contains(SECRET), "{all}");
 }
 
+/// A socket that a refusal gives back.
+fn connected() -> straumr_host::socket::TimedSocket {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    straumr_host::socket::TimedSocket::new(socket).unwrap()
+}
+
 /// Somebody else's error, which nobody asks for its text.
 struct Foreign;
 impl std::fmt::Debug for Foreign {
@@ -114,7 +121,12 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
         (
             "handoff",
-            Box::new(straumr_host::socket::HandoffError::<std::net::TcpStream>::Restore(make())),
+            Box::new(straumr_host::socket::HandoffError::Restore(
+                straumr_host::socket::NotRestored {
+                    kept: connected(),
+                    error: make(),
+                },
+            )),
         ),
         #[cfg(unix)]
         (
@@ -442,14 +454,15 @@ fn process_and_identity_errors_read_well() {
     }
     let input = format!("-----BEGIN CERTIFICATE-----{SECRET}");
     let error = Identity::from_pem(&input, "").err().unwrap();
-    reads_well(straumr_server::tls::IdentityError::of(&error).unwrap());
+    reads_well(&error);
+    reads_well(&io::Error::from(error));
 }
 
-/// The server says which part of an identity is at fault, and the reader of the key why.
+/// The identity says which part of it is at fault, and the reader of the key why.
 #[test]
 fn an_unusable_private_key_keeps_its_cause() {
     use straumr_crypto::{algorithm_oid, der, keys::PrivateKeyError as KeyError};
-    use straumr_server::tls::{IdentityError, IdentityField};
+    use straumr_tls::tls::IdentityError;
     let encrypted = straumr_test_support::pem::P256_ENCRYPTED;
     let damaged = der::pem_encode(
         straumr_crypto::der::PemLabel::PrivateKey,
@@ -489,9 +502,8 @@ fn an_unusable_private_key_keeps_its_cause() {
         (&ec, KeyError::Der(der::Error::Truncated)),
     ] {
         let error = Identity::from_pem("", pem).err().unwrap();
-        let error = IdentityError::of(&error).unwrap();
-        reads_well(error);
-        assert_eq!(error.field(), IdentityField::PrivateKey);
+        reads_well(&error);
+        assert_eq!(error, IdentityError::PrivateKey(expected));
         let reason = error.source().unwrap();
         assert_eq!(reason.downcast_ref(), Some(&expected));
         let below: Vec<_> =

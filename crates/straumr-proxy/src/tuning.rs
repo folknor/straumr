@@ -2,6 +2,15 @@
 //! process-wide pools that other resolvers are already using.
 use std::time::Duration;
 
+#[cfg(feature = "pac")]
+mod inputs;
+#[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
+pub(crate) use inputs::HostName;
+#[cfg(feature = "pac")]
+pub(crate) use inputs::{DateSources, Resolve};
+#[cfg(feature = "pac")]
+pub use inputs::{PacInputs, PacNameFailure};
+
 pub(crate) const RESOLVER_CALLERS: usize = 256;
 pub(crate) const TOTAL_CALLERS: usize = 4096;
 
@@ -11,21 +20,6 @@ pub(crate) mod news {
     pub(crate) const QUEUED: usize = 256;
     pub(crate) const CAUSES: usize = 32;
 }
-
-pub(crate) const VARIABLE_BYTES: usize = {
-    use crate::RouteSlot;
-    let mut max = 0;
-    let mut i = 0;
-    while i < RouteSlot::ALL.len() {
-        if let Some(name) = RouteSlot::ALL[i].variable()
-            && name.len() > max
-        {
-            max = name.len();
-        }
-        i += 1;
-    }
-    max
-};
 
 pub(crate) mod handshake {
     pub(crate) const HEAD_BYTES: usize = 16 << 10;
@@ -37,8 +31,6 @@ pub(crate) mod handshake {
 // PAC answers also come from native engines without the portable engine.
 pub(crate) const PAC_ROUTES: usize = 32;
 pub(crate) const PAC_PLACE_BYTES: usize = 300;
-/// `ERROR_WINHTTP_AUTODETECTION_FAILED`: a search of WinHTTP that found no script.
-pub(crate) const NOTHING_FOUND: u32 = 12180;
 
 pub(crate) mod glob {
     pub(crate) const GLOB_POLL: u64 = 1 << 16;
@@ -62,7 +54,7 @@ pub(crate) const SOCKS_ADDRESSES: usize = 4;
 ))]
 pub(crate) mod helper {
     pub(crate) const OUTPUT: usize = 1 << 20;
-    pub(crate) const READERS: usize = super::BLOCKING_READERS;
+    pub(crate) const READERS: usize = crate::tuning::BLOCKING_READERS;
 }
 
 pub(crate) mod login {
@@ -152,7 +144,7 @@ pub(crate) const LOOKUP_PLACES: usize = 4;
 pub(crate) mod files {
     /// Each group of settings or host files gets its own permits. A reader can
     /// hold a thread after its caller gives up.
-    pub(crate) const READERS: usize = super::BLOCKING_READERS;
+    pub(crate) const READERS: usize = crate::tuning::BLOCKING_READERS;
     /// Shared by the settings files together, or applied to each host file.
     pub(crate) const BYTES: usize = 1 << 20;
 }
@@ -170,7 +162,7 @@ pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 
 #[cfg(feature = "pac")]
 pub(crate) mod pac {
-    use super::Duration;
+    use std::time::Duration;
 
     /// Longer thrown strings are not rendered to locate an exception.
     pub(crate) const THROWN_TEXT: usize = 64 << 10;
@@ -199,7 +191,7 @@ pub(crate) mod pac {
     pub(crate) const SCRIPT_WORKERS: usize = 64;
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(crate) mod fetch {
-        pub(crate) const READERS: usize = super::super::BLOCKING_READERS;
+        pub(crate) const READERS: usize = crate::tuning::BLOCKING_READERS;
         pub(crate) const HOSTNAME_BYTES: usize = 1024;
         pub(crate) const REDIRECTS: usize = 3;
     }
@@ -212,7 +204,7 @@ pub(crate) mod pac {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PacScriptTuning {
-    pub inputs: crate::PacInputs,
+    pub inputs: PacInputs,
     /// For each name that the script looks up. After that the script goes on as if there
     /// were no such name, until the lookup is over.
     pub dns_timeout: straumr_base::time::Timeout,
@@ -266,13 +258,15 @@ fn guide_proxy_resource_limits() {
     use straumr_base::time::Timeout;
     use straumr_test_support::guide::{contains_once, count, time};
     let guide = include_str!("../../../docs/proxy-discovery.md");
-    let connector = include_str!("connector.rs");
+    let connector = include_str!("connector/settings.rs");
     let fair = health::FAIR_WAIT.as_secs_f64();
     let slots = count(login::LOGIN_CAPACITY);
     let [first, second, third] =
         [1, 2, 3].map(|n| time(login::login_delay(n, Timeout::After(login::LOGIN_BACKOFF))));
     let connect = straumr_dial::socket::DEFAULT_CONNECT_TIMEOUT;
-    let settings = crate::ProxyConnector::new(crate::Resolver::builder().build()).settings();
+    let settings =
+        crate::connector::ProxyConnector::new(crate::resolver::Resolver::builder().build())
+            .settings();
     assert_eq!(
         settings.timeout,
         Timeout::After(connect.checked_sub(CONNECT_MARGIN).unwrap())

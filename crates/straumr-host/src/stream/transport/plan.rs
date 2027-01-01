@@ -66,7 +66,7 @@ fn an_outer_bound_wins_only_after_configured_and_given_ties() {
             },
             end,
             bar: given,
-            transport: Arc::new(()),
+            transport: TransportId::next(),
             way: Way::Write,
             mark: None,
             inherited: false,

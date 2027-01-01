@@ -8,8 +8,8 @@ use std::{
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_test_ws::client;
 use straumr_ws::{
-    CloseCode, CloseFrame, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, State,
-    WsError, frame::FrameHeader,
+    CloseCode, CloseFrame, Connection, ConnectionOptions, Event, Keepalive, Limits, Millis,
+    PreparedMessage, State, WsError, frame::FrameHeader,
 };
 
 /// Every header that decodes encodes to the same bytes, and every prefix of it
@@ -107,7 +107,11 @@ fn connection(data: &[u8], marks: &mut Marks, make: fn(u8) -> Connection) {
             .with_max_message(u64::MAX)
             .with_max_output(u64::MAX),
     };
-    let make = || make(select).with_limits(limits);
+    let make = || {
+        let mut conn = make(select);
+        conn.set_limits(limits);
+        conn
+    };
     let mut pieces = Vec::new();
     let mut rest = data;
     let mut i = 0;
@@ -170,10 +174,10 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
         Connection::server()
     } else {
         client([first; 32])
-    }
-    .with_limits(limits)
-    .with_keepalive(keepalive);
-    let prepared = PreparedMessage::text("prepared");
+    };
+    conn.set_limits(limits);
+    conn.set_keepalive(keepalive, Duration::ZERO);
+    let prepared = PreparedMessage::new("prepared", &Default::default()).unwrap();
     let mut now = 0u64;
     let mut last = conn.state();
     while let Some((&op, tail)) = rest.split_first() {
@@ -298,7 +302,7 @@ fn differential(data: &[u8], marks: &mut Marks) {
     let limits = Limits::new()
         .with_max_message(64 << 20)
         .with_max_output(u64::MAX);
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = ConnectionOptions::new().with_limits(limits).server();
     let (mut ours, _) = run(&mut conn, &[data], true);
     ours.retain(|s| !matches!(s, Seen::Close(_) | Seen::Error(_)));
     let config = WebSocketConfig::default()

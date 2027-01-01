@@ -39,9 +39,15 @@ use std::task::ready;
 /// ```
 pub async fn dial(
     url: &str,
-    handshake: &crate::ClientOptions,
+    handshake: &crate::opening::client::ClientOptions,
     dialer: &Dialer,
-) -> Result<(WebSocket<Stream>, Option<crate::SelectedProtocol>), DialFailure> {
+) -> Result<
+    (
+        WebSocket<Stream>,
+        Option<crate::opening::client::SelectedProtocol>,
+    ),
+    DialFailure,
+> {
     let opened = dialer.open(url, handshake).await?;
     let clock = opened.clock;
     let stream = Stream {
@@ -131,7 +137,6 @@ fn the_tokio_stream_never_invites_retry_after_a_transport_timeout() {
         ErrorKind::Interrupted,
     ] {
         let mut stream = Stream {
-            // budget: fixed: one error kind in a box
             connected: Connected {
                 io: Box::new(Says(Some(kind))),
                 tls_peer: None,
@@ -225,7 +230,6 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
             silent,
             ..Disconnected::default()
         };
-        // budget: fixed: two scripted streams
         let connected = || Connected {
             io: Box::new(io()),
             tls_peer: None,
@@ -235,34 +239,44 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
             connected: connected(),
         };
         let mut polled =
-            WebSocket::from_upgraded(stream, input, crate::Connection::server()).unwrap();
+            WebSocket::from_upgraded(stream, input, crate::engine::Connection::server()).unwrap();
         let clock = Arc::clone(straumr_host::SystemClock::shared());
         let mut stream = straumr_host::stream::Blocking::new(
             super::blocking::Dialled(connected()),
             straumr_host::BlockingClock::require(clock),
         );
         stream.set_write_timeout(Timeout::After(Duration::ZERO));
-        let mut ws =
-            crate::blocking::WebSocket::from_upgraded(stream, input, crate::Connection::server());
+        let mut ws = crate::blocking::WebSocket::from_upgraded(
+            stream,
+            input,
+            crate::engine::Connection::server(),
+        );
         let start = ::tokio::time::Instant::now();
         if input == violation {
             for result in [ws.read(), polled.recv().await.unwrap()] {
                 assert!(matches!(
                     result,
-                    Err(crate::Error::Protocol(crate::WsError::UnmaskedFrame))
+                    Err(crate::driver::Error::Protocol(
+                        crate::engine::WsError::UnmaskedFrame
+                    ))
                 ));
             }
             // A zero write timeout on the blocking stream lets the caller
             // resume. The pollable stream waits until the close deadline.
             assert!(ws.shutdown().unwrap_err().is_timeout());
-            assert_eq!(start.elapsed(), crate::Keepalive::DEFAULT_CLOSE_TIMEOUT);
+            assert_eq!(
+                start.elapsed(),
+                crate::engine::Keepalive::DEFAULT_CLOSE_TIMEOUT
+            );
             continue;
         }
         let polled = polled.finish().await;
         assert_eq!(start.elapsed(), Duration::ZERO);
         for result in [polled, ws.shutdown()] {
             if failed {
-                assert!(matches!(result, Err(crate::Error::Io(e)) if e.kind() == PermissionDenied));
+                assert!(
+                    matches!(result, Err(crate::driver::Error::Io(e)) if e.kind() == PermissionDenied)
+                );
             } else {
                 result.unwrap();
             }

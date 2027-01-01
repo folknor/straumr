@@ -5,6 +5,7 @@ use crate::signature_registry::{AlgorithmId, SignaturePolicy};
 use crate::test_util::FixtureDrbg;
 use crate::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
 use crate::{OcspCheckError, OcspCheckOptions};
+use straumr_base::time::UnixSecond;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 use straumr_crypto::rng::{CryptoRng, RngCore, RngError};
@@ -16,7 +17,11 @@ const SETS: [(ParameterSet, AlgorithmId); 3] = [
 ];
 
 fn validity() -> Validity {
-    Validity::new(Time::from_unix(1), Time::from_unix(1000)).unwrap()
+    Validity::new(
+        Time::from_unix(UnixSecond::new(1)),
+        Time::from_unix(UnixSecond::new(1000)),
+    )
+    .unwrap()
 }
 
 fn rng() -> FixtureDrbg<straumr_crypto::hash::Sha256> {
@@ -71,7 +76,12 @@ fn loopback_identities_are_for_a_time_that_comes() {
         }
     }
     let set = ParameterSet::MlDsa44;
-    let never = || Validity::new(Time::from_unix(2), Time::from_unix(1));
+    let never = || {
+        Validity::new(
+            Time::from_unix(UnixSecond::new(2)),
+            Time::from_unix(UnixSecond::new(1)),
+        )
+    };
     assert!(matches!(
         never()
             .map_err(crate::issue::IssueError::from)
@@ -118,7 +128,7 @@ fn mixed_issuance_and_revocation() {
     let ee = DistinguishedName::common_name("host.test");
     let ec = crate::test_util::p384_key(b"mixed");
     let ec = CertSigner::Ecdsa(&ec);
-    let now = Time::from_unix(100);
+    let now = Time::from_unix(UnixSecond::new(100));
     for (set, id) in SETS {
         let private = PrivateKey::from_seed(set, &[2; 32]);
         let ml = CertSigner::MlDsa(&private);
@@ -241,7 +251,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
     let verifier = CertificatePolicy::new(roots)
         .with_signature_policy(policy.clone())
         .unwrap();
-    let now = Time::from_unix(100);
+    let now = Time::from_unix(UnixSecond::new(100));
     let sign = |bytes: &[u8], change| {
         let mut message = bytes.to_vec();
         if change {

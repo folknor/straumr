@@ -13,8 +13,7 @@ fn websocket<S: Read + Write>(
     );
     straumr_ws::blocking::connect_until(
         straumr_ws::blocking::Untimed(stream),
-        "localhost",
-        path,
+        straumr_ws::Destination::new("localhost", path).unwrap(),
         &handshake,
         &end,
     )
@@ -270,9 +269,12 @@ async fn websocket_over_the_tokio_listener() {
     let socket = tokio::net::TcpStream::dial(server.addr).await.unwrap();
     let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
     let stream = TlsStream::new_async(socket, client).await.unwrap();
-    let mut ws = straumr_ws::tokio::connect(stream, "localhost", "/wss")
-        .await
-        .unwrap();
+    let mut ws = straumr_ws::tokio::connect(
+        stream,
+        straumr_ws::Destination::new("localhost", "/wss").unwrap(),
+    )
+    .await
+    .unwrap();
     ws.send("hello").await.unwrap();
     let reply = ws.recv().await.unwrap().unwrap();
     assert_eq!(reply.as_text(), Some("echo hello"));

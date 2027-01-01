@@ -19,7 +19,7 @@ use std::{
 };
 
 use straumr_ws::{
-    Connection, Keepalive, Message, PreparedMessage,
+    Connection, ConnectionOptions, Keepalive, Message, PreparedMessage,
     tokio::{RecvHalf, WebSocket},
 };
 use tokio::{
@@ -133,7 +133,7 @@ async fn measure() {
     let idle_allocations = GLOBAL.allocations() - allocations;
     assert!(idle_allocations < 10, "{idle_allocations} while idle");
 
-    let update = PreparedMessage::text(r#"{"type":"entity","id":1}"#);
+    let update = PreparedMessage::new(r#"{"type":"entity","id":1}"#, &Default::default()).unwrap();
     let frame = update.as_bytes().to_vec();
     assert_eq!(send.send(update).unwrap(), CONNECTIONS);
     for peer in &mut peers {
@@ -165,10 +165,12 @@ async fn measure() {
     let (mut a, mut b) = duplex(64);
     warm(&mut a, &mut b).await;
     let held = heap() - base;
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_ping_interval(
-            straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap(),
-        ));
+    let conn =
+        ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_ping_interval(
+                straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap(),
+            ))
+            .server();
     let (mut recv, _send) = WebSocket::from_upgraded(a, &[], conn).unwrap().split();
     // One poll, with the waker of this task: what is counted is the connection's.
     let mut first = pin!(first(&mut recv));

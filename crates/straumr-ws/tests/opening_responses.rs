@@ -3,7 +3,8 @@
 use std::io::{Cursor, Read, Write};
 
 use straumr_ws::{
-    ClientHandshake, Error, Message, OpeningResponse,
+    ClientHandshake, ClientOpening, ConnectionOptions, Error, Fed, Message, NotOpened,
+    OpeningResponse,
     blocking::{self, TimedSocket},
 };
 
@@ -25,6 +26,23 @@ fn assert_refused(error: Error) {
     assert_eq!(reply.status(), 503);
     assert_eq!(reply.header("retry-after"), Some(&b"17"[..]));
     assert_eq!(reply.header("link"), None);
+}
+
+fn sample_opening(handshake: ClientHandshake) -> ClientOpening {
+    ClientOpening::new(
+        handshake,
+        straumr_ws::Destination::new("example.com", "/").unwrap(),
+    )
+    .unwrap()
+}
+
+/// What the opening goes on with.
+#[track_caller]
+fn more(fed: Fed<ClientOpening, straumr_ws::Opened<'_>>) -> ClientOpening {
+    match fed {
+        Fed::More(opening) => opening,
+        Fed::Done(_) => panic!("the head is complete"),
+    }
 }
 
 #[derive(Debug)]
@@ -105,8 +123,7 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
         };
         blocking::connect_until(
             stream,
-            "example.com",
-            "/",
+            straumr_ws::Destination::new("example.com", "/").unwrap(),
             &client,
             &cutoff(straumr_base::time::Timeout::Off),
         )
@@ -114,7 +131,10 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
     let (mut ws, _) = connect(None).unwrap();
     let mut request = Vec::new();
     ClientHandshake::with_nonce(*b"the sample nonce")
-        .write_request("example.com", "/", &mut request)
+        .write_request(
+            straumr_ws::Destination::new("example.com", "/").unwrap(),
+            &mut request,
+        )
         .unwrap();
     assert_eq!(ws.get_mut().flushes, 2);
     assert_eq!(ws.get_mut().output, request);
@@ -136,16 +156,36 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
 fn one_shot_and_incremental_agree_at_every_interim_and_final_cut() {
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     for (wire, switches) in cases() {
-        let mut reader = handshake.reader();
         let end = wire.len() - 4;
+        let mut opening = sample_opening(ClientHandshake::with_nonce(*b"the sample nonce"));
         for cut in 0..end {
-            let prefix = &wire[..cut];
-            assert_eq!(handshake.verify_head(prefix), Ok(None), "cut {cut}");
-            assert_eq!(reader.read(prefix), Ok(None), "cut {cut}");
+            assert_eq!(handshake.verify_head(&wire[..cut]), Ok(None), "cut {cut}");
+            if let Some(byte) = cut.checked_sub(1) {
+                opening = more(opening.feed(&wire[byte..cut]).unwrap());
+            }
+            // In two pieces, and the second has the rest of all.
+            let opening = sample_opening(ClientHandshake::with_nonce(*b"the sample nonce"));
+            let opening = more(opening.feed(&wire[..cut]).unwrap());
+            match opening.feed(&wire[cut..]) {
+                Ok(Fed::Done(opened)) if switches => {
+                    assert_eq!(opened.leftover, &wire[end..]);
+                    assert!(opened.protocol.is_none());
+                }
+                Err(NotOpened::Refused(reply)) if !switches => {
+                    assert_refused(Error::Refused(reply));
+                }
+                other => panic!("cut {cut}: {other:?}"),
+            }
         }
-        let answer = handshake.verify_head(&wire).unwrap();
-        assert_eq!(reader.read(&wire).unwrap(), answer);
-        let (answer, consumed) = answer.unwrap();
+        match opening.feed(&wire[end - 1..end]) {
+            Ok(Fed::Done(opened)) if switches => {
+                assert_eq!(opened.leftover, b"");
+                assert!(opened.protocol.is_none());
+            }
+            Err(NotOpened::Refused(reply)) if !switches => assert_refused(Error::Refused(reply)),
+            other => panic!("{other:?}"),
+        }
+        let (answer, consumed) = handshake.verify_head(&wire).unwrap().unwrap();
         assert_eq!(consumed, end);
         match answer {
             OpeningResponse::Opened { protocol } => {
@@ -200,8 +240,7 @@ fn incomplete_response_at_eof_and_failed_refusal_write() {
     let stream = Scripted(Cursor::new(INTERIM.to_vec()));
     let err = blocking::connect_until(
         stream,
-        "example.com",
-        "/",
+        straumr_ws::Destination::new("example.com", "/").unwrap(),
         &handshake,
         &cutoff(straumr_base::time::Timeout::Off),
     )
@@ -229,8 +268,7 @@ fn test_blocking_opening_responses() {
         let stream = Scripted(Cursor::new(reply));
         match blocking::connect_until(
             stream,
-            "example.com",
-            "/",
+            straumr_ws::Destination::new("example.com", "/").unwrap(),
             &handshake,
             &cutoff(straumr_base::time::Timeout::Off),
         ) {
@@ -250,7 +288,13 @@ async fn test_tokio_opening_responses() {
     for (reply, switches) in cases() {
         let (client, mut server) = tokio::io::duplex(4096);
         server.write_all(&reply).await.unwrap();
-        match straumr_ws::tokio::connect_with(client, "example.com", "/", &handshake).await {
+        match straumr_ws::tokio::connect_with(
+            client,
+            straumr_ws::Destination::new("example.com", "/").unwrap(),
+            &handshake,
+        )
+        .await
+        {
             Ok((mut ws, _)) if switches => {
                 assert_eq!(ws.recv().await.unwrap().unwrap(), Message::text("hi"));
             }
@@ -268,6 +312,7 @@ fn test_tcp_opening_deadline() {
     let stream = listener.accept().unwrap().0;
     let error = blocking::accept_until(
         TimedSocket::new(stream).unwrap(),
+        straumr_ws::ServerOpening::new(),
         &straumr_ws::AcceptPolicy::new(),
         &cutoff(std::time::Duration::ZERO),
     )
@@ -291,11 +336,15 @@ async fn test_tokio_opening_deadline() {
 
     let (server, _client) = tokio::io::duplex(4096);
     let (start, limit) = (Instant::now(), Duration::from_secs(2));
-    let error =
-        straumr_ws::tokio::accept_until(server, &straumr_ws::AcceptPolicy::new(), &within(limit))
-            .await
-            .err()
-            .unwrap();
+    let error = straumr_ws::tokio::accept_until(
+        server,
+        straumr_ws::ServerOpening::new(),
+        &straumr_ws::AcceptPolicy::new(),
+        &within(limit),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(error.is_timeout());
     assert_eq!(
         error.interruption(),
@@ -357,12 +406,21 @@ async fn a_dead_stream_is_not_the_deadline_of_the_opening() {
     let mut errors = Vec::new();
     for writes in [false, true] {
         let stream = Dead(writes);
-        let result =
-            straumr_ws::tokio::connect_until(stream, "a.example", "/", &handshake, &deadline);
+        let result = straumr_ws::tokio::connect_until(
+            stream,
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
+            &handshake,
+            &deadline,
+        );
         errors.extend(result.await.err());
     }
     let policy = straumr_ws::AcceptPolicy::new();
-    let result = straumr_ws::tokio::accept_until(Dead(true), &policy, &deadline);
+    let result = straumr_ws::tokio::accept_until(
+        Dead(true),
+        straumr_ws::ServerOpening::new(),
+        &policy,
+        &deadline,
+    );
     errors.extend(result.await.err());
     assert_eq!(errors.len(), 3);
     for error in errors {
@@ -409,8 +467,7 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
     let handshake = ClientHandshake::template();
     let (mut ws, _) = blocking::connect_until(
         client,
-        "localhost",
-        "/",
+        straumr_ws::Destination::new("localhost", "/").unwrap(),
         &handshake,
         &cutoff(straumr_base::time::Timeout::Off),
     )
@@ -444,15 +501,31 @@ fn test_opening_deadline_can_be_the_last_instant() {
         for _ in 0..2 {
             let stream = TimedSocket::new(TcpStream::connect(addr).unwrap()).unwrap();
             meanwhile();
-            blocking::connect(stream, "localhost", "/").unwrap();
+            blocking::connect(
+                stream,
+                straumr_ws::Destination::new("localhost", "/").unwrap(),
+            )
+            .unwrap();
         }
     });
     let policy = straumr_ws::AcceptPolicy::new();
     let stream = listener.accept().unwrap().0;
-    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, &last).unwrap();
+    blocking::accept_until(
+        TimedSocket::new(stream).unwrap(),
+        straumr_ws::ServerOpening::new(),
+        &policy,
+        &last,
+    )
+    .unwrap();
     let stream = listener.accept().unwrap().0;
     #[cfg(not(feature = "tokio"))]
-    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, &last).unwrap();
+    blocking::accept_until(
+        TimedSocket::new(stream).unwrap(),
+        straumr_ws::ServerOpening::new(),
+        &policy,
+        &last,
+    )
+    .unwrap();
     #[cfg(feature = "tokio")]
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -461,9 +534,14 @@ fn test_opening_deadline_can_be_the_last_instant() {
         .block_on(async {
             stream.set_nonblocking(true).unwrap();
             let stream = tokio::net::TcpStream::from_std(stream).unwrap();
-            straumr_ws::tokio::accept_until(stream, &policy, &within(huge))
-                .await
-                .unwrap();
+            straumr_ws::tokio::accept_until(
+                stream,
+                straumr_ws::ServerOpening::new(),
+                &policy,
+                &within(huge),
+            )
+            .await
+            .unwrap();
         });
     straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
 }
@@ -476,7 +554,12 @@ async fn test_tokio_opening_survives_the_steps_of_its_wait() {
     let deadline = within(straumr_base::time::MAX_WAIT * 3);
     let request = b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     let policy = straumr_ws::AcceptPolicy::new();
-    let accept = straumr_ws::tokio::accept_until(server, &policy, &deadline);
+    let accept = straumr_ws::tokio::accept_until(
+        server,
+        straumr_ws::ServerOpening::new(),
+        &policy,
+        &deadline,
+    );
     let send = async {
         use tokio::io::AsyncWriteExt;
         client.write_all(&request[..40]).await.unwrap();
@@ -491,45 +574,38 @@ async fn test_tokio_opening_survives_the_steps_of_its_wait() {
 
 #[test]
 fn test_opening_response_budget_is_cumulative() {
-    use straumr_ws::{HeadReadError, ResponseRejected};
+    use straumr_ws::ResponseRejected;
     const MOST: usize = ClientHandshake::DEFAULT_MAX_RESPONSE_HEAD;
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
-    let mut reader = handshake.reader();
-    let ordinary = [INTERIM, SWITCH].concat();
-    for end in 0..ordinary.len() - 4 {
-        assert!(reader.read(&ordinary[..end]).unwrap().is_none());
-    }
-    let (_, len) = reader.read(&ordinary).unwrap().unwrap();
-    assert_eq!(&ordinary[len..], b"\x81\x02hi");
+    let handshake = || ClientHandshake::with_nonce(*b"the sample nonce");
 
-    reader.reset();
     let filler = b"HTTP/1.1 100 Continue\r\nX-Pad: ";
     let mut large = filler.to_vec();
     large.resize(MOST - 10, b'x');
     large.extend_from_slice(b"\r\n\r\n");
-    assert!(reader.read(&large).unwrap().is_none());
+    let interim = large.len();
     large.extend_from_slice(SWITCH);
     assert!(matches!(
-        handshake.verify_head(&large),
+        handshake().verify_head(&large),
         Err(ResponseRejected::HeadTooLarge(_))
     ));
+    let too_large = |opening: ClientOpening| {
+        let opening = more(opening.feed(&large[..interim]).unwrap());
+        let answer = opening.feed(&large[interim..]);
+        matches!(
+            answer,
+            Err(NotOpened::Response(ResponseRejected::HeadTooLarge(_)))
+        )
+    };
+    assert!(too_large(sample_opening(handshake())));
+    let raised = || handshake().try_with_max_response_head(large.len()).unwrap();
+    assert!(raised().verify_head(&large).unwrap().is_some());
+    let opening = more(sample_opening(raised()).feed(&large[..interim]).unwrap());
+    let opened = opening.feed(&large[interim..]).unwrap().done().unwrap();
+    assert_eq!(opened.leftover, b"\x81\x02hi");
+    let small = handshake().try_with_max_response_head(1000).unwrap();
     assert!(matches!(
-        reader.read(&large),
-        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge(_)))
-    ));
-    let raised = ClientHandshake::with_nonce(*b"the sample nonce")
-        .try_with_max_response_head(large.len())
-        .unwrap();
-    assert!(raised.verify_head(&large).unwrap().is_some());
-
-    // Each reader keeps the budget of its own request.
-    let mut reader = raised.reader();
-    let interim = &large[..large.len() - SWITCH.len()];
-    assert!(reader.read(interim).unwrap().is_none());
-    let small = handshake.try_with_max_response_head(1000).unwrap();
-    assert!(matches!(
-        small.reader().read(&large),
-        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge(_)))
+        sample_opening(small).feed(&large),
+        Err(NotOpened::Response(ResponseRejected::HeadTooLarge(_)))
     ));
 }
 
@@ -550,8 +626,7 @@ fn a_large_refusal_is_read_up_to_the_budget() {
             let stream = Scripted(Cursor::new(wire));
             blocking::connect_until(
                 stream,
-                "example.com",
-                "/",
+                straumr_ws::Destination::new("example.com", "/").unwrap(),
                 &handshake,
                 &cutoff(straumr_base::time::Timeout::Off),
             )
@@ -570,11 +645,12 @@ fn a_large_refusal_is_read_up_to_the_budget() {
     }
 }
 
-/// The drivers go by the budget of the policy, however the request is cut.
+/// The drivers go by the opening that they get, by its budget and its number, however the request is cut.
 #[test]
 fn a_server_reads_a_large_request_if_it_is_told_to() {
-    use straumr_ws::{AcceptPolicy, RequestRefusal};
-    let accept = |policy: AcceptPolicy| {
+    use straumr_ws::{AcceptPolicy, ConnectionId, RequestRefusal, ServerOpening};
+    let accept = |opening: ServerOpening| {
+        let id = opening.connection();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let client = std::thread::spawn(move || {
@@ -585,22 +661,27 @@ fn a_server_reads_a_large_request_if_it_is_told_to() {
                 .with_header("cookie", &cookie)
                 .unwrap();
             let stream = TimedSocket::new(stream).unwrap();
-            blocking::connect_with(stream, "localhost", "/", &handshake).map(drop)
+            blocking::connect_with(
+                stream,
+                straumr_ws::Destination::new("localhost", "/").unwrap(),
+                &handshake,
+            )
+            .map(drop)
         });
         let stream = TimedSocket::new(listener.accept().unwrap().0).unwrap();
-        let accepted = blocking::accept_with(stream, &policy).map(drop);
+        let end = cutoff(straumr_test_support::patience());
+        let accepted = blocking::accept_until(stream, opening, &AcceptPolicy::new(), &end)
+            .map(|(_, request)| assert_eq!(request.connection(), id));
         (
             accepted,
             straumr_test_support::joined("the client", straumr_test_support::patience(), client),
         )
     };
-    let raised = AcceptPolicy::new()
-        .try_with_max_request_head(50_000)
-        .unwrap();
+    let raised = ServerOpening::try_new(ConnectionId::next(), 50_000).unwrap();
     let (server, client) = accept(raised);
     server.unwrap();
     client.unwrap();
-    let (server, client) = accept(AcceptPolicy::new());
+    let (server, client) = accept(ServerOpening::new());
     assert!(matches!(
         server,
         Err(Error::Request(RequestRefusal::HeadTooLarge(_)))
@@ -639,6 +720,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
         if accepting {
             let error = blocking::accept_until(
                 TimedSocket::new(stream).unwrap(),
+                straumr_ws::ServerOpening::new(),
                 &straumr_ws::AcceptPolicy::new(),
                 &deadline,
             )
@@ -649,8 +731,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
             let handshake = sample_options();
             let error = blocking::connect_until(
                 TimedSocket::new(stream).unwrap(),
-                "localhost",
-                "/",
+                straumr_ws::Destination::new("localhost", "/").unwrap(),
                 &handshake,
                 &deadline,
             )
@@ -669,13 +750,13 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
 }
 
 #[test]
-fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
-    use straumr_ws::{ClientOpening, Event, Limits, Role};
+fn client_opening_consumes_deltas_and_transfers_the_connection() {
+    use straumr_ws::{Event, Limits, Role};
 
     let template = ClientHandshake::template()
         .with_protocols(&["chat"])
         .unwrap()
-        .with_limits(Limits::new().with_max_message(512));
+        .with_connection(ConnectionOptions::new().with_limits(Limits::new().with_max_message(512)));
     let source = straumr_base::entropy::entropy_source(|dest| {
         if dest.len() == 16 {
             dest.copy_from_slice(b"the sample nonce");
@@ -684,8 +765,12 @@ fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
         }
         Ok(())
     });
-    let mut opening =
-        ClientOpening::with_entropy(&template, "example.com", "/chat", source).unwrap();
+    let mut opening = ClientOpening::with_entropy(
+        &template,
+        straumr_ws::Destination::new("example.com", "/chat").unwrap(),
+        source,
+    )
+    .unwrap();
     let (request, len) = straumr_ws::ServerHandshake::from_head(opening.request())
         .unwrap()
         .unwrap();
@@ -697,10 +782,10 @@ fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
     let mut reply = INTERIM.to_vec();
     policy.check(&request).unwrap().write_response(&mut reply);
     for byte in &reply[..reply.len() - 1] {
-        assert!(opening.feed(std::slice::from_ref(byte)).unwrap().is_none());
+        opening = more(opening.feed(std::slice::from_ref(byte)).unwrap());
     }
     let tail = b"\n\x81\x02hi";
-    let opened = opening.feed(tail).unwrap().unwrap();
+    let opened = opening.feed(tail).unwrap().done().unwrap();
     assert_eq!(opened.leftover, &tail[1..]);
     assert_eq!(opened.protocol.as_deref(), Some("chat"));
     let mut connection = opened.connection;
@@ -710,45 +795,35 @@ fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
     assert!(matches!(connection.poll(), Ok(Event::Text("hi"))));
     connection.send_text("ok").unwrap();
     assert_eq!(&connection.output()[2..6], &[0x73; 4]);
-    assert!(matches!(opening.feed(SWITCH), Err(Error::Closed)));
 }
 
 #[test]
 fn client_opening_terminal_results_and_budget() {
-    use straumr_ws::{ClientOpening, ResponseRejected};
+    use straumr_ws::ResponseRejected;
     const MOST: usize = ClientHandshake::DEFAULT_MAX_RESPONSE_HEAD;
 
-    let new = || {
-        ClientOpening::new(
-            ClientHandshake::with_nonce(*b"the sample nonce"),
-            straumr_ws::Destination::new("x", "/").unwrap(),
-        )
-        .unwrap()
+    let new = || sample_opening(ClientHandshake::with_nonce(*b"the sample nonce"));
+    let refused = more(new().feed(INTERIM).unwrap());
+    let Err(NotOpened::Refused(reply)) = refused.feed(REFUSAL) else {
+        panic!("it was refused")
     };
-    let mut refused = new();
-    assert!(refused.feed(INTERIM).unwrap().is_none());
-    assert_refused(refused.feed(REFUSAL).unwrap_err());
-    assert!(matches!(refused.feed(SWITCH), Err(Error::Closed)));
-    let mut malformed = new();
+    assert_refused(Error::Refused(reply));
     assert!(matches!(
-        malformed.feed(b"HTTP/1.1 999\r\n\r\n"),
-        Err(Error::Response(ResponseRejected::HttpHead(
+        new().feed(b"HTTP/1.1 999\r\n\r\n"),
+        Err(NotOpened::Response(ResponseRejected::HttpHead(
             straumr_http_core::HttpRule::InvalidStatus
         )))
     ));
-    assert!(matches!(malformed.feed(SWITCH), Err(Error::Closed)));
-    let mut large = new();
-    assert!(large.feed(INTERIM).unwrap().is_none());
+    let large = more(new().feed(INTERIM).unwrap());
     let mut wire = b"HTTP/1.1 403\r\nX: ".to_vec();
     wire.resize(MOST - INTERIM.len(), b'a');
     assert!(matches!(
         large.feed(&wire),
-        Err(Error::Response(ResponseRejected::HeadTooLarge(_)))
+        Err(NotOpened::Response(ResponseRejected::HeadTooLarge(_)))
     ));
-    let mut valid = new();
     let mut wire = SWITCH.to_vec();
     wire.resize(4 * MOST, 0);
-    let opened = valid.feed(&wire).unwrap().unwrap();
+    let opened = new().feed(&wire).unwrap().done().unwrap();
     assert!(std::ptr::eq(opened.leftover, &wire[SWITCH.len() - 4..]));
 
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -762,10 +837,16 @@ fn client_opening_terminal_results_and_budget() {
             dest.fill(1);
             Ok(())
         });
-        let result = ClientOpening::with_entropy(&ClientHandshake::template(), "x", "/", source);
+        let result = ClientOpening::with_entropy(
+            &ClientHandshake::template(),
+            straumr_ws::Destination::new("x", "/").unwrap(),
+            source,
+        );
         assert!(matches!(
             result,
-            Err(Error::Setup(EntropyError::Unavailable))
+            Err(straumr_ws::PreparationError::Setup(
+                EntropyError::Unavailable
+            ))
         ));
     }
 }
@@ -802,8 +883,12 @@ async fn failed_opening_write_waits_a_second_for_the_answer() {
         drop(peer);
         let deadline = within(limit);
         let stream = join(reader, writer);
-        let opening =
-            straumr_ws::tokio::connect_until(stream, "a.example", "/", &handshake, &deadline);
+        let opening = straumr_ws::tokio::connect_until(
+            stream,
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
+            &handshake,
+            &deadline,
+        );
         let start = Instant::now();
         let answer = async {
             for part in reply {
@@ -886,8 +971,11 @@ async fn a_loss_beside_a_read_is_a_failed_write() {
         (b"", second, ErrorKind::WouldBlock, aborted),
     ] {
         let start = tokio::time::Instant::now();
-        let opened =
-            straumr_ws::tokio::connect_with(Lost(reply, says), "a.example", "/", &handshake);
+        let opened = straumr_ws::tokio::connect_with(
+            Lost(reply, says),
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
+            &handshake,
+        );
         let error = opened.await.unwrap_err();
         assert_eq!(start.elapsed(), wait);
         if reply == REFUSAL {
@@ -945,7 +1033,12 @@ async fn an_opening_that_has_ended_both_ways_waits_for_nothing() {
     for reply in [b"", INTERIM] {
         let start = tokio::time::Instant::now();
         let stream = Ends(reply, false);
-        let opened = straumr_ws::tokio::connect_with(stream, "a.example", "/", &handshake).await;
+        let opened = straumr_ws::tokio::connect_with(
+            stream,
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
+            &handshake,
+        )
+        .await;
         assert_eq!(start.elapsed(), std::time::Duration::ZERO);
         assert!(matches!(opened, Err(Error::Io(e)) if e.kind() == ErrorKind::BrokenPipe));
     }
@@ -1009,8 +1102,12 @@ async fn an_opening_that_is_out_of_time_says_so_behind_a_failed_write() {
         let clock = straumr_test_support::HandClock::new();
         let deadline = straumr_ws::Cutoff::after(clock.handle(), limit);
         let stream = Slow(clock, took);
-        let opening =
-            straumr_ws::tokio::connect_until(stream, "a.example", "/", &handshake, &deadline);
+        let opening = straumr_ws::tokio::connect_until(
+            stream,
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
+            &handshake,
+            &deadline,
+        );
         let error = opening.await.map(drop).unwrap_err();
         assert_eq!(error.is_timeout(), late, "{error:?}");
         if !late {
@@ -1081,8 +1178,12 @@ async fn failed_opening_write_searches_past_reads_that_say_nothing() {
             let clock = straumr_test_support::HandClock::new();
             let never = straumr_ws::Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
             let stream = Broken(how, times, clock);
-            let opening =
-                straumr_ws::tokio::connect_until(stream, "a.test", "/", &handshake, &never);
+            let opening = straumr_ws::tokio::connect_until(
+                stream,
+                straumr_ws::Destination::new("a.test", "/").unwrap(),
+                &handshake,
+                &never,
+            );
             let error = opening.await.unwrap_err();
             if found {
                 assert_refused(error);
@@ -1121,9 +1222,13 @@ async fn failed_opening_write_finds_a_reply_before_the_reactor_does() {
     let (client, _server) = answered_unheard();
     let (reader, _writer) = split(client);
     let stream = join(reader, writer);
-    let error = straumr_ws::tokio::connect_with(stream, "a.example", "/", &handshake)
-        .await
-        .unwrap_err();
+    let error = straumr_ws::tokio::connect_with(
+        stream,
+        straumr_ws::Destination::new("a.example", "/").unwrap(),
+        &handshake,
+    )
+    .await
+    .unwrap_err();
     assert_refused(error);
 }
 
@@ -1253,8 +1358,7 @@ fn an_opening_over_any_stream_has_the_deadline_and_the_timeouts() {
         let deadline = cutoff(deadline.map_or(straumr_base::time::Timeout::Off, Into::into));
         let opened = blocking::connect_until(
             blocking::Untimed(stream),
-            "a.example",
-            "/",
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
             &handshake,
             &deadline,
         );
@@ -1294,8 +1398,15 @@ fn test_request_size_is_checked_before_cloning_or_entropy() {
     let source = straumr_base::entropy::entropy_source(|_| panic!("size precedes entropy"));
     let path = format!("/{}", "a".repeat(256));
     assert!(matches!(
-        straumr_ws::ClientOpening::with_entropy(&small, "a", &path, source),
-        Err(Error::Config(RequestTooLarge { limit: 256, .. }))
+        straumr_ws::ClientOpening::with_entropy(
+            &small,
+            straumr_ws::Destination::new("a", &path).unwrap(),
+            source
+        ),
+        Err(straumr_ws::PreparationError::Config(RequestTooLarge {
+            limit: 256,
+            ..
+        }))
     ));
 }
 
@@ -1317,8 +1428,7 @@ fn test_stream_options_draw_nonce_then_masks_each_time() {
         assert!(
             blocking::connect_until(
                 stream,
-                "a",
-                "/",
+                straumr_ws::Destination::new("a", "/").unwrap(),
                 &options,
                 &cutoff(straumr_base::time::Timeout::Off)
             )

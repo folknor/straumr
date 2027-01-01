@@ -1,10 +1,14 @@
-use super::*;
+use super::{Origin, PacSource, SystemSettings};
+use crate::bypass::Bypass;
+use crate::routing::RouteSlot;
+use std::collections::BTreeMap;
+use straumr_base::wipe::Zeroizing;
 pub(super) type Values = BTreeMap<(String, String), Zeroizing<String>>;
 
 /// GNOME's schema. MATE's network settings write it too. Some programs set or
 /// read an `org.mate.system.proxy`, but no such schema was found in MATE's own
 /// sources or in Debian, so it is not read.
-pub(super) use crate::system::query::SCHEMA;
+pub(super) use crate::helpers::query::SCHEMA;
 
 /// `gsettings list-recursively`: a schema, a key and a value on each line.
 pub(super) fn parse_gsettings(output: &str) -> Values {
@@ -116,7 +120,7 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
     if values.is_empty() {
         return None;
     }
-    let mut s = crate::SystemRules::new(Origin::Gnome);
+    let mut s = crate::system::SystemRules::new(Origin::Gnome);
     let mode = text(SCHEMA, "mode").unwrap_or_default();
     match mode.as_str() {
         "none" => {}
@@ -124,9 +128,9 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
             let url = text(SCHEMA, "autoconfig-url");
             s.pac = url.map_or(Some(PacSource::Unreadable), |url| PacSource::location(&url));
             s.discovery = if s.pac.is_none() {
-                crate::Discovery::Search
+                crate::system::Discovery::Search
             } else {
-                crate::Discovery::Off
+                crate::system::Discovery::Off
             };
         }
         "manual" => {
@@ -140,7 +144,7 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
                 let Some(host) = text(&child, "host") else {
                     s.proxies.set(
                         slot,
-                        crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+                        crate::routing::ProxySlot::Invalid(crate::routing::SlotFailure::Malformed),
                     );
                     continue;
                 };
@@ -150,7 +154,7 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
                 if port.is_empty() && raw(&child, "port").is_some() {
                     s.proxies.set(
                         slot,
-                        crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+                        crate::routing::ProxySlot::Invalid(crate::routing::SlotFailure::Malformed),
                     );
                     continue;
                 }
@@ -165,7 +169,7 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
                 return Some(SystemSettings::unreadable(Origin::Gnome));
             }
             if auth == "true"
-                && let crate::ProxySlot::Set(list) = &s.proxies.http
+                && let crate::routing::ProxySlot::Set(list) = &s.proxies.http
                 && let [proxy] = list.as_slice()
             {
                 let (Some(user), Some(password)) = (
@@ -178,10 +182,12 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
                 // as an endpoint Proxy::parse refuses is.
                 s.store(
                     RouteSlot::Http,
-                    proxy.clone().with_credentials(crate::Credentials::new(
-                        user.as_bytes(),
-                        password.as_bytes(),
-                    )),
+                    proxy
+                        .clone()
+                        .with_credentials(crate::credentials::Credentials::new(
+                            user.as_bytes(),
+                            password.as_bytes(),
+                        )),
                 );
             }
             // HTTPS inherits the whole HTTP endpoint when it has none,

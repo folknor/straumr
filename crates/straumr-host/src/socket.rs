@@ -15,6 +15,8 @@ mod options;
 mod timed;
 #[cfg(all(unix, feature = "tokio-socket"))]
 pub mod tokio;
+#[cfg(feature = "tcp")]
+mod user_timeout;
 mod waiting;
 
 #[cfg(feature = "tcp")]
@@ -23,7 +25,9 @@ pub use drain::DrainBudget;
 #[cfg(feature = "tcp")]
 pub use keepalive::{Idle, Keepalive};
 pub use options::{Applied, OptionName, SetupError, Stage, no_linger, set_option};
-pub use timed::{HandoffError, Prepared, Socket, TimedSocket};
+pub use timed::{HandoffError, NotRestored, Prepared, Socket, TimedSocket};
+#[cfg(feature = "tcp")]
+pub use user_timeout::{Unacknowledged, UserTimeout};
 pub use waiting::{READABLE, at_once, first, no_room_yet, room_step, timespec, wait, write_failed};
 
 #[cfg(all(test, unix, feature = "tokio-socket", feature = "async-io-socket"))]

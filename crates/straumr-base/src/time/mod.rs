@@ -8,6 +8,8 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 mod reading;
 pub use reading::{Reading, TimeBase, TimeSource};
+mod wall;
+pub use wall::{UnixSecond, UnixTime};
 
 /// Request another poll. The executor may run a task inline.
 pub fn repoll(waker: &std::task::Waker) {

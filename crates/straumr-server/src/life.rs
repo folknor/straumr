@@ -1,18 +1,16 @@
 //! A place belongs to a connection, even while its stream is lent out or
 //! already gone. A timer or an output queue may observe its limits without
 //! keeping the place occupied.
+#[cfg(all(feature = "web", feature = "tokio"))]
+use crate::admission::{Seat, Tokio};
 use crate::{
     Cancelled, Phase, StopToken, TransportConfig,
-    blocking::{ShutdownHandle, listener::Slot},
+    admission::Hall,
+    blocking::listener::{Blocking, Slot},
     events::Whose,
     failure::Failed,
-    goodbye::Place,
+    goodbye::Disposition,
     locks::PhaseLock,
-};
-#[cfg(all(feature = "web", feature = "tokio"))]
-use crate::{
-    admission::{Hall, Seat},
-    streaming::runtime::Tokio,
 };
 use std::sync::Arc;
 use straumr_base::time::{Clock, Deadline, Reading};
@@ -27,7 +25,7 @@ struct Bounds {
 }
 enum Drain {
     None,
-    Listener(ShutdownHandle),
+    Listener(Arc<Hall<Blocking>>),
     #[cfg(all(feature = "web", feature = "tokio"))]
     Task(Arc<Hall<Tokio>>),
 }
@@ -41,15 +39,15 @@ impl Limits {
         }))
     }
     #[cfg(all(test, feature = "web"))]
-    pub fn stop(&self) -> &ShutdownHandle {
-        let Drain::Listener(stop) = &self.0.drain else {
+    pub fn hall(&self) -> &Arc<Hall<Blocking>> {
+        let Drain::Listener(hall) = &self.0.drain else {
             panic!("a test listener")
         };
-        stop
+        hall
     }
     #[cfg(all(test, feature = "web"))]
-    pub fn listener(stop: ShutdownHandle, total: Deadline, clock: Arc<dyn Clock>) -> Self {
-        Self::new(clock, total, Drain::Listener(stop))
+    pub fn listener(hall: Arc<Hall<Blocking>>, total: Deadline, clock: Arc<dyn Clock>) -> Self {
+        Self::new(clock, total, Drain::Listener(hall))
     }
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.0.clock
@@ -67,7 +65,7 @@ impl Limits {
         }
         let observed = match &self.0.drain {
             Drain::None => Ok((now(), Deadline::Never)),
-            Drain::Listener(stop) => stop.check(now),
+            Drain::Listener(hall) => hall.check(now),
             #[cfg(all(feature = "web", feature = "tokio"))]
             Drain::Task(hall) => hall.check(now),
         };
@@ -89,7 +87,7 @@ impl Limits {
         }
         match &self.0.drain {
             Drain::None => Ok(Deadline::Never),
-            Drain::Listener(stop) => stop.deadline(),
+            Drain::Listener(hall) => hall.deadline(),
             #[cfg(all(feature = "web", feature = "tokio"))]
             Drain::Task(hall) => hall.deadline(),
         }
@@ -206,7 +204,7 @@ impl Life {
     fn new(cfg: &TransportConfig, start: Reading, place: Tenure) -> Self {
         let drain = match &place {
             Tenure::Own { .. } => Drain::None,
-            Tenure::Listener(slot) => Drain::Listener(slot.stop().clone()),
+            Tenure::Listener(slot) => Drain::Listener(Arc::clone(slot.hall())),
             #[cfg(all(feature = "web", feature = "tokio"))]
             Tenure::Task { seat, .. } => Drain::Task(Arc::clone(&seat.hall)),
         };
@@ -313,7 +311,7 @@ impl Life {
     #[cfg(feature = "web")]
     pub fn token(&self) -> StopToken {
         match &self.0.place {
-            Tenure::Listener(slot) => slot.stop().token(),
+            Tenure::Listener(slot) => slot.hall().token(),
             Tenure::Own { stop, .. } => stop.clone(),
             #[cfg(feature = "tokio")]
             Tenure::Task { seat, .. } => seat.hall.token(),
@@ -356,6 +354,17 @@ impl Life {
             Tenure::Task { seat, .. } => seat.woken(),
         }
     }
+    /// From here on the connection never waits but on the poller, and says goodbye itself if its
+    /// server stops or wants the place. Only a listener with threads ends a wait by the socket.
+    #[cfg(feature = "h2")]
+    pub fn never_waits(&self) {
+        match &self.0.place {
+            Tenure::Listener(slot) => slot.never_waits(),
+            Tenure::Own { .. } => {}
+            #[cfg(all(feature = "web", feature = "tokio"))]
+            Tenure::Task { .. } => {}
+        }
+    }
     pub fn watches(&self) -> bool {
         matches!(&self.0.place, Tenure::Own { stop, .. } if self.current() == Phase::Head && stop.can_stop())
     }
@@ -367,16 +376,16 @@ impl Life {
             Tenure::Task { .. } => self.current() == Phase::Head,
         }
     }
-    pub fn leave(&self) -> Place {
+    pub fn leave(&self) -> Disposition {
         match &self.0.place {
             Tenure::Listener(slot) => slot.closing(),
-            Tenure::Own { .. } => Place::Kept,
+            Tenure::Own { .. } => Disposition::Kept,
             #[cfg(all(feature = "web", feature = "tokio"))]
             Tenure::Task { seat, .. } => {
                 if seat.close(|_| ()).0 {
-                    Place::Wanted
+                    Disposition::Wanted
                 } else {
-                    Place::Kept
+                    Disposition::Kept
                 }
             }
         }
@@ -387,7 +396,7 @@ impl Life {
             return t.change(change);
         }
 
-        fn enter<D: crate::admission::Driver>(
+        fn enter<D: crate::admission::Reaches>(
             seat: &crate::admission::Seat<D>,
             change: Change,
         ) -> bool {
@@ -569,13 +578,13 @@ impl Life {
 #[cfg(feature = "web")]
 #[test]
 fn a_later_abort_cannot_change_what_ended_the_connection() {
-    let stop = ShutdownHandle::detached();
+    let hall = Hall::detached();
     let clock = crate::clock::system();
     let now = straumr_base::time::now(clock.as_ref());
-    let limits = Limits::listener(stop.clone(), Deadline::At(now), clock);
+    let limits = Limits::listener(Arc::clone(&hall), Deadline::At(now), clock);
     let ended = Cancelled::ConnectionDeadline;
     assert_eq!(limits.sample(|| now).unwrap_err(), ended);
-    stop.abort();
+    hall.abort();
     assert_eq!(limits.deadline().unwrap_err(), ended);
     assert_eq!(limits.reason(), ended);
     assert_eq!(

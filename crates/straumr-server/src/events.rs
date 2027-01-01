@@ -7,29 +7,29 @@
 //! still owes a report. Everybody else knows it weakly, so that a receiver hears the
 //! end once the server is done and nothing is left to report, whatever requests
 //! the application has kept.
+mod event;
+mod reported;
 /// Between a listener and HTTP, in [`ListensOn`].
 pub use crate::model::ServerSecurity as Security;
 /// What a server has recovered from, in [`ListenerEvent::Recovered`].
 pub use crate::model::ServerStreak as Streak;
 /// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
 pub use crate::model::ServerWaitsFor as WaitsFor;
+use crate::{BodyError, ConnectionInfo, ConnectionKey, Phase, failure::Failed};
 #[cfg(feature = "web")]
-use crate::streaming::Reports;
-use crate::{
-    BodyError, Peer, Phase,
-    failure::{Failed, FailureCause},
-};
+use crate::{issues::Refusal, reports::Reports};
+pub use event::{ListenerEvent, ListenerTransport, ListensOn};
+pub use reported::Reported;
 #[cfg(feature = "web")]
 use std::sync::atomic::AtomicUsize;
 use std::{
     fmt, io,
-    net::SocketAddr,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// A running server failed and drained its connections. This is the direct
@@ -76,22 +76,6 @@ where
 }
 impl straumr_base::QuotesNobody for ServeFailure {}
 
-/// Identity assigned by an accept loop. A caller driving its own stream can
-/// supply a fresh [`crate::ConnectionId::next`] or leave the identity absent.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ConnectionInfo {
-    pub id: Option<crate::ConnectionId>,
-    pub listener: crate::ListenerId,
-    pub peer: Peer,
-}
-
-/// An admitted connection and the listener it belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConnectionKey {
-    pub id: crate::ConnectionId,
-    pub listener: crate::ListenerId,
-}
-
 impl ConnectionInfo {
     fn diagnostic(
         self,
@@ -115,314 +99,6 @@ impl ConnectionKey {
             listener: self.listener,
         }
     }
-
-    pub(crate) fn info(self, peer: Peer) -> ConnectionInfo {
-        ConnectionInfo {
-            id: Some(self.id),
-            listener: self.listener,
-            peer,
-        }
-    }
-}
-/// Best-effort reports.
-/// Only the structured local channel includes peer addresses. Debug and the
-/// process-wide diagnostics omit them.
-#[non_exhaustive]
-pub enum ListenerEvent {
-    Rejected {
-        reason: crate::model::AdmissionRejection,
-        info: ConnectionInfo,
-        total: u64,
-    },
-    /// This listener accepts nobody any more. The others go on, and the server
-    /// ends with the last one.
-    AcceptFailed {
-        listener: crate::ListenerId,
-        error: Arc<io::Error>,
-    },
-    /// The listener tries again immediately for a failed peer, after a pause
-    /// for host or unknown errors. Once per streak until a successful accept,
-    /// which is told as [`Recovered`](Self::Recovered).
-    AcceptRetry {
-        listener: crate::ListenerId,
-        error: io::Error,
-    },
-    /// Something failed that the server has answered, or that ended the
-    /// connection.
-    Failure {
-        stream: Option<crate::StreamId>,
-        info: ConnectionInfo,
-        phase: Phase,
-        cause: FailureCause,
-        error: io::Error,
-    },
-    Panicked {
-        stream: Option<crate::StreamId>,
-        info: ConnectionInfo,
-        phase: Phase,
-    },
-    LingerLimit {
-        info: ConnectionInfo,
-    },
-    /// The server is ready to accept on all of its listeners, which are these. A stop can
-    /// follow at once. Do not wait for this without a limit: it gets lost if the channel has no
-    /// room, as any event does, and there is none if the server cannot start.
-    Listening {
-        listeners: Vec<ListensOn>,
-    },
-    /// The first success after a streak of failures. For [`HandlerSampling`](Self::HandlerSampling)
-    /// this means a handler wait successfully used its wake descriptor.
-    Recovered {
-        from: Streak,
-        /// From the first failure to this success, by the time of the system. That need not
-        /// be how long nothing worked: a listener has a success to show only once somebody
-        /// connects.
-        since_first_failure: Duration,
-    },
-    /// A request was turned away since there was no room for it: a handler or a layer has
-    /// come back with a [`Refusal`](crate::web::Refusal), its body has found no worker, or
-    /// its HTTP/2 stream was refused. `total` counts these for the server.
-    ///
-    /// An upload that found no thread to wait for it counts as well, as
-    /// [`Refusal::Upload`](crate::web::Refusal::Upload).
-    ///
-    /// This is told once for each request, for the first refusal that comes up. It does not
-    /// say what the client got: a layer can put another answer in its place, and so can the
-    /// time of the request. There is none for a [`NoPlace`](crate::web::NoPlace) or a
-    /// [`NoWorker`](crate::web::NoWorker) that the application has dealt with itself, nor
-    /// for one that got nowhere since whoever waited had given up.
-    #[cfg(feature = "web")]
-    Refused {
-        stream: Option<crate::StreamId>,
-        info: ConnectionInfo,
-        refusal: crate::streaming::Refusal,
-        total: u64,
-    },
-    /// The system gives this server no thread for its connections and its synchronous
-    /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
-    /// until a thread has started again, reported as Recovered.
-    NoThread {
-        kind: io::ErrorKind,
-    },
-    /// The first fallback to periodic disconnect checks in a streak.
-    HandlerSampling {
-        reason: crate::model::HandlerWaitFailure,
-        total: u64,
-    },
-    /// The system could not wait for these, and the server tries again after a pause.
-    /// Once per streak, until a wait has succeeded, which is told as
-    /// [`Recovered`](Self::Recovered).
-    PollWaitFailed {
-        waits_for: WaitsFor,
-        error: io::Error,
-    },
-    /// A panic interrupted the poller. Once until a complete iteration succeeds.
-    PollPanicked,
-    /// The system cannot wait for the listeners, and never will. The server ends with
-    /// this error.
-    PollWaitFatal {
-        kind: io::ErrorKind,
-    },
-    /// The system does not watch the sockets of parked connections. Such a connection is
-    /// looked at now and then instead. Once per listener and error kind until
-    /// the same listener succeeds. Recovery gives the number of failures.
-    #[cfg(feature = "web")]
-    PollRegistrationFailed {
-        key: ConnectionKey,
-        error: io::Error,
-    },
-    /// A socket watch could not be removed.
-    #[cfg(feature = "web")]
-    PollRemovalFailed {
-        key: ConnectionKey,
-        error: io::Error,
-    },
-    /// These connections, which had nothing to do or were slow with a request, have to
-    /// close, since other peers wait for a place. That is no failure of theirs.
-    Evicted {
-        ids: Vec<crate::ConnectionId>,
-    },
-    /// The server takes nobody any more. With `forced` it cuts off whoever is left as
-    /// well: it was aborted, the time for the drain is over, or whatever ran it was dropped
-    /// or has panicked. A stop that is forced later is told twice, in this order.
-    ///
-    /// A server that was stopped before it began to listen says so once it does.
-    Stopping {
-        forced: bool,
-    },
-    /// The server has ended its drain, with this many connections left, which it has cut off. That
-    /// is how it was at that moment: some may have been about to end. The tasks of a Tokio
-    /// server are over by the time this is told, while the threads of a blocking one can still run
-    /// and have more to report. There is none from a server whose run was dropped or has panicked.
-    Drained {
-        survivors: usize,
-        reason: crate::DrainReason,
-    },
-    /// The task of a connection has panicked outside of anything that is told as
-    /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
-    #[cfg(feature = "tokio")]
-    TaskPanicked {
-        info: ConnectionInfo,
-    },
-}
-/// One listener, in [`ListenerEvent::Listening`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ListensOn {
-    /// Its number, as in the other events and in `web::ContextInfo::connection`.
-    pub listener: crate::ListenerId,
-    pub transport: ListenerTransport,
-    pub security: Security,
-}
-/// What a listener listens on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ListenerTransport {
-    Tcp {
-        address: Result<SocketAddr, io::ErrorKind>,
-    },
-    Unix,
-}
-impl ListenerTransport {
-    pub(crate) fn tcp(address: io::Result<SocketAddr>) -> Self {
-        Self::Tcp {
-            address: address.map_err(|e| e.kind()),
-        }
-    }
-}
-impl ListensOn {
-    fn diagnostic(&self, server: Option<straumr_base::ids::ServerId>) -> crate::telemetry::Event {
-        use crate::model::ServerTransport;
-        crate::telemetry::Event::ServerListening {
-            server,
-            listener: self.listener,
-            transport: match self.transport {
-                ListenerTransport::Tcp { address } => ServerTransport::Tcp {
-                    port: address.map(|address| address.port()),
-                },
-                ListenerTransport::Unix => ServerTransport::Unix,
-            },
-            security: self.security,
-        }
-    }
-}
-impl fmt::Debug for ListenerEvent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected {
-                reason,
-                info,
-                total,
-            } => f
-                .debug_struct("Rejected")
-                .field("reason", reason)
-                .field("info", info)
-                .field("total", total)
-                .finish(),
-            Self::AcceptFailed { listener, error } => f
-                .debug_struct("AcceptFailed")
-                .field("listener", listener)
-                .field("error", &straumr_base::Shown::new(&**error))
-                .finish(),
-            Self::AcceptRetry { listener, error } => f
-                .debug_struct("AcceptRetry")
-                .field("listener", listener)
-                .field("error", &straumr_base::Shown::new(error))
-                .finish(),
-            Self::Failure {
-                stream,
-                info,
-                phase,
-                cause,
-                error,
-            } => f
-                .debug_struct("Failure")
-                .field("stream", stream)
-                .field("info", info)
-                .field("phase", phase)
-                .field("cause", cause)
-                .field("error", &straumr_base::Shown::new(error))
-                .finish(),
-            Self::Panicked {
-                stream,
-                info,
-                phase,
-            } => f
-                .debug_struct("Panicked")
-                .field("stream", stream)
-                .field("info", info)
-                .field("phase", phase)
-                .finish(),
-            Self::LingerLimit { info } => {
-                f.debug_struct("LingerLimit").field("info", info).finish()
-            }
-            Self::Listening { listeners } => f
-                .debug_struct("Listening")
-                .field("listeners", listeners)
-                .finish(),
-            Self::Recovered {
-                from,
-                since_first_failure,
-            } => f
-                .debug_struct("Recovered")
-                .field("from", from)
-                .field("since_first_failure", since_first_failure)
-                .finish(),
-            #[cfg(feature = "web")]
-            Self::Refused {
-                stream,
-                info,
-                refusal,
-                total,
-            } => f
-                .debug_struct("Refused")
-                .field("stream", stream)
-                .field("info", info)
-                .field("refusal", refusal)
-                .field("total", total)
-                .finish(),
-            Self::HandlerSampling { reason, total } => f
-                .debug_struct("HandlerSampling")
-                .field("reason", reason)
-                .field("total", total)
-                .finish(),
-            Self::NoThread { kind } => f.debug_struct("NoThread").field("kind", kind).finish(),
-            Self::PollPanicked => f.write_str("PollPanicked"),
-            Self::PollWaitFailed { waits_for, error } => f
-                .debug_struct("PollWaitFailed")
-                .field("waits_for", waits_for)
-                .field("error", &straumr_base::Shown::new(error))
-                .finish(),
-            Self::PollWaitFatal { kind } => {
-                f.debug_struct("PollWaitFatal").field("kind", kind).finish()
-            }
-            #[cfg(feature = "web")]
-            Self::PollRegistrationFailed { key, error } => f
-                .debug_struct("PollRegistrationFailed")
-                .field("key", key)
-                .field("error", &straumr_base::Shown::new(error))
-                .finish(),
-            #[cfg(feature = "web")]
-            Self::PollRemovalFailed { key, error } => f
-                .debug_struct("PollRemovalFailed")
-                .field("key", key)
-                .field("error", &straumr_base::Shown::new(error))
-                .finish(),
-            Self::Evicted { ids } => f.debug_struct("Evicted").field("ids", ids).finish(),
-            Self::Stopping { forced } => {
-                f.debug_struct("Stopping").field("forced", forced).finish()
-            }
-            Self::Drained { survivors, reason } => f
-                .debug_struct("Drained")
-                .field("reason", reason)
-                .field("survivors", survivors)
-                .finish(),
-            #[cfg(feature = "tokio")]
-            Self::TaskPanicked { info } => {
-                f.debug_struct("TaskPanicked").field("info", info).finish()
-            }
-        }
-    }
 }
 impl ListenerEvent {
     /// Tell the process-wide diagnostics, for this server.
@@ -436,127 +112,6 @@ impl ListenerEvent {
         {
             straumr_diagnostics::report!(event);
         }
-    }
-    /// The one event that says the same, if there is one.
-    fn diagnostic(
-        &self,
-        server: Option<straumr_base::ids::ServerId>,
-    ) -> Option<crate::telemetry::Event> {
-        use crate::telemetry::Event;
-        Some(match self {
-            // One for each listener, see `report`.
-            Self::Listening { .. } => return None,
-            // One for each connection, see `EventSink::evicted`.
-            Self::Evicted { .. } => return None,
-            Self::NoThread { kind } => Event::ServerNoThread {
-                server,
-                kind: *kind,
-            },
-            Self::PollPanicked => Event::ServerPollPanicked { server },
-            Self::HandlerSampling { reason, total } => Event::ServerHandlerSampling {
-                server,
-                reason: *reason,
-                total: *total,
-            },
-            Self::Rejected {
-                reason,
-                info,
-                total,
-                ..
-            } => Event::ServerRejected {
-                reason: *reason,
-                connection: info.diagnostic(server),
-                total: *total,
-            },
-            Self::AcceptFailed { listener, error } => Event::ServerAcceptFailed {
-                server,
-                listener: *listener,
-                kind: error.kind(),
-            },
-            Self::AcceptRetry { listener, error } => Event::ServerAcceptRetry {
-                server,
-                listener: *listener,
-                kind: error.kind(),
-            },
-            Self::Failure {
-                stream,
-                info,
-                phase,
-                cause,
-                error,
-                ..
-            } => Event::ServerFailed {
-                stream: *stream,
-                connection: info.diagnostic(server),
-                cause: *cause,
-                phase: *phase,
-                kind: error.kind(),
-            },
-            Self::Panicked {
-                stream,
-                info,
-                phase,
-                ..
-            } => Event::ServerPanicked {
-                stream: *stream,
-                connection: info.diagnostic(server),
-                phase: *phase,
-            },
-            Self::LingerLimit { info, .. } => Event::ServerLingerLimit {
-                connection: info.diagnostic(server),
-            },
-            Self::Recovered {
-                from,
-                since_first_failure,
-            } => Event::ServerRecovered {
-                server,
-                from: *from,
-                since_first_failure: *since_first_failure,
-            },
-            #[cfg(feature = "web")]
-            Self::Refused {
-                stream,
-                info,
-                refusal,
-                ..
-            } => Event::ServerRefused {
-                stream: *stream,
-                connection: info.diagnostic(server),
-                cause: refusal.diagnostic(),
-            },
-            Self::PollWaitFailed { waits_for, error } => Event::ServerPollWaitFailed {
-                server,
-                waits_for: *waits_for,
-                kind: error.kind(),
-            },
-            Self::PollWaitFatal { kind } => Event::ServerPollWaitFatal {
-                server,
-                kind: *kind,
-            },
-            #[cfg(feature = "web")]
-            Self::PollRegistrationFailed { key, error } => Event::ServerPollRegistrationFailed {
-                connection: key.diagnostic(server),
-                kind: error.kind(),
-            },
-            #[cfg(feature = "web")]
-            Self::PollRemovalFailed { key, error } => Event::ServerPollRemovalFailed {
-                connection: key.diagnostic(server),
-                kind: error.kind(),
-            },
-            Self::Stopping { forced } => Event::ServerStopping {
-                server,
-                forced: *forced,
-            },
-            Self::Drained { survivors, reason } => Event::ServerDrained {
-                server,
-                survivors: *survivors,
-                reason: *reason,
-            },
-            #[cfg(feature = "tokio")]
-            Self::TaskPanicked { info, .. } => Event::ServerTaskPanicked {
-                connection: info.diagnostic(server),
-            },
-        })
     }
 }
 
@@ -966,7 +521,7 @@ impl Whose {
             info: self.info,
             phase: failed.phase.unwrap_or(phase),
             cause: failed.cause,
-            error: failed.into_error(),
+            error: Reported::new(failed.into_error()),
         });
     }
     /// An upload that failed and was answered.
@@ -985,14 +540,14 @@ impl Whose {
     /// There was no room for this request, wherever that has come up. The first to say so
     /// is heard, and nobody is for a request that no driver has made.
     #[cfg(feature = "web")]
-    pub fn refused(&self, refusal: &crate::streaming::Refusal) {
+    pub fn refused(&self, refusal: &Refusal) {
         if self.reports.as_ref().is_some_and(|e| e.claim_refusal()) {
             self.turned_away(refusal.clone());
         }
     }
     /// The same before there is a request.
     #[cfg(feature = "web")]
-    pub fn turned_away(&self, refusal: crate::streaming::Refusal) {
+    pub fn turned_away(&self, refusal: Refusal) {
         let counts = self.events.counts.as_ref();
         self.events.emit(ListenerEvent::Refused {
             stream: self.stream,
@@ -1063,31 +618,10 @@ fn dropped_events_counts_each_send_after_receiver_drop() {
     for id in 1..=2 {
         sink.emit(ListenerEvent::AcceptFailed {
             listener: crate::ListenerId::default(),
-            error: Arc::new(io::ErrorKind::Other.into()),
+            error: Reported::new(Arc::new(io::ErrorKind::Other.into())),
         });
         assert_eq!(sink.dropped_events(), id);
     }
-}
-
-#[test]
-fn fatal_accept_keeps_listener_and_kind() {
-    use crate::telemetry::Event;
-    use straumr_diagnostics::Level;
-    let event = ListenerEvent::AcceptFailed {
-        listener: crate::ListenerId(3),
-        error: Arc::new(io::ErrorKind::InvalidInput.into()),
-    };
-    let server = straumr_base::ids::ServerId::next();
-    let told = event.diagnostic(Some(server)).unwrap();
-    assert!(matches!(
-        told,
-        Event::ServerAcceptFailed {
-            server: Some(id),
-            listener: crate::ListenerId(3),
-            kind: io::ErrorKind::InvalidInput,
-        } if id==server
-    ));
-    assert_eq!(told.level(), Level::Error);
 }
 
 /// However many find nobody there first, a loss by a full channel is the first of its kind.
@@ -1129,6 +663,7 @@ fn the_connections_come_as_a_pair_that_stops_at_its_limit() {
 
 #[test]
 fn only_a_streak_has_an_end() {
+    use std::time::Duration;
     let from = Streak::Wait(WaitsFor::Listeners);
     let mut failing = Failing::default();
     for _ in 0..2 {
@@ -1141,21 +676,4 @@ fn only_a_streak_has_an_end() {
             matches!(ended, Some(ListenerEvent::Recovered { from: told, since_first_failure }) if told == from && since_first_failure==Duration::from_secs(3))
         );
     }
-}
-
-#[test]
-fn listener_address_failure_survives_projection() {
-    let kind = io::ErrorKind::NotConnected;
-    let transport = ListenerTransport::tcp(Err(kind.into()));
-    assert_eq!(transport, ListenerTransport::Tcp { address: Err(kind) });
-    let local = ListensOn {
-        listener: crate::ListenerId(1),
-        transport,
-        security: Security::Plain,
-    };
-    assert!(
-        matches!(local.diagnostic(Some(straumr_base::ids::ServerId::next())), crate::telemetry::Event::ServerListening {
-        transport: crate::model::ServerTransport::Tcp { port: Err(k) }, ..
-    } if k == kind)
-    );
 }

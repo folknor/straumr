@@ -113,7 +113,7 @@ fn failures(events: Vec<ListenerEvent>) -> Vec<(Phase, FailureCause, io::Error)>
             cause,
             error,
             ..
-        } => (phase, cause, error),
+        } => (phase, cause, error.into_inner()),
         other => panic!("{other:?}"),
     };
     events.into_iter().map(failure).collect()

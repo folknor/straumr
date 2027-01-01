@@ -13,7 +13,7 @@ straumr-http-core: ClientConn::feed parse_response_head
 straumr-http-core: ChunkedDecoder::decode
 
 = http_date: fixdate
-straumr-http-core: HttpDate::parse_unix_seconds
+straumr-http-core: HttpDate::parse
 
 = http_date: delay
 straumr-http-core: RetryAfter::parse
@@ -112,8 +112,8 @@ straumr-http-core: HttpProtocol::from_alpn HttpProtocol::negotiated
 straumr-dial/src/transport/negotiation.rs
 straumr-server: Selected::of
 
-= not: what the application says of its own routes, files, identity and cookies
-straumr-server: Identity::from_der Identity::from_pem Identity::self_signed Identity::self_signed_with_sources ContentType::new Embedded::new SessionCookie::new Request::new Request::with_info
+= not: what the application says of its own routes, files and cookies
+straumr-server: ContentType::new Embedded::new SessionCookie::new Request::new Request::with_info
 straumr-server/src/router.rs
 straumr-server/src/tls.rs
 
@@ -142,12 +142,12 @@ straumr-proxy/src/host.rs
 
 = pac_answer: proxy
 straumr-proxy: parse_pac_result decode_pac_result
-straumr-proxy/src/pac/mod.rs
+straumr-proxy/src/pac/answer.rs
 
 = bypass: bypassed
 straumr-proxy: Bypass::parse Target::new Target::parse
 straumr-proxy/src/bypass.rs
-straumr-proxy/src/glob.rs
+straumr-proxy/src/matching/
 straumr-proxy/src/target.rs
 
 = not: Boa reads a script and runs it, on a thread of its own that goes on after a call. The counters of the engine have no place for that. The tests of the crate have the limits, and hold the functions that a script calls to what the reference of PAC says
@@ -165,8 +165,9 @@ straumr-proxy: drive
 
 = not: settings of this machine and of this user, from its own files and programs. They are private to the crate, and its tests have broken ones
 straumr-proxy/src/system/
+straumr-proxy/src/pac_source/
 straumr-proxy/src/resolver/
-straumr-proxy/src/resolver.rs
+straumr-proxy/src/routing.rs
 straumr-proxy/src/work/
 
 # SFTP
@@ -208,13 +209,13 @@ straumr-ws/src/
 
 = frame_header: header
 straumr-ws: FrameHeader::decode
-straumr-ws/src/frame.rs
+straumr-ws/src/engine/frame.rs
 
 = client_head: opened
 straumr-ws: ClientHandshake::verify ClientHandshake::verify_head
 
 = server_head: accepted
-straumr-ws: server/acceptor.rs::accept ServerHandshake::from_head ServerHandshake::accept
+straumr-ws: ServerOpening::feed ServerHandshake::from_head ServerHandshake::accept
 
 = handshake_key: key
 straumr-ws: ServerHandshake::from_request accept_key
@@ -224,7 +225,7 @@ straumr-http-core: Origin::parse WebAuthority::parse
 straumr-ws: OriginPolicy::allow
 
 = openings: opened
-straumr-ws: Acceptor::accept ServerOpening::feed ClientOpening::feed ClientOpening::with_entropy ResponseReader::read blocking/handshake.rs::connect_with tokio/handshake.rs::accept_with tokio/handshake.rs::connect_with Destination::new
+straumr-ws: ClientOpening::feed tokio/handshake.rs::accept_with tokio/handshake.rs::connect_with Destination::new
 
 = blocking_driver: message
 straumr-ws: WebSocket::read_into dial/blocking.rs::dial
@@ -237,10 +238,10 @@ straumr-http-core: WebAuthority::from_url_authority
 straumr-ws: WsUrl::parse
 
 = not: the same as connect_with or accept_with, with settings or a time of its own
-straumr-ws: blocking/handshake.rs::connect blocking/handshake.rs::connect_until tokio/handshake.rs::accept tokio/handshake.rs::accept_until tokio/handshake.rs::connect tokio/handshake.rs::connect_until dial/tokio.rs::dial
+straumr-ws: tokio/handshake.rs::accept tokio/handshake.rs::accept_until tokio/handshake.rs::connect tokio/handshake.rs::connect_until dial/tokio.rs::dial
 
 = not: what the application sends
-straumr-ws: CloseFrame::new OwnedCloseFrame::new ControlPayload::new ControlRef::new PreparedMessage::try_binary PreparedMessage::try_text
+straumr-ws: CloseFrame::new OwnedCloseFrame::new ControlPayload::new ControlRef::new
 
 # TLS and certificates
 
@@ -307,9 +308,10 @@ straumr-pki: verify
 = not: what the application or the settings say of this end
 straumr-pki: ReferenceName::parse_hosts SystemTrust::with_extra_roots ocsp_staple StapledCrl::check_for_server
 straumr-pki/src/local.rs
-straumr-tls: AlpnOffer::new NamedGroup::from_name Identity::new Identity::with_signer
+straumr-tls: AlpnOffer::new NamedGroup::from_name Identity::new Identity::with_signer Identity::from_der Identity::from_pem Identity::self_signed_loopback Identity::self_signed_loopback_with_sources
 straumr-tls/src/tls/config/
 straumr-tls/src/tls/identity.rs
+straumr-tls/src/tls/identity/loading.rs
 straumr-tls/src/tls/keylog.rs
 straumr-pki/src/roots/
 

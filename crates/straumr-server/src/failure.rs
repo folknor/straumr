@@ -1085,7 +1085,6 @@ copied_types! {
     Silent,
     DriverFault,
     #[cfg(feature = "tls")]
-    crate::tls::GenerationError,
     // Of the crates below.
     crate::UsageError,
     #[cfg(feature = "h2")]
@@ -1103,7 +1102,7 @@ fn copied(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>>
     if let Some(kept) = error.downcast_ref::<Kept>() {
         return Some(Box::new(kept.clone()));
     }
-    if let Some(failure) = error.downcast_ref::<crate::streaming::outbox::Failure>() {
+    if let Some(failure) = error.downcast_ref::<crate::blocking::outbox::Failure>() {
         return Some(Box::new(failure.clone()));
     }
     copied_plain(error).or_else(|| crate::issues::copied_plain(error))

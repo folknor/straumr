@@ -1,5 +1,5 @@
 //! Who sees to the end of a stream that is on its way to its user.
-use crate::connector::network::NetworkStream;
+use crate::network::NetworkStream;
 use futures_lite::AsyncWrite;
 use std::{
     pin::Pin,

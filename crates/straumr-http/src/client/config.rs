@@ -211,7 +211,11 @@ pub struct Config {
     /// the very caller that asks, or one that is waiting for it. A wait for that
     /// might end with nothing but the timeout. What a request does wait for ends by
     /// itself: a dial that it can share, a place that is offered to somebody else for
-    /// a moment, and a connection that is closing. Shared dial queues are bounded
+    /// a moment, and a connection that is closing. One that could share a dial but
+    /// comes after a [change of network](straumr_dial::RouteChanges::advance) has its own
+    /// beside that. If there is no room for both, it waits for the older one to end, never
+    /// gets the failure of that, and then uses a connection that there is or asks for room
+    /// again, as if it had just come. Shared dial queues are bounded
     /// by [`ClientLimits::pending_dials`]. To have requests wait in line, put
     /// a semaphore in front of the client with as many permits as may be under way,
     /// and hold one until the body was read. The refused attempt has sent nothing,

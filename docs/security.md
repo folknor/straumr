@@ -447,13 +447,14 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** the owner and permissions of a key log
   file on Windows (`src/tls/keylog/windows.rs`). In tests, a waker whose clone panics
   (`src/stream/tests/sides.rs`).
-- **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
-  (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), macOS
-  CFNetwork and System Configuration (`src/system/cfnetwork.rs`), and for PAC scripts
-  `gethostname` on the BSDs
+- **`straumr-proxy` (`#![deny(unsafe_code)]`):** the Windows settings and
+  WinHTTP (`src/system/windows.rs`, `src/pac/engine/winhttp.rs`) and the text that both give
+  (`src/windows_text.rs`), Windows SSPI (`src/auth/sspi.rs`), macOS System Configuration
+  (`src/system/core_foundation.rs`, `src/system/macos/store.rs`) and CFNetwork
+  (`src/pac/engine/cfnetwork.rs`), and for PAC scripts `gethostname` on the BSDs
   (`src/pac/wpad.rs`).
 - **`straumr-server` (`#![deny(unsafe_code)]`):** `kqueue` calls for idle
-  connection parking (`src/streaming/park/kqueue.rs`), an `ioctl` on Linux and Android that asks
+  connection parking (`src/blocking/park/kqueue.rs`), an `ioctl` on Linux and Android that asks
   TCP how much it has yet to send (`src/blocking/endpoint.rs`), and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions
   (`src/web/files/disk/windows.rs`).

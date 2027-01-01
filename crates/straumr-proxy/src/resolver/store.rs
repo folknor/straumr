@@ -1,6 +1,14 @@
 //! Refresh, admission and ordered delivery for live settings.
-use super::*;
-use crate::work::Standing;
+use super::{
+    Resolver,
+    plan::{Plan, Settings},
+    snapshot::Snapshot,
+};
+use crate::error::{LookupError as Error, LookupResult as Result};
+use crate::system::SystemSettings;
+use crate::work::{Allowance, Flight, Runner, Standing};
+use std::sync::Arc;
+use straumr_base::time::Cutoff;
 
 pub(super) type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
 pub(super) type SettingsRead = Flight<std::result::Result<Option<Arc<Snapshot>>, Arc<Error>>>;
@@ -54,7 +62,7 @@ impl Resolver {
             work,
             move |result, budget| match result {
                 Ok(_) => refresh,
-                Err(error) => error.says().lasts(budget, failure_ttl),
+                Err(error) => budget.keeps(error.says(), failure_ttl),
             },
             move |result, events| {
                 let result = result.as_ref();

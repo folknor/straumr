@@ -29,7 +29,9 @@ async fn test_async_cancelled_feed_queues_nothing() {
     let frame = server_frame(0x2, true, &payload);
     // One message is queued however large it is. Nothing fits behind it.
     let limits = Limits::new().with_send_ahead(0);
-    let conn = Connection::server().with_limits(limits);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_limits(limits)
+        .server();
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn).unwrap();
     ws.feed(payload).await.unwrap();
     assert_eq!(ws.connection().buffered_output(), frame.len());
@@ -61,7 +63,9 @@ async fn test_async_queue_is_bounded() {
         let limits = Limits::new()
             .with_max_output(200_000)
             .with_send_ahead(allowance);
-        let conn = Connection::server().with_limits(limits);
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_limits(limits)
+            .server();
         let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn).unwrap();
         for i in 0..room {
             let fed = once(pin!(ws.feed(payload(i)))).await;
@@ -104,8 +108,9 @@ async fn test_async_queue_is_bounded() {
 #[tokio::test]
 async fn test_async_oversized_is_refused_not_failed() {
     let stream = Eager::default();
-    let conn =
-        Connection::server().with_limits(Limits::new().with_max_output(1000).with_send_ahead(0));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_limits(Limits::new().with_max_output(1000).with_send_ahead(0))
+        .server();
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn).unwrap();
     assert!(matches!(
         ws.feed(vec![0; 1000]).await,
@@ -131,7 +136,9 @@ async fn test_async_oversized_is_refused_not_failed() {
 async fn test_async_sink_readiness_survives_a_pong() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server().with_limits(Limits::new().with_max_output(4));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_limits(Limits::new().with_max_output(4))
+        .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();
@@ -157,7 +164,9 @@ async fn test_async_sink_readiness_survives_a_half_written_pong() {
         s.writes_left = Some(1);
         s.input = client_frame(0x9, true, &[b'p'; 125]);
     });
-    let conn = Connection::server().with_limits(Limits::new().with_max_output(4));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_limits(Limits::new().with_max_output(4))
+        .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();
@@ -189,11 +198,12 @@ async fn test_async_sink_readiness_survives_a_keepalive_ping() {
         s.input = client_frame(0x9, true, b"a");
     });
     let conn =
-        Connection::server()
+        straumr_ws::ConnectionOptions::new()
             .with_limits(Limits::new().with_max_output(20))
             .with_keepalive(Keepalive::new().with_ping_interval(
                 straumr_ws::NonZeroDuration::new(Duration::from_secs(1)).unwrap(),
-            ));
+            ))
+            .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();
@@ -232,7 +242,7 @@ async fn test_async_prepared_broadcast_reaches_every_half() {
         senders.push((recv, send));
         receivers.push(client(b));
     }
-    let update = PreparedMessage::text(&"tick ".repeat(100));
+    let update = PreparedMessage::new(&"tick ".repeat(100), &Default::default()).unwrap();
     let sending = tokio::spawn(async move {
         for (_, send) in &mut senders {
             send.send(&update).await.unwrap();
@@ -246,7 +256,9 @@ async fn test_async_prepared_broadcast_reaches_every_half() {
     // Only a server can send one: a client masks each frame.
     let (a, _b) = duplex(64);
     assert!(matches!(
-        client(a).send(&PreparedMessage::text("x")).await,
+        client(a)
+            .send(&PreparedMessage::new("x", &Default::default()).unwrap())
+            .await,
         Err(Error::Send(
             straumr_ws::SendRefusal::ClientCannotSendPrepared
         ))
@@ -308,7 +320,7 @@ impl SplitFutures for WebSocket<DuplexStream> {
 async fn feed_admits_exact_wire_size_without_writing() {
     for masked in [false, true] {
         let (stream, _peer) = duplex(1);
-        let conn = if masked {
+        let mut conn = if masked {
             straumr_test_ws::client([5; 32])
         } else {
             Connection::server()
@@ -319,7 +331,8 @@ async fn feed_admits_exact_wire_size_without_writing() {
             .try_with_send_frame(125)
             .unwrap()
             .with_send_ahead(limit);
-        let mut ws = WebSocket::from_upgraded(stream, &[], conn.with_limits(limits)).unwrap();
+        conn.set_limits(limits);
+        let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
         ws.feed("").await.unwrap();
         assert!(matches!(
             once(pin!(ws.feed(vec![7; 250]))).await,

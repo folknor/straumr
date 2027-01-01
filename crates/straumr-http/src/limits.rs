@@ -208,7 +208,8 @@ pub struct ClientLimits {
     /// Maximum simultaneous connections per client. One counts from its dial
     /// until its socket is closed, also while it no longer takes requests. A
     /// request that needs another takes the place of an idle one, or waits for
-    /// that of one that is closing. If all are in use it is refused with
+    /// that of one that is closing, or for a dial that it could share, were that
+    /// not from before a change of network, to end. If all are in use it is refused with
     /// [`PoolLimit::Connections`](crate::PoolLimit::Connections), as at
     /// [`Config::max_connections_per_host`](crate::Config::max_connections_per_host). At
     /// least 1. Each established blocking connection holds a system thread

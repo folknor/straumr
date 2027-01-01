@@ -1,5 +1,6 @@
 //! The peer and step of a connection failure.
-use super::*;
+use std::fmt;
+use straumr_dial::socket::DialError;
 /// Whom a dial was for. Through a proxy that is the origin only for a SOCKS proxy
 /// that leaves the lookup of its name to this host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

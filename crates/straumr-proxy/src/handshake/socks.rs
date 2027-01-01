@@ -1,11 +1,11 @@
 //! SOCKS 4/4a and SOCKS 5 handshakes.
-use crate::SocksReply;
-use crate::{
-    HandshakeError as Error, HandshakeResult as Result, Proxy, Target,
-    auth::{LoginVerdict, News},
-    handshake::Phase,
-    secret::SecretBuf,
-};
+use crate::auth::{LastVerdict, LoginVerdict};
+use crate::error::{HandshakeError as Error, HandshakeResult as Result};
+use crate::handshake::Phase;
+use crate::proxy::Proxy;
+use crate::secret::SecretBuf;
+use crate::socks::SocksReply;
+use crate::target::Target;
 use std::net::IpAddr;
 use url::Host;
 
@@ -17,7 +17,7 @@ impl Socks4 {
     pub fn new(
         proxy: &Proxy,
         target: &Target,
-        user: Option<&crate::auth::SocksUser>,
+        user: Option<&crate::credentials::SocksUser>,
     ) -> Result<(Self, Phase)> {
         let mut out = SecretBuf::default();
         out.push(&[4, 1]);
@@ -43,12 +43,12 @@ impl Socks4 {
             }
             (None, _) => {
                 return Err(Error::Invalid(
-                    crate::HandshakeInput::UnresolvedSocks4Target,
+                    crate::error::HandshakeInput::UnresolvedSocks4Target,
                 ));
             }
             _ => {
                 return Err(Error::Unsupported(
-                    crate::Incompatibility::Ipv6ThroughSocks4,
+                    crate::error::Incompatibility::Ipv6ThroughSocks4,
                 ));
             }
         };
@@ -77,12 +77,12 @@ impl Socks4 {
     pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
         self.reply.extend_from_slice(bytes);
         if self.reply[0] != 0 {
-            return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                crate::SocksViolation::NotAReply,
+            return Err(Error::Protocol(crate::error::ProxyViolation::Socks(
+                crate::error::SocksViolation::NotAReply,
             )));
         }
         if let Some(&code) = self.reply.get(1)
-            && let Err(reply) = crate::Socks4Reply::decode(code)
+            && let Err(reply) = crate::socks::Socks4Reply::decode(code)
         {
             heard.reply = Some(super::Reply::SocksDestination);
             return Err(Error::Socks(SocksReply::V4(reply)));
@@ -113,8 +113,8 @@ impl AddressType {
             1 => Ok(Self::V4),
             3 => Ok(Self::Name),
             4 => Ok(Self::V6),
-            _ => Err(Error::Protocol(crate::ProxyViolation::Socks(
-                crate::SocksViolation::AddressType,
+            _ => Err(Error::Protocol(crate::error::ProxyViolation::Socks(
+                crate::error::SocksViolation::AddressType,
             ))),
         }
     }
@@ -131,10 +131,10 @@ pub(super) struct Socks5 {
     request: SecretBuf,
     buf: Vec<u8>,
     address: Option<AddressType>,
-    pub news: News,
+    pub news: LastVerdict,
 }
 enum State {
-    Method(Option<crate::auth::SocksPassword>),
+    Method(Option<crate::credentials::SocksPassword>),
     Login,
     Reply,
 }
@@ -143,11 +143,11 @@ impl Socks5 {
     pub fn new(
         proxy: &Proxy,
         target: &Target,
-        login: Option<crate::auth::SocksPassword>,
+        login: Option<crate::credentials::SocksPassword>,
     ) -> Result<(Self, Phase)> {
         if proxy.scheme().resolves_locally() && target.ip().is_none() {
             return Err(Error::Invalid(
-                crate::HandshakeInput::UnresolvedSocks5Target,
+                crate::error::HandshakeInput::UnresolvedSocks5Target,
             ));
         }
         let methods = if login.is_some() {
@@ -162,7 +162,7 @@ impl Socks5 {
             request: Self::request(target)?,
             buf: Vec::new(),
             address: None,
-            news: News::none(),
+            news: LastVerdict::none(),
         };
         Ok((this, Phase::send(out)))
     }
@@ -188,7 +188,7 @@ impl Socks5 {
                 out.push(&[
                     AddressType::Name as u8,
                     u8::try_from(name.len())
-                        .map_err(|_| Error::Invalid(crate::HandshakeInput::TargetHost))?,
+                        .map_err(|_| Error::Invalid(crate::error::HandshakeInput::TargetHost))?,
                 ]);
                 out.push(name.as_bytes());
             }
@@ -218,8 +218,8 @@ impl Socks5 {
             _ => false,
         };
         if !known {
-            return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                crate::SocksViolation::NotAReply,
+            return Err(Error::Protocol(crate::error::ProxyViolation::Socks(
+                crate::error::SocksViolation::NotAReply,
             )));
         }
         let Some(&code) = self.buf.get(1) else {
@@ -240,8 +240,8 @@ impl Socks5 {
                 }
                 (NO_METHOD, _) => return Err(Error::AuthenticationRequired),
                 _ => {
-                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                        crate::SocksViolation::UnofferedLogin,
+                    return Err(Error::Protocol(crate::error::ProxyViolation::Socks(
+                        crate::error::SocksViolation::UnofferedLogin,
                     )));
                 }
             },
@@ -256,13 +256,13 @@ impl Socks5 {
                 self.connect()
             }
             State::Reply => {
-                if let Err(reply) = crate::Socks5Reply::decode(code) {
+                if let Err(reply) = crate::socks::Socks5Reply::decode(code) {
                     heard.reply = Some(super::Reply::SocksDestination);
                     return Err(Error::Socks(SocksReply::V5(reply)));
                 }
                 if self.buf.get(2).is_some_and(|&reserved| reserved != 0) {
-                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                        crate::SocksViolation::Reserved,
+                    return Err(Error::Protocol(crate::error::ProxyViolation::Socks(
+                        crate::error::SocksViolation::Reserved,
                     )));
                 }
                 if self.address.is_none()

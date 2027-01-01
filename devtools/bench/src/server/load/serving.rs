@@ -129,6 +129,7 @@ impl Serving {
 fn identity(common: &Common) -> Result<Acceptor, Failure> {
     let (leaf, key) = (read_fixture(&common.leaf)?, read_fixture(&common.key)?);
     Identity::from_der(vec![leaf], &key)
+        .map_err(io::Error::from)
         .and_then(Acceptor::new)
         .map_err(|e| format!("the server's identity: {e}"))
 }

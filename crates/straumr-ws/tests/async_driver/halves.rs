@@ -231,9 +231,10 @@ async fn test_async_split_observes_an_unfinished_flood_and_reunites() {
     }
     stream.set(|s| s.input = bytes);
     let limits = Limits::new().with_max_output(200);
-    let conn = Connection::server()
+    let conn = straumr_ws::ConnectionOptions::new()
         .with_limits(limits)
-        .with_keepalive(Keepalive::new().with_message_timeout(straumr_base::time::Timeout::Off));
+        .with_keepalive(Keepalive::new().with_message_timeout(straumr_base::time::Timeout::Off))
+        .server();
     let (mut recv, send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();
@@ -264,8 +265,9 @@ async fn test_async_split_observes_an_unfinished_flood_and_reunites() {
 async fn test_async_a_contender_is_not_a_transport_wake() {
     for change in [false, true] {
         let stream = Eager::default();
-        let conn = Connection::server()
-            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)))
+            .server();
         let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
             .unwrap()
             .split();
@@ -306,7 +308,9 @@ async fn test_async_a_contender_is_not_a_transport_wake() {
 async fn test_async_sink_contends_with_receive() {
     for peer_close in [false, true] {
         let stream = Eager::default();
-        let conn = Connection::server().with_limits(Limits::new().with_max_output(4));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_limits(Limits::new().with_max_output(4))
+            .server();
         let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
             .unwrap()
             .split();

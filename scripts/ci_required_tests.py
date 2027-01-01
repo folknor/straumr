@@ -70,23 +70,23 @@ REQUIRED = {
         "straumr-crypto cpu::tests::build_stays_within_sandy_bridge",
         "straumr-tls::system http::system_ureq_hostname_exemption",
         # epoll here.
-        "straumr-server streaming::park::tests::backends::native_backend",
+        "straumr-server blocking::park::tests::backends::native_backend",
         "straumr-sftp::suite openssh::a_key_opens_a_working_session",
     ],
     "darwin": EVERYWHERE + PEERS + VERIFIERS + [
         "straumr-pki system::macos::decision::status_codes_match_security_headers",
         # Only CFNetwork itself can say what an exception to the proxy covers.
-        "straumr-proxy system::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
+        "straumr-proxy pac::engine::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
         # Nowhere else is a PAC script in the settings read and run.
-        "straumr-proxy system::cfnetwork::tests::a_script_in_the_settings_is_asked",
-        "straumr-proxy system::cfnetwork::tests::a_text_script_without_an_end_runs_out_of_time",
+        "straumr-proxy system::macos::store::tests::a_script_in_the_settings_is_asked",
+        "straumr-proxy pac::engine::cfnetwork::tests::a_text_script_without_an_end_runs_out_of_time",
         # The Arm instructions themselves. Elsewhere the kernel runs over a model.
         "straumr-crypto cpu::tests::a_mac_has_every_token",
         "straumr-crypto hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
         "straumr-crypto hash::sha512::tests::every_kernel_matches_the_textbook_loop",
         "straumr-crypto hash::sha512::tests::dispatched_digest_at_every_level",
-        "straumr-server streaming::park::tests::backends::native_backend",
-        "straumr-server streaming::park::tests::parks_expires_notifies_and_stops",
+        "straumr-server blocking::park::tests::backends::native_backend",
+        "straumr-server blocking::park::tests::parks_expires_notifies_and_stops",
     ],
     "win32": EVERYWHERE + VERIFIERS + [
         "straumr-sftp::suite windows_openssh::closed_proxy_is_a_connection_failure",

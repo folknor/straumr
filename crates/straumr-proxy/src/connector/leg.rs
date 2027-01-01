@@ -1,14 +1,12 @@
 //! One connection of a handshake with a proxy.
 use super::{
-    attempt::{Attempt, AttemptProgress},
+    attempt::{AttemptProgress, RouteAttempt},
     tunnel::Inner,
 };
-use crate::{
-    Handshake, RouteError as Error, RouteStep,
-    drive::{Line, Progress, poll_drive},
-    error::RouteResult as Result,
-    logins::Permit,
-};
+use crate::drive::{Line, Progress, poll_drive};
+use crate::error::{RouteError as Error, RouteResult as Result, RouteStep};
+use crate::handshake::Handshake;
+use crate::logins::Permit;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     io,
@@ -18,7 +16,7 @@ use std::{
 
 /// Drive this leg until the tunnel opens or the proxy asks for a fresh connection.
 /// `admit` gets a permit if the login turns out to need one that is not there.
-pub(super) async fn negotiate<F: Future<Output = crate::HandshakeResult<Permit>>>(
+pub(super) async fn negotiate<F: Future<Output = crate::error::HandshakeResult<Permit>>>(
     io: &mut Inner,
     handshake: &mut Handshake,
     seen: &AttemptProgress,
@@ -45,7 +43,7 @@ pub(super) async fn negotiate<F: Future<Output = crate::HandshakeResult<Permit>>
 struct Leg<'a, 'c, F> {
     io: &'a mut Inner,
     cx: &'a mut Context<'c>,
-    attempt: &'a Attempt,
+    attempt: &'a RouteAttempt,
     seen: &'a AttemptProgress,
     permit: &'a mut Option<Permit>,
     admission: Pin<&'a mut F>,
@@ -60,11 +58,11 @@ fn broken(over_tls: bool) -> impl Fn(io::Error) -> Error {
         if over_tls {
             super::proxy_tls::failure(error, super::proxy_tls::Stage::Established)
         } else {
-            crate::HandshakeError::Io(error).into()
+            crate::error::HandshakeError::Io(error).into()
         }
     }
 }
-impl<F: Future<Output = crate::HandshakeResult<Permit>>> Line<Error> for Leg<'_, '_, F> {
+impl<F: Future<Output = crate::error::HandshakeResult<Permit>>> Line<Error> for Leg<'_, '_, F> {
     fn write(&mut self, bytes: &[u8], credentials: bool) -> Poll<Result<usize>> {
         if std::mem::replace(self.started, true) {
             self.attempt.go_on()?;
@@ -78,7 +76,9 @@ impl<F: Future<Output = crate::HandshakeResult<Permit>>> Line<Error> for Leg<'_,
             let permit = self
                 .permit
                 .as_mut()
-                .ok_or(crate::HandshakeError::Internal(crate::Invariant::LoginPlan))?;
+                .ok_or(crate::error::HandshakeError::Internal(
+                    crate::error::Invariant::LoginPlan,
+                ))?;
             permit.poll_send(write)
         } else {
             write()
@@ -115,7 +115,7 @@ impl<F: Future<Output = crate::HandshakeResult<Permit>>> Line<Error> for Leg<'_,
         }
         Poll::Ready(Ok(()))
     }
-    fn heard(&mut self, evidence: crate::Observation) -> Result<()> {
+    fn heard(&mut self, evidence: crate::handshake::Observation) -> Result<()> {
         *self.started = false;
         // Before anything else can fail or wait: other attempts have to know.
         if let Some(permit) = self.permit {

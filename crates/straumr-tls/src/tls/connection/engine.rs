@@ -114,6 +114,9 @@ impl Snapshot {
 
 /// What can be asked of a connection in every state, also when it has failed
 /// and there is no engine any more.
+///
+/// Nothing in here calls the application or drops what is its own, since this is asked outside of
+/// the steps of the session, which keep the application apart from the read around it.
 pub(super) trait Observed: Send {
     /// Appends what is queued for the peer to `out` (trading buffers into an
     /// empty `out`); returns the number of bytes.
@@ -136,6 +139,8 @@ pub(super) trait Observed: Send {
 
 /// One TLS engine as the facade sees it. Methods with a default are those
 /// only some versions or roles have; the default is what the others answer.
+/// Those that take `&self` are asked as those of [`Observed`] are, and do not call the
+/// application either.
 pub(super) trait SessionEngine: Observed {
     fn send(&mut self, app: &[u8]) -> Result<(), Error>;
     /// Only a client past version selection can go back into a client pool.
@@ -333,23 +338,21 @@ impl Running {
     }
 
     /// Takes wire bytes from the peer and processes every complete record.
-    /// Return the successor even on failure. Only it owns the authenticated
-    /// input and the output queued while processing this chunk.
-    pub(super) fn feed(self, wire: &[u8]) -> (Self, Result<(), Error>) {
-        let (mut started, wire) = match self {
-            Self::Opening(mut start) => match start.advance(wire) {
-                Ok(Some(started)) => (started, &[][..]),
-                waits => return (Self::Opening(start), waits.map(drop)),
+    pub(super) fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
+        let started = match self {
+            Self::Opening(start) => match start.advance(wire)? {
+                Some(started) => started,
+                None => return Ok(()),
             },
-            Self::Selected(started) => (started, wire),
+            Self::Selected(Started::Client13(engine)) => return read(engine, wire),
+            Self::Selected(Started::Client12(engine)) => return read(engine, wire),
+            Self::Selected(Started::Server13(engine)) => return read(engine, wire),
+            Self::Selected(Started::Server12(engine)) => return read(engine, wire),
         };
-        let result = match &mut started {
-            Started::Client13(engine) => read(engine, wire),
-            Started::Client12(engine) => read(engine, wire),
-            Started::Server13(engine) => read(engine, wire),
-            Started::Server12(engine) => read(engine, wire),
-        };
-        (Self::Selected(started), result)
+        // It has the input already. On a failure too it is the one that goes on: only it owns
+        // what was authenticated, and the output queued while processing this chunk.
+        *self = Self::Selected(started);
+        self.feed(&[])
     }
 }
 

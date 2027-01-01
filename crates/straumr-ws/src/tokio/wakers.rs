@@ -82,7 +82,6 @@ impl Wakers {
 
     pub(super) fn change(&self, rules: Keepalive, now: Duration) {
         let mut slots = self.lock();
-        // budget: fixed: at most one pending change, only on contention
         **slots.change.get_or_insert_with(|| Box::new((rules, now))) = (rules, now);
         slots.rearm = true;
         self.changed.store(true, Ordering::Release);

@@ -1,4 +1,4 @@
-use super::super::{Capacity, Event, PacScript, arm, gather};
+use super::super::{Capacity, Event, PacScript, arm};
 use super::*;
 use crate::{LookupError as Error, LookupResult as Result, PacScriptTuning, ScriptFailure, Target};
 use futures_lite::future::block_on;
@@ -6,6 +6,7 @@ use std::sync::{Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering
 #[cfg(test)]
 use std::time::Duration;
 use straumr_base::time::Timeout;
+use straumr_diagnostics::gather;
 use straumr_test_support::{HandClock, eventually};
 
 const SCRIPT_TIME: Duration = Duration::from_secs(60);
@@ -233,7 +234,7 @@ fn a_reply_that_is_too_late_is_drained() {
     let (to, from) = async_channel::bounded(1);
     let past = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::ZERO);
     let (answer, events) = gather(|| receive::<()>(&past, &from));
-    assert!(matches!(answer, Err(crate::answer::NoAnswer::Expired)) && events.is_empty());
+    assert!(matches!(answer, Err(crate::work::answer::NoAnswer::Expired)) && events.is_empty());
     let event = Event::ProxyPacShortage {
         loading: false,
         cause: Shortage::NameTimeout,

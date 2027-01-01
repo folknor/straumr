@@ -189,7 +189,9 @@ impl Party {
             SigningKey::MlDsa(key) => CertSigner::MlDsa(key),
             SigningKey::Ecdsa(key) => CertSigner::Ecdsa(key),
             SigningKey::Rsa(key) => CertSigner::Rsa(key),
-            SigningKey::External { .. } | SigningKey::Device { .. } => unreachable!(),
+            SigningKey::External { .. } | SigningKey::Device { .. } => {
+                panic!("a party has its key here")
+            }
         })
     }
 
@@ -285,7 +287,7 @@ impl Party {
             MlDsa(ParameterSet::MlDsa44) => 0x0904,
             MlDsa(ParameterSet::MlDsa65) => 0x0905,
             MlDsa(ParameterSet::MlDsa87) => 0x0906,
-            Ed25519 | X25519Key => unreachable!(),
+            Ed25519 | X25519Key => panic!("no handshake is signed with it"),
         }
     }
 }
@@ -933,7 +935,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
         }
         // The issuer itself, with a hash that handshakes do not have with this curve.
         let SigningKey::Ecdsa(key) = ca.key() else {
-            unreachable!()
+            panic!("the CA has an ECDSA key")
         };
         let prepared = good()
             .prepare(SignatureAlgorithm::Ecdsa(

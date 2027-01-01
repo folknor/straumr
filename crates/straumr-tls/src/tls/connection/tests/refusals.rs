@@ -504,14 +504,14 @@ fn a_verifier_that_cannot_check_is_told_from_one_that_refuses() {
             let error = result.unwrap_err();
             if checked {
                 let VerifierError::Refused(refusal) = &answer else {
-                    unreachable!()
+                    panic!("the answer is no refusal")
                 };
                 assert_eq!(error, Error::Certificate(refusal.clone()));
             } else {
                 assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
                 assert_eq!(error.certificate(), None);
                 let Error::VerifierUnavailable(unavailable) = &error else {
-                    unreachable!()
+                    panic!("the verifier was there")
                 };
                 // What it said stays to be had, but nothing in the chain of
                 // causes claims that the certificate was refused.
@@ -664,7 +664,7 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
         (A::BadCertificate.into(), false),
     ] {
         let VerifierError::Refused(said) = &answer else {
-            unreachable!()
+            panic!("the answer is no refusal")
         };
         for v in VERSIONS {
             for (identity, self_signed) in [(&own, true), (&renamed, false), (&ends.server, false)]

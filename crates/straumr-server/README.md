@@ -395,7 +395,7 @@ use straumr_server::{BodyLimit, Response, tls::{Acceptor, Identity}};
 use straumr_server::web::{App, blocking::Server, runtime};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
-let identity = Identity::self_signed(&["localhost"])?;
+let identity = Identity::self_signed_loopback(&["localhost"])?;
 print!("{}", identity.certificate_pem());
 let acceptor = Acceptor::new(identity)?;
 
@@ -418,9 +418,9 @@ server.tls(listener, acceptor, stop).await?;
 ```
 
 With `h2` the web servers offer HTTP/2 there, see below. Use `Identity::from_pem(chain, key)` for real certificates and
-`acceptor.set_identity(identity)` to reload them while running. It also takes a
-`straumr_tls::tls::Identity` whose key is in a device, and a `ServerIdentity`
-with a stapled response. To renew a staple, or the CRLs and roots for client
+`acceptor.set_identity(identity)` to reload them while running. An `Identity` is that
+of `straumr-tls`, so its key can also be in a device. `set_identity` takes a `ServerIdentity`
+with a stapled response too. To renew a staple, or the CRLs and roots for client
 certificates, take an `acceptor.snapshot()` first and hand the changed
 configuration to `acceptor.replace`, which refuses it if somebody else has
 changed the acceptor meanwhile. Without such a replacement,
@@ -589,7 +589,7 @@ std::thread::spawn(move || {
     // whatever the application or a library of its put there, line breaks included.
     for event in events {
         if let ListenerEvent::Failure { info, phase, cause: FailureCause::Application, error, .. } = event {
-            eprintln!("connection {:?}, {phase:?}: {}", info.id, WithCauses(&error));
+            eprintln!("connection {:?}, {phase:?}: {}", info.id, WithCauses(&*error));
         }
     }
 });

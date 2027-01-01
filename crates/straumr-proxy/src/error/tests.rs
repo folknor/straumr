@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     ConnectFailure as F, HandshakeError as H, LookupError as Error, RouteError as R, RouteTaken,
 };
+use straumr_dial::socket::DialError;
 
 #[test]
 fn reachability_for_route_selection_and_pac_fetches() {

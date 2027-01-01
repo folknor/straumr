@@ -1,6 +1,6 @@
 //! What the socket under the TLS with a proxy says of the proxy.
-use super::{attempt::Attempt, verdict::Reach};
-use crate::NetworkStream;
+use super::{attempt::RouteAttempt, verdict::Reach};
+use crate::network::NetworkStream;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     io,
@@ -14,8 +14,8 @@ pub(super) enum Stage {
     Opening,
     Established,
 }
-fn fault(e: &io::Error) -> crate::ProxyTlsFault {
-    use crate::ProxyTlsFault::*;
+fn fault(e: &io::Error) -> crate::error::ProxyTlsFault {
+    use crate::error::ProxyTlsFault::*;
     use straumr_tls::StreamFailure;
     match StreamFailure::of(e) {
         failure if failure.transport_loss() => Transport,
@@ -24,13 +24,13 @@ fn fault(e: &io::Error) -> crate::ProxyTlsFault {
     }
 }
 
-pub(super) fn failure(source: io::Error, stage: Stage) -> crate::RouteError {
+pub(super) fn failure(source: io::Error, stage: Stage) -> crate::error::RouteError {
     let fault = fault(&source);
     // After opening, an end of the transport interrupts the proxy protocol.
-    if matches!(stage, Stage::Established) && fault == crate::ProxyTlsFault::Transport {
-        crate::HandshakeError::Io(source).into()
+    if matches!(stage, Stage::Established) && fault == crate::error::ProxyTlsFault::Transport {
+        crate::error::HandshakeError::Io(source).into()
     } else {
-        crate::RouteError::ProxyTls { source, fault }
+        crate::error::RouteError::ProxyTls { source, fault }
     }
 }
 
@@ -43,7 +43,7 @@ pub(super) fn failure(source: io::Error, stage: Stage) -> crate::RouteError {
 pub(crate) struct Heard {
     pub(super) socket: NetworkStream,
     /// Set until the handshake ends.
-    pub(super) handshake: Option<Arc<Attempt>>,
+    pub(super) handshake: Option<Arc<RouteAttempt>>,
 }
 impl Heard {
     /// A handshake is polled once more after its time is up, to see whether the
@@ -123,10 +123,11 @@ impl AsyncWrite for Heard {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::verdict::{Evidence, Phase, cases::*},
+        super::verdict::{Evidence, WaitPhase, cases::*},
         *,
     };
-    use crate::{RouteError as Error, TlsPolicy};
+    use crate::RouteError as Error;
+    use straumr_dial::TlsPolicy;
 
     /// A bare connection reset is insufficient evidence.
     #[test]
@@ -192,7 +193,7 @@ mod tests {
             fault: fault(&source),
             source,
         };
-        let standing = at(Reach::Dialing, Phase::Network);
+        let standing = at(Reach::Dialing, WaitPhase::Network);
         assert_eq!(standing.evidence(&error), Evidence::Failed);
         assert!(standing.leaves_next(&error));
     }
@@ -200,9 +201,12 @@ mod tests {
     /// Another attempt can be judged by whoever the clock belongs to, while it is asked.
     #[test]
     fn the_first_byte_counts_before_the_clock_is_asked() {
-        use crate::{RouteStep, TimeLimit, connector::attempt::Plan, forward::Mode};
+        use crate::{
+            RouteStep, TimeLimit,
+            connector::{Mode, RoutePlan},
+        };
         use std::{sync::Mutex, time::Duration};
-        let mark = Arc::new(std::sync::OnceLock::<std::sync::Weak<Attempt>>::new());
+        let mark = Arc::new(std::sync::OnceLock::<std::sync::Weak<RouteAttempt>>::new());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (looks, reached) = (Arc::clone(&mark), Arc::clone(&seen));
         let clock = straumr_test_support::HandClock::asked(move |_| {
@@ -211,8 +215,8 @@ mod tests {
             }
         });
         let end = straumr_base::time::Cutoff::after(clock.handle(), Duration::from_secs(1));
-        let attempt = Arc::new(Attempt::new(
-            Plan {
+        let attempt = Arc::new(RouteAttempt::new(
+            RoutePlan {
                 end,
                 limit: TimeLimit::Connector,
                 mode: Mode::Tunnel,

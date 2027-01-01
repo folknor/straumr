@@ -34,6 +34,7 @@ numbers!(BINDINGS: BindingId);
 numbers!(HELPERS: HelperId);
 numbers!(WAITS: WaitId);
 numbers!(SCOPES: ScopeId);
+numbers!(TRANSPORTS: TransportId);
 
 /// Define a distinct wire number or position in the crate that owns it.
 #[macro_export]

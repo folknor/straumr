@@ -65,7 +65,7 @@ impl Crl<'_> {
             if !entry.serial.is_positive() {
                 return Err(Error::Malformed(Fault::SerialZero).into());
             }
-            if entry.revocation_date.unix_seconds() > self.this.unix_seconds() {
+            if entry.revocation_date.unix_second() > self.this.unix_second() {
                 return Err(IssueError::Validity);
             }
         }

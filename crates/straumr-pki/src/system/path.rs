@@ -211,12 +211,17 @@ fn about(server: &Server<'_>, reason: CertificateReason, cert: &[u8]) -> Certifi
 mod tests {
     use super::*;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+    use straumr_base::time::UnixSecond;
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::{Oid, encode_bit_string, encode_oid, encode_sequence};
 
     fn cert(signer: &CertSigner<'_>) -> Vec<u8> {
         let name = DistinguishedName::common_name("path");
-        let validity = Validity::new(Time::from_unix(0), Time::from_unix(9)).unwrap();
+        let validity = Validity::new(
+            Time::from_unix(UnixSecond::new(0)),
+            Time::from_unix(UnixSecond::new(9)),
+        )
+        .unwrap();
         let cert = Certificate::fixture_self_hosts(
             signer,
             &name,

@@ -12,37 +12,29 @@ mod load;
 mod names;
 mod place;
 
+use crate::error::{LookupError as Error, LookupResult as Result};
+use crate::matching::Meter;
+use crate::target::Target;
+use crate::work::Turn;
 #[cfg(any(test, not(target_os = "macos")))]
 use crate::work::{Allowance, Runner};
-use crate::{
-    LookupError as Error, LookupResult as Result, Target,
-    bypass::Prefix,
-    glob::{Meter, glob_within},
-    work::Turn,
-};
-use boa_engine::{
-    Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    Source as Code, error::EngineError, object::builtins::JsFunction,
-};
+use boa_engine::{Context, JsError, JsObject, JsString, JsValue, Source as Code};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     marker::PhantomData,
-    net::{IpAddr, Ipv4Addr, UdpSocket},
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, Sender},
-    },
+    sync::Arc,
 };
 
-use crate::answer::{NoAnswer, answer};
+use crate::error::ScriptFailure;
+#[cfg(any(test, not(target_os = "macos")))]
+use crate::error::WorkerFailure;
 use crate::model::ProxyPacShortage as Shortage;
 use crate::telemetry::Event;
-use crate::tuning::pac as limits;
-use crate::{ScriptFailure, WorkerFailure};
-use names::{NAMES, Names, Told, resolve, system::Found};
+use crate::tuning::{DateSources, Resolve, pac as limits};
+use names::Told;
 use straumr_base::time::Cutoff;
-use straumr_diagnostics::{gather, report};
+use straumr_diagnostics::report;
 
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -83,101 +75,28 @@ impl Capacity {
 struct Runtime {
     dates: Option<Arc<DateSources>>,
     clock: Arc<dyn straumr_base::time::Clock>,
-    tuning: crate::PacScriptTuning,
+    tuning: crate::tuning::PacScriptTuning,
     /// The system's, but in tests. It has no time limit.
     resolver: Arc<Resolve>,
     /// Also of the thread that a script gets after another one.
     capacity: &'static Capacity,
 }
-type Resolve = dyn Fn(&str) -> Found + Send + Sync;
-
 impl Default for Runtime {
     fn default() -> Self {
         Self {
             dates: None,
             clock: Arc::new(straumr_host::SystemClock),
-            tuning: crate::PacScriptTuning::default(),
+            tuning: crate::tuning::PacScriptTuning::default(),
             resolver: Arc::new(names::system::lookup),
             capacity: Capacity::of_runtime(),
         }
     }
 }
 
-pub use names::system::Unresolved as PacNameFailure;
-
-type Probe = dyn Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync;
-pub(super) type HostName = dyn Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync;
-
-/// External inputs of portable scripts. Defaults consult the host. Fetch
-/// lookups are separate from the DNS answers visible to JavaScript.
-#[derive(Clone, Default)]
-pub struct PacInputs {
-    dates: Option<Arc<DateSources>>,
-    dns: Option<Arc<Resolve>>,
-    probe: Option<Arc<Probe>>,
-    host: Option<Arc<HostName>>,
-    fetch: Option<Arc<dyn straumr_dial::Resolver>>,
-}
-impl std::fmt::Debug for PacInputs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PacInputs")
-            .field("dates", &self.dates.is_some())
-            .field("dns", &self.dns.is_some())
-            .field("probe", &self.probe.is_some())
-            .field("host", &self.host.is_some())
-            .field("fetch", &self.fetch.is_some())
-            .finish()
-    }
-}
-impl PacInputs {
-    /// Unix milliseconds and offset east of UTC in seconds at Unix seconds.
-    pub fn dates(
-        mut self,
-        millis: impl Fn() -> i64 + Send + Sync + 'static,
-        offset: impl Fn(i64) -> i32 + Send + Sync + 'static,
-    ) -> Self {
-        self.dates = Some(Arc::new(DateSources {
-            millis: Box::new(millis),
-            offset: Box::new(offset),
-        }));
-        self
-    }
-    pub fn dns(
-        mut self,
-        lookup: impl Fn(&str) -> std::result::Result<Vec<IpAddr>, PacNameFailure>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.dns = Some(Arc::new(lookup));
-        self
-    }
-    /// Choose the source for the supplied probe destination, without sending traffic.
-    pub fn probe(
-        mut self,
-        probe: impl Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync + 'static,
-    ) -> Self {
-        self.probe = Some(Arc::new(probe));
-        self
-    }
-    /// Qualified local name for domain discovery after the lease search.
-    pub fn hostname(
-        mut self,
-        host: impl Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync + 'static,
-    ) -> Self {
-        self.host = Some(Arc::new(host));
-        self
-    }
-    pub fn fetch_resolver(mut self, resolver: Arc<dyn straumr_dial::Resolver>) -> Self {
-        self.fetch = Some(resolver);
-        self
-    }
-}
-
 impl Runtime {
     fn configured(
         clock: Arc<dyn straumr_base::time::Clock>,
-        tuning: crate::PacScriptTuning,
+        tuning: crate::tuning::PacScriptTuning,
     ) -> Self {
         Self {
             clock,
@@ -191,11 +110,6 @@ impl Runtime {
             capacity: Capacity::of_runtime(),
         }
     }
-}
-
-struct DateSources {
-    millis: Box<dyn Fn() -> i64 + Send + Sync>,
-    offset: Box<dyn Fn(i64) -> i32 + Send + Sync>,
 }
 
 struct ScriptClock {
@@ -222,8 +136,6 @@ impl boa_engine::context::HostHooks for ScriptClock {
 mod functions;
 mod program;
 mod worker;
-use functions::FUNCTIONS;
-use program::load;
 #[cfg(test)]
 use worker::State;
 use worker::Worker;
@@ -264,7 +176,7 @@ impl PacScript {
         text: &str,
         timeout: straumr_base::time::Timeout,
         clock: Arc<dyn straumr_base::time::Clock>,
-        tuning: crate::PacScriptTuning,
+        tuning: crate::tuning::PacScriptTuning,
     ) -> Result<Self> {
         if tuning.inputs.host.is_some() || tuning.inputs.fetch.is_some() {
             return Err(Error::Script(ScriptFailure::DiscoveryInputs));
@@ -285,7 +197,7 @@ impl PacScript {
         text: &str,
         timeout: straumr_base::time::Timeout,
         clock: Arc<dyn straumr_base::time::Clock>,
-        tuning: crate::PacScriptTuning,
+        tuning: crate::tuning::PacScriptTuning,
         unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
         offset_seconds: impl Fn(i64) -> i32 + Send + Sync + 'static,
     ) -> Result<Self> {
@@ -299,8 +211,9 @@ impl PacScript {
         timeout: straumr_base::time::Timeout,
         runtime: Runtime,
     ) -> Result<Self> {
-        let text = crate::ScriptText::checked(text, crate::pac::Backend::Portable)
-            .ok_or(Error::Script(crate::ScriptFailure::TooLong))?;
+        let text =
+            crate::pac_source::ScriptText::checked(text, crate::pac_source::Backend::Portable)
+                .ok_or(Error::Script(crate::error::ScriptFailure::TooLong))?;
         crate::work::check_blocking(runtime.clock.as_ref())?;
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
         Ok(Self {
@@ -320,7 +233,7 @@ impl PacScript {
             let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
             // Those calls have as much time each, and more can get in between.
             let turn = async { Ok(self.shared.worker.enter().await) };
-            let late = Error::Script(crate::ScriptFailure::BudgetSpent);
+            let late = Error::Script(crate::error::ScriptFailure::BudgetSpent);
             let mut worker = futures_lite::future::block_on(budget.race(turn, late))?;
             worker.ask(target, &budget)
         })

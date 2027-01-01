@@ -301,7 +301,7 @@ fn the_system_misses_a_time_as_the_built_in_check_does() {
     let server = ServerConfig::builder(ServerPolicy::public(), identity)
         .build()
         .unwrap();
-    let late = || HandClock::dated(core::time::Duration::from_secs(253_402_300_800));
+    let late = || HandClock::dated(straumr_base::time::UnixSecond::new(253_402_300_800));
     for name in ["localhost", "elsewhere"] {
         let connect = |trust: Trust, clock| {
             let client = ClientConfig::builder(ClientPolicy::public(), trust)

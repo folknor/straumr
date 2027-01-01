@@ -1,7 +1,9 @@
 use super::*;
 #[cfg(feature = "tls")]
+use crate::blocking::source::Inbound;
+#[cfg(feature = "tls")]
 use crate::{Cancelled, clock::system};
-use crate::{InvalidSetting, blocking::endpoint::Security, streaming::body::ReadMode};
+use crate::{InvalidSetting, blocking::outlet::Plain, streaming::body::ReadMode};
 use std::net::TcpListener;
 use straumr_test_support::HandClock;
 
@@ -96,7 +98,7 @@ fn request_deadline_is_rejected_before_reading() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (socket, _) = listener.accept().unwrap();
-    let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
+    let socket = endpoint::Endpoint::Tcp(Arc::new(socket));
     let Err(error) = crate::streaming::drive::serve_connection(
         &socket,
         &app,
@@ -114,7 +116,7 @@ fn request_deadline_is_rejected_before_reading() {
 
 fn link(socket: std::net::TcpStream, cfg: &Config) -> Link<Transport> {
     Link {
-        stream: Transport::Plain(endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain)),
+        stream: Transport::Plain(Plain::new(endpoint::Endpoint::Tcp(Arc::new(socket)))),
         io: crate::blocking::transport::Conn::standalone(
             cfg.transport.clone(),
             cfg.transport.clocks.now(),
@@ -131,10 +133,7 @@ fn link(socket: std::net::TcpStream, cfg: &Config) -> Link<Transport> {
 fn takeover_waits_accumulate_until_all_is_taken_and_exclude_the_application() {
     waits_accumulate(|accepted, peer, _, cfg| {
         let link = link(accepted, cfg);
-        let Transport::Plain(socket) = &link.stream else {
-            unreachable!("just made")
-        };
-        let socket = socket.clone();
+        let socket = link.stream.endpoint();
         (link, socket, peer)
     });
 }
@@ -146,22 +145,22 @@ fn takeover_waits_over_tls_accumulate_until_all_is_taken() {
     use straumr_pki::RootCertStore;
     use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, Trust};
     waits_accumulate(|accepted, peer, clock, cfg| {
-        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
         let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
             .server_name("localhost")
             .build()
             .unwrap();
-        let security = Security::Tls(Acceptor::new(identity).unwrap());
-        let socket = endpoint::Endpoint::Tcp(Arc::new(accepted), security);
+        let inbound = Inbound::Tls(Arc::new(accepted), Acceptor::new(identity).unwrap());
+        let socket = inbound.endpoint();
         let connecting = std::thread::spawn(move || {
             let client = Connection::client(&client).unwrap();
             straumr_tls::TlsStream::new(peer, client).unwrap()
         });
-        let slot = Arc::new(Slot::register(socket.clone(), false, clock.handle()));
-        let life = crate::life::Life::attached(&cfg.transport, clock.time(), &slot);
-        let link = Link::open(&slot, crate::Admission::default(), life, cfg);
+        let unopened = Unopened::register(inbound, false, clock.handle());
+        let life = crate::life::Life::attached(&cfg.transport, clock.time(), unopened.slot());
+        let link = Link::open(unopened, crate::Admission::default(), life, cfg);
         let (link, _) = link.map_err(Failed::into_error).unwrap();
         // What it reads from here on is not looked into.
         (link, socket, connecting.join().unwrap().into_inner())
@@ -285,8 +284,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             true,
         );
         // The application has it on another thread.
-        let (reading, writing) =
-            crate::streaming::reports::Reading::new(Some(Arc::clone(&state.reports)));
+        let (reading, writing) = crate::reports::Reading::new(Some(Arc::clone(&state.reports)));
         let cell = ParkCell::default();
         let wire = Direct { link, cell: &cell };
         let mut conn = ServerConn::new();
@@ -368,11 +366,8 @@ fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_support::Peer
 /// Until the socket has something to read.
 fn arrives(body: &Borrowed) {
     let upload = body.lent.lock();
-    let socket = match &upload.as_ref().unwrap().link.stream {
-        Transport::Plain(endpoint::Endpoint::Tcp(socket, _)) => Arc::clone(socket),
-        _ => unreachable!("just made"),
-    };
-    let mut wait = [rustix::event::PollFd::new(&*socket, PollFlags::IN)];
+    let socket = upload.as_ref().unwrap().link.stream.endpoint();
+    let mut wait = [socket.poll_fd(PollFlags::IN)];
     let limit = rustix::event::Timespec {
         tv_sec: 60,
         tv_nsec: 0,
@@ -486,10 +481,10 @@ fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
     let peer = straumr_test_support::Peer::connect_with_buffer(addr, 1 << 16, limit);
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
-    let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
+    let inbound = Inbound::Plain(endpoint::Endpoint::Tcp(Arc::new(socket)));
     let (tx, events) = std::sync::mpsc::sync_channel(4);
     let sink = crate::EventSink::new(tx);
-    let mut slot = Slot::register(socket, false, crate::clock::system());
+    let mut slot = Slot::register(&inbound, false, crate::clock::system());
     slot.whose = crate::streaming::Whose {
         events: sink.weak(),
         ..slot.whose.clone()
@@ -499,6 +494,21 @@ fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
         _sink: sink,
     };
     (Arc::new(slot), heard, peer)
+}
+/// The link of one that is there without TLS.
+#[cfg(feature = "tls")]
+fn attached(slot: &Arc<Slot>, cfg: &Config) -> Link<Transport> {
+    Link {
+        stream: Transport::Plain(Plain::new(slot.socket().clone())),
+        io: crate::blocking::transport::Conn::attached(
+            cfg.transport.clone(),
+            cfg.transport.clocks.now(),
+            slot,
+        ),
+        patience: crate::streaming::quiet::Patience::of(cfg),
+        on_disconnect: cfg.on_disconnect,
+        ahead: Ahead::default(),
+    }
 }
 #[cfg(feature = "tls")]
 fn failures(heard: &Heard) -> Vec<(Phase, crate::FailureCause)> {
@@ -541,7 +551,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         let outbox = Outbox::new(
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
-            crate::life::Limits::listener(slot.handle(), Deadline::Never, system()),
+            crate::life::Limits::listener(Arc::clone(slot.hall()), Deadline::Never, system()),
             (usize::MAX, straumr_base::time::Timeout::Off),
         );
         let inner = Arc::clone(&cell);
@@ -607,7 +617,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         let outbox = Outbox::new(
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
-            crate::life::Limits::listener(slot.handle(), Deadline::Never, system()),
+            crate::life::Limits::listener(Arc::clone(slot.hall()), Deadline::Never, system()),
             (usize::MAX, straumr_base::time::Timeout::Off),
         );
         let output = Arc::clone(&outbox);
@@ -676,19 +686,11 @@ fn a_taken_socket_tracks_the_write_allowance() {
     use straumr_base::time::Timeout;
     let (slot, _events, _peer) = admitted();
     let cfg = Config::default();
-    let (link, _) = Link::open(
-        &slot,
-        crate::Admission::default(),
-        Life::attached(&cfg.transport, cfg.transport.clocks.now(), &slot),
-        &cfg,
-    )
-    .map_err(Failed::into_error)
-    .unwrap();
     let mut stream = Stream::new(
-        link,
+        attached(&slot, &cfg),
         crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
     );
-    let endpoint::Endpoint::Tcp(socket, _) = slot.socket() else {
+    let endpoint::Endpoint::Tcp(socket) = slot.socket() else {
         panic!("TCP listener")
     };
     let socket = socket2::SockRef::from(&**socket);
@@ -710,22 +712,12 @@ fn a_taken_socket_tracks_the_write_allowance() {
 #[cfg(feature = "tls")]
 #[test]
 fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
-    use crate::blocking::{listener::Fate, transport::Conn};
+    use crate::blocking::listener::Fate;
     let stream = || {
         let (slot, _events, peer) = admitted();
         let cfg = Config::default();
         let stream = Stream::new(
-            Link {
-                stream: Transport::Plain(slot.socket().clone()),
-                io: Conn::attached(
-                    cfg.transport.clone(),
-                    straumr_base::time::TimeBase::System.reading(Instant::now()),
-                    &slot,
-                ),
-                patience: crate::streaming::quiet::Patience::of(&cfg),
-                on_disconnect: cfg.on_disconnect,
-                ahead: Ahead::default(),
-            },
+            attached(&slot, &cfg),
             crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
         );
         (slot, stream, peer)
@@ -799,10 +791,10 @@ fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
 fn only_socket_readiness_counts_against_the_room_wait() {
     let now = Instant::now();
     for reason in [
-        Reason::Notified,
-        Reason::Looked,
-        Reason::Expired,
-        Reason::Stopping,
+        WakeReason::Notified,
+        WakeReason::Looked,
+        WakeReason::Expired,
+        WakeReason::Stopping,
     ] {
         let mut crowd = Crowd::default();
         assert!(crowd.waits(now, None));
@@ -810,9 +802,9 @@ fn only_socket_readiness_counts_against_the_room_wait() {
             assert!(crowd.waits(now, Some(reason)));
         }
         for _ in 0..VAIN_WAITS {
-            assert!(crowd.waits(now, Some(Reason::Ready)));
+            assert!(crowd.waits(now, Some(WakeReason::Ready)));
         }
-        assert!(!crowd.waits(now, Some(Reason::Ready)));
+        assert!(!crowd.waits(now, Some(WakeReason::Ready)));
     }
 }
 
@@ -822,20 +814,20 @@ fn a_socket_that_only_says_it_has_room_is_given_time() {
     let mut crowd = Crowd::default();
     // The first wait, and as many as may have sent part of a record.
     for _ in 0..=crate::tuning::streaming::VAIN_WAITS {
-        assert!(crowd.waits(now, Some(Reason::Ready)));
+        assert!(crowd.waits(now, Some(WakeReason::Ready)));
     }
     // Then every other time, for as long as nothing changes.
     for _ in 0..3 {
-        assert!(!crowd.waits(now, Some(Reason::Ready)));
+        assert!(!crowd.waits(now, Some(WakeReason::Ready)));
         now += endpoint::PACE;
-        assert!(crowd.waits(now, Some(Reason::Ready)));
+        assert!(crowd.waits(now, Some(WakeReason::Ready)));
     }
     // It was full in earnest.
     now += endpoint::PACE;
     for _ in 0..=crate::tuning::streaming::VAIN_WAITS {
-        assert!(crowd.waits(now, Some(Reason::Ready)));
+        assert!(crowd.waits(now, Some(WakeReason::Ready)));
     }
-    assert!(!crowd.waits(now, Some(Reason::Ready)));
+    assert!(!crowd.waits(now, Some(WakeReason::Ready)));
 }
 
 /// Only a look after a turn of the application's in which it could see what

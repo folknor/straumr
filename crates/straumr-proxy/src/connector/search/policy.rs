@@ -1,21 +1,27 @@
 //! Resolver precedence and budgets. Only the scheduler owns futures and alarms.
-use super::{Arc, Candidate, ConnectError, Error, FailedRoute, Plan, Share, Start};
+use super::Start;
+use crate::connector::{
+    attempt::{RoutePlan, Share},
+    choice::RouteCandidate,
+};
+use crate::error::{ConnectError, FailedRoute, RouteError as Error};
+use std::sync::Arc;
 
 pub(super) struct Allocation<'a> {
-    pub plan: Plan,
-    pub candidate: Candidate<'a>,
+    pub plan: RoutePlan,
+    pub candidate: RouteCandidate<'a>,
     pub order: Start,
     pub share: Option<Share>,
 }
 pub(super) struct Policy<'a> {
-    waiting: Vec<Candidate<'a>>,
+    waiting: Vec<RouteCandidate<'a>>,
     count: usize,
     begun: usize,
     tried: Vec<(Start, FailedRoute)>,
     pub decided: Option<Start>,
 }
 impl<'a> Policy<'a> {
-    pub fn new(order: Vec<Candidate<'a>>) -> Self {
+    pub fn new(order: Vec<RouteCandidate<'a>>) -> Self {
         Self {
             count: order.len(),
             waiting: order,
@@ -30,10 +36,10 @@ impl<'a> Policy<'a> {
     pub fn pending(&self) -> bool {
         !self.waiting.is_empty()
     }
-    pub fn stop_at(&self, limit: &Plan, now: straumr_base::time::Reading) -> Plan {
+    pub fn stop_at(&self, limit: &RoutePlan, now: straumr_base::time::Reading) -> RoutePlan {
         limit.share(now, self.count)
     }
-    pub fn next(&mut self) -> Option<(Start, Candidate<'a>)> {
+    pub fn next(&mut self) -> Option<(Start, RouteCandidate<'a>)> {
         if !self.pending() {
             return None;
         }
@@ -43,7 +49,7 @@ impl<'a> Policy<'a> {
     }
     pub fn allocate(
         &mut self,
-        limit: &Plan,
+        limit: &RoutePlan,
         now: straumr_base::time::Reading,
     ) -> Option<Allocation<'a>> {
         let plan = match self.decided {
@@ -64,7 +70,7 @@ impl<'a> Policy<'a> {
             share,
         })
     }
-    pub fn unstarted(&mut self, candidate: Candidate<'a>) {
+    pub fn unstarted(&mut self, candidate: RouteCandidate<'a>) {
         if self.decided.is_some() {
             self.waiting.clear();
         } else {
@@ -95,7 +101,7 @@ impl<'a> Policy<'a> {
             .unwrap_or(last);
         let (_, failed) = self.tried.remove(index);
         Some(ConnectError::new(
-            crate::ConnectFailure::Route(failed),
+            crate::error::ConnectFailure::Route(failed),
             Arc::new(self.failures()),
         ))
     }

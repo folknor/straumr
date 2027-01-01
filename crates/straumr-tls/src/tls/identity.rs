@@ -10,6 +10,8 @@ use crate::signature_registry::{
 use crate::x509::Certificate;
 #[cfg(test)]
 use crate::x509::Fault;
+#[cfg(test)]
+use straumr_base::time::UnixSecond;
 use straumr_pki::IdentityIndex;
 use straumr_pki::StapledCrl;
 use straumr_pki::local::{LocalChain, LocalError, ShownChain};
@@ -20,6 +22,8 @@ use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::RsaPrivateKey;
 
+mod loading;
+pub use loading::SelfSignedError;
 pub(in crate::tls) mod signing;
 
 /// A signing key for the local endpoint (server certificate signing, or
@@ -161,6 +165,16 @@ pub enum IdentityError {
         index: crate::tls::IdentityIndex,
         cause: crate::x509::Error,
     },
+    /// A certificate of the text for [`Identity::from_pem`], counted from the leaf at zero, is
+    /// damaged or of another kind.
+    CertificatePem {
+        index: crate::tls::IdentityIndex,
+        cause: straumr_crypto::der::PemError,
+    },
+    /// The private key for [`Identity::from_pem`] or [`Identity::from_der`] cannot be read.
+    PrivateKey(straumr_crypto::keys::PrivateKeyError),
+    /// That key can be read, and is of a kind that signs nothing.
+    KeyKind(NotSigningKey),
     /// This certificate of the [`Identity`] is signed with SHA-1, MD5 or something older, and
     /// not by itself. That it did is known only if this crate can check it, which of these it
     /// can for RSA with SHA-1 alone. A root can always be left out. A server may not send one to clients that do not ask for it (RFC 8446
@@ -197,6 +211,11 @@ impl core::fmt::Display for IdentityError {
             IdentityError::Certificate { index, .. } => {
                 return write!(f, "certificate {index} of the identity cannot be read");
             }
+            IdentityError::CertificatePem { index, .. } => {
+                return write!(f, "certificate {index} of the identity is no PEM");
+            }
+            IdentityError::PrivateKey(_) => "the private key of the identity cannot be read",
+            IdentityError::KeyKind(_) => "the private key of the identity cannot be used",
             IdentityError::WeakSignature { index } => {
                 return write!(
                     f,
@@ -222,6 +241,9 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Certificate { cause, .. } | Self::SignerKey(cause) => Some(cause),
+            Self::CertificatePem { cause, .. } => Some(cause),
+            Self::PrivateKey(cause) => Some(cause),
+            Self::KeyKind(cause) => Some(cause),
             _ => None,
         }
     }
@@ -643,7 +665,13 @@ impl Identity {
         use crate::x509::{Time, Validity};
         Certificate::from_der(chain[0].clone())
             .map(|cert| cert.validity())
-            .unwrap_or_else(|_| Validity::new(Time::from_unix(0), Time::from_unix(0)).unwrap())
+            .unwrap_or_else(|_| {
+                Validity::new(
+                    Time::from_unix(UnixSecond::new(0)),
+                    Time::from_unix(UnixSecond::new(0)),
+                )
+                .unwrap()
+            })
     }
 }
 
@@ -806,7 +834,11 @@ mod tests {
         algorithm: &[u8],
         sign: impl Fn(&[u8]) -> Vec<u8>,
     ) -> Vec<u8> {
-        let validity = Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap();
+        let validity = Validity::new(
+            Time::from_unix(UnixSecond::new(1)),
+            Time::from_unix(UnixSecond::new(2)),
+        )
+        .unwrap();
         let name = DistinguishedName::common_name("assembled").to_der();
         let tbs = build_tbs_raw(1, &name, &name, &validity, spki, algorithm, extensions).unwrap();
         let signature = encode_bit_string(&sign(&tbs));
@@ -984,7 +1016,11 @@ mod tests {
             Ok(straumr_pki::issue::Profile::from_extensions(
                 &DistinguishedName::new(),
                 &AnyPublicKey::Ecdsa(key.public_key()),
-                &Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap(),
+                &Validity::new(
+                    Time::from_unix(UnixSecond::new(1)),
+                    Time::from_unix(UnixSecond::new(2)),
+                )
+                .unwrap(),
                 1,
                 &[names],
             )),

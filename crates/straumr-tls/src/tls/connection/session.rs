@@ -9,17 +9,84 @@ use crate::tls::AlertOutcome;
 use alloc::boxed::Box;
 
 use alloc::vec::Vec;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use straumr_base::ambient::foreign;
+use straumr_base::panics::{contain, run_both};
 use straumr_base::wipe::Bytes;
 
 use super::super::conn::{CloseState, drain_into};
-use super::super::error::{AlertDescription, Error};
+use super::super::error::{AlertDescription, Error, InternalFault};
+use super::super::identity::Broker;
+use super::super::signer::{SignOp, SignProgress};
 use super::engine::{EngineReport, Observed, Running, SessionEngine};
+use super::{ConfigRng, Step};
 
-type Operation = Option<Box<dyn crate::tls::signer::SignOp>>;
-
+/// The engine, and beside it what else is of the application or calls it. All of that runs, and is
+/// let go of, in [`Session::transition`] or in the drop of the session, and nowhere else.
 struct Live {
     engine: Running,
-    op: Operation,
+    op: Option<Box<dyn SignOp>>,
+    broker: Broker,
+    /// For the signer. The engine has its own.
+    entropy: ConfigRng,
+}
+
+impl Live {
+    /// Starts an operation of the signer or goes on with it, and applies the signature.
+    fn sign(&mut self) -> Result<Option<Step>, Error> {
+        if self.op.is_none() {
+            let Broker::Device(signer) = &self.broker else {
+                return Err(InternalFault::SigningMode.into());
+            };
+            let (scheme, message) = self
+                .engine
+                .get()
+                .pending_signature()
+                .ok_or(InternalFault::HandshakeState)?;
+            self.op = Some(signer.start_sign(scheme, message, &self.entropy)?);
+        }
+        let device = self.op.as_mut().ok_or(InternalFault::HandshakeState)?;
+        match device.resume()? {
+            SignProgress::Pending => Ok(Some(Step::WantSigner(device.readiness()))),
+            SignProgress::Done(signature) => {
+                self.engine.get_mut().provide_signature(&signature)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The operation goes before the signer that it may still ask to take down a prompt. If one of
+    /// these panics, the others go all the same, and the first panic goes on.
+    fn let_go(self) {
+        let Self {
+            engine,
+            op,
+            broker,
+            entropy,
+        } = self;
+        run_both(
+            || drop(engine),
+            || run_both(|| drop(op), || run_both(|| drop(broker), || drop(entropy))),
+        );
+    }
+}
+
+/// What a step leaves behind.
+enum After<T> {
+    /// The session goes on.
+    Live(T),
+    /// It has ended.
+    Over(T),
+}
+impl<T> After<Result<T, Error>> {
+    /// An error ends the session.
+    fn of(done: Result<T, Error>) -> Self {
+        if done.is_ok() {
+            Self::Live(done)
+        } else {
+            Self::Over(done)
+        }
+    }
 }
 
 pub(super) struct Session {
@@ -31,11 +98,13 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(start: crate::tls::conn::Start) -> Self {
+    pub(super) fn new(start: crate::tls::conn::Start, broker: Broker, entropy: ConfigRng) -> Self {
         Self {
             state: Some(Live {
                 engine: Running::Opening(Box::new(start)),
                 op: None,
+                broker,
+                entropy,
             }),
             remains: Remains::default(),
         }
@@ -53,8 +122,11 @@ impl Session {
             .ok_or(Error::InappropriateState)
     }
 
-    pub(super) fn signing_active(&self) -> bool {
-        self.state.as_ref().is_some_and(|live| live.op.is_some())
+    /// Whether the caller has to supply the signature, which [`sign`](Self::sign) cannot do.
+    pub(super) fn signs_by_hand(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|live| live.broker.automatic().is_err())
     }
 
     /// What can be asked in every state.
@@ -72,37 +144,62 @@ impl Session {
         }
     }
 
-    /// A panic can drop the engine without passing through end(). Remember only
-    /// what was complete on entry, before the step can change the handshake.
-    fn take(&mut self) -> Option<Live> {
-        let live = self.state.take()?;
-        self.remains.complete = live.engine.get().is_handshake_complete();
-        Some(live)
+    /// The only way to change a live session. `None` if it has ended.
+    ///
+    /// The signer, the verifier, the key log and the source of randomness of the application run in
+    /// here, and its destructors. An engine has nothing to do with a transport, so none of that is a
+    /// part of the read or write that drives it: it has none of the bounds of that call, and what
+    /// it says of another stream is not taken for this one.
+    ///
+    /// The state is out of the session meanwhile. After a panic it is dropped and not left half way
+    /// for whoever catches that, and only the fact that the handshake was complete before the step
+    /// survives. What remains of a session that ends is in its place before the state is dropped, and so
+    /// is the engine of one that goes on before its operation is. What an engine drops in the middle of
+    /// a step is a part of the step, with its panic.
+    fn transition<T>(&mut self, step: impl FnOnce(&mut Live) -> After<T>) -> Option<T> {
+        if !self.is_live() {
+            return None;
+        }
+        foreign(|| {
+            let mut live = self.state.take()?;
+            self.remains.complete = live.engine.get().is_handshake_complete();
+            // panic: goes on, once the session is over.
+            let done = catch_unwind(AssertUnwindSafe(|| match step(&mut live) {
+                After::Live(done) => {
+                    // Nobody needs an operation whose signature was given or withdrawn.
+                    let pending = live.engine.get().pending_signature().is_some();
+                    let retired = if pending { None } else { live.op.take() };
+                    (done, Ok(retired))
+                }
+                After::Over(done) => (done, Err(Remains::of(live.engine.get_mut()))),
+            }));
+            match done {
+                Ok((done, Ok(retired))) => {
+                    self.state = Some(live);
+                    drop(retired);
+                    Some(done)
+                }
+                Ok((done, Err(remains))) => {
+                    self.remains = remains;
+                    live.let_go();
+                    Some(done)
+                }
+                Err(panic) => {
+                    contain(|| live.let_go());
+                    // panic: goes on.
+                    resume_unwind(panic)
+                }
+            }
+        })
     }
 
     /// Does what cannot be resumed if it fails part way. An error ends the session.
-    ///
-    /// The engine is out of the session meanwhile. The caller's verifier, key log and
-    /// source of randomness run in here, and if one of them panics, the engine is dropped
-    /// and not left half way for whoever catches that. Only prior handshake completion survives.
     pub(super) fn advance<T>(
         &mut self,
-        step: impl FnOnce(Running, &mut Operation) -> (Running, Result<T, Error>),
+        step: impl FnOnce(&mut Running) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let Live { engine, mut op } = self.take().ok_or(Error::InappropriateState)?;
-        let (engine, done) = step(engine, &mut op);
-        if done.is_ok() {
-            // Restore the engine before dropping a completed or cancelled
-            // operation. Its destructor can panic.
-            let pending = engine.get().pending_signature().is_some();
-            self.state = Some(Live {
-                engine,
-                op: if pending { op.take() } else { None },
-            });
-        } else {
-            self.end(engine);
-        }
-        done
+        self.transition(|live| After::of(step(&mut live.engine)))
+            .ok_or(Error::InappropriateState)?
     }
 
     /// A refusal before sealing preserves both the engine and any pending signer.
@@ -112,64 +209,77 @@ impl Session {
         write: impl FnOnce(&mut dyn SessionEngine) -> Result<(), Error>,
     ) -> Result<(), Error> {
         use crate::tls::Disposition;
-        self.advance(|mut engine, _| {
-            let result = write(engine.get_mut());
-            let outcome = match result {
+        self.transition(|live| {
+            let engine = live.engine.get_mut();
+            match write(engine) {
                 Err(error) if error.disposition() != Disposition::Unchanged => {
-                    engine.get_mut().abort(error.alert());
-                    Err(error)
+                    engine.abort(error.alert());
+                    After::Over(Err(error))
                 }
-                refused_or_done => Ok(refused_or_done),
-            };
-            (engine, outcome)
-        })?
+                refused_or_done => After::Live(refused_or_done),
+            }
+        })
+        .ok_or(Error::InappropriateState)?
     }
 
-    /// Run the device callbacks and apply the signature with the engine out of the
-    /// session. A panic in the caller's code cannot leave a half-run operation to
-    /// resume. On an ordinary error the peer gets one alert before the engine goes.
-    pub(super) fn signing<T>(
-        &mut self,
-        step: impl FnOnce(&mut dyn SessionEngine, &mut Operation) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        self.advance(|mut engine, op| {
-            let result = step(engine.get_mut(), op);
-            if let Err(error) = &result {
-                engine.get_mut().abort(error.alert());
+    /// Asks the signer of the application, and applies what it signed. What the caller has to
+    /// wait for, if the signature is not there yet.
+    pub(super) fn sign(&mut self) -> Result<Option<Step>, Error> {
+        self.signing(Live::sign)
+    }
+
+    /// Applies a signature that the caller supplies. An operation of the signer has nothing left
+    /// to deliver then.
+    pub(super) fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
+        self.signing(|live| live.engine.get_mut().provide_signature(signature))
+    }
+
+    /// On an error the peer gets one alert before the engine goes.
+    fn signing<T>(&mut self, step: impl FnOnce(&mut Live) -> Result<T, Error>) -> Result<T, Error> {
+        self.transition(|live| {
+            let done = step(live);
+            if let Err(error) = &done {
+                live.engine.get_mut().abort(error.alert());
             }
-            (engine, result)
+            After::of(done)
         })
+        .ok_or(Error::InappropriateState)?
     }
 
     /// Ends the session with a fatal alert. Nothing happens if it has ended.
     pub(super) fn abort(&mut self, description: AlertDescription) {
-        if let Some(Live {
-            mut engine,
-            op: _op,
-        }) = self.take()
-        {
-            engine.get_mut().abort(description);
-            self.end(engine);
-        }
+        self.transition(|live| {
+            live.engine.get_mut().abort(description);
+            After::Over(())
+        });
     }
 
     /// Ends the session and tells nobody. What was queued stays. Nothing happens if it has ended.
     pub(super) fn forget(&mut self) {
-        if let Some(Live { engine, op: _op }) = self.take() {
-            self.end(engine);
-        }
+        self.transition(|_| After::Over(()));
     }
+}
 
-    /// What remains is in its place before the engine is dropped: that can run
-    /// destructors of the caller, which may panic.
-    fn end(&mut self, mut engine: Running) {
-        self.remains = Remains::of(engine.get_mut());
-        drop(engine);
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(live) = self.state.take() {
+            foreign(|| {
+                if std::thread::panicking() {
+                    contain(|| live.let_go());
+                } else {
+                    live.let_go();
+                }
+            });
+        }
     }
 }
 
 #[cfg(test)]
 impl Session {
+    pub(super) fn signing_active(&self) -> bool {
+        self.state.as_ref().is_some_and(|live| live.op.is_some())
+    }
+
     /// The engine that the hello of the peer selected.
     pub(super) fn selected(&mut self) -> Result<&mut crate::tls::conn::Started, Error> {
         match &mut self.state {

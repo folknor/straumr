@@ -4,7 +4,7 @@
 //!
 //! ```
 //! use std::{net::{TcpListener, TcpStream}, thread};
-//! use straumr_ws::{CloseCode, Error, Message, blocking::{self, TimedSocket}};
+//! use straumr_ws::{CloseCode, Destination, Error, Message, blocking::{self, TimedSocket}};
 //!
 //! let listener = TcpListener::bind("127.0.0.1:0")?;
 //! let addr = listener.local_addr()?;
@@ -20,7 +20,8 @@
 //! });
 //!
 //! let stream = TimedSocket::new(TcpStream::connect(addr)?)?;
-//! let mut ws = blocking::connect(stream, &addr.to_string(), "/")?;
+//! let addr = addr.to_string();
+//! let mut ws = blocking::connect(stream, Destination::new(&addr, "/")?)?;
 //! ws.send_text("hello")?;
 //! assert_eq!(ws.read()?, Message::Text("hello".into()));
 //! ws.close(CloseCode::NORMAL)?;
@@ -92,7 +93,7 @@
 //! ## Timers
 //!
 //! The [`Keepalive`], the time to close and the
-//! [write timeout](Connection::with_write_timeout) run while a call waits. A
+//! [write timeout](crate::ConnectionOptions::with_write_timeout) run while a call waits. A
 //! [`read`](WebSocket::read) sends its Pings and goes on waiting, and none of them needs a timeout
 //! on the stream. A read timeout is for a call that is to return before anything comes. A Ping
 //! that goes out does not start it over. Bytes that come do, also if they are no message yet.
@@ -126,7 +127,7 @@
 //! to the stream, though a TLS stream may still send what it took before, and `shutdown` tries
 //! once to end the output if all of it was taken;
 //! [`read`](WebSocket::read) drops messages and looks only for the peer's
-//! Close, within [`Limits::close_search`](crate::Limits::close_search). A stream that cannot be
+//! Close, within its [search](crate::ConnectionOptions::with_close_search). A stream that cannot be
 //! interrupted, see [Timers](self#timers), can go on waiting past it.
 //!
 //! Messages leave in order. A Close queued behind data that the peer does
@@ -147,7 +148,7 @@
 //!
 //! [`read`](WebSocket::read) writes the automatic replies (a Pong, the Close
 //! echo). A peer that does not read makes that write wait, as any write
-//! does: give the connection a [write timeout](Connection::with_write_timeout) if the peer
+//! does: give the connection a [write timeout](crate::ConnectionOptions::with_write_timeout) if the peer
 //! is not trusted. A reply
 //! that cannot be written never costs a message already received.
 
@@ -168,15 +169,12 @@ use straumr_host::{
     },
 };
 
-use crate::{
-    AcceptPolicy, ClientHandshake, Connection,
-    driver::{
-        Attempts, Goodbye, OutputOp, ReadFeedback, ReadPlan, Request, Session, Step, Suspension,
-    },
-    error::Error,
-    keepalive::Keepalive,
-    message::{Message, Received},
+use crate::driver::{
+    Attempts, Error, Goodbye, OutputOp, ReadFeedback, ReadPlan, Request, Session, Step, Suspension,
 };
+use crate::engine::{Connection, Keepalive, Message, Received};
+use crate::opening::client::ClientHandshake;
+use crate::opening::server::AcceptPolicy;
 
 #[cfg(feature = "dial")]
 pub use crate::dial::blocking::{Blocking, Dialled, dial};
@@ -197,7 +195,7 @@ pub use straumr_host::stream::Punctual;
 pub struct WebSocket<S: BoundedIo> {
     stream: S,
     driver: Session,
-    start: crate::keepalive::Epoch,
+    start: crate::driver::epoch::Epoch,
     clock: Arc<dyn Clock>,
 }
 
@@ -264,7 +262,7 @@ impl<S: BoundedIo> WebSocket<S> {
     pub(crate) fn opened(stream: S, driver: Session, clock: Arc<dyn Clock>) -> Self {
         Self {
             stream,
-            start: crate::keepalive::Epoch::new(
+            start: crate::driver::epoch::Epoch::new(
                 &driver.phase.conn,
                 straumr_base::time::now(clock.as_ref()),
             ),
@@ -365,7 +363,7 @@ impl<S: BoundedIo> WebSocket<S> {
 
     fn enqueue(
         &mut self,
-        send: impl FnOnce(&mut Connection) -> Result<(), crate::SendRefusal>,
+        send: impl FnOnce(&mut Connection) -> Result<(), crate::engine::SendRefusal>,
     ) -> Result<(), Error> {
         let now = self.elapsed();
         self.driver.sendable(now)?;
@@ -377,14 +375,14 @@ impl<S: BoundedIo> WebSocket<S> {
     /// # Errors
     ///
     /// As [`Self::send`] at admission, before transport I/O.
-    pub fn feed<'a>(&mut self, item: impl Into<crate::Outgoing<'a>>) -> Result<(), Error> {
+    pub fn feed<'a>(&mut self, item: impl Into<crate::engine::Outgoing<'a>>) -> Result<(), Error> {
         let item = item.into();
-        self.enqueue(|conn| conn.queue(&item))
+        self.enqueue(|conn| conn.send(item))
     }
 
     fn queue(
         &mut self,
-        send: impl FnOnce(&mut Connection) -> Result<(), crate::SendRefusal>,
+        send: impl FnOnce(&mut Connection) -> Result<(), crate::engine::SendRefusal>,
     ) -> Result<(), Error> {
         self.enqueue(send)?;
         self.pump(
@@ -465,7 +463,7 @@ impl<S: BoundedIo> WebSocket<S> {
     /// # Examples
     ///
     /// See the [module](self).
-    pub fn send<'a>(&mut self, item: impl Into<crate::Outgoing<'a>>) -> Result<(), Error> {
+    pub fn send<'a>(&mut self, item: impl Into<crate::engine::Outgoing<'a>>) -> Result<(), Error> {
         self.feed(item)?;
         self.pump(
             &mut Attempts::blocking(self.stream.bounded()),
@@ -514,7 +512,10 @@ impl<S: BoundedIo> WebSocket<S> {
     /// assert_eq!(ws.get_ref().get_ref(), &[0x88, 0x02, 0x03, 0xE8]);
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
-    pub fn close<'a>(&mut self, frame: impl Into<crate::CloseFrame<'a>>) -> Result<(), Error> {
+    pub fn close<'a>(
+        &mut self,
+        frame: impl Into<crate::engine::CloseFrame<'a>>,
+    ) -> Result<(), Error> {
         let frame = frame.into();
         self.driver.sendable(self.elapsed())?;
         self.pump(
@@ -675,7 +676,7 @@ impl<S: Punctual> WebSocket<S> {
     /// #     assert_eq!(ws.read().unwrap(), straumr_ws::Message::text("last words"));
     /// #     ws.shutdown().unwrap();
     /// # });
-    /// let mut ws = blocking::connect(TimedSocket::new(TcpStream::connect(&addr)?)?, &addr, "/")?;
+    /// let mut ws = blocking::connect(TimedSocket::new(TcpStream::connect(&addr)?)?, straumr_ws::Destination::new(&addr, "/")?)?;
     /// ws.send_text("last words")?;
     /// ws.shutdown()?;
     /// # server.join().unwrap();
@@ -795,8 +796,8 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
     assert_eq!(
         error.interruption(),
         Some(crate::Interruption {
-            resume: crate::Resume::RetryRead,
-            cause: crate::InterruptionCause::Deferred
+            resume: crate::driver::Resume::RetryRead,
+            cause: crate::driver::InterruptionCause::Deferred
         })
     );
     assert!(matches!(error, Error::Io(e) if matches!(after_write(&e), AfterWrite::Deferred)));
@@ -839,7 +840,7 @@ fn a_deferral_between_both_directions_ends_the_call() {
         let error = ws.read().unwrap_err();
         assert_eq!(
             error.interruption().map(|why| why.cause),
-            Some(crate::InterruptionCause::Deferred)
+            Some(crate::driver::InterruptionCause::Deferred)
         );
         assert_eq!(ws.get_ref().1, straumr_host::stream::Budget::LIMIT);
     }
@@ -893,8 +894,8 @@ fn interrupted_output_yields_without_losing_the_frame() {
         assert_eq!(
             error.interruption(),
             Some(crate::Interruption {
-                resume: crate::Resume::FlushAccepted,
-                cause: crate::InterruptionCause::Deferred
+                resume: crate::driver::Resume::FlushAccepted,
+                cause: crate::driver::InterruptionCause::Deferred
             })
         );
         assert!(matches!(error, Error::Io(e) if matches!(after_write(&e), AfterWrite::Deferred)));
@@ -902,7 +903,10 @@ fn interrupted_output_yields_without_losing_the_frame() {
         assert_eq!(ws.get_ref().sent.len(), if flush { 3 } else { 0 });
         ws.get_mut().calls = 0;
         assert!(matches!(
-            ws.both_ways(&mut Attempts::blocking(false), false),
+            ws.both_ways(
+                &mut Attempts::blocking(false),
+                straumr_host::stream::Look::BothWays
+            ),
             Next::Interrupted
         ));
         ws.get_mut().resume = true;
@@ -928,8 +932,8 @@ fn interrupted_end_of_output_can_be_resumed() {
     assert_eq!(
         error.interruption(),
         Some(crate::Interruption {
-            resume: crate::Resume::Teardown,
-            cause: crate::InterruptionCause::Deferred
+            resume: crate::driver::Resume::Teardown,
+            cause: crate::driver::InterruptionCause::Deferred
         })
     );
     ws.shutdown_with(|_, _| Ok(())).unwrap();

@@ -120,7 +120,11 @@ fn drivers_reject_bad_name_and_dates() {
             VALID_UNTIL,
             CertificateReason::NameMismatch,
         ),
-        ("localhost", VALID_FROM - 1, CertificateReason::NotYetValid),
+        (
+            "localhost",
+            VALID_FROM.checked_sub(1).unwrap(),
+            CertificateReason::NotYetValid,
+        ),
         ("localhost", EXPIRED, CertificateReason::Expired),
     ] {
         let (cfg, roots) = local();
@@ -140,7 +144,7 @@ fn drivers_reject_bad_name_and_dates() {
         assert_eq!(
             e.certificate().unwrap().reason(),
             &reason,
-            "{name} at {seconds}"
+            "{name} at {seconds:?}"
         );
     }
 }

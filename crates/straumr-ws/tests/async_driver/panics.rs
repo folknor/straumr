@@ -295,10 +295,12 @@ fn test_async_a_waker_that_panics_does_not_keep_the_other_half_asleep() {
 fn test_async_a_sleep_that_panics_as_it_goes_wakes_the_other_half() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server().with_keepalive(
-        Keepalive::new()
-            .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(2)).unwrap()),
-    );
+    let conn =
+        straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_ping_interval(
+                straumr_ws::NonZeroDuration::new(Duration::from_secs(2)).unwrap(),
+            ))
+            .server();
     let (mut recv, mut send) = Brittle::new(true).split(&stream, conn);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
@@ -322,8 +324,9 @@ fn keepalive_clock_panic_retires_the_socket_and_wakes_the_receiver() {
     for split in [false, true] {
         let stream = Eager::default();
         let clock = Brittle::new(true);
-        let conn = Connection::server()
-            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(2)));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(2)))
+            .server();
         let (mut recv, mut send) = clock.split(&stream, conn);
         let count = Arc::new(Count(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&count));

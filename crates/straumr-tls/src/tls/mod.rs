@@ -81,7 +81,7 @@ pub use fault::{
 pub use groups::NamedGroup;
 pub use identity::{
     Identity, IdentityError, IdentityExclusion, IdentityRefusal, ManualSigner, NotSigningKey,
-    ServerIdentity, SigningKey,
+    SelfSignedError, ServerIdentity, SigningKey,
 };
 pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
@@ -106,5 +106,6 @@ pub(crate) use straumr_pki::{
 pub(crate) use straumr_pki::{ReferenceName, ReferenceNameError};
 pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, RootTrust, SoleVerifier, Trust};
 
-#[cfg(all(test, feature = "system-trust"))]
+#[cfg(test)]
+#[cfg(feature = "system-trust")]
 mod system_tests;

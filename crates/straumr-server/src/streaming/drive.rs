@@ -13,14 +13,17 @@ use crate::tuning::streaming as tuning;
 use crate::{
     BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, Phase, Progress,
     ServerConn,
-    blocking::{Stream, link::Link, transport::Conn},
+    blocking::{Stream, transport::Conn},
     exchange::{
         Exchange, Input, ReadFailure, ReadOrigin, Takeover, UploadNeed, UploadPump, UploadStep,
         prepare,
     },
     failure::{Failed, departed},
     goodbye::Goodbye,
-    streaming::upload::{UploadState, Waiting},
+    streaming::{
+        link::Link,
+        upload::{UploadState, Waiting},
+    },
     time::Deadline,
 };
 use futures_lite::future::{block_on, or, poll_fn};
@@ -273,7 +276,7 @@ pub(crate) trait Wire: Sources + Sized {
         state: Arc<UploadState>,
     ) -> impl Future<Output = Result<(Self, Reply), Failed>> {
         Box::pin(async move {
-            let (upload, body) = Upload::new(cfg, state)?;
+            let (upload, body) = UploadRelay::new(cfg, state)?;
             let req = req.attach(body);
             let task = app.dispatch(req, sync::Leave::default());
             let reply = upload.run(&mut self, c, cfg, task).await?;
@@ -635,7 +638,7 @@ enum Waited {
     Closed,
     Received(Result<(), Failed>),
 }
-struct Upload {
+struct UploadRelay {
     demand: async_channel::Receiver<Demand>,
     /// The next packet's buffer, filled from the parser.
     spare: Vec<u8>,
@@ -654,7 +657,7 @@ impl Config {
         ))
     }
 }
-impl Upload {
+impl UploadRelay {
     fn new(cfg: &Config, state: Arc<UploadState>) -> Result<(Self, Body), Failed> {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
@@ -1027,7 +1030,7 @@ impl Unsent {
             Self::Gone(failed) => return Err(failed),
             Self::Refused(failed) => {
                 whose.failure(Phase::Response, whose.break_off(failed));
-                Reply::from(crate::invalid_response())
+                Reply::from(crate::exchange::invalid_response())
             }
             Self::Busy(none) => {
                 let reply = Reply::from(none);

@@ -8,17 +8,19 @@
 #![no_std]
 #![deny(unsafe_code)]
 extern crate alloc;
-// Keep the built-in test attribute unambiguous for source scanners.
-#[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
+// The macros of the tests. Their names are listed, so that the built-in test attribute stays
+// unambiguous for source scanners.
+#[cfg(test)]
+#[macro_use(vec, format)]
+extern crate std as test_macros;
 use straumr_pki::x509;
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod locks;
 pub mod signature_registry;
 mod version;
-pub use straumr_base::WithCauses;
 /// The sources of randomness, for those that a configuration takes and a signer is given.
 pub use straumr_base::entropy;
+pub use straumr_base::{OperatorError, WithCauses};
 /// The cryptography, for the keys and digests that this crate takes
 /// and returns.
 pub use straumr_crypto;
@@ -28,18 +30,15 @@ pub use straumr_pki;
 // The two roles share the connection state machine.
 //
 // What a peer sends and the order in which calls come must not end in a panic. A state that
-// has to be there is part of a type, or its absence is an `Error`: docs/lints.md. Tests are
-// left out, and so is the library as they are built with it.
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
+// has to be there is part of a type, or its absence is an `Error`: docs/lints.md. Tests may
+// unwrap, expect and panic, see clippy.toml. The library may not, also as it is built for them.
+#[deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
 )]
 pub mod tls;
 
@@ -62,16 +61,13 @@ pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 pub const ALPN_H2: &[u8] = b"h2";
 
 // As `tls`.
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
+#[deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
 )]
 mod stream;
 #[doc(hidden)]

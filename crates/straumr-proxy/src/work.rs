@@ -1,11 +1,12 @@
 //! The parts of a route lookup that block: where they run, what time they
 //! have, and how callers share one result.
-use crate::{
-    locks::{Admission, Outcome, OwnedLock},
-    network_change::NetworkCount,
-    tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
-    work::board::Board,
-};
+use crate::locks::{Admission, Outcome, OwnedLock};
+use crate::network_change::NetworkCount;
+use crate::tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES};
+use crate::work::board::Board;
+#[cfg(any(unix, windows, feature = "pac"))]
+pub(crate) mod answer;
+
 use std::{
     cell::RefCell,
     io,
@@ -50,12 +51,12 @@ impl<T> Owned<T> {
 
 /// Asked before work that can block a thread by `clock`. One that needs its runtime cannot
 /// wake such a thread.
-pub(crate) fn check_blocking(clock: &dyn Clock) -> crate::LookupResult<()> {
+pub(crate) fn check_blocking(clock: &dyn Clock) -> crate::error::LookupResult<()> {
     if straumr_host::BlockingClock::supports(clock) {
         Ok(())
     } else {
-        Err(crate::LookupError::Unsupported(
-            crate::UnsupportedFeature::BlockingClock,
+        Err(crate::error::LookupError::Unsupported(
+            crate::error::UnsupportedFeature::BlockingClock,
         ))
     }
 }
@@ -74,6 +75,20 @@ pub(crate) struct Allowance {
 pub(crate) enum Budget {
     Whole,
     Shortened,
+}
+impl Budget {
+    /// How long a failure is kept that came with so much time, where one that says something is
+    /// kept for `ttl`. One that says nothing is for those who shared the work, and the next one
+    /// tries again.
+    pub(crate) fn keeps(self, says: crate::error::Says, ttl: Timeout) -> Timeout {
+        use crate::error::Says;
+        match (says, self) {
+            (Says::Source, _) | (Says::Time, Self::Whole) => ttl,
+            (Says::Here | Says::Host | Says::Full, _) | (Says::Time, Self::Shortened) => {
+                Timeout::After(Duration::ZERO)
+            }
+        }
+    }
 }
 
 /// Whether what was there `at` that time can still be used. Without a lifetime it is not used
@@ -126,15 +141,15 @@ impl Default for Callers {
 impl Callers {
     pub(crate) fn enter(
         &self,
-    ) -> crate::LookupResult<(Permit<&Capacity>, Permit<&'static Capacity>)> {
+    ) -> crate::error::LookupResult<(Permit<&Capacity>, Permit<&'static Capacity>)> {
         static TOTAL: Capacity = Capacity::new(crate::tuning::TOTAL_CALLERS);
         let local = self
             .0
             .take()
-            .map_err(|_| crate::LookupError::LookupCapacity)?;
+            .map_err(|_| crate::error::LookupError::LookupCapacity)?;
         let global = TOTAL
             .take()
-            .map_err(|_| crate::LookupError::LookupCapacity)?;
+            .map_err(|_| crate::error::LookupError::LookupCapacity)?;
         Ok((local, global))
     }
 }
@@ -148,10 +163,10 @@ pub(crate) enum NotRun {
 impl NotRun {
     pub(crate) fn into_error(
         self,
-        thread: impl FnOnce(io::Error) -> crate::LookupError,
-    ) -> crate::LookupError {
+        thread: impl FnOnce(io::Error) -> crate::error::LookupError,
+    ) -> crate::error::LookupError {
         match self {
-            Self::NoPlace => crate::LookupError::LookupCapacity,
+            Self::NoPlace => crate::error::LookupError::LookupCapacity,
             Self::Thread(error) => thread(error),
         }
     }
@@ -489,7 +504,7 @@ struct Done<T> {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Errand {
     owner: u64,
-    script: Option<crate::pac::PortableSource>,
+    script: Option<crate::pac_source::PortableSource>,
 }
 impl Errand {
     /// Of an owner that is like no other.
@@ -502,7 +517,7 @@ impl Errand {
     }
     /// To get this script for the same owner.
     #[cfg(all(feature = "pac", any(test, not(target_os = "macos"))))]
-    pub(crate) fn script(&self, source: &crate::pac::PortableSource) -> Self {
+    pub(crate) fn script(&self, source: &crate::pac_source::PortableSource) -> Self {
         Self {
             owner: self.owner,
             script: Some(source.clone()),
@@ -1365,14 +1380,12 @@ fn unpolled_callers_hold_their_ticket_until_drop() {
     let mut held: Vec<_> = (0..256).map(|_| owner.enter().unwrap()).collect();
     assert!(matches!(
         owner.enter(),
-        Err(crate::LookupError::LookupCapacity)
+        Err(crate::error::LookupError::LookupCapacity)
     ));
     drop(held.pop());
     let _last = owner.enter().unwrap();
     assert!(owner.enter().is_err());
 }
-
-pub(crate) mod grant;
 
 #[cfg(any(unix, windows, feature = "pac"))]
 pub(crate) mod aside;

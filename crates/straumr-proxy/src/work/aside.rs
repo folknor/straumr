@@ -1,9 +1,7 @@
 //! Calls to the system that nothing interrupts, such as reading a file whose
 //! server is gone.
-use crate::{
-    WorkerFailure,
-    answer::{NoAnswer, answer},
-};
+use crate::error::WorkerFailure;
+use crate::work::answer::{NoAnswer, answer};
 use straumr_base::time::Cutoff;
 
 /// Why there is no result.
@@ -17,7 +15,7 @@ pub(crate) enum Unanswered {
 
 /// Of a file, which nothing else is read by that is reported as one.
 #[cfg(any(unix, feature = "pac"))]
-impl From<Unanswered> for crate::FileFailure {
+impl From<Unanswered> for crate::error::FileFailure {
     fn from(why: Unanswered) -> Self {
         match why {
             Unanswered::Expired => Self::Deadline,
@@ -155,7 +153,7 @@ pub(crate) mod bounded {
     pub(crate) use straumr_host::process::output::Unread;
 
     /// Of a file that is open.
-    impl From<Unread> for crate::FileFailure {
+    impl From<Unread> for crate::error::FileFailure {
         fn from(why: Unread) -> Self {
             match why {
                 Unread::Expired => Self::Deadline,

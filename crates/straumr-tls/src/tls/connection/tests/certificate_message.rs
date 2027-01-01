@@ -157,7 +157,7 @@ fn a_chain_in_the_record_of_the_hello_has_the_limit_of_its_state() {
                 // Up to and with the Certificate, and then the header of one with 200 KiB.
                 let len = |at: usize| {
                     let [_, a, b, c] = messages[at..at + 4] else {
-                        unreachable!()
+                        panic!("a header has four bytes")
                     };
                     4 + u32::from_be_bytes([0, a, b, c]) as usize
                 };

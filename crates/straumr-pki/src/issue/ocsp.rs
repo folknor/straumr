@@ -9,6 +9,7 @@ use crate::x509::{
 };
 use alloc::vec::Vec;
 use straumr_base::entropy::OsRng;
+use straumr_base::time::UnixSecond;
 
 /// The status of `leaf` by `issuer`.
 ///
@@ -25,7 +26,7 @@ pub(super) fn answer(
         (TimeField::ThisUpdate, Some(&this_update)),
         (TimeField::NextUpdate, next_update.as_ref()),
     ] {
-        if time.is_some_and(|time| time.to_unix_checked().is_none()) {
+        if time.is_some_and(|time| time.unix_second() < UnixSecond::EPOCH) {
             return Err(field.breaks(TimeRule::BeforeEpoch));
         }
     }
@@ -114,7 +115,7 @@ impl<'a> Response<'a> {
         if let OcspCertStatus::Revoked {
             revocation_time, ..
         } = self.answer.status
-            && revocation_time.unix_seconds() > self.answer.this_update.unix_seconds()
+            && revocation_time.unix_second() > self.answer.this_update.unix_second()
         {
             return Err(IssueError::Validity);
         }

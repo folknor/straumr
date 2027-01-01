@@ -203,6 +203,11 @@ compiler comes first. After that each crate has what replaces what, and what els
   Observe shared failures as `straumr_diagnostics::EntropyEvent::EntropyUnavailable`.
   **straumr-http**, **straumr-sftp** and **straumr-ws** export `entropy` in place of `straumr_crypto`, and
   **straumr-tls** and **straumr-proxy** export it beside that. **straumr-sftp** no longer builds the cryptography crate.
+- `OperatorError` is what to log an error with: one escaped line of bounded length, which quotes nobody. Every crate with errors has it at its root, beside
+  `WithCauses`, which prints all that the errors say and is for whoever may read that. Both are in **straumr-pki**, **straumr-host** and **straumr-diagnostics** too.
+- `time::UnixSecond` and `time::UnixTime` are points in time by the calendar. All that took or gave seconds since 1970 as a number or a `Duration` has them now:
+  `HttpDate` and `RetryAfter` of **straumr-http-core**, `x509::Time::from_unix` of **straumr-pki**, `Clocks::time` and `conditional::plan` of **straumr-server**, and
+  the login with NTLM of **straumr-proxy**. `HttpDate::at` and `HttpDate::parse` are the new names.
 - `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
 - `QuotesNobody` with `quotes_nobody!()` lets an error type say that its `Debug` quotes nobody, and `Shown` is the `Debug` of an error that may be anybody's. `Shown::new` and
   `OperatorError::new` take the error alone.
@@ -241,14 +246,19 @@ These have changed as well:
 | An `Instant` as the cap of `Sleeper::sleep` and `TimerWait::left`, and in `TimerWait::Until` | A `SystemWake` |
 | `Backoff::new(first, longest)` | A third argument, the part by which each pause grows. 1 doubles them, as before |
 | `Bound` with `end`, `clock`, `last_look` and `alone` | With a `cutoff`, a `WritePolicy` and a `TransportTimeout` |
-| `Operation::within` returning what the work did, `cut` a `bool` | An `io::Result` of it, or `within_io` for work that returns one. `cut` is an `Option<Cut>`, and `resume` tells whether to go on |
+| `Operation::within` returning what the work did, `cut` a `bool` | A `Result` of it, which fails with `NoWaitScope` if the work was not begun. `cut` is an `Option<Cut>`, and `resume` tells whether to go on |
 | `Step::Again` for a step that was cut short | `Step::Interrupted`. `Exchanged::Deferred` is new |
 | `TimedSocket::set_read_timeout(Option<Duration>)` | `set_read_timeout(Timeout)`, and so for writes |
-| `TimedSocket::into_inner` failing with an `io::Error` | With a `HandoffError`, which gives the socket back |
+| `TimedSocket::into_inner` failing with an `io::Error` | With a `HandoffError`, which gives the socket back, also if it could not be made blocking again (`NotRestored`) |
+| `WallClock::unix` as an `Option<Duration>` | As an `Option<UnixTime>`, which no timeout can be made of. `UnixTime::from(SystemTime::now())` makes one |
+| `exchange(error, \|last\| ..)` with a `bool` | With a `Look`: `BothWays`, or `ReadOnly` for the last one |
+| `Watch::wait` returning a `bool` | A `Woke`: `MaybeReady` or `NothingSeen` |
 
 - `TimedSocket` and `exchange` return `deferred()` after a full turn of interruptions, also with time left. They could hold a thread at full load.
 - A blocking read that is stopped by a timer, or by output that TLS still owes, keeps what is left of its own timeout.
 - `dns` is a new feature of **straumr-host**, with the system resolver that HTTP and PAC share. `Punctual` moved to `straumr_host::stream` from **straumr-ws**.
+- `SystemClock::register` fails with a `TimerUnavailable`, and `TokioClock::register`, `try_new` and `try_current` with a `TokioUnavailable`. They had an `io::Error`
+  with a text.
 - The thread that keeps the timers of `SystemClock` reports with `TimerKeeperExited`, `TimerFallback` and `TimerRecovered` of `straumr_host::telemetry::Event`.
 
 ### straumr-crypto
@@ -347,6 +357,7 @@ These have changed as well:
 ### straumr-tls
 
 - `Trust::configured()?` is new, for the roots of the enabled features.
+- `tls::Identity` has `from_pem`, `from_der`, `certificate_pem` and `self_signed_loopback`, which only straumr-server had, so a client loads its certificate in the same way.
 
 | Before | Now |
 |---|---|
@@ -374,6 +385,8 @@ These have changed as well:
 - A failure of this side always sends `internal_error`. What goes wrong with the threads of the asynchronous drivers is `Error::Worker`. Checks and waits for signers have 64 of the 1,024 threads each for themselves.
 - A TLS 1.2 server that repeats `supported_groups` is no longer refused. A TLS 1.2 identity on P-256 or P-384 signs with the hash of the other curve for a peer that lists no other.
 - `SignerPause` asks sooner, so a signature is found late by about an eighth of the time it took. A second `file_keylog` for an open file is refused, and so is one on systems other than Unix and Windows.
+- A signer, a certificate verifier, a key log or a source of randomness with a stream of its own has the timeouts of that stream alone. In the thread of a blocking read it was cut off by what bounds that read, such as the keepalive of a WebSocket.
+- If a signer panics and its operation panics again as it is dropped, the first panic goes on. That ended the process.
 
 ### straumr-http-core
 
@@ -473,7 +486,7 @@ These have changed as well:
 | `TlsPolicy::custom(\|&str, &[&[u8]]\| ..)` | The closure gets a `ReferenceName` and an `AlpnOffer` |
 | Errors of `TlsPolicy` as an `io::Error` | `TlsSetupError` |
 | A `Connector` returning `Result` | `ConnectResult`, with a `ConnectError` |
-| `Connector::path_dependent` | `Connector::router`, which gives a `RouteSource`: a `Router`, which answers with `RouteId`s, and the `RouteChanges` that say when its answers are void |
+| `Connector::path_dependent` | `Connector::routes`, which gives a `RouteSource`: the `RouteChanges` that say when the network is another one, and if the path matters a `Router`, which answers with `RouteId`s |
 | `Transport` with public fields | `Transport::tunnel`, `forward` and `into_parts`, with a `Security` |
 | `ForwardProxy::authorize` | `ForwardProxy::request`, which gives a `ForwardRequest` for each request |
 | `ForwardExchange::before_write` before every write of the head | `before_first_write` as long as nothing of the head is out, which can ask for another `Proxy-Authorization` value in it, and `before_write` after that. A driver that cannot replace a head goes on with `before_write` alone |
@@ -491,6 +504,8 @@ These have changed as well:
 - With a PAC script, paths of an `http` origin for which it says the same share their connections. A `TlsPolicy` and its clones build one configuration for all hosts.
 - An idle HTTP/1.1 connection holds no input buffer. An idle HTTP/2 connection that the server closes without `GOAWAY` is `Retired` and not failed.
 - A dial that runs out of time after a local failure is a timeout again, and does not fail the other requests that wait for it.
+- A request that comes after `Resolver::network_changed` no longer waits for an HTTP/2 dial from before that, nor fails with it. It dials itself, or
+  waits for the room if the limits allow no second dial.
 
 ### straumr-server
 
@@ -528,7 +543,15 @@ These have changed as well:
 | `Acceptor::accept_http2(io)`, and its `Info` in `ContextInfo::tls` | `Opening::new(config).accept_tls(&acceptor, io)`, which offers HTTP/2 if `Config::http2` is there and the acceptor allows it. It goes to `serve_connection` as it is |
 | `Server::tcp_with(.., \|socket\| ..)` returning a stream | `\|socket, opening\|`, returning what `opening` makes of it: `cleartext`, `accept_tls`, which can agree on HTTP/2 there too, or `foreign_tls` |
 | `ContextInfo::tls` set for `web::serve_connection` | Nothing: it asks the stream. A `blocking::Stream` around a `tls::Stream` passes on its `tls()` |
+| `tls::Identity::self_signed`, `self_signed_with_sources` | `self_signed_loopback`, `self_signed_loopback_with_sources` |
+| `tls::Identity` around that of straumr-tls, and the conversion into it | The same type. Hand over the one of `straumr_tls::tls` as it is |
+| `tls::Identity::from_pem` and `from_der` failing with an `io::Error`, and `tls::IdentityError`, `IdentityField` and `IdentityError::of` | With a `straumr_tls::tls::IdentityError`, an enum. `?` still makes an `io::Error` of it, with the `IdentityError` as its payload |
+| An `io::Error` of `self_signed`, and `tls::GenerationError` | A `straumr_tls::tls::SelfSignedError`. As an `io::Error` only a name that cannot be used is `InvalidInput`. A lack of randomness is `Other`, where it was `InvalidInput` |
+| `UserTimeout::Set` with a `Duration` | With an `Unacknowledged`, whose `duration()` it is. The type is in **straumr-host** too, for a socket of your own |
+| The `io::Error` in a `ListenerEvent` | A `Reported`, which derefs to it. Write `&*error` where an `&dyn Error` is asked for, and `shared()` for the `Arc` |
 
+- An abort is told as `Stopping { forced: true }` whenever the `DrainReport` says `Forced`, also if there was a shutdown before it and nobody was left, or the
+  server did not serve yet. In the second case the shutdown is not told besides. Only the shutdown was told in both.
 - `HandoffRefused` and `web::runtime::Listener` are `#[non_exhaustive]`, since features add variants to them.
 - Connections of `blocking::Server` that rest, or whose handler waits, cost no CPU. Each woke 10 or 200 times a second.
 - An idle connection of the web servers takes up 6 to 10 KB, where it took 46 to 73 KB. The Tokio server no longer keeps a second descriptor for each connection.
@@ -564,6 +587,23 @@ These have changed as well:
 | `RequestRefusal::UnexpectedBody` for bad framing | `RequestRefusal::HttpHead` |
 | `shutdown_with(\|stream\| ..)` | The closure is also told which confirmation of the end is needed |
 | `Event::to_message()` as an `Option` | A `Result`, since memory can be short |
+| `with_limits`, `with_keepalive` and `with_write_timeout` of `AcceptPolicy`, `ClientHandshake` and `Connection` | One `ConnectionOptions`, which `with_connection` takes. `options.server()` and `options.client()` make an engine, and `set_limits` and `set_keepalive` change an open connection |
+| `Limits::with_close_search` | `ConnectionOptions::with_close_search` |
+| `Connection::try_client_with_entropy(source)` | `ConnectionOptions::client_numbered(id, source)` |
+| `connect(stream, host, target)` and the other forms, `write_request(host, target, ..)` | `connect(stream, Destination::new(host, target)?)`. `WsUrl::over(transport)` makes one of a URL |
+| `WsUrl::scheme()` and `Scheme` | `WsUrl::transport()` |
+| `Acceptor`, `HeadReader` and the function `accept` | `ServerOpening`, which is fed each new piece of the request and gives a `Requested`. Its `accept` takes the `AcceptPolicy`, which can go by the target |
+| `AcceptPolicy::try_with_max_request_head`, `DEFAULT_MAX_REQUEST_HEAD` | `ServerOpening::try_new(id, bytes)`, for whoever reads the request. `accept_until` takes the `ServerOpening` |
+| `ClientHandshake::reader()` and `ResponseReader` | `ClientOpening` |
+| `ServerOpening::feed`, `ClientOpening::feed` with an `Option` | They take the opening, and give it back in `Fed::More`. So `HeadReadError` is gone: nothing that is over can be fed |
+| `Error` from `ClientOpening` | `PreparationError` and `NotOpened` |
+| `RequestRefusal::MalformedHead` | `UnsupportedHttpVersion`, `UnsupportedTarget`, `InvalidExtension` |
+| One `RequestRefusal` for a field that is missing, repeated or malformed | `MissingHost`, `RepeatedOrigin`, `RepeatedKey`, `RepeatedVersion`, `MissingVersion`, `InvalidUpgrade` and `InvalidConnection` beside those that there were, and `InvalidProtocol(SubprotocolFault)` |
+| `ConfigError::ReservedHeader`, `InvalidExtraHeader` | `ConfigError::Header`, with the index and a `HeaderFault` |
+| `ConfigError::EmptyProtocols`, `DuplicateProtocol(i)`, `TooManyProtocols { .. }` | `ConfigError::InvalidProtocol(SubprotocolFault)` |
+| `PreparedMessage::text`, `binary` and their other forms | `PreparedMessage::new(data, &PreparationLimits)` |
+| `OutputLoss::Write(IoFailure)`, `OutputLoss::error()` | `OutputLoss::Write(TransportFailure)`, which has the error of the stream itself. `Connection::write_failure()` gives the `OutputLoss` |
+| `model::WsRole`, `model::WsRefusal` | `model::Role`, `model::PolicyRefusal` |
 
 - `Error::interruption()` says why a blocking call came back early and what to call next. After an interrupted `send` that had queued its message that is `flush`.
 - `feed` queues a message and `send` flushes it as well, in both drivers. They take a `Message`, a `PreparedMessage` or a fragment.

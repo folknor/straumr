@@ -1,7 +1,7 @@
 //! The transport boundary. Only adapters turn raw stream results into these
 //! outcomes. In particular a failed poll is terminal even for WouldBlock.
 use super::{IoOperation, OutputOp, ReadFeedback};
-use crate::InterruptionCause;
+use crate::driver::InterruptionCause;
 use std::io;
 use straumr_host::stream::{AfterRead, AfterWrite, Operation, after_read, after_write, conclude};
 

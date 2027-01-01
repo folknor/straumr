@@ -1,12 +1,12 @@
 //! Clocks, and deadlines that carry theirs.
-use crate::time::{Deadline, Reading, Remaining, TimeBase, Timeout};
+use crate::time::{Deadline, Reading, Remaining, TimeBase, Timeout, UnixSecond, UnixTime};
 use std::{
     fmt,
     future::{Future, poll_fn},
     pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, ready},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// A timer of a [`Clock`].
@@ -47,11 +47,12 @@ pub fn keeps_system_time(clock: &dyn Clock) -> bool {
     TimeBase::of(clock) == TimeBase::System
 }
 
-/// Read [`WallClock::unix`] with the same check as [`now`].
+/// Read [`WallClock::unix`] with the same check as [`now`]. A clock that says a time before 1970
+/// does not know the time, so that is `None` as well.
 #[must_use]
 #[track_caller]
-pub fn unix(clock: &dyn WallClock) -> Option<Duration> {
-    crate::ambient::foreign(|| clock.unix())
+pub fn unix(clock: &dyn WallClock) -> Option<UnixTime> {
+    crate::ambient::foreign(|| clock.unix()).filter(|time| time.second() >= UnixSecond::EPOCH)
 }
 
 /// Whether the two clocks report interchangeable readings on the same timeline.
@@ -64,22 +65,21 @@ pub fn same_time(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
 /// be set, so nothing is measured by it.
 ///
 /// ```
-/// use std::time::Duration;
-/// use straumr_base::time::WallClock;
+/// use straumr_base::time::{UnixSecond, UnixTime, WallClock};
 ///
 /// struct Fixed;
 /// impl WallClock for Fixed {
-///     fn unix(&self) -> Option<Duration> {
-///         Some(Duration::from_secs(784_111_777))
+///     fn unix(&self) -> Option<UnixTime> {
+///         Some(UnixSecond::new(784_111_777).into())
 ///     }
 /// }
-/// assert_eq!(Fixed.unix().unwrap().as_secs(), 784_111_777);
+/// assert_eq!(Fixed.unix().unwrap().second().get(), 784_111_777);
 /// ```
 pub trait WallClock: Send + Sync {
-    /// The time since 1970 began, in UTC. `None` if there is no time to be had, or one
-    /// before that. What this means is for whoever asks: a certificate is refused, and a
+    /// The time in UTC. `None` if there is no time to be had, and one before 1970 is taken for
+    /// that. What this means is for whoever asks: a certificate is refused, and a
     /// server adds no date to its responses.
-    fn unix(&self) -> Option<Duration>;
+    fn unix(&self) -> Option<UnixTime>;
 }
 
 /// A deadline and the clock it is judged by. Derive it from a timeout.
@@ -448,9 +448,22 @@ mod tests {
     use super::*;
     use crate::time::MAX_WAIT;
     use futures_lite::future::{block_on, poll_once, ready};
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Duration};
 
     const HOUR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn a_clock_before_1970_knows_no_time() {
+        struct At(i64);
+        impl WallClock for At {
+            fn unix(&self) -> Option<UnixTime> {
+                Some(UnixSecond::new(self.0).into())
+            }
+        }
+        for (second, known) in [(i64::MIN, false), (-1, false), (0, true), (i64::MAX, true)] {
+            assert_eq!(unix(&At(second)).is_some(), known, "{second}");
+        }
+    }
 
     /// Every sleep is ready at once and moves the time by what it was armed
     /// for, plus `late`.

@@ -3,9 +3,9 @@
     doc = include_str!("../README.md")
 )]
 #![forbid(unsafe_code)]
-pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which a `TlsPolicy` takes.
 pub use straumr_base::entropy;
+pub use straumr_base::{OperatorError, WithCauses};
 /// The schemes, authorities and status codes that stand in the contract of a connector.
 pub use straumr_http_core;
 /// What a connection speaks. A connector gives streams for either version, whoever asks and has to

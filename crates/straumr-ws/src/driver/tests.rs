@@ -1,5 +1,6 @@
+use super::epoch::Epoch;
 use super::*;
-use crate::{Message, State};
+use crate::engine::{Message, State};
 
 #[test]
 fn test_ending_search_is_bounded_in_bytes_and_reads() {
@@ -26,7 +27,9 @@ fn receive<const B: bool>(
 }
 
 fn closing(allowance: usize, leftover: &[u8]) -> Session {
-    let conn = Connection::server().with_limits(crate::Limits::new().with_close_search(allowance));
+    let conn = crate::engine::ConnectionOptions::new()
+        .with_close_search(allowance)
+        .server();
     let mut driver = Session::new(conn, leftover);
     let turn = &mut Attempts::polled();
     assert!(matches!(
@@ -45,7 +48,9 @@ fn closing(allowance: usize, leftover: &[u8]) -> Session {
 
 #[test]
 fn starting_the_driver_does_not_tick_before_the_first_read() {
-    let conn = Connection::server().with_keepalive(crate::Keepalive::new().with_idle_timeout(NOW));
+    let conn = crate::engine::ConnectionOptions::new()
+        .with_keepalive(crate::engine::Keepalive::new().with_idle_timeout(NOW))
+        .server();
     let mut d = Session::new(conn, &[0x81, 0x80, 0, 0, 0, 0]);
     let t = &mut Attempts::blocking(false);
     assert_eq!(receive(&mut d, NOW, t).unwrap().unwrap(), Message::text(""));
@@ -72,11 +77,15 @@ fn starting_the_driver_does_not_tick_before_the_first_read() {
 /// can trigger the overdue Ping or idle timeout.
 #[test]
 fn an_interrupted_blocking_read_needs_a_conclusive_look() {
-    let conn = Connection::server().with_keepalive(
-        crate::Keepalive::new()
-            .with_ping_interval(crate::NonZeroDuration::new(Duration::from_millis(10)).unwrap())
-            .with_idle_timeout(Duration::from_millis(30)),
-    );
+    let conn = crate::engine::ConnectionOptions::new()
+        .with_keepalive(
+            crate::engine::Keepalive::new()
+                .with_ping_interval(
+                    straumr_base::time::NonZeroDuration::new(Duration::from_millis(10)).unwrap(),
+                )
+                .with_idle_timeout(Duration::from_millis(30)),
+        )
+        .server();
     let mut d = Session::new(conn, &[]);
     let interrupted = || ReadFeedback::Interrupted;
     let later = |millis: u64| Duration::from_millis(3_600_000 + millis);
@@ -344,9 +353,13 @@ fn only_quiescence_ends_pollable_input_after_a_write_failure() {
 /// The time of a message is no time of the last words, which can come in any pieces.
 #[test]
 fn a_slow_close_is_no_overdue_message_once_the_output_is_lost() {
-    let keepalive = crate::Keepalive::new().with_message_timeout(MS * 100);
+    let keepalive = crate::engine::Keepalive::new().with_message_timeout(MS * 100);
     for cuts in [&[2, 4, 6][..], &[2, 6], &[1, 2, 3, 4, 5, 6]] {
-        let mut d = broken_on(Connection::server().with_keepalive(keepalive));
+        let mut d = broken_on(
+            crate::engine::ConnectionOptions::new()
+                .with_keepalive(keepalive)
+                .server(),
+        );
         let (mut now, mut from) = (NOW, 0);
         for &to in cuts {
             let t = &mut Attempts::polled();
@@ -565,8 +578,9 @@ fn first_write_failure_wins_over_later_input_failure() {
     }
     #[cfg(feature = "tokio")]
     {
+        use crate::model::Role;
         use crate::model::WsFailure;
-        use crate::{Role, reports::Report};
+        use crate::reports::Report;
         reports.expect(&[
             Report::Failed(Role::Server, WsFailure::Protocol),
             Report::Failed(Role::Server, WsFailure::UnexpectedEof),
@@ -603,8 +617,11 @@ fn protocol_failure_survives_an_expired_flush() {
 
 #[test]
 fn late_search_passes_an_overdue_partial_frame() {
-    let conn = Connection::server()
-        .with_keepalive(crate::Keepalive::new().with_message_timeout(Duration::from_secs(1)));
+    let conn = crate::engine::ConnectionOptions::new()
+        .with_keepalive(
+            crate::engine::Keepalive::new().with_message_timeout(Duration::from_secs(1)),
+        )
+        .server();
     // A masked two-byte text frame with its final byte still missing.
     let mut d = Session::new(conn, &[0x81, 0x82, 0, 0, 0, 0, b'a']);
     let t = &mut Attempts::blocking(false);
@@ -641,11 +658,13 @@ fn late_search_passes_an_overdue_partial_frame() {
 
 #[test]
 fn close_starts_one_deadline_without_ticking_idle_time() {
-    let conn = Connection::server().with_keepalive(
-        crate::Keepalive::new()
-            .with_idle_timeout(Duration::from_millis(1))
-            .with_close_timeout(Duration::from_millis(100)),
-    );
+    let conn = crate::engine::ConnectionOptions::new()
+        .with_keepalive(
+            crate::engine::Keepalive::new()
+                .with_idle_timeout(Duration::from_millis(1))
+                .with_close_timeout(Duration::from_millis(100)),
+        )
+        .server();
     let start = Duration::from_micros(1500);
     let deadline = Duration::from_millis(102);
     let mut d = Session::new(conn, &[]);
@@ -766,7 +785,7 @@ fn abort_fails_a_finish_only_while_it_has_work() {
         let now = if late { LATE } else { NOW };
         let t = &mut Attempts::polled();
         assert!(matches!(d.drain(now, t), Ok(Ok(()))));
-        d.abort(crate::DriverAborted::Poll);
+        d.abort(crate::driver::DriverAborted::Poll);
         let told = d.finish(NOW, t).unwrap();
         if late {
             told.unwrap();
@@ -1302,7 +1321,12 @@ const WRITE_TIME: Duration = Duration::from_secs(2);
 
 #[test]
 fn a_read_resumes_a_blocked_explicit_flush_with_an_empty_queue() {
-    let mut d = Session::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+    let mut d = Session::new(
+        crate::engine::ConnectionOptions::new()
+            .with_write_timeout(WRITE_TIME)
+            .server(),
+        &[],
+    );
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
         d.flush(NOW, t),
@@ -1330,7 +1354,12 @@ fn interrupted_writes_and_flushes_keep_the_write_deadline() {
     check::<false>();
     fn check<const B: bool>() {
         for flush in [false, true] {
-            let mut d = Session::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+            let mut d = Session::new(
+                crate::engine::ConnectionOptions::new()
+                    .with_write_timeout(WRITE_TIME)
+                    .server(),
+                &[],
+            );
             d.phase.conn.send_text("data").unwrap();
             let mut t = Attempts::<B>::new(!B, Call::Ordinary);
             if flush {
@@ -1383,7 +1412,9 @@ fn blocked(d: &mut Session, now: Duration, t: &mut Attempts<true>, flush: bool, 
 #[test]
 fn a_stalled_echo_follows_the_peer_close_once() {
     for (input, close) in [(CLOSE, true), (&[0x81, 0], false)] {
-        let conn = Connection::server().with_write_timeout(WRITE_TIME);
+        let conn = crate::engine::ConnectionOptions::new()
+            .with_write_timeout(WRITE_TIME)
+            .server();
         let mut d = Session::new(conn, input);
         let t = &mut Attempts::blocking(false);
         for now in [NOW, WRITE_TIME] {
@@ -1420,7 +1451,12 @@ fn a_stalled_echo_follows_the_peer_close_once() {
 /// A Pong that is taken back behind a Close that still waits to be flushed is no progress.
 #[test]
 fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
-    let mut d = Session::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+    let mut d = Session::new(
+        crate::engine::ConnectionOptions::new()
+            .with_write_timeout(WRITE_TIME)
+            .server(),
+        &[],
+    );
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
         d.close(NOW, t, CloseCode::NORMAL.into()),
@@ -1434,9 +1470,15 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
     blocked(&mut d, NOW, t, true, false);
     assert_eq!(d.phase.conn.output_deadline(), Some(Millis(2000)));
     assert_eq!(d.phase.conn.feed(&[0x89, 0x80, 0, 0, 0, 0]), 6);
-    assert!(matches!(d.phase.conn.poll(), Ok(crate::Event::Ping(_))));
+    assert!(matches!(
+        d.phase.conn.poll(),
+        Ok(crate::engine::Event::Ping(_))
+    ));
     d.phase.conn.feed_all(CLOSE);
-    assert!(matches!(d.phase.conn.poll(), Ok(crate::Event::Close(_))));
+    assert!(matches!(
+        d.phase.conn.poll(),
+        Ok(crate::engine::Event::Close(_))
+    ));
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
         d.drain(WRITE_TIME, t),
@@ -1454,7 +1496,12 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
 #[test]
 fn a_read_timeout_does_not_hide_a_stalled_write() {
     for room in [false, true] {
-        let mut d = Session::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+        let mut d = Session::new(
+            crate::engine::ConnectionOptions::new()
+                .with_write_timeout(WRITE_TIME)
+                .server(),
+            &[],
+        );
         d.phase.conn.send_text("data").unwrap();
         let t = &mut Attempts::blocking(false);
         assert!(matches!(
@@ -1488,9 +1535,10 @@ fn a_read_timeout_does_not_hide_a_stalled_write() {
 /// The time of a timer is no timeout to return, unless it is the last of them.
 #[test]
 fn a_due_timer_goes_on_reading() {
-    let interval = crate::NonZeroDuration::new(WRITE_TIME).unwrap();
-    let conn =
-        Connection::server().with_keepalive(crate::Keepalive::new().with_ping_interval(interval));
+    let interval = straumr_base::time::NonZeroDuration::new(WRITE_TIME).unwrap();
+    let conn = crate::engine::ConnectionOptions::new()
+        .with_keepalive(crate::engine::Keepalive::new().with_ping_interval(interval))
+        .server();
     let mut d = Session::new(conn, &[]);
     let t = &mut Attempts::blocking(false);
     let due = || ReadFeedback::Due(io::ErrorKind::WouldBlock.into());
@@ -1539,8 +1587,9 @@ fn a_due_timer_goes_on_reading() {
 
 #[test]
 fn test_driver_adopts_time_and_requires_flush_evidence() {
-    let mut conn = Connection::server()
-        .with_keepalive(crate::Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+    let mut conn = crate::engine::ConnectionOptions::new()
+        .with_keepalive(crate::engine::Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
+        .server();
     conn.on_time(Millis(60_000)).unwrap();
     conn.send_text("x").unwrap();
     let len = conn.output().len();
@@ -1701,4 +1750,38 @@ fn transport_shutdown_keeps_the_deadline_after_the_server_echoes_close() {
     assert!(matches!(receive(&mut d, NOW, t), Ok(Ok(Message::Close(_)))));
     assert!(matches!(d.finish(NOW, &mut Attempts::blocking(true)),
         Err(Request::Shutdown(Goodbye::Exchanged, Some(Limit {at, write: WritePolicy::FinalAttempt}))) if at == end));
+}
+
+/// A stream can drive another socket in the middle of a call. What either says by then is told when the
+/// outermost one is done, also of a connection that is given up in the same turn.
+#[cfg(feature = "tokio")]
+#[test]
+fn a_report_before_an_abort_survives_in_the_outer_turn() {
+    use crate::model::{Role, WsFailure};
+    use crate::reports::{Report, Reports};
+    let (ids, events) = straumr_diagnostics::gather(|| {
+        let outer = Reports::begin();
+        let mut session = Session::new(Connection::server(), &[0x81, 0]);
+        let turn = &mut Attempts::polled();
+        // The frame has no mask. Its Close is to go out first.
+        assert!(matches!(
+            receive(&mut session, NOW, turn),
+            Err(Request::Output(OutputOp::Write, _))
+        ));
+        let inner = Reports::begin();
+        let mut other = Connection::server();
+        other.feed_all(&[0x83, 0x80, 0, 0, 0, 0]);
+        assert!(other.poll().is_err());
+        inner.finish();
+        session.abort(DriverAborted::Poll);
+        assert!(session.phase.conn.write_failure().is_some());
+        outer.expect(&[Report::Failed(Role::Server, WsFailure::Protocol); 2]);
+        outer.finish();
+        [session.phase.conn.id(), other.id()]
+    });
+    assert_eq!(events.len(), 2);
+    for (event, connection) in events.iter().zip(ids) {
+        let report = Report::Failed(Role::Server, WsFailure::Protocol);
+        assert_eq!(*event, report.event(connection));
+    }
 }

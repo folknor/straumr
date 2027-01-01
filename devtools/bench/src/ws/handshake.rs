@@ -395,8 +395,12 @@ impl Work {
         offers: &[&str],
     ) -> Result<blocking::WebSocket<S>, Failure> {
         let handshake = Plan::client(offers, self.nonce)?;
-        let (ws, protocol) = blocking::connect_with(stream, HOST, PATH, &handshake)
-            .map_err(|e| format!("opening a WebSocket: {}", straumr_proxy::WithCauses(&e)))?;
+        let (ws, protocol) = blocking::connect_with(
+            stream,
+            straumr_ws::Destination::new(HOST, PATH).map_err(|e| e.to_string())?,
+            &handshake,
+        )
+        .map_err(|e| format!("opening a WebSocket: {}", straumr_proxy::WithCauses(&e)))?;
         self.selected(protocol.as_deref())?;
         Ok(ws)
     }
@@ -439,11 +443,13 @@ impl Work {
                 ws
             } else {
                 let handshake = Plan::client(&offers, self.nonce)?;
-                let (ws, protocol) = ws::connect_with(stream, HOST, PATH, &handshake)
-                    .await
-                    .map_err(|e| {
-                        format!("opening a WebSocket: {}", straumr_proxy::WithCauses(&e))
-                    })?;
+                let (ws, protocol) = ws::connect_with(
+                    stream,
+                    straumr_ws::Destination::new(HOST, PATH).map_err(|e| e.to_string())?,
+                    &handshake,
+                )
+                .await
+                .map_err(|e| format!("opening a WebSocket: {}", straumr_proxy::WithCauses(&e)))?;
                 self.selected(protocol.as_deref())?;
                 ws
             };

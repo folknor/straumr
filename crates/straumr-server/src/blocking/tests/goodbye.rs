@@ -170,10 +170,10 @@ fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
     for stop in [false, true] {
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = Arc::new(listener.accept().unwrap().0);
-        let endpoint = endpoint::Endpoint::Tcp(socket, endpoint::Security::Plain);
+        let inbound = source::Inbound::Plain(endpoint::Endpoint::Tcp(socket));
         let (tx, events) = mpsc::sync_channel(4);
         let sink = EventSink::new(tx);
-        let mut slot = Slot::register(endpoint, true, hand::clock());
+        let mut slot = Slot::register(&inbound, true, hand::clock());
         slot.whose.events = sink.weak();
         let slot = Arc::new(slot);
         hand::reset();

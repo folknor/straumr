@@ -1,8 +1,6 @@
 use super::*;
-use crate::driver::{
-    HandBack, Output,
-    port::{Input, Port},
-};
+use crate::driver::port::{Input, Port};
+use crate::driver::{HandBack, Output};
 use port::Blocking;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
@@ -26,7 +24,7 @@ impl<S: BoundedIo> WebSocket<S> {
         let call = AssertUnwindSafe(|| self.drive(turn, step, end));
         // panic: goes on once the connection has ended.
         catch_unwind(call).unwrap_or_else(|panic| {
-            self.driver.abort(crate::DriverAborted::Call);
+            self.driver.abort(crate::driver::DriverAborted::Call);
             // panic: the caller owns the stream and the clock.
             resume_unwind(panic)
         })
@@ -69,14 +67,16 @@ impl<S: BoundedIo> WebSocket<S> {
                         discard: S::read,
                     }
                     .end(limit, goodbye)
-                    .map_err(|e| turn.interrupted(crate::IoOperation::Shutdown, e))?;
+                    .map_err(|e| turn.interrupted(crate::transport::IoOperation::Shutdown, e))?;
                     turn.ended(outcome);
                 }
                 Step::Need(Request::Exchange(no_room, limit)) => {
                     self.exchange(&mut calls, turn, no_room, self.bound(limit))?;
                 }
                 Step::Need(Request::Wait(_)) => {
-                    return Err(turn.interrupted(crate::IoOperation::Read, HandBack::deferred()));
+                    return Err(
+                        turn.interrupted(crate::transport::IoOperation::Read, HandBack::deferred())
+                    );
                 }
             }
         }
@@ -135,7 +135,7 @@ impl<S: BoundedIo> WebSocket<S> {
         }
         heard
             .read
-            .map_err(|e| turn.interrupted(crate::IoOperation::Read, e))
+            .map_err(|e| turn.interrupted(crate::transport::IoOperation::Read, e))
     }
 
     fn exchange(
@@ -148,9 +148,9 @@ impl<S: BoundedIo> WebSocket<S> {
         let ended = calls
             .read
             .within(limit.clone(), || {
-                exchange(&no_room, |last| self.both_ways(turn, last))
+                exchange(&no_room, |look| self.both_ways(turn, look))
             })
-            .unwrap_or_else(Exchanged::Failed);
+            .unwrap_or_else(|error| Exchanged::Failed(error.into()));
         let result = match ended {
             Exchanged::Done(Ok(None)) => {
                 turn.unblocked();
@@ -159,10 +159,12 @@ impl<S: BoundedIo> WebSocket<S> {
             Exchanged::Done(Ok(Some(read))) => read,
             Exchanged::Done(Err(e)) => return Err(e),
             Exchanged::Deferred => {
-                return Err(turn.interrupted(crate::IoOperation::Read, HandBack::deferred()));
+                return Err(
+                    turn.interrupted(crate::transport::IoOperation::Read, HandBack::deferred())
+                );
             }
             Exchanged::NotNow(e) => ReadFeedback::blocked(Err(e), &mut calls.read)
-                .map_err(|e| turn.interrupted(crate::IoOperation::Read, e))?,
+                .map_err(|e| turn.interrupted(crate::transport::IoOperation::Read, e))?,
             // The wait has failed, so its error is no answer of a read, whatever it says.
             Exchanged::Failed(e) => ReadFeedback::Failed(e),
             Exchanged::Unable => {
@@ -186,7 +188,7 @@ impl<S: BoundedIo> WebSocket<S> {
     pub(super) fn both_ways(
         &mut self,
         turn: &mut Attempts<true>,
-        last: bool,
+        look: straumr_host::stream::Look,
     ) -> Next<Result<Option<ReadFeedback>, Error>> {
         let now = self.elapsed();
         let Some(op) = self.driver.offer(now) else {
@@ -195,7 +197,7 @@ impl<S: BoundedIo> WebSocket<S> {
         let mut moved = false;
         let mut interrupted = false;
         let mut calls = Operations::default();
-        if !last {
+        if look == straumr_host::stream::Look::BothWays {
             let result = Blocking {
                 stream: &mut self.stream,
                 calls: &mut calls,

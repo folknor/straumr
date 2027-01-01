@@ -21,6 +21,15 @@ pub enum Step<T> {
     Blocked,
 }
 
+/// What one step of an [`exchange`] is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Offer some output, and then read.
+    BothWays,
+    /// The time is over. Only read, so that nothing that came during a write is missed.
+    ReadOnly,
+}
+
 /// How an [`exchange`] ended.
 #[derive(Debug)]
 pub enum Exchanged<T> {
@@ -49,14 +58,13 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// middle of a message: a read that simply went on would not notice when there is room,
 /// and the peer may say nothing until it has the rest.
 ///
-/// Each `step` is made as in [`without_waiting`](super::without_waiting). It offers some output, unless it is told
-/// that this is the last look, and then reads. If both directions are blocked, this waits
+/// Each `step` is made as in [`without_waiting`](super::without_waiting). Its [`Look`] says whether it offers some
+/// output before it reads. If both directions are blocked, this waits
 /// between the steps, where no stream above the transport is in the way, until there may be
 /// input or room. That lasts until the first of the ends that the reads of the transport
 /// had when they found nothing. For reads with one timeout it is that of the first read,
-/// and nothing that moves puts it off. Then comes one more step, the last look, which only
-/// reads, so that nothing that came during a write is missed. A deferred last
-/// look gets one retry before returning [`Deferred`](Exchanged::Deferred), and so does a full turn
+/// and nothing that moves puts it off. Then comes one more step, the last look, which is
+/// [`ReadOnly`](Look::ReadOnly). If that is deferred it gets one retry before returning [`Deferred`](Exchanged::Deferred), and so does a full turn
 /// of interrupted steps in a row. A wait that is interrupted goes on until the same end.
 ///
 /// A step should do a bounded amount of work, since the time is looked at between the
@@ -66,7 +74,7 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// # #[cfg(feature = "socket")]
 /// # fn main() -> std::io::Result<()> {
 /// use std::{io::{self, Read, Write}, net::{TcpListener, TcpStream}, time::Duration};
-/// use straumr_host::{stream::{Exchanged, Step, exchange}, socket::TimedSocket};
+/// use straumr_host::{stream::{Exchanged, Look, Step, exchange}, socket::TimedSocket};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
@@ -76,8 +84,8 @@ pub(super) fn expired_bound() -> Option<Mark> {
 ///
 /// // No read timeout is set, and the peer says nothing. But it reads.
 /// std::thread::spawn(move || io::copy(&mut peer, &mut io::sink()));
-/// let end = exchange(&no_room, |last| {
-///     if !last {
+/// let end = exchange(&no_room, |look| {
+///     if look == Look::BothWays {
 ///         match socket.write(b"!") {
 ///             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
 ///             written => return Step::Done(written),
@@ -94,7 +102,7 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// # #[cfg(not(feature = "socket"))]
 /// # fn main() {}
 /// ```
-pub fn exchange<T>(error: &io::Error, step: impl FnMut(bool) -> Step<T>) -> Exchanged<T> {
+pub fn exchange<T>(error: &io::Error, step: impl FnMut(Look) -> Step<T>) -> Exchanged<T> {
     // real-time: it is about a thread that would spin.
     exchange_measured(error, straumr_base::time::Reading::system, step)
 }
@@ -104,7 +112,7 @@ pub fn exchange<T>(error: &io::Error, step: impl FnMut(bool) -> Step<T>) -> Exch
 pub(super) fn exchange_measured<T>(
     error: &io::Error,
     measure: impl Fn() -> straumr_base::time::Reading,
-    mut step: impl FnMut(bool) -> Step<T>,
+    mut step: impl FnMut(Look) -> Step<T>,
 ) -> Exchanged<T> {
     let Some(waits) = transport(error) else {
         return Exchanged::Unable;
@@ -116,7 +124,8 @@ pub(super) fn exchange_measured<T>(
     let mut observed = None;
     let mut vain = Vain::new(Pacing::SOCKET.length());
     loop {
-        let Some((made, silence)) = scoped(waits, Kind::Exchange(None), || step(last)) else {
+        let look = if last { Look::ReadOnly } else { Look::BothWays };
+        let Some((made, silence)) = scoped(waits, Kind::Exchange(None), || step(look)) else {
             return Exchanged::Unable;
         };
         let found = silence.is_some();
@@ -172,12 +181,12 @@ pub(super) fn exchange_measured<T>(
                     let start = watch.now();
                     let begun = measure();
                     match watch.wait(end) {
-                        Ok(ready) => {
+                        Ok(woke) => {
                             let took = watch.now().saturating_duration_since(start);
                             let took = took.expect("one watch clock");
                             // It has waited also if the clock of the transport stands still.
                             let real = measure().saturating_duration_since(begun);
-                            vain.waited(ready, took.max(real.expect("one measure")));
+                            vain.waited(woke, took.max(real.expect("one measure")));
                         }
                         // It has waited all the same. The end of the first read bounds this.
                         Err(error) if error.kind() == ErrorKind::Interrupted => {

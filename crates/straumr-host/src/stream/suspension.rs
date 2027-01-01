@@ -5,8 +5,8 @@ use super::{
     transport::Watch,
     verdict::{marked, transport},
 };
-use std::{io, sync::Arc};
-use straumr_base::{panics::Contained, time::Deadline};
+use std::io;
+use straumr_base::{ids::TransportId, panics::Contained, time::Deadline};
 
 thread_local! {
     /// One entry for each call that has suspended a transport.
@@ -14,8 +14,7 @@ thread_local! {
 }
 
 struct Entry {
-    /// It keeps its allocation, so nobody else has the same one.
-    waits: Arc<()>,
+    waits: TransportId,
     scope: Kind,
 }
 
@@ -48,19 +47,19 @@ impl Silence {
 }
 
 /// Whether a call around this one has suspended the transport.
-pub(super) fn suspended(waits: &Arc<()>) -> bool {
+pub(super) fn suspended(waits: TransportId) -> bool {
     // With the thread nearly gone nobody is inside a scope any more.
     SUSPENDED
-        .try_with(|all| all.here(|all| all.iter().any(|one| Arc::ptr_eq(&one.waits, waits))))
+        .try_with(|all| all.here(|all| all.iter().any(|one| one.waits == waits)))
         .unwrap_or(false)
 }
 
 /// The mark of the error that the transport was suspended for, if nobody waits for it in an
 /// [exchange](super::exchange). Only the outermost scope counts, as for a wait in an exchange.
-pub(super) fn inherited(waits: &Arc<()>) -> Option<Option<Mark>> {
+pub(super) fn inherited(waits: TransportId) -> Option<Option<Mark>> {
     let still = SUSPENDED.try_with(|all| {
         all.here(
-            |all| match &all.iter().find(|one| Arc::ptr_eq(&one.waits, waits))?.scope {
+            |all| match &all.iter().find(|one| one.waits == waits)?.scope {
                 Kind::Still(mark) => Some(mark.clone()),
                 Kind::Exchange(_) => None,
             },
@@ -71,12 +70,12 @@ pub(super) fn inherited(waits: &Arc<()>) -> Option<Option<Mark>> {
 
 /// Leaves the silence of a read to the exchange that can wait for it. It is asked for only if
 /// there is one.
-pub(super) fn leave(waits: &Arc<()>, silence: impl FnOnce() -> Silence) {
+pub(super) fn leave(waits: TransportId, silence: impl FnOnce() -> Silence) {
     // Only the outermost scope can wait: around it nobody minds.
     let into = |look: &mut dyn FnMut(&mut Option<Silence>)| {
         let found = SUSPENDED.try_with(|all| {
             all.here(|all| {
-                let entry = all.iter_mut().find(|one| Arc::ptr_eq(&one.waits, waits));
+                let entry = all.iter_mut().find(|one| one.waits == waits);
                 match entry.map(|entry| &mut entry.scope) {
                     Some(Kind::Exchange(silence)) => {
                         look(silence);
@@ -113,14 +112,11 @@ impl Drop for Scope {
 /// What `work` gives, and the silence that it left. None, with `work` not done, if there
 /// are no scopes any more.
 pub(super) fn scoped<T>(
-    waits: &Arc<()>,
+    waits: TransportId,
     scope: Kind,
     work: impl FnOnce() -> T,
 ) -> Option<(T, Option<Silence>)> {
-    let entry = Entry {
-        waits: Arc::clone(waits),
-        scope,
-    };
+    let entry = Entry { waits, scope };
     SUSPENDED.try_with(|all| all.push(entry)).ok()?;
     let _scope = Scope;
     let done = work();

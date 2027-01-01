@@ -136,7 +136,10 @@ fn connect(addr: SocketAddr, handshake: &ClientHandshake) -> (Peer, Connection, 
     let mut stream = Peer::connect(addr, patience());
     let mut request = Vec::new();
     handshake
-        .write_request(&addr.to_string(), "/echo", &mut request)
+        .write_request(
+            straumr_ws::Destination::new(&addr.to_string(), "/echo").unwrap(),
+            &mut request,
+        )
         .unwrap();
     stream.write_all(&request).unwrap();
     let (selected, rest) = read_head(&mut stream, |buf| {
@@ -245,7 +248,10 @@ fn test_echo_foreign_origin_refused_by_policy() {
         .unwrap()
         .with_origin("http://evil.example")
         .unwrap()
-        .write_request(&addr.to_string(), "/echo", &mut request)
+        .write_request(
+            straumr_ws::Destination::new(&addr.to_string(), "/echo").unwrap(),
+            &mut request,
+        )
         .unwrap();
     stream.write_all(&request).unwrap();
     let mut reply = String::new();

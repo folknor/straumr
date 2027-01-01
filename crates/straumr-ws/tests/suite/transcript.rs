@@ -148,7 +148,7 @@ async fn both_adapters_feed_fragments_and_send_prepared_frames() {
             .unwrap();
     }
     assert_eq!((sync.get_ref().flushed, polled.get_ref().flushed), (0, 0));
-    let tick = PreparedMessage::text("tick");
+    let tick = PreparedMessage::new("tick", &Default::default()).unwrap();
     sync.send(&tick).unwrap();
     polled.send(&tick).await.unwrap();
     sync.release_memory();

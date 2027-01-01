@@ -25,7 +25,7 @@
 //! Pass `None` to [Reply::stream] for chunked HTTP/1.1, return
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
-use crate::locks::{CallsLock, CountsLock};
+use crate::locks::{CallsLock, LedgerLock};
 use crate::model::StubPhase;
 use crate::{
     BodyError, BodyPlan, OwnedRequestHead, Response, ServerConn,
@@ -359,7 +359,7 @@ pub struct Deliveries {
 }
 
 struct Delivery {
-    counts: Arc<CountsLock<Counts>>,
+    counts: Arc<LedgerLock<Ledger>>,
     settled: bool,
 }
 impl Drop for Delivery {
@@ -482,7 +482,7 @@ impl Final<&Endpoint> for PendingReply {
     }
 }
 
-struct Counts {
+struct Ledger {
     deliveries: Deliveries,
     remaining: Vec<usize>,
     // Increment before invoking any fixture code and remove only on success.
@@ -540,7 +540,7 @@ impl Verification {
     }
 }
 
-impl Counts {
+impl Ledger {
     fn snapshot(&self) -> Verification {
         let pending = self
             .remaining
@@ -582,7 +582,7 @@ pub struct Stub {
     drain: straumr_base::time::Timeout,
     worker: Option<straumr_host::ThreadHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
-    counts: Arc<CountsLock<Counts>>,
+    counts: Arc<LedgerLock<Ledger>>,
 }
 impl Stub {
     pub fn start(rules: Vec<Rule>) -> io::Result<Self> {
@@ -646,7 +646,7 @@ impl Stub {
             calls: CallsLock::new(Captured::default()),
         });
         let log = std::sync::Arc::<_>::clone(&calls);
-        let counts = Arc::new(CountsLock::new(Counts {
+        let counts = Arc::new(LedgerLock::new(Ledger {
             deliveries: Deliveries::default(),
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
@@ -659,8 +659,10 @@ impl Stub {
         let worker =
             straumr_host::NamedThread::new(straumr_host::ThreadRole::Stub).spawn(move || {
                 listener
-                    .serve(move |slot, origin| {
-                        let driver = Driver::attached(config.clone(), origin.start, slot);
+                    .serve(move |unopened, origin| {
+                        // Nobody gives a stub an acceptor, so there is nothing to open.
+                        let slot = Arc::clone(unopened.slot());
+                        let driver = Driver::attached(config.clone(), origin.start, &slot);
                         let connection = driver.io.connection();
                         let result = driver.drive(&mut slot.socket(), &|head, _| {
                             let head = head.to_owned();
@@ -776,7 +778,7 @@ struct Shutdown {
     stop: ShutdownHandle,
     drain: straumr_base::time::Timeout,
     worker: straumr_host::ThreadHandle<io::Result<()>>,
-    counts: Arc<CountsLock<Counts>>,
+    counts: Arc<LedgerLock<Ledger>>,
 }
 impl Shutdown {
     fn run(self, phase: impl Fn(StubPhase)) -> Finished {
@@ -962,7 +964,7 @@ impl Drop for Stub {
 }
 
 struct Incomplete<'a> {
-    counts: &'a Arc<CountsLock<Counts>>,
+    counts: &'a Arc<LedgerLock<Ledger>>,
     active: bool,
     cause: IncompleteCause,
 }
@@ -984,7 +986,7 @@ impl Drop for Incomplete<'_> {
 }
 
 impl<'a> Incomplete<'a> {
-    fn start(counts: &'a Arc<CountsLock<Counts>>) -> Self {
+    fn start(counts: &'a Arc<LedgerLock<Ledger>>) -> Self {
         {
             let mut state = counts.lock();
             state.incomplete += 1;

@@ -1,5 +1,7 @@
 //! Failures reading settings from desktop and native providers.
-use super::*;
+use super::{InvalidInput, Says, WorkerFailure};
+use std::{fmt, io};
+use straumr_host::failure::exhausted;
 /// A program of the system that knows its proxy settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -9,10 +11,10 @@ pub enum SettingsHelper {
 }
 impl SettingsHelper {
     pub(crate) const LEASE: Self = Self::Nmcli;
-    pub(crate) fn origin(self) -> crate::Origin {
+    pub(crate) fn origin(self) -> crate::routing::Origin {
         match self {
-            Self::Gsettings => crate::Origin::Gnome,
-            Self::Nmcli => crate::Origin::NetworkManager,
+            Self::Gsettings => crate::routing::Origin::Gnome,
+            Self::Nmcli => crate::routing::Origin::NetworkManager,
         }
     }
     pub(crate) fn command(self) -> &'static str {
@@ -216,9 +218,9 @@ impl fmt::Display for NativeSettingsFailure {
     }
 }
 
-impl fmt::Display for crate::SystemProblem {
+impl fmt::Display for crate::routing::SystemProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use crate::{Origin, SettingCause, SettingField};
+        use crate::routing::{Origin, SettingCause, SettingField};
 
         f.write_str(match self.origin {
             Origin::Windows => "Windows Internet Options",
@@ -245,7 +247,23 @@ impl fmt::Display for crate::SystemProblem {
     }
 }
 
-impl fmt::Display for crate::DesktopRoot {
+/// Where the KDE file came from, without disclosing a path. Shared
+/// ordinals count from zero in the original XDG_CONFIG_DIRS order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopRoot {
+    DefaultShared,
+    Shared(usize),
+    ConfigHome,
+    Home,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopIssue {
+    InvalidDesktopEncoding,
+    Relative(DesktopRoot),
+    MissingUserRoot,
+}
+
+impl fmt::Display for DesktopRoot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DefaultShared => f.write_str("default shared configuration"),

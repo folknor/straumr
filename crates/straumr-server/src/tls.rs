@@ -8,7 +8,7 @@
 //! use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
 //! use straumr_server::tls::{Acceptor, Identity};
 //!
-//! let identity = Identity::self_signed(&["localhost", "::1"])?;
+//! let identity = Identity::self_signed_loopback(&["localhost", "::1"])?;
 //! print!("{}", identity.certificate_pem());
 //! let server = Server::bind("127.0.0.1:8443", Config::default())?
 //!     .with_tls(Acceptor::new(identity)?);
@@ -37,23 +37,18 @@
 use crate::{HttpProtocol, locks::OffersLock};
 use aging::Aging;
 use std::{error::Error, io, net::TcpStream, sync::Arc};
-use straumr_base::entropy::OsRng;
-/// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
-/// takes, and for keys.
+/// The cryptography, for the source of randomness that
+/// [`Identity::self_signed_loopback_with_sources`] takes, and for keys.
 pub use straumr_crypto;
-use straumr_crypto::{
-    der::{PemBlock, PemLabel, pem_blocks, pem_encode},
-    keys::{AnyPrivateKey, PrivateKeyReadOptions},
-    rng::CryptoRng,
-};
 /// The certificates, such as the chain of a client in [`Info`] and the roots for `ClientAuth`.
 pub use straumr_pki;
-use straumr_pki::x509::{Certificate, Time, Validity};
 /// The TLS crate, for [`ServerConfig`] and its types.
 pub use straumr_tls;
+/// What an [`Acceptor`] serves.
+pub use straumr_tls::tls::Identity;
 use straumr_tls::{
     tls,
-    tls::{Connection, HandshakeInfo, ServerConfig, ServerPolicy, SigningKey},
+    tls::{Connection, HandshakeInfo, ServerConfig, ServerPolicy},
 };
 
 mod aging;
@@ -65,241 +60,8 @@ pub use stream::Stream;
 #[cfg(feature = "tokio")]
 pub type AsyncStream = straumr_tls::TlsStream<tokio::net::TcpStream>;
 
-use crate::tuning::certificate::{BACKDATE, LIFETIME};
-
 fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
-}
-
-/// Why an [`Identity`] cannot be used. It is the direct payload of the
-/// [`io::Error`] that says so, see [`of`](Self::of), and its source is the
-/// reason.
-pub struct IdentityError {
-    field: IdentityField,
-    source: Box<dyn Error + Send + Sync>,
-}
-
-/// The part of an [`Identity`] that is at fault.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum IdentityField {
-    MissingChain,
-    LeafUsage,
-    /// The certificate at this place in the chain. The leaf is at zero.
-    Certificate(straumr_pki::IdentityIndex),
-    /// The chain as a whole exceeds the message limit.
-    CertificateChain,
-    PrivateKey,
-    /// Each can be read, but the key is not that of the leaf.
-    LeafAndKey,
-}
-
-impl IdentityError {
-    pub fn field(&self) -> IdentityField {
-        self.field
-    }
-    pub fn of(error: &io::Error) -> Option<&Self> {
-        error.get_ref()?.downcast_ref()
-    }
-}
-
-impl std::fmt::Debug for IdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IdentityError")
-            .field("field", &self.field)
-            .field("source", &straumr_base::Shown::new(&*self.source))
-            .finish()
-    }
-}
-
-impl std::fmt::Display for IdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.field {
-            IdentityField::MissingChain => f.write_str("the identity has no certificate"),
-            IdentityField::LeafUsage => f.write_str("the leaf does not permit signing"),
-            IdentityField::Certificate(index) => {
-                write!(f, "the certificate at index {index} cannot be used")
-            }
-            IdentityField::CertificateChain => {
-                f.write_str("the certificate chain exceeds a TLS limit")
-            }
-            IdentityField::PrivateKey => f.write_str("the private key cannot be used"),
-            IdentityField::LeafAndKey => {
-                f.write_str("the leaf certificate and the private key do not go together")
-            }
-        }
-    }
-}
-
-impl Error for IdentityError
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-impl straumr_base::QuotesNobody for IdentityError {}
-
-/// The validity interval for a generated identity cannot be computed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GenerationError {
-    ClockUnavailable,
-    ExpiryOverflow,
-}
-impl std::fmt::Display for GenerationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ClockUnavailable => "certificate clock unavailable",
-            Self::ExpiryOverflow => "certificate expiry is out of range",
-        })
-    }
-}
-impl Error for GenerationError
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-}
-impl straumr_base::QuotesNobody for GenerationError {}
-
-fn identity_input(
-    field: IdentityField,
-    error: impl Into<Box<dyn Error + Send + Sync>>,
-) -> io::Error {
-    invalid(IdentityError {
-        field,
-        source: error.into(),
-    })
-}
-
-/// A certificate chain, leaf first, with the private key of the leaf.
-#[derive(Clone)]
-pub struct Identity(tls::Identity);
-
-/// For [`tls::ServerIdentity::new`] and what it can staple.
-impl From<Identity> for tls::Identity {
-    fn from(identity: Identity) -> Self {
-        identity.0
-    }
-}
-
-/// For [`ServerConfig::builder`] and [`Acceptor::set_identity`], with nothing stapled.
-impl From<Identity> for tls::ServerIdentity {
-    fn from(identity: Identity) -> Self {
-        identity.0.into()
-    }
-}
-
-impl Identity {
-    /// Read every certificate in `chain` and one unencrypted private key in
-    /// PKCS#8, SEC1 or PKCS#1 form. Fails if the key is not the leaf's.
-    /// Multiple private key blocks are ambiguous, even in different formats.
-    /// Other blocks are passed over, so both can come from one text. A certificate that is damaged or of another
-    /// kind, such as OpenSSL's `TRUSTED CERTIFICATE`, is an error: the chain would lack it.
-    /// The [`IdentityError`] in the error names the part at fault.
-    pub fn from_pem(chain: &str, key: &str) -> io::Result<Self> {
-        let certs = pem_blocks(chain)
-            .filter(PemBlock::is_certificate)
-            .enumerate()
-            .map(|(index, block)| {
-                block.decode_as(PemLabel::Certificate).map_err(|error| {
-                    identity_input(
-                        IdentityField::Certificate(straumr_pki::IdentityIndex(index)),
-                        error,
-                    )
-                })
-            })
-            .collect::<io::Result<_>>()?;
-        let key = PrivateKeyReadOptions::new()
-            .read_pem(key)
-            .map(|loaded| loaded.key)
-            .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
-        Self::checked(certs, key)
-    }
-
-    /// DER certificates, leaf first, and an unencrypted PKCS#8 key.
-    pub fn from_der(chain: Vec<Vec<u8>>, pkcs8: &[u8]) -> io::Result<Self> {
-        let key = PrivateKeyReadOptions::new()
-            .read_der(pkcs8)
-            .map(|loaded| loaded.key)
-            .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
-        Self::checked(chain, key)
-    }
-
-    fn checked(chain: Vec<Vec<u8>>, key: AnyPrivateKey) -> io::Result<Self> {
-        let key = SigningKey::try_from(key)
-            .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
-        let identity = tls::Identity::new(chain, key).map_err(|error| {
-            use tls::IdentityError as E;
-            let field = match &error {
-                E::ChainEmpty => IdentityField::MissingChain,
-                E::KeyUsage => IdentityField::LeafUsage,
-                E::KeyMismatch => IdentityField::LeafAndKey,
-                E::Certificate { index, .. } | E::WeakSignature { index } => {
-                    IdentityField::Certificate(*index)
-                }
-                E::Entries { .. } | E::Links { .. } | E::ChainTooLarge { .. } => {
-                    IdentityField::CertificateChain
-                }
-                E::SignerKey(_) => IdentityField::PrivateKey,
-            };
-            identity_input(field, error)
-        })?;
-        Ok(Self(identity))
-    }
-
-    /// Generate a P-384 key and a certificate for these DNS names and IP
-    /// addresses. 127.0.0.1 is always included. It is valid from yesterday
-    /// and for a year, so a process that lives longer has to renew it with
-    /// [`Acceptor::set_identity`]. An acceptor whose certificate is not renewed in time
-    /// reports `ServerIdentityAges` to the diagnostics, and goes on serving it.
-    pub fn self_signed(names: &[&str]) -> io::Result<Self> {
-        Self::self_signed_with_sources(names, &straumr_host::SystemClock, &mut OsRng)
-    }
-
-    /// Generates a self-signed identity using caller-supplied time and entropy.
-    pub fn self_signed_with_sources(
-        names: &[&str],
-        clock: &dyn straumr_base::time::WallClock,
-        rng: &mut impl CryptoRng,
-    ) -> io::Result<Self> {
-        let now = straumr_base::time::unix(clock)
-            .ok_or_else(|| io::Error::other(GenerationError::ClockUnavailable))?
-            .as_secs();
-        let expires = now
-            .checked_add(LIFETIME)
-            .ok_or_else(|| io::Error::other(GenerationError::ExpiryOverflow))?;
-        let validity = Validity::new(
-            Time::from_unix(now.saturating_sub(BACKDATE)),
-            Time::from_unix(expires),
-        )
-        .map_err(io::Error::other)?;
-        let names = straumr_pki::ReferenceName::parse_hosts(names).map_err(invalid)?;
-        let (cert, key) = Certificate::loopback_server_with_rng(&validity, &names, rng)
-            .inspect_err(|error| {
-                if matches!(
-                    error,
-                    straumr_pki::issue::IssueError::Invalid(straumr_pki::x509::Error::Entropy(_))
-                ) {
-                    // diagnostics only: no server has this identity yet.
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::EntropyEvent::EntropyUnavailable
-                    );
-                }
-            })
-            .map_err(invalid)?;
-        Self::checked(vec![cert.to_der().to_vec()], AnyPrivateKey::Ecdsa(key))
-    }
-
-    /// The chain as PEM, for a client to trust. Never contains the key.
-    pub fn certificate_pem(&self) -> String {
-        let blocks = self.0.chain().as_slice().iter();
-        blocks
-            .map(|der| pem_encode(PemLabel::Certificate, der))
-            .collect()
-    }
 }
 
 /// The best protocol that a server of this build speaks.
@@ -507,6 +269,10 @@ struct Offers {
 impl Acceptor {
     /// For clients of others: [`ServerPolicy::public`], and no client certificates.
     ///
+    /// An acceptor whose certificate is not renewed in time, with
+    /// [`set_identity`](Self::set_identity), reports `ServerIdentityAges` to the diagnostics, and
+    /// goes on serving it. One of [`Identity::self_signed_loopback`] is for a year.
+    ///
     /// Fails if the policy does not let `identity` sign: one with a P-521 key, or RSA below
     /// 2048 bits.
     pub fn new(identity: Identity) -> io::Result<Self> {
@@ -514,7 +280,7 @@ impl Acceptor {
     }
 
     /// For clients of our own alone: [`ServerPolicy::private`], so TLS 1.3 with
-    /// SecP384r1MLKEM1024. `identity` needs a P-384 key, which [`Identity::self_signed`] has.
+    /// SecP384r1MLKEM1024. `identity` needs a P-384 key, which [`Identity::self_signed_loopback`] has.
     /// The clients need that group and have to accept such a key.
     /// [`ClientPolicy::private`](straumr_tls::tls::ClientPolicy::private) does. Public clients
     /// send the share after a retry. For clients that have X25519MLKEM768 and not this
@@ -525,7 +291,7 @@ impl Acceptor {
     }
 
     fn under(policy: ServerPolicy, identity: Identity) -> io::Result<Self> {
-        let config = ServerConfig::builder(policy, identity.0).alpn(names(SPOKEN.offer()));
+        let config = ServerConfig::builder(policy, identity).alpn(names(SPOKEN.offer()));
         Self::with_config(&config.build().map_err(invalid)?)
     }
 
@@ -540,7 +306,7 @@ impl Acceptor {
     /// its time and hears a client that leaves and a stop, on every listener. A signer that
     /// [waits](straumr_tls::tls::SignOp) in one of its methods holds all of that up, and on Tokio
     /// whatever else the thread runs. Nobody here would sign by hand for a
-    /// [`SigningKey::External`], so that is an error.
+    /// [`SigningKey::External`](straumr_tls::tls::SigningKey::External), so that is an error.
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
         let offers = prepare(config, None)?;
         offers.look();
@@ -553,7 +319,7 @@ impl Acceptor {
     /// [replaced](Self::replace) at the same time. A policy that does not let the new
     /// identity sign is an error, and on error this changes nothing.
     ///
-    /// An [`Identity`] will do. A [`tls::Identity`] can have its key in a device, as in
+    /// An [`Identity`] will do. It can have its key in a device, as in
     /// [`with_config`](Self::with_config), and turns TLS 1.2 off if it has a
     /// [`HandshakeSigner`](straumr_tls::tls::HandshakeSigner). A [`tls::ServerIdentity`] comes
     /// with staples.
@@ -769,118 +535,12 @@ fn leaf(config: &ServerConfig) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_pki::issue::{Issuer, Profile};
-
-    #[test]
-    fn a_key_file_never_selects_between_private_keys() {
-        let validity = straumr_test_tls::validity();
-        let (leaf, key) = Certificate::loopback_server(
-            &validity,
-            &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
-        )
-        .unwrap();
-        let cert = leaf.to_pem();
-        let sec1 = key.to_sec1_pem();
-        let pkcs8 = key.to_pkcs8_pem();
-        for key in [&sec1, &pkcs8] {
-            Identity::from_pem(&cert, key).unwrap();
-        }
-        for keys in [[&*sec1, &*pkcs8].concat(), [&*pkcs8, &*sec1].concat()] {
-            let error = Identity::from_pem(&cert, &keys).err().unwrap();
-            assert_eq!(
-                IdentityError::of(&error).unwrap().field(),
-                IdentityField::PrivateKey
-            );
-        }
-    }
-
-    /// The certificate that is at fault is named, and none is left out in silence.
-    #[test]
-    fn a_chain_has_every_certificate_of_its_text() {
-        use straumr_crypto::der::PemError;
-        let validity = straumr_test_tls::validity();
-        let new = || {
-            Certificate::loopback_server(
-                &validity,
-                &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
-            )
-            .unwrap()
-        };
-        let ((leaf, key), (other, _)) = (new(), new());
-        let (leaf, other, key) = (leaf.to_pem(), other.to_pem(), key.to_pkcs8_pem());
-        // Joined without a line end, and with the key in the same text.
-        let text = format!("{}{other}{}", leaf.trim_end(), &*key);
-        let identity = Identity::from_pem(&text, &text).unwrap();
-        assert_eq!(identity.certificate_pem(), format!("{leaf}{other}"));
-
-        let begin = "-----BEGIN CERTIFICATE-----";
-        let found = Some(PemLabel::TrustedCertificate);
-        for (bad, expected) in [
-            (
-                other.replace(" CERT", " TRUSTED CERT"),
-                PemError::OtherLabel { found },
-            ),
-            (
-                other.replace(begin, &format!("# {begin}")),
-                PemError::Boundary,
-            ),
-            (other.replace(begin, &begin[1..]), PemError::Boundary),
-            (
-                other.replace("-----END", "-----EMD"),
-                PemError::Unterminated,
-            ),
-            (other.replace("MI", "!!"), PemError::Base64),
-        ] {
-            for (chain, index) in [(format!("{leaf}{bad}"), 1), (format!("{bad}\n{leaf}"), 0)] {
-                let error = Identity::from_pem(&chain, &key).err().unwrap();
-                let error = IdentityError::of(&error).unwrap();
-                assert_eq!(
-                    error.field(),
-                    IdentityField::Certificate(straumr_pki::IdentityIndex(index))
-                );
-                assert_eq!(error.source().unwrap().downcast_ref(), Some(&expected));
-            }
-        }
-    }
-
-    #[test]
-    fn a_chain_too_large_for_one_message_has_no_faulty_index() {
-        let validity = straumr_test_tls::validity();
-        let (leaf, key) = Certificate::loopback_server(
-            &validity,
-            &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
-        )
-        .unwrap();
-        let der = leaf.to_der();
-        let key = key.to_pkcs8_der();
-        Identity::from_der(vec![der.to_vec()], &key).unwrap();
-        let none = Identity::from_der(vec![], &key).err().unwrap();
-        assert_eq!(
-            IdentityError::of(&none).unwrap().field(),
-            IdentityField::MissingChain
-        );
-        let many = Identity::from_der(vec![der.to_vec(); 257], &key)
-            .err()
-            .unwrap();
-        let error = IdentityError::of(&many).unwrap();
-        assert_eq!(error.field(), IdentityField::CertificateChain);
-        assert!(matches!(
-            error.source().unwrap().downcast_ref(),
-            Some(tls::IdentityError::Entries { count: 257, .. })
-        ));
-        let chain = vec![vec![0u8; 1 << 24]];
-        let size = chain[0].len() + 5;
-        let error = Identity::from_der(chain, &key).err().unwrap();
-        let error = IdentityError::of(&error).unwrap();
-        assert_eq!(error.field(), IdentityField::CertificateChain);
-        assert_eq!(
-            error.source().unwrap().downcast_ref(),
-            Some(&tls::IdentityError::ChainTooLarge {
-                size,
-                maximum: (1 << 24) - (1 << 17)
-            })
-        );
-    }
+    use straumr_base::entropy::OsRng;
+    use straumr_pki::{
+        issue::{Issuer, Profile},
+        x509::Certificate,
+    };
+    use straumr_tls::tls::SigningKey;
 
     fn config_error(error: &io::Error) -> Option<&tls::ConfigError> {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -908,7 +568,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        Identity::checked(vec![cert.to_der().to_vec()], AnyPrivateKey::Ecdsa(key)).unwrap()
+        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap()
     }
 
     #[test]
@@ -935,7 +595,7 @@ mod tests {
             .unwrap();
         assert!(
             acceptor
-                .set_identity(Identity::self_signed(&["localhost"]).unwrap())
+                .set_identity(Identity::self_signed_loopback(&["localhost"]).unwrap())
                 .is_err()
         );
     }
@@ -983,12 +643,12 @@ mod tests {
     }
 
     fn generated() -> Identity {
-        Identity::self_signed(&["localhost"]).unwrap()
+        Identity::self_signed_loopback(&["localhost"]).unwrap()
     }
 
-    fn in_a_device(dropped: impl Fn() + Send + Sync + 'static) -> tls::Identity {
-        let chain = tls::Identity::from(generated()).chain().as_slice().to_vec();
-        tls::Identity::with_signer(chain, Arc::new(Device(dropped))).unwrap()
+    fn in_a_device(dropped: impl Fn() + Send + Sync + 'static) -> Identity {
+        let chain = generated().chain().as_slice().to_vec();
+        Identity::with_signer(chain, Arc::new(Device(dropped))).unwrap()
     }
 
     /// Nobody is there to sign by hand. A device signs by itself.
@@ -997,8 +657,8 @@ mod tests {
         let device = in_a_device(|| {});
         let chain = device.chain().as_slice().to_vec();
         let schemes = tls::HandshakeSigner::schemes(&Device(|| {}));
-        let manual = tls::Identity::new(chain, SigningKey::External { schemes }).unwrap();
-        let config = |identity: tls::Identity| {
+        let manual = Identity::new(chain, SigningKey::External { schemes }).unwrap();
+        let config = |identity: Identity| {
             let config = ServerConfig::builder(ServerPolicy::private(), identity);
             config.build().unwrap()
         };
@@ -1052,7 +712,7 @@ mod tests {
             let trust = Trust::roots(store(&server)).unwrap();
             let mut config = ClientConfig::builder(policy, trust).server_name("localhost");
             if let Some(identity) = identity {
-                config = config.identity(identity.clone().into());
+                config = config.identity(identity.clone());
             }
             let mut near = acceptor.connection(HttpProtocol::Http1).conn;
             let mut far = Connection::client(&config.build().unwrap()).unwrap();
@@ -1071,13 +731,13 @@ mod tests {
             let place = |conn: &Connection| conn.peer_certificates().unwrap().as_slice().as_ptr();
             let info = Info::new(&near, HttpProtocol::Http1).unwrap();
             let chain = info.client_certificates.as_ref().unwrap();
-            assert_eq!(chain, client.0.chain());
+            assert_eq!(chain, client.chain());
             assert_eq!(chain.as_slice().as_ptr(), place(&near));
             // A connection that has failed still tells who it was, from the same chain.
             near.feed(&[0; 32]).unwrap_err();
             assert_eq!(chain.as_slice().as_ptr(), place(&near));
             drop(near);
-            assert_eq!(chain, client.0.chain());
+            assert_eq!(chain, client.chain());
             assert!(format!("{info:?}").contains("client_certificate_count: 1"));
         }
     }
@@ -1245,7 +905,7 @@ mod tests {
     #[test]
     fn a_new_identity_keeps_what_is_replaced_meanwhile() {
         let acceptor = Acceptor::new(generated()).unwrap();
-        let new = tls::Identity::from(generated());
+        let new = generated();
         let tries = std::cell::Cell::new(0);
         let change = acceptor.change(|config| {
             tries.set(tries.get() + 1);

@@ -1,5 +1,17 @@
 //! Boa context and script execution.
-use super::*;
+use super::{
+    BUDGET, ENTRY_POINT, PRELUDE, RUNTIME, Refused, ScriptClock,
+    functions::FUNCTIONS,
+    names::{NAMES, Names},
+    place, spend,
+};
+use crate::error::ScriptFailure;
+use crate::tuning::pac as limits;
+use boa_engine::{
+    Context, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
+    error::EngineError, object::builtins::JsFunction,
+};
+use std::sync::Arc;
 fn entry(context: &mut Context) -> JsResult<JsFunction> {
     context
         .global_object()

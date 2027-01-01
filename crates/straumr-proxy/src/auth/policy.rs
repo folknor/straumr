@@ -1,7 +1,7 @@
-use crate::{
-    InvalidInput, LookupError as Error, LookupResult as Result, Proxy,
-    host::{HostPattern, Loopback},
-};
+use crate::error::{InvalidInput, LookupError as Error, LookupResult as Result};
+use crate::host::Loopback;
+use crate::matching::HostPattern;
+use crate::proxy::Proxy;
 
 /// Which proxies may be logged in to with a system identity. Empty by
 /// default: a token for the user's own account goes only where it is told to.
@@ -23,10 +23,10 @@ impl std::fmt::Debug for LoginPolicy {
 fn endpoint_debug_is_private() {
     let marker = "private.example";
     let p = Proxy::parse("https://private.example:29491").unwrap();
-    let target = crate::Target::new("https", marker, 29491).unwrap();
+    let target = crate::target::Target::new("https", marker, 29491).unwrap();
     let policy = LoginPolicy::new([marker, "*.private.example"]).unwrap();
     let address = p.address().clone();
-    let route = crate::Route::Proxy(p);
+    let route = crate::proxy::Route::Proxy(p);
     let shown = format!(
         "{policy:?}{policy:#?}{target:?}{target:#?}{address:?}{address:#?}{route:?}{route:#?}"
     );

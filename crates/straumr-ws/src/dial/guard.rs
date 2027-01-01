@@ -10,7 +10,7 @@ use straumr_base::panics::{contain, discard};
 /// where the server's refusal was found behind that. What TLS itself still owes, such as the
 /// answer to a key update, may go out.
 pub(super) struct DialIo {
-    connection: crate::conn::Id,
+    connection: straumr_base::ids::ConnectionId,
     stream: Option<Box<dyn Duplex>>,
     session: crate::driver::Session<opening::Opening<opening::Client>>,
 }
@@ -18,7 +18,7 @@ pub(super) struct DialIo {
 impl DialIo {
     pub(super) fn new(
         io: Box<dyn Duplex>,
-        connection: crate::conn::Id,
+        connection: straumr_base::ids::ConnectionId,
         client: ClientOpening,
         deadline: &Cutoff,
     ) -> Self {
@@ -31,8 +31,13 @@ impl DialIo {
     pub(super) async fn open(
         &mut self,
         deadline: &Cutoff,
-    ) -> Result<(crate::driver::Session, Option<crate::SelectedProtocol>), crate::client::AnswerError>
-    {
+    ) -> Result<
+        (
+            crate::driver::Session,
+            Option<crate::opening::client::SelectedProtocol>,
+        ),
+        crate::driver::opening::AnswerError,
+    > {
         opening::drive_polled(
             &mut self.session,
             deadline,

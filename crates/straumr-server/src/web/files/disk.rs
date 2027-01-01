@@ -228,7 +228,7 @@ impl Directory {
         h: &RequestMessage<'_>,
         raw: crate::web::RawPath<'_>,
         mime: ContentType<'_>,
-        now: Option<SystemTime>,
+        now: Option<UnixTime>,
     ) -> Reply {
         match self.find(h, raw, mime, now) {
             Ok(Some(reply)) => reply,
@@ -241,7 +241,7 @@ impl Directory {
         h: &RequestMessage<'_>,
         raw: crate::web::RawPath<'_>,
         mime: ContentType<'_>,
-        now: Option<SystemTime>,
+        now: Option<UnixTime>,
     ) -> io::Result<Option<Reply>> {
         let root = Attempt {
             tail_bytes: raw.as_str().len(),

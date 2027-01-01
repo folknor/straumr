@@ -198,7 +198,7 @@ fn an_upload_must_make_progress_before_its_deadline() {
 /// reading a full block. They may keep their bodies while awaiting other work.
 #[test]
 fn short_reads_return_shared_credit_without_another_poll() {
-    let bell = Arc::new(Bell::default());
+    let bell = Arc::new(MailBell::default());
     let mut cx = Context::from_waker(Waker::noop());
     let mut bodies = Vec::new();
     let mut buf = vec![0; 65_535 / 5];

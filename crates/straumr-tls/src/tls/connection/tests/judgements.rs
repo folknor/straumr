@@ -174,7 +174,7 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
             let Some(TlsEvent::TlsPeerRefused { cause, .. }) =
                 events.last().and_then(straumr_diagnostics::Event::get)
             else {
-                unreachable!();
+                panic!("the refusal was not the last event");
             };
             assert_eq!(cause, expected, "{v:?} {what}");
         }
@@ -266,7 +266,7 @@ fn an_unreadable_stapled_crl_is_told() {
     let Some(TlsEvent::TlsPeerRefused { cause, index, .. }) =
         events.last().and_then(straumr_diagnostics::Event::get)
     else {
-        unreachable!();
+        panic!("the refusal was not the last event");
     };
     assert_eq!((cause, index), (Cause::StapledCrl, None));
 }

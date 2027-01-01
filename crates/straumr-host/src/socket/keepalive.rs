@@ -3,7 +3,7 @@ use socket2::{Socket, TcpKeepalive};
 use std::{io, time::Duration};
 use straumr_base::time::Timeout;
 
-/// Idle time for a fresh socket. The maximum leaves the setting of the system as it is.
+/// Idle time for a fresh socket. [`Timeout::Off`] leaves the setting of the system as it is.
 #[derive(Clone, Copy, Debug)]
 pub enum Keepalive {
     Inherit,
@@ -28,19 +28,12 @@ impl Keepalive {
         let Timeout::After(time) = idle.into() else {
             return Self::Inherit;
         };
-        Self::Set(Idle({
-            // socket2 truncates. Round up to at least one tick and respect
-            // Linux's maximum even on systems that accept longer timers.
-            let time = time.min(crate::tuning::KEEPALIVE_MAX);
-            if cfg!(windows) {
-                let millis =
-                    time.as_secs() * 1000 + u64::from(time.subsec_nanos().div_ceil(1_000_000));
-                Duration::from_millis(millis.max(1))
-            } else {
-                let seconds = time.as_secs() + u64::from(time.subsec_nanos() != 0);
-                Duration::from_secs(seconds.max(1))
-            }
-        }))
+        // Linux's maximum holds even on systems that accept longer timers.
+        Self::Set(Idle(whole_ticks(
+            time,
+            crate::tuning::KEEPALIVE_TICK,
+            crate::tuning::KEEPALIVE_MAX,
+        )))
     }
 
     /// socket2 0.6.7 skips the idle setter on these three targets. QNX
@@ -82,6 +75,14 @@ impl Keepalive {
         let options = options.with_interval(crate::tuning::PROBE_INTERVAL);
         set(&options)
     }
+}
+
+/// The time that the kernel is given for `time`, which it counts in such ticks: socket2 truncates,
+/// so it is rounded up, to one at least, and to `most` at the longest, which is a whole number of
+/// them. What is rounded is no longer than that, so nothing here overflows.
+pub(super) fn whole_ticks(time: Duration, tick: Duration, most: Duration) -> Duration {
+    let ticks = time.min(most).as_nanos().div_ceil(tick.as_nanos()).max(1);
+    tick.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]

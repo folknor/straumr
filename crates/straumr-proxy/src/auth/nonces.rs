@@ -13,9 +13,10 @@
 //! challenge. All that is certain is that the proxy made it after the request began.
 //! That is what [`Seen`] is for. Which of two challenges is the newer one, nobody can tell.
 use super::digest::{Session, Shared};
-use crate::{
-    Credentials, HandshakeResult as Result, locks::NoncesLock, tuning::login::IDLE_NONCES,
-};
+use crate::credentials::Credentials;
+use crate::error::HandshakeResult as Result;
+use crate::locks::NoncesLock;
+use crate::tuning::login::IDLE_NONCES;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering::Relaxed},

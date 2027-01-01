@@ -13,7 +13,9 @@ use std::{
     thread,
 };
 
-use straumr_ws::{AcceptPolicy, ClientHandshake, Limits, Message, blocking, tokio as ws};
+use straumr_ws::{
+    AcceptPolicy, ClientHandshake, ConnectionOptions, Limits, Message, blocking, tokio as ws,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -54,7 +56,8 @@ fn blocking_server(port: u16) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     println!("listening {}", listener.local_addr()?.port());
     std::io::Write::flush(&mut std::io::stdout())?;
-    let policy = AcceptPolicy::new().with_limits(limits());
+    let policy =
+        AcceptPolicy::new().with_connection(ConnectionOptions::new().with_limits(limits()));
     for stream in listener.incoming() {
         let stream = stream?;
         // Only for speed. macOS refuses it if the client has gone already.
@@ -86,7 +89,8 @@ async fn tokio_server(port: u16) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("listening {}", listener.local_addr()?.port());
     std::io::Write::flush(&mut std::io::stdout())?;
-    let policy = AcceptPolicy::new().with_limits(limits());
+    let policy =
+        AcceptPolicy::new().with_connection(ConnectionOptions::new().with_limits(limits()));
     loop {
         let (stream, _) = listener.accept().await?;
         // Only for speed. macOS refuses it if the client has gone already.
@@ -112,8 +116,14 @@ fn blocking_client(port: u16) -> Result<()> {
         #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
         let stream = blocking::TimedSocket::new(stream)?;
-        let handshake = ClientHandshake::template().with_limits(limits());
-        Ok(blocking::connect_with(stream, &host, path, &handshake)?.0)
+        let handshake = ClientHandshake::template()
+            .with_connection(ConnectionOptions::new().with_limits(limits()));
+        Ok(blocking::connect_with(
+            stream,
+            straumr_ws::Destination::new(&host, path).unwrap(),
+            &handshake,
+        )?
+        .0)
     };
     let cases = count(&open("/count")?.read()?)?;
     for n in 0..cases {
@@ -129,8 +139,15 @@ async fn tokio_client(port: u16) -> Result<()> {
         let stream = tokio::net::TcpStream::connect(&host).await?;
         #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
-        let handshake = ClientHandshake::template().with_limits(limits());
-        Ok(ws::connect_with(stream, &host, path, &handshake).await?.0)
+        let handshake = ClientHandshake::template()
+            .with_connection(ConnectionOptions::new().with_limits(limits()));
+        Ok(ws::connect_with(
+            stream,
+            straumr_ws::Destination::new(&host, path).unwrap(),
+            &handshake,
+        )
+        .await?
+        .0)
     };
     let cases = count(&open("/count").await?.recv().await.ok_or("closed")??)?;
     for n in 0..cases {

@@ -18,13 +18,11 @@ struct ChainId(u64);
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct Answers(u64);
 
-use crate::{
-    Proxy, Route, Target,
-    host::HostName,
-    locks::DownLock,
-    proxy::ProxyAddress,
-    tuning::health::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP},
-};
+use crate::host::HostName;
+use crate::locks::DownLock;
+use crate::proxy::{Proxy, ProxyAddress};
+use crate::target::Target;
+use crate::tuning::health::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP};
 use std::time::Instant;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use straumr_base::time::Clock;
@@ -50,7 +48,7 @@ pub(crate) struct Reader {
 #[derive(Default)]
 struct Known {
     proxies: HashMap<ProxyAddress, Record>,
-    rivals: HashMap<Place, Vec<Rival>>,
+    rivals: HashMap<OriginKey, Vec<Rival>>,
     /// The proxies that somebody waits for right now, held down or not.
     asked: HashMap<ProxyAddress, Asked>,
     /// The last one given out to a chain.
@@ -109,9 +107,20 @@ pub(crate) struct Wait {
 }
 
 /// The origin that a proxy is asked for.
-type Place = (HostName, u16);
-fn place(target: &Target) -> Place {
+type OriginKey = (HostName, u16);
+fn origin_key(target: &Target) -> OriginKey {
     (target.host.clone(), target.port())
+}
+
+/// A route as this memory sees it.
+#[derive(Clone, Copy)]
+pub(crate) struct Contender<'a> {
+    /// The place that the resolver gave it.
+    pub position: usize,
+    /// `None` for a direct connection.
+    pub proxy: Option<&'a ProxyAddress>,
+    /// It asks for a tunnel, so what others did for the same target counts.
+    pub compares_tunnels: bool,
 }
 
 /// One proxy opened a target for which another was silent for longer than that took.
@@ -167,7 +176,7 @@ impl Known {
         news
     }
 
-    fn forget(&mut self, place: &Place, which: impl Fn(&Rival) -> bool) {
+    fn forget(&mut self, place: &OriginKey, which: impl Fn(&Rival) -> bool) {
         if let Some(rivals) = self.rivals.get_mut(place) {
             rivals.retain(|rival| !which(rival));
             if rivals.is_empty() {
@@ -199,16 +208,15 @@ impl Known {
     fn prefer_winners(
         &self,
         target: &Target,
-        group: &mut [Candidate<'_>],
+        group: &mut [Contender<'_>],
         reader: Reader,
         now: Instant,
     ) {
-        let Some(rivals) = self.rivals.get(&place(target)) else {
+        let Some(rivals) = self.rivals.get(&origin_key(target)) else {
             return;
         };
-        let is = |address: &ProxyAddress, i: usize| match group[i].route {
-            Route::Proxy(proxy) => group[i].compares_tunnels && address == proxy.address(),
-            Route::Direct => false,
+        let is = |address: &ProxyAddress, i: usize| {
+            group[i].compares_tunnels && group[i].proxy == Some(address)
         };
         let beat = |winner: usize, beaten: usize| {
             rivals.iter().any(|rival| {
@@ -235,12 +243,10 @@ impl Known {
             waiting.push(i);
             waiting.extend(winners.iter().rev());
         }
-        let sorted: Vec<_> = placed.into_iter().map(|i| group[i].clone()).collect();
+        let sorted: Vec<_> = placed.into_iter().map(|i| group[i]).collect();
         group.clone_from_slice(&sorted);
     }
 }
-use crate::connector::Candidate;
-
 impl DownList {
     // Every key and every comparison in this private index comes from this
     // one immutable source. No timestamp enters or leaves with a request.
@@ -316,7 +322,7 @@ impl DownList {
     ) -> Vec<T> {
         let mut news = Vec::new();
         let now = self.sample();
-        let (place, winner) = (place(target), winner.address().clone());
+        let (place, winner) = (origin_key(target), winner.address().clone());
         let mut known = self.known.lock();
         for (beaten, tag) in beaten.map(|(proxy, tag)| (proxy.address().clone(), tag)) {
             if beaten == winner {
@@ -352,7 +358,7 @@ impl DownList {
     pub fn has_winners(&self, target: &Target, reader: Reader) -> bool {
         let now = self.sample();
         let known = self.known.lock();
-        let mut rivals = known.rivals.get(&place(target)).into_iter().flatten();
+        let mut rivals = known.rivals.get(&origin_key(target)).into_iter().flatten();
         rivals.any(|rival| reader.is_fresh(rival.at, now))
     }
 
@@ -367,26 +373,24 @@ impl DownList {
     }
 
     fn forget(&self, target: &Target, which: impl Fn(&Rival) -> bool) {
-        self.known.lock().forget(&place(target), which);
+        self.known.lock().forget(&origin_key(target), which);
     }
 
-    /// Indexes of `routes` in the order in which to try them. Nothing here ever moves a
+    /// The positions of `routes` in the order in which to try them. Nothing here ever moves a
     /// proxy behind a direct route.
-    pub fn order(&self, target: &Target, order: &mut [Candidate<'_>], reader: Reader) {
+    pub fn order(
+        &self,
+        target: &Target,
+        mut routes: Vec<Contender<'_>>,
+        reader: Reader,
+    ) -> Vec<usize> {
         let now = self.sample();
         let known = self.known.lock();
-        if known.proxies.is_empty() && known.rivals.is_empty() {
-            return;
-        }
-        let proxy = |c: &Candidate<'_>| matches!(c.route, Route::Proxy(_));
-        let is_behind = |c: &Candidate<'_>| match c.route {
-            Route::Direct => false,
-            Route::Proxy(p) => known
-                .proxies
-                .get(p.address())
-                .is_some_and(|record| record.is_behind(reader, now)),
+        let is_behind = |c: &Contender<'_>| {
+            let record = c.proxy.and_then(|address| known.proxies.get(address));
+            record.is_some_and(|record| record.is_behind(reader, now))
         };
-        for group in order.chunk_by_mut(|a, b| proxy(a) && proxy(b)) {
+        for group in routes.chunk_by_mut(|a, b| a.proxy.is_some() && b.proxy.is_some()) {
             group.sort_by_cached_key(|i| is_behind(i));
             // Who has won something and is down stays behind those that are not.
             let up = group.partition_point(|i| !is_behind(i));
@@ -395,6 +399,8 @@ impl DownList {
                 known.prefer_winners(target, part, reader, now);
             }
         }
+        drop(known);
+        routes.iter().map(|route| route.position).collect()
     }
 
     #[cfg(test)]

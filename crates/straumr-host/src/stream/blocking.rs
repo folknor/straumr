@@ -2,7 +2,7 @@
 use super::{
     Asked, BoundedIo, Confirmation, EndCall, OutputEnd, Punctual, WriteEnd, ask, poll_stream,
     put_off,
-    transport::{Attempt, Attempts, Pacing, TransportWaits, Watch},
+    transport::{Attempt, Attempts, Pacing, TransportWaits, Watch, Woke},
     verdict::{AfterWrite, after_write},
 };
 use crate::BlockingClock;
@@ -343,14 +343,14 @@ impl Watch for Woken {
         std::thread::sleep(length);
     }
 
-    fn wait(&self, end: Deadline) -> io::Result<bool> {
+    fn wait(&self, end: Deadline) -> io::Result<Woke> {
         let mut alarm = Alarm::off(Arc::clone(&self.clock));
         alarm.set(end);
         Ok(future::block_on(poll_fn(|cx| {
             if self.wakes.poll_new(cx).is_ready() {
-                return Poll::Ready(true);
+                return Poll::Ready(Woke::MaybeReady);
             }
-            alarm.poll(cx).map(|()| false)
+            alarm.poll(cx).map(|()| Woke::NothingSeen)
         })))
     }
 }
@@ -404,13 +404,13 @@ impl<T, P: FnMut(&mut Context<'_>) -> Poll<io::Result<T>>> Attempts for Polled<'
         })
     }
 
-    fn wait(&mut self, end: Deadline) -> io::Result<bool> {
+    fn wait(&mut self, end: Deadline) -> io::Result<Woke> {
         self.alarm.set(end);
         Ok(future::block_on(poll_fn(|cx| {
             if self.wakes.poll_since(self.seen, cx).is_ready() {
-                return Poll::Ready(true);
+                return Poll::Ready(Woke::MaybeReady);
             }
-            self.alarm.poll(cx).map(|()| false)
+            self.alarm.poll(cx).map(|()| Woke::NothingSeen)
         })))
     }
 

@@ -8,25 +8,20 @@ straumr_base::lock_classes! {
     /// Who waits for a stop.
     StopLine: StopLineLock under [];
     /// The waker of one of them.
-    StopPlace: StopPlaceLock under [];
+    StopWaiter: StopWaiterLock under [];
     /// What a session has yet to send.
     #[cfg(feature = "web")]
     Outbox: OutboxLock under [];
     /// The connections of a server, and whether it stops. The time that the output of a session
     /// has left depends on that.
     Registry: RegistryLock under [#[cfg(feature = "web")] Outbox];
-    /// What wakes the accept loop.
-    AcceptWake: AcceptWakeLock under [];
+    /// Who decides on a stop of a blocking server: nobody yet, or its registry. That is not asked
+    /// for anything under it.
+    Publication: PublicationLock under [];
     /// What wakes the handlers that wait for their clients too, while none of them has it.
     Bells: BellsLock under [];
     /// The answer that a handler waits for.
     Answer: AnswerLock under [];
-    /// What is called at a stop.
-    #[cfg(feature = "web")]
-    OnStop: OnStopLock under [];
-    /// What is called for a connection that has to make room.
-    #[cfg(feature = "web")]
-    OnEvict: OnEvictLock under [];
     /// What a connection is at.
     PhaseNow: PhaseLock under [];
     /// The calls that a stub has had.
@@ -34,7 +29,7 @@ straumr_base::lock_classes! {
     Calls: CallsLock under [];
     /// How many calls a stub has yet to get.
     #[cfg(feature = "stub")]
-    Counts: CountsLock under [];
+    Ledger: LedgerLock under [];
     /// What an acceptor serves.
     #[cfg(feature = "tls")]
     Offers: OffersLock under [];
@@ -76,7 +71,7 @@ straumr_base::lock_classes! {
     Mail: MailLock under [];
     /// The streams that have something for their connection.
     #[cfg(feature = "web")]
-    Bell: BellLock under [];
+    MailBell: MailBellLock under [];
     /// How far an upload is. A stream asks whether it has been answered.
     #[cfg(feature = "web")]
     Upload: UploadLock under [Mail];

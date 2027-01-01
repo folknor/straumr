@@ -88,8 +88,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `ClientHandshake::try_new()` to prepare a single challenge when writing the
 request and verifying the response yourself.
 
-The dialer timeout covers only the opening handshake. After that, a `Keepalive` on the
-`ClientOptions` sends pings and lets a silent server go while `read` waits, in both
+The dialer timeout covers only the opening handshake. After that, a `Keepalive` in the
+`ConnectionOptions` that `ClientOptions::with_connection` takes sends pings and lets a silent server go while `read` waits, in both
 drivers, and `with_write_timeout` ends a connection whose peer has stopped reading. Both
 work without any timeout on the stream. On the blocking driver that takes a stream which can be
 interrupted: that of `dial`, a `TimedSocket`, also under a blocking `TlsStream`, or one that a
@@ -101,15 +101,19 @@ open connection.
 
 ```rust,no_run
 use std::{net::TcpListener, thread, time::Duration};
-use straumr_ws::{AcceptPolicy, Endpoint, Keepalive, Transport, blocking::{self, TimedSocket}};
+use straumr_ws::{
+    AcceptPolicy, ConnectionOptions, Endpoint, Keepalive, Transport, blocking::{self, TimedSocket},
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A client that is silent for longer is let go, and one that does not read.
+    let options = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(300)))
+        .with_write_timeout(Duration::from_secs(30));
     let policy = AcceptPolicy::new()
         .with_hosts(&["localhost:8081", "127.0.0.1:8081"])?
         .with_endpoint(Endpoint::Known(Transport::Plain))
-        // A client that is silent for longer is let go, and one that does not read.
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(300)))
-        .with_write_timeout(straumr_ws::Timeout::After(Duration::from_secs(30)));
+        .with_connection(options);
     let listener = TcpListener::bind("127.0.0.1:8081")?;
     for stream in listener.incoming() {
         // The timers cannot interrupt a bare `TcpStream`.
@@ -138,6 +142,20 @@ To run behind `straumr-server` or another HTTP server, validate the upgrade
 with `AcceptPolicy` and `ServerHandshake::from_request`, then hand the upgraded
 stream and any leftover bytes to `WebSocket::from_upgraded`.
 
+If you read the request yourself, feed it to a `ServerOpening`. It gives you the
+request before anything is decided, so the `AcceptPolicy` can depend on its target.
+
+## Settings of a connection
+
+`ConnectionOptions` has all of them: `Limits`, `Keepalive`, the write timeout and the search for a late
+Close. Give it to `AcceptPolicy::with_connection` or `ClientOptions::with_connection`, or make an engine
+from it with `server()` and `client()`. `set_limits` and `set_keepalive` change an open
+connection.
+
+A URL goes to `dial` as text. For a stream that you opened yourself, `connect` takes a `Destination`:
+make it with `Destination::new(authority, target)`, or with `WsUrl::over(transport)`, which refuses a
+`wss` URL over a stream that you say is plain.
+
 ## Errors
 
 Only a failed WebSocket has a close code. The engine returns `WsError` for that
@@ -147,16 +165,16 @@ even when the queue is empty. If `Event::to_message` returns `AllocationFailed`,
 the borrowed event is still available and the connection is unchanged.
 
 Each error describes one layer, so `error.to_string()` leaves out what caused it.
-`WithCauses` prints it with every cause behind it:
+`OperatorError` prints it for a log, with every cause behind it on one short line:
 
 ```rust
 fn report(error: &straumr_ws::Error) {
-    eprintln!("{}", straumr_ws::WithCauses(error));
+    eprintln!("{}", straumr_ws::OperatorError::new(error));
 }
 ```
 
-An error of somebody else in the chain, such as that of a stream of yours, prints whatever its
-author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
+`WithCauses` prints the sentences of the whole chain, for whoever may read all of them: an error of
+somebody else in it, such as that of a stream of yours, prints whatever its author wrote. [Reading errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md#reading-errors)
 says more about that.
 
 ## Limits
@@ -170,8 +188,9 @@ still incomplete after 60 s times out (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), so
 `Keepalive::with_message_timeout` as well for large messages on slow
 connections. WebSocket extensions (including compression) are not supported.
 
-The heads of the opening handshake are limited by `AcceptPolicy::try_with_max_request_head`
-(16 KiB) on a server and `ClientOptions::try_with_max_response_head` (64 KiB) on a client.
+The heads of the opening handshake are limited to 16 KiB on a server and to 64 KiB on a client.
+`ServerOpening::try_new` takes another limit for the first, for a stream of your own and for
+`accept_until`, and `ClientOptions::try_with_max_response_head` for the second.
 Raise the second if a server refuses with a very large page of headers.
 
 ## Guides

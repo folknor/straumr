@@ -1,6 +1,6 @@
 //! PAC uses the addresses without TCP ports.
 use std::net::IpAddr;
-pub use straumr_host::dns::Unresolved;
+pub(super) use straumr_host::dns::Unresolved;
 
 pub(in crate::pac::script) type Found = Result<Vec<IpAddr>, Unresolved>;
 

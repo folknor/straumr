@@ -68,8 +68,11 @@ straumr_diagnostics::events! {Event {
     } => Meta::client(Debug, connection); handshake,
     /// A load of the configured roots of a policy. Queueing is reported after settlement so a
     /// synchronous observer can use the same policy. No source paths are exposed.
+    // Two facts that exclude neither each other nor a failure, so they are no states of one type.
     DialRootLoad {
+        /// It waited for a place, among the loads of its group or those of the whole process.
         queued: bool,
+        /// One before it failed, or was abandoned by whoever began it.
         retry: bool,
         failure: Option<std::io::ErrorKind>,
     } => Meta::new(Debug, None),

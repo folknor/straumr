@@ -2,12 +2,12 @@
 mod connect;
 mod socks;
 
-use crate::{
-    HandshakeError as Error, HandshakeResult as Result, Proxy, Target,
-    auth::{LoginProvider, LoginVerdict, Nonces},
-    secret::SecretBuf,
-    tuning::handshake::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS},
-};
+use crate::auth::{LoginProvider, LoginVerdict, Nonces};
+use crate::error::{HandshakeError as Error, HandshakeResult as Result};
+use crate::proxy::Proxy;
+use crate::secret::SecretBuf;
+use crate::target::Target;
+use crate::tuning::handshake::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS};
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 use straumr_base::entropy::EntropySource;
 use straumr_http_core::Limits as HttpLimits;
@@ -83,9 +83,9 @@ impl Limits {
             login_requests,
         } = budget;
         let total = NonZeroUsize::new(total_bytes)
-            .ok_or(Error::Invalid(crate::HandshakeInput::TotalLimit))?;
+            .ok_or(Error::Invalid(crate::error::HandshakeInput::TotalLimit))?;
         let legs = NonZeroUsize::new(login_requests)
-            .ok_or(Error::Invalid(crate::HandshakeInput::LoginLimit))?;
+            .ok_or(Error::Invalid(crate::error::HandshakeInput::LoginLimit))?;
         let response = HttpLimits::for_head(head_bytes)
             .map_err(Error::InvalidLimit)?
             // The total bounds what is read. As a limit on the declared length it
@@ -218,16 +218,16 @@ impl Handshake {
     ) -> Result<Self> {
         let left = limits.total_bytes();
         let (protocol, phase) = match login {
-            crate::auth::Login::Http(http) => {
+            crate::credentials::Login::Http(http) => {
                 let (connect, phase) =
                     connect::Connect::new(proxy, target, limits, http, entropy, nonces)?;
                 (Protocol::Connect(Box::new(connect)), phase)
             }
-            crate::auth::Login::Socks4(login) => {
+            crate::credentials::Login::Socks4(login) => {
                 let (socks, phase) = socks::Socks4::new(proxy, target, login.as_ref())?;
                 (Protocol::Socks4(socks), phase)
             }
-            crate::auth::Login::Socks5(login) => {
+            crate::credentials::Login::Socks5(login) => {
                 let (socks, phase) = socks::Socks5::new(proxy, target, login)?;
                 (Protocol::Socks5(socks), phase)
             }
@@ -261,7 +261,7 @@ impl Handshake {
 
     fn misuse(&mut self) -> Result<()> {
         self.fail();
-        Err(Error::Misuse(crate::Misuse::OutOfOrder))
+        Err(Error::Misuse(crate::error::Misuse::OutOfOrder))
     }
 
     /// Acknowledge a nonempty prefix of the outstanding write. Misuse is terminal.
@@ -295,7 +295,7 @@ impl Handshake {
             &mut self.protocol,
         ) {
             (Phase::Login(due), Protocol::Connect(h)) => h.log_in(*due),
-            _ => Err(Error::Misuse(crate::Misuse::OutOfOrder)),
+            _ => Err(Error::Misuse(crate::error::Misuse::OutOfOrder)),
         };
         self.settle(result)
     }
@@ -331,7 +331,7 @@ impl Handshake {
                 && !matches!(phase, Phase::Open)
                 && !matches!(&phase,Phase::Login(due) if matches!(**due,connect::Due::Finish{..}))
             {
-                return Err(Error::Protocol(crate::ProxyViolation::ReplyTooLong));
+                return Err(Error::Protocol(crate::error::ProxyViolation::ReplyTooLong));
             }
             self.observation.awaiting_input = matches!(phase, Phase::Read);
             self.phase = phase;
@@ -350,11 +350,11 @@ impl Handshake {
     fn accept(&mut self, bytes: &[u8]) -> Result<Phase> {
         let max = match self.step() {
             Step::Receive(max) => max,
-            Step::Failed => return Err(Error::Misuse(crate::Misuse::OutOfOrder)),
-            _ => return Err(Error::Misuse(crate::Misuse::BytesBeforeRequest)),
+            Step::Failed => return Err(Error::Misuse(crate::error::Misuse::OutOfOrder)),
+            _ => return Err(Error::Misuse(crate::error::Misuse::BytesBeforeRequest)),
         };
         if bytes.is_empty() || bytes.len() > max {
-            return Err(Error::Misuse(crate::Misuse::OutOfOrder));
+            return Err(Error::Misuse(crate::error::Misuse::OutOfOrder));
         }
         self.left -= bytes.len();
         match &mut self.protocol {

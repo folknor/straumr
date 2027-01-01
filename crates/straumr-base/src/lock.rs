@@ -9,20 +9,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A mutex that does not pass on that somebody panicked with it.
+/// What only whoever has it alone can get at. A shared reference gives nothing, so one can go to
+/// another thread whatever `T` is, and nobody waits for anything.
 ///
-/// Nearly every lock in these crates guards something that is right after each statement, or is
-/// held for nothing that can panic. A poisoned one would then turn one panic into one of
-/// everybody who comes after it, or into an error that says nothing.
-///
-/// A place where that does not hold uses the mutex of the standard library, and says there what
-/// a panic leaves behind and what is done about it.
-#[derive(Default)]
-pub struct Lock<T: ?Sized>(Mutex<T>);
+/// It is for a value that is `Send` and no more, in a type that has to be `Sync` though all its
+/// calls take `&mut self`.
+pub struct Exclusive<T>(Mutex<T>);
 
-impl<T> Lock<T> {
+impl<T> Exclusive<T> {
     pub const fn new(value: T) -> Self {
         Self(Mutex::new(value))
+    }
+
+    // Nobody locks it, so it is never poisoned.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn into_inner(self) -> T {
@@ -30,30 +31,36 @@ impl<T> Lock<T> {
     }
 }
 
-impl<T: ?Sized> Lock<T> {
-    pub fn lock(&self) -> MutexGuard<'_, T> {
+impl<T> fmt::Debug for Exclusive<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Exclusive(..)")
+    }
+}
+
+/// A mutex that does not pass on that somebody panicked with it. Whoever locks something outside
+/// of here has a [`Ranked`] one.
+struct Lock<T>(Mutex<T>);
+
+impl<T> Lock<T> {
+    const fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    fn into_inner(self) -> T {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `None` if somebody has it.
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+    fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         match self.0.try_lock() {
             Ok(guard) => Some(guard),
             Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => None,
         }
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl<T: ?Sized> fmt::Debug for Lock<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Release even a successful probe before invoking the formatter.
-        let free = self.try_lock().is_some();
-        f.write_str(if free { "Lock(free)" } else { "Lock(held)" })
     }
 }
 
@@ -121,7 +128,14 @@ macro_rules! lock_classes {
     };
 }
 
-/// A [`Lock`] with a place in the order in which locks are taken.
+/// A mutex with a place in the order in which locks are taken, which does not pass on that
+/// somebody panicked with it.
+///
+/// Nearly every lock in these crates guards something that is right after each statement, or is
+/// held for nothing that can panic. A poisoned one would then turn one panic into one of
+/// everybody who comes after it, or into an error that says nothing. A place where that does not
+/// hold uses the mutex of the standard library, and says there what a panic leaves behind and what
+/// is done about it.
 ///
 /// With debug assertions, a lock that is taken out of order ends the process, and so does code of
 /// others that is run with one held: see [`nothing_locked`]. It is no panic, since many places
@@ -433,23 +447,21 @@ mod tests {
 
     #[test]
     fn every_way_in_is_open_after_a_panic() {
-        let mut lock = poisoned();
+        let lock = poisoned();
         assert_eq!(*lock.lock(), 2);
         assert_eq!(*lock.try_lock().unwrap(), 2);
-        assert_eq!(*lock.get_mut(), 2);
-        assert_eq!(format!("{lock:?}"), "Lock(free)");
         assert_eq!(lock.into_inner(), 2);
     }
 
     #[test]
-    fn debug_never_calls_the_protected_value() {
-        struct Foreign;
-        impl fmt::Debug for Foreign {
-            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-                panic!("foreign formatter");
-            }
-        }
-        assert_eq!(format!("{:?}", Lock::new(Foreign)), "Lock(free)");
+    fn what_one_has_alone_can_be_shared_and_shows_nothing() {
+        struct Foreign(std::cell::Cell<u8>);
+        fn shared<T: Sync>(_: &T) {}
+        let mut alone = Exclusive::new(Foreign(std::cell::Cell::new(1)));
+        shared(&alone);
+        alone.get_mut().0.set(2);
+        assert_eq!(format!("{alone:?}"), "Exclusive(..)");
+        assert_eq!(alone.into_inner().0.get(), 2);
     }
 
     #[test]
@@ -457,7 +469,6 @@ mod tests {
         for lock in [Lock::new(2), poisoned()] {
             let held = lock.lock();
             assert!(lock.try_lock().is_none());
-            assert_eq!(format!("{lock:?}"), "Lock(held)");
             drop(held);
             assert!(lock.try_lock().is_some());
         }

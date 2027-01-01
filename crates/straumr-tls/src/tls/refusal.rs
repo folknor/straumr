@@ -551,11 +551,12 @@ mod tests {
         let line = OperatorError::new(&config).to_string();
         assert!(line.ends_with(": InvalidDns"), "{line}");
 
-        let errors: [&dyn core::error::Error; 12] = [
+        let errors: [&dyn core::error::Error; 13] = [
             &tls::NotSigningKey,
             &tls::ManualSigner,
             &tls::LocalKeyRequired,
             &tls::IdentityError::KeyMismatch,
+            &tls::SelfSignedError::ClockUnavailable,
             &tls::EmptyRoots,
             &crate::model::TlsWorkerFailure::Lost,
             &UnknownAlgorithm,
@@ -600,7 +601,7 @@ pub(crate) mod expect {
     /// The refusal by a verifier that gave its alert and no more.
     pub(crate) fn by_alert(alert: AlertDescription) -> Error {
         let VerifierError::Refused(refusal) = alert.into() else {
-            unreachable!()
+            panic!("an alert is a refusal")
         };
         refusal.into()
     }

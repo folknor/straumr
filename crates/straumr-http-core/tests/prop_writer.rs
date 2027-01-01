@@ -8,6 +8,7 @@
 //!   the same bytes left over, whatever the split.
 
 use proptest::prelude::*;
+use straumr_base::time::UnixSecond;
 use straumr_http_core::{
     HttpDate, HttpRule, Limits, OutgoingBody, Response,
     h1::{
@@ -112,7 +113,7 @@ proptest! {
         close in any::<bool>(),
         dated in any::<bool>(),
     ) {
-        let date = HttpDate::from_unix_seconds(1_000_000_000);
+        let date = HttpDate::at(UnixSecond::new(1_000_000_000));
         let date = dated.then_some(&date);
 
         let Some(status) = straumr_http_core::FinalStatus::new(status) else {

@@ -313,7 +313,7 @@ fn a_signature_counts_by_scheme_key_and_version() {
     let public = |party: &Party| party.signer().unwrap().public_key();
     let rsa = party(Rsa);
     let AnyPublicKey::Rsa(modulus) = public(&rsa) else {
-        unreachable!()
+        panic!("the party has an RSA key")
     };
     let pss = |restriction| AnyPublicKey::RsaPss(modulus.clone(), restriction);
     let x25519 = AnyPublicKey::from_spki_der(&party(X25519Key).spki()).unwrap();

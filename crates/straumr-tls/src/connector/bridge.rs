@@ -10,8 +10,7 @@ use std::{
     fmt,
     io::{self, Read, Write},
 };
-// unranked: nobody locks it, see `Secure`.
-use straumr_base::Lock;
+use straumr_base::Exclusive;
 use ureq::{
     Error, Timeout,
     unversioned::transport::{
@@ -55,10 +54,12 @@ impl<T: Transport> Connector<T> for TlsConnector {
         if let Some(observer) = &self.observer
             && let Some(handshake) = stream.connection().handshake_info()
         {
-            observer(&Secured {
-                server_name: &name,
-                port,
-                handshake,
+            straumr_base::ambient::foreign(|| {
+                observer(&Secured {
+                    server_name: &name,
+                    port,
+                    handshake,
+                });
             });
         }
         // Finishing the handshake and reporting it may have taken the last
@@ -66,8 +67,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
         stream.get_mut().budget.remaining()?;
         Ok(Some(Box::new(Secure {
             role,
-            // unranked: as above.
-            stream: Lock::new(stream),
+            stream: Exclusive::new(stream),
             buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
         })))
     }
@@ -95,12 +95,17 @@ impl Budget {
         }
     }
 
+    /// The clock is that of the agent, and can be the application's.
+    fn now(&self) -> Instant {
+        straumr_base::ambient::foreign(|| (self.clock)())
+    }
+
     // During setup the start is the one supplied by ureq. Its public
     // TransportAdapter::set_timeout would start the clock over.
     fn remaining(&self) -> Result<NextTimeout, Error> {
         let mut timeout = self.timeout;
         if let Duration::Exact(limit) = timeout.after {
-            let now = (self.clock)();
+            let now = self.now();
             let elapsed = match (self.started, now) {
                 (Instant::Exact(start), Instant::Exact(end)) => {
                     end.saturating_duration_since(start)
@@ -117,7 +122,7 @@ impl Budget {
     }
 
     fn begin_operation(&mut self, timeout: NextTimeout) {
-        self.started = (self.clock)();
+        self.started = self.now();
         self.timeout = timeout;
     }
 }
@@ -209,8 +214,7 @@ fn reported(error: io::Error, role: UreqRole, stage: UreqStage) -> Error {
 // Transport requires Sync, and all access here is exclusive.
 struct Secure {
     role: UreqRole,
-    // unranked: as above.
-    stream: Lock<TlsStream<Wire>>,
+    stream: Exclusive<TlsStream<Wire>>,
     buffers: LazyBuffers,
 }
 impl fmt::Debug for Secure {

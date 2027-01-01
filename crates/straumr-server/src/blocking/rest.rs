@@ -1,9 +1,11 @@
 //! How the thread of a handler sleeps while it waits, and what can end that.
-use super::endpoint::{Bell, Endpoint, READABLE, timespec};
-use super::listener::{Events, Slot};
+use super::bell::Bell;
+use super::endpoint::{Endpoint, READABLE, timespec};
+use super::listener::{Blocking, Slot};
+use crate::EventSink;
 use crate::model::HandlerWaitFailure as Failure;
 use crate::time::Deadline;
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFlags, poll};
 use std::{sync::Arc, task::Waker, time::Instant};
 use straumr_base::time::Clock;
 use straumr_host::{Alone, Sleeper, Timer};
@@ -39,7 +41,8 @@ impl<'a> Rest<'a> {
     }
     /// Alone if the system has no descriptor for it.
     pub fn beside(slot: &'a Slot, clock: &Arc<dyn Clock>) -> Self {
-        let Some(bell) = Borrowed::open(&slot.events, Bell::new) else {
+        let home = (&slot.hall().driver, &slot.sink);
+        let Some(bell) = Borrowed::open(home, Bell::new) else {
             return Self::alone(clock);
         };
         Self::Beside(Beside {
@@ -94,10 +97,7 @@ impl Beside<'_> {
         else {
             return Rested::Again;
         };
-        let mut fds = [
-            PollFd::new(&self.bell.bell.0, PollFlags::IN),
-            self.client.poll_fd(READABLE),
-        ];
+        let mut fds = [self.bell.bell.poll_fd(), self.client.poll_fd(READABLE)];
         let both = if cap.is_some() { 1 } else { 2 };
         // real-time: on a clock of another time, the timer rings the bell.
         match poll(&mut fds[..both], Some(&timespec(left))) {
@@ -124,17 +124,21 @@ impl Beside<'_> {
 /// Whoever had it before can still ring it, which is one look for nothing.
 struct Borrowed<'a> {
     bell: Arc<Bell>,
-    home: &'a Events,
+    home: &'a Blocking,
+    sink: &'a EventSink,
     sound: bool,
 }
 impl<'a> Borrowed<'a> {
-    fn open(home: &'a Events, create: impl FnOnce() -> std::io::Result<Bell>) -> Option<Self> {
-        let bell = match home.stop.spare_bell() {
+    fn open(
+        (home, sink): (&'a Blocking, &'a EventSink),
+        create: impl FnOnce() -> std::io::Result<Bell>,
+    ) -> Option<Self> {
+        let bell = match home.spare_bell() {
             Some(bell) => bell,
             None => match create() {
                 Ok(bell) => Arc::new(bell),
                 Err(error) => {
-                    home.sink.handler_wait(Err(Failure::Open(error.kind())));
+                    sink.handler_wait(Err(Failure::Open(error.kind())));
                     return None;
                 }
             },
@@ -142,6 +146,7 @@ impl<'a> Borrowed<'a> {
         Some(Self {
             bell,
             home,
+            sink,
             sound: true,
         })
     }
@@ -155,7 +160,7 @@ impl<'a> Borrowed<'a> {
     }
     fn broken(&mut self, reason: Failure) -> Rested {
         self.sound = false;
-        self.home.sink.handler_wait(Err(reason));
+        self.sink.handler_wait(Err(reason));
         Rested::Broken
     }
 }
@@ -164,8 +169,8 @@ impl Drop for Borrowed<'_> {
         // It can have broken with its last ring. If a late one still breaks it, whoever has it next
         // finds that.
         if self.sound && self.bell.drain() {
-            self.home.stop.keep_bell(Arc::clone(&self.bell));
-            self.home.sink.handler_wait(Ok(()));
+            self.home.keep_bell(Arc::clone(&self.bell));
+            self.sink.handler_wait(Ok(()));
         }
     }
 }
@@ -174,16 +179,18 @@ impl Drop for Borrowed<'_> {
 fn handler_sampling_counts_fallbacks_until_a_sound_wait_recovers() {
     use crate::ListenerEvent;
     let (tx, rx) = std::sync::mpsc::sync_channel(4);
-    let events = Events::default().with_channel(tx);
+    let hall = crate::admission::Hall::<Blocking>::detached();
+    let events = super::listener::Events::default().with_channel(tx);
+    let home = (&hall.driver, &events.sink);
     let kind = std::io::ErrorKind::OutOfMemory;
     for _ in 0..2 {
-        assert!(Borrowed::open(&events, || Err(kind.into())).is_none());
+        assert!(Borrowed::open(home, || Err(kind.into())).is_none());
     }
     assert!(
         matches!(rx.try_recv(), Ok(ListenerEvent::HandlerSampling { reason: Failure::Open(k), total: 1 }) if k == kind)
     );
     assert!(rx.try_recv().is_err());
-    drop(Borrowed::open(&events, Bell::new).unwrap());
+    drop(Borrowed::open(home, Bell::new).unwrap());
     assert!(matches!(
         rx.try_recv(),
         Ok(ListenerEvent::Recovered {
@@ -191,7 +198,7 @@ fn handler_sampling_counts_fallbacks_until_a_sound_wait_recovers() {
             ..
         })
     ));
-    let mut bell = Borrowed::open(&events, Bell::new).unwrap();
+    let mut bell = Borrowed::open(home, Bell::new).unwrap();
     assert_eq!(bell.broken(Failure::Descriptor), Rested::Broken);
     drop(bell);
     assert!(matches!(

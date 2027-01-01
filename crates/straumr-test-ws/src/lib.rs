@@ -4,12 +4,17 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use straumr_ws::Connection;
 use straumr_ws::entropy::entropy_source;
+use straumr_ws::{Connection, ConnectionId, ConnectionOptions};
 
 /// A client whose masks follow from `seed`, and are the same in every run. For tests and fuzzing
 /// only: a mask that can be foreseen protects nobody.
 pub fn client(seed: [u8; 32]) -> Connection {
+    client_with(&ConnectionOptions::new(), seed)
+}
+
+/// As [`client`], with these settings.
+pub fn client_with(options: &ConnectionOptions, seed: [u8; 32]) -> Connection {
     let counter = AtomicU32::new(0);
     let source = entropy_source(move |batch| {
         for (index, chunk) in batch.chunks_mut(4).enumerate() {
@@ -20,5 +25,7 @@ pub fn client(seed: [u8; 32]) -> Connection {
         }
         Ok(())
     });
-    Connection::try_client_with_entropy(source).unwrap()
+    options
+        .client_numbered(ConnectionId::next(), source)
+        .unwrap()
 }

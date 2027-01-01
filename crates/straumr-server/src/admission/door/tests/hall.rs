@@ -4,37 +4,136 @@ use super::*;
 use crate::admission::Stop;
 #[cfg(test)]
 use std::time::Duration;
+/// Every way of asking before the server serves comes to one end, which is there from the
+/// beginning and takes no clock. Of a stop and an abort only the abort is told.
 #[test]
-fn configuration_and_stop_have_a_single_order() {
+fn a_hall_begins_with_what_was_asked_before_it() {
+    use crate::admission::Pending;
+    let histories: &[&[bool]] = &[
+        &[false],
+        &[false, false],
+        &[true],
+        &[true, false],
+        &[false, true],
+        &[true, true],
+    ];
+    for history in histories {
+        let forced = history.contains(&true);
+        let pending = history.iter().fold(Pending::default(), |pending, abort| {
+            if *abort {
+                pending.abort()
+            } else {
+                pending.shutdown()
+            }
+        });
+        let before = Before {
+            pending,
+            ..Before::default()
+        };
+        assert!(before.stop.mark());
+        let clock = AskedClock::new(|| panic!("no time counts"));
+        let admission = crate::Admission::default();
+        let hall = Arc::new(Hall::new(Nobody, clock, &admission, before));
+        assert!(hall.token().stopping() && hall.stopped());
+        let (tx, events) = sync_channel(8);
+        let term = Term::begin(Arc::clone(&hall), EventSink::new(tx), Vec::new());
+        // Nor does one that comes now change anything.
+        hall.shutdown();
+        hall.abort();
+        let Drain::Over(over) = term.drain(HandClock::new().time()) else {
+            panic!("nobody is there")
+        };
+        let reason = if forced {
+            crate::DrainReason::Forced
+        } else {
+            crate::DrainReason::Clean
+        };
+        let report = crate::DrainReport {
+            reason,
+            survivors: 0,
+        };
+        assert_eq!(over, report, "{history:?}");
+        assert_eq!(term.finish(Ok(()), over).unwrap(), report);
+        let told: Vec<_> = events.try_iter().collect();
+        assert!(
+            matches!(
+                told[..],
+                [
+                    ListenerEvent::Listening { .. },
+                    ListenerEvent::Stopping { forced: f },
+                    ListenerEvent::Drained { survivors: 0, reason: r },
+                ] if f == forced && r == reason
+            ),
+            "{history:?}: {told:?}"
+        );
+    }
+}
+
+/// An abort that finds nobody, but comes before the run has seen that the drain is over, is what
+/// the report names. So it is told, whether or not the stop before it was told already.
+#[test]
+fn an_abort_of_an_empty_drain_is_told_before_its_report() {
+    for told_before in [false, true] {
+        let clock = HandClock::new();
+        let (server, door) = server(clock.handle(), 1, (1, 0));
+        let term = server.begin();
+        if told_before {
+            term.close(door).unwrap();
+            let told = server.events.try_recv();
+            assert!(matches!(
+                told,
+                Ok(ListenerEvent::Stopping { forced: false })
+            ));
+        } else {
+            server.hall.shutdown();
+        }
+        server.hall.abort();
+        let Drain::Over(over) = term.drain(clock.time()) else {
+            panic!("nobody is there")
+        };
+        let report = crate::DrainReport {
+            reason: crate::DrainReason::Forced,
+            survivors: 0,
+        };
+        assert_eq!(over, report);
+        assert_eq!(term.finish(Ok(()), over).unwrap(), report);
+        let told: Vec<_> = server.events.try_iter().collect();
+        let told = if told_before {
+            &told[..]
+        } else {
+            assert!(matches!(told[0], ListenerEvent::Stopping { forced: false }));
+            &told[1..]
+        };
+        assert!(
+            matches!(
+                told,
+                [
+                    ListenerEvent::Stopping { forced: true },
+                    ListenerEvent::Drained {
+                        survivors: 0,
+                        reason: crate::DrainReason::Forced
+                    },
+                ]
+            ),
+            "{told:?}"
+        );
+    }
+}
+
+#[test]
+fn a_hall_has_the_settings_of_its_server() {
     let clock = HandClock::at(Instant::now() + Duration::from_secs(3600));
-    let ahead = || clock.time();
     let admission = crate::Admission {
         drain_timeout: straumr_base::time::Timeout::After(Duration::from_secs(7)),
         head_grace: straumr_base::time::Timeout::After(Duration::from_secs(3)),
         ..Default::default()
     };
-    for forced in [false, true] {
-        let stop = Hall::new(Nobody, Arc::default());
-        let token = stop.token();
-        assert_eq!(stop.lock().count(), 0);
-        assert!(!token.stopping());
-        if forced {
-            stop.abort();
-        } else {
-            stop.shutdown();
-        }
-        assert!(token.stopping());
-        stop.configure(clock.handle(), admission);
-        if forced {
-            assert_eq!(stop.check(ahead), Err(Cancelled::Forced));
-        } else {
-            assert!(matches!(stop.lock().stop, Stop::BeforeStart));
-        }
-    }
-    let stop = Hall::new(Nobody, Arc::default());
-    stop.configure(clock.handle(), admission);
-    let before = ahead();
+    let stop = Hall::new(Nobody, clock.handle(), &admission, Before::default());
+    assert_eq!(stop.lock().count(), 0);
+    assert!(!stop.token().stopping());
+    let before = clock.time();
     stop.shutdown();
+    assert!(stop.token().stopping());
     let state = stop.lock();
     assert_eq!(state.grace(), admission.head_grace);
     assert_eq!(state.drain, admission.drain_timeout);
@@ -51,8 +150,8 @@ fn abort_during_clock_sampling_wins() {
             stop.abort();
         }
     });
-    let stop = Arc::new(Hall::new(Nobody, Arc::default()));
-    stop.configure(clock.handle(), crate::Admission::default());
+    let admission = crate::Admission::default();
+    let stop = Arc::new(Hall::new(Nobody, clock, &admission, Before::default()));
     HANDLE.with(|handle| handle.set(Some(std::sync::Arc::clone(&stop))));
     stop.shutdown();
     assert_eq!(stop.check(|| stop.now()), Err(Cancelled::Forced));

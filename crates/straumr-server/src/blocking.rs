@@ -107,13 +107,19 @@ use crate::{
     failure::Failed,
     goodbye::Goodbye,
 };
+mod bell;
 mod context;
 pub(crate) mod endpoint;
-#[cfg(feature = "web")]
-pub(crate) mod link;
 pub(crate) mod listener;
+#[cfg(feature = "web")]
+pub(crate) mod outbox;
+pub(crate) mod outlet;
+#[cfg(feature = "web")]
+pub(crate) mod park;
 mod reply;
 mod rest;
+pub(crate) mod source;
+pub use bell::WakeError;
 pub use context::{Context, Wait};
 use listener::Slot;
 pub use reply::{ReplyReceiver, ReplySender, reply_channel};
@@ -121,7 +127,7 @@ pub use reply::{ReplyReceiver, ReplySender, reply_channel};
 pub(crate) mod taken;
 pub(crate) mod transport;
 pub use crate::events::ServeFailure;
-pub use endpoint::{Socket, WakeError};
+pub use endpoint::Socket;
 pub use listener::{Server, ShutdownHandle};
 use std::cell::Cell;
 use std::io;

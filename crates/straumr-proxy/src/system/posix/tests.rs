@@ -1,5 +1,5 @@
-use super::*;
-use crate::{Route, Target};
+use super::{desktop::KdeEnvironment, *};
+use crate::{Bypass, Dialect, Route, RouteSlot, Target};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
@@ -44,7 +44,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
     type Call<'a> = (
         crate::SettingsHelper,
         &'a [&'a str],
-        Option<super::super::process::Ended>,
+        Option<crate::helpers::process::Ended>,
     );
     let query = |calls: Vec<Call<'_>>| {
         let queue = RefCell::new(calls.into_iter());
@@ -55,7 +55,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
             let (expected, arguments, output) = queue.borrow_mut().next().unwrap();
             assert_eq!(program, expected);
             assert_eq!(args, arguments);
-            super::super::process::classify(
+            crate::helpers::process::classify(
                 crate::model::HelperInvocation::new(query.purpose()),
                 Ok(output),
             )
@@ -508,8 +508,8 @@ fn a_home_that_is_no_directory_has_no_kioslaverc() {
 
 #[test]
 fn discovery_kde_looks_up_the_merged_names_once() {
-    let mut vars = kde_variables(crate::input::EnvironmentSnapshot::new(
-        crate::input::hold_variables(
+    let mut vars = kde_variables(crate::environment::EnvironmentSnapshot::new(
+        crate::environment::hold_variables(
             [
                 ("REQUEST_METHOD".into(), "".into()),
                 ("HTTP_PROXY".into(), "header".into()),

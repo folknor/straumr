@@ -7,6 +7,7 @@
 //! measurement is running. The counters are per thread, so
 //! allocations made by the test harness on other threads are not counted.
 
+use straumr_base::time::UnixSecond;
 use straumr_http_core::{
     FieldSpan, HttpDate, HttpRule, LimitKind, Limits, Method, OutgoingBody, Response,
     h1::{
@@ -442,7 +443,7 @@ fn test_prepare_borrowed_head_into_reused_vec_allocates_nothing() {
         &fields,
         OutgoingBody::Full(13),
     );
-    let date = HttpDate::from_unix_seconds(1_700_000_000);
+    let date = HttpDate::at(UnixSecond::new(1_700_000_000));
     let mut out = Vec::with_capacity(4096);
     let mut run = |conn: &mut ServerConn| {
         let mut fed = 0;
@@ -530,7 +531,7 @@ fn test_prepare_stored_head_allocates_nothing() {
 #[cfg(feature = "h2")]
 fn test_an_http_2_head_has_two_blocks() {
     use straumr_http_core::{FinalStatus, h2::conn::ReplyHead};
-    let date = HttpDate::from_unix_seconds(1_700_000_000);
+    let date = HttpDate::at(UnixSecond::new(1_700_000_000));
     let (server, [id, ..]) = requests();
     let token = server.reply_to(id).unwrap();
     for count in [0, 1, 40] {

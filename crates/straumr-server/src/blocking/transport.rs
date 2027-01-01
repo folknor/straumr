@@ -1,5 +1,7 @@
 //! Deadline-bounded transport shared by callback, stub and web interpreters.
-use super::{endpoint::Endpoint, *};
+#[cfg(feature = "web")]
+use super::{endpoint::Endpoint, outbox::Outbox, outlet::Outlet, taken::ReadNow};
+use super::{listener::Unopened, outlet::Plain, source::Inbound, *};
 use crate::time::{Attempt, Budget, Halt, Transfer, Wait, attempt};
 use crate::{
     TransportConfig,
@@ -35,7 +37,7 @@ impl Conn {
         let life = Life::own(&config, start, whose, stop);
         Self::new(config, life)
     }
-    pub(super) fn new(config: TransportConfig, life: Life) -> Self {
+    pub(crate) fn new(config: TransportConfig, life: Life) -> Self {
         Self {
             life,
             look: config.clocks.look(),
@@ -125,7 +127,7 @@ impl Conn {
             return Ok(());
         };
         let until = Deadline::after(self.now(), delay);
-        let mut sleeper = slot.stop().sleeper(self.clock());
+        let mut sleeper = slot.hall().sleeper(self.clock());
         loop {
             sleeper.begin();
             let (_, end) = self.until(Wait(deadline, Budget::Write))?;
@@ -194,8 +196,12 @@ impl Conn {
     /// Whether the read of a head has given this, or the server has ended it,
     /// see [`settle`](crate::failure::settle). Nothing else is changed.
     pub(crate) fn settle<T>(&self, read: Transfer<T>) -> Transfer<T> {
-        let called_back = || self.slot().is_some_and(Slot::called_back);
-        crate::failure::settle(read, called_back)
+        crate::failure::settle(read, || self.called_back())
+    }
+    /// Whether the server wants this connection to end while it waits for a head. Nobody wants
+    /// that of one without a server.
+    pub(crate) fn called_back(&self) -> bool {
+        self.slot().is_some_and(Slot::called_back)
     }
 
     /// The read of a head is still to be [settled](Self::settle).
@@ -217,7 +223,7 @@ impl Conn {
     /// A read that also ends when `stop` returns true, looked at once
     /// per read slice for as long as it is `watched`. The slice bounds the wait alone: bytes a read has
     /// taken from the socket are delivered however long it took.
-    pub(super) fn read_unless(
+    pub(crate) fn read_unless(
         &self,
         stream: &mut impl Stream,
         deadline: Wait,
@@ -413,15 +419,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
 
 /// What carries an admitted connection.
 pub(crate) enum Transport {
-    Plain(Endpoint),
-    /// What a parked session sends does not wait for the peer.
-    #[cfg(feature = "web")]
-    Queued(
-        Endpoint,
-        Arc<crate::streaming::outbox::Outbox>,
-        /// When the next operation has to end.
-        Cell<Deadline>,
-    ),
+    Plain(Plain),
     #[cfg(feature = "tls")]
     Tls(
         Box<std::cell::RefCell<crate::tls::stream::Channel>>,
@@ -431,9 +429,7 @@ pub(crate) enum Transport {
 impl Transport {
     fn with<T>(&self, op: impl FnOnce(&mut dyn Stream) -> T) -> T {
         match self {
-            Self::Plain(socket) => op(&mut &*socket),
-            #[cfg(feature = "web")]
-            Self::Queued(socket, outbox, end) => op(&mut Queued(socket, outbox, end)),
+            Self::Plain(plain) => op(&mut &*plain),
             #[cfg(feature = "tls")]
             Self::Tls(stream, _) => op(&mut *stream.borrow_mut()),
         }
@@ -479,143 +475,162 @@ impl Stream for &Transport {
 }
 
 #[cfg(feature = "web")]
-struct Queued<'a>(
-    &'a Endpoint,
-    &'a Arc<crate::streaming::outbox::Outbox>,
-    &'a Cell<Deadline>,
-);
-#[cfg(feature = "web")]
-impl Stream for Queued<'_> {
-    fn read_within(
-        &mut self,
-        buf: &mut [u8],
-        wait: Duration,
-        left: straumr_base::time::Remaining,
-    ) -> io::Result<usize> {
-        let mut socket = self.0;
-        socket.read_within(buf, wait, left)
-    }
-    fn write_within(
-        &mut self,
-        data: &[u8],
-        left: straumr_base::time::Remaining,
-    ) -> io::Result<usize> {
-        let end = Deadline::after(self.1.now(), left.timeout())
-            .earlier(self.2.replace(Deadline::Never))
-            .expect("one connection clock");
-        if let Some(n) = self.1.push(data, end).map_err(|e| self.1.reported(e))? {
-            return Ok(n);
-        }
-        let mut socket = self.0;
-        socket.write_within(
-            data,
-            end.left(self.1.now())
-                .expect("one server clock")
-                .min(self.1.look()),
-        )
-    }
-    fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
-        if self.1.keeps(clock) {
-            self.2.set(end);
+impl Transport {
+    /// From here on, all output goes through `outbox`, which is the one place that says so:
+    /// whoever wants to know asks [`outbox`](Self::outbox).
+    pub(crate) fn queue(&mut self, outbox: Arc<Outbox>) {
+        let outlet = Outlet::Queue(outbox);
+        match self {
+            Self::Plain(plain) => plain.set_outlet(outlet),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.get_mut().set_outlet(outlet),
         }
     }
-    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-        self.1.check().map_err(|e| self.1.reported(e))
+    /// That of a parked session. It holds nothing of the stream, which can be used beside it.
+    pub(crate) fn outbox(&self) -> Option<Arc<Outbox>> {
+        match self {
+            Self::Plain(plain) => plain.outlet().queue().cloned(),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.borrow().outlet().queue().cloned(),
+        }
     }
-    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-        self.1.finish().map_err(|e| self.1.reported(e))
+    pub(crate) fn is_queued(&self) -> bool {
+        match self {
+            Self::Plain(plain) => plain.outlet().is_queued(),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.borrow().outlet().is_queued(),
+        }
     }
-    fn has_left(&self) -> bool {
-        self.1.has_left()
+    /// The socket below it all, to wait for it or to shut it.
+    pub(crate) fn endpoint(&self) -> Endpoint {
+        match self {
+            Self::Plain(plain) => plain.socket().clone(),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => Endpoint::Tcp(Arc::clone(stream.borrow().socket())),
+        }
+    }
+
+    // What these do waits for nothing, and goes past the queue: see `Outlet`.
+
+    pub(crate) fn read_at_once(&self, buf: &mut [u8]) -> io::Result<ReadNow> {
+        match self {
+            Self::Plain(plain) => Ok(ReadNow::plain(plain.socket().try_read(buf)?)),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.borrow_mut().read_at_once(buf),
+        }
+    }
+    /// Write what there is room for. `None` if there is none.
+    pub(crate) fn write_at_once(&self, data: &[u8]) -> io::Result<Option<usize>> {
+        match self {
+            Self::Plain(plain) => plain.socket().try_write(data),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.borrow_mut().write_at_once(data),
+        }
+    }
+    pub(crate) fn flush_at_once(&self) -> io::Result<Option<()>> {
+        match self {
+            Self::Plain(_) => Ok(Some(())),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.borrow_mut().flush_at_once(),
+        }
+    }
+    /// End the output behind all that is owed, a queue included. `None` if that takes more room,
+    /// and then another call goes on.
+    pub(crate) fn finish_at_once(&self) -> io::Result<Option<()>> {
+        match self {
+            Self::Plain(plain) => plain.finish().map(Some),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.borrow_mut().finish_at_once(),
+        }
     }
 }
 
 impl Transport {
-    /// From here on, all output goes through `outbox`.
-    #[cfg(feature = "web")]
-    pub(crate) fn queue(self, outbox: Arc<crate::streaming::outbox::Outbox>) -> Self {
-        match self {
-            Self::Plain(socket) | Self::Queued(socket, ..) => {
-                Self::Queued(socket, outbox, Cell::new(Deadline::Never))
-            }
-            #[cfg(feature = "tls")]
-            Self::Tls(stream, info) => {
-                stream.borrow_mut().queue(outbox);
-                Self::Tls(stream, info)
-            }
-        }
-    }
-
     /// `best` is what the driver would rather speak.
-    pub(super) fn open(
+    pub(crate) fn open(
         conn: &Conn,
-        slot: &Arc<Slot>,
+        unopened: Unopened,
         _handshake: straumr_base::time::Timeout,
         _best: crate::HttpProtocol,
     ) -> Result<Self, Failed> {
-        #[cfg(feature = "tls")]
-        if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
-            conn.phase(Phase::Handshake);
-            let end = Deadline::after(conn.now(), _handshake);
-            conn.left(Wait(end, Budget::Handshake))?;
-            let tcp = slot.tcp().ok_or(io::ErrorKind::Unsupported);
-            let stream = crate::tls::stream::Channel::accept(
-                acceptor.connection(_best),
-                tcp.map_err(|kind| Failed::internal(kind.into()))?,
-                Some(Arc::clone(slot)),
-                end.earlier(conn.life.limits().total())
-                    .expect("one connection clock"),
-                Arc::clone(conn.clock()),
-            );
-            let stream = stream.map_err(Failed::from);
-            // Name the connection's own budget if that is what ran out, but not
-            // if the server had ended the handshake before.
-            if !stream.as_ref().is_err_and(Failed::cut_short) {
-                conn.remaining()?;
+        let (inbound, _slot) = unopened.into_inbound();
+        #[cfg_attr(
+            not(feature = "tls"),
+            expect(
+                clippy::infallible_destructuring_match,
+                reason = "with TLS there is another"
+            )
+        )]
+        let socket = match inbound {
+            Inbound::Plain(socket) => socket,
+            #[cfg(feature = "tls")]
+            Inbound::Tls(socket, acceptor) => {
+                return Self::secure(conn, (socket, &acceptor), _slot, _handshake, _best);
             }
-            let stream = stream?;
-            // The last flight can be done just too late.
-            conn.left(Wait(end, Budget::Handshake))?;
-            let info = Arc::clone(stream.info());
-            conn.life.whose().secured(&info);
-            return Ok(Self::Tls(Box::new(std::cell::RefCell::new(stream)), info));
-        }
+        };
         #[cfg(not(feature = "tls"))]
         let _ = conn;
-        Ok(Self::Plain(slot.socket().clone()))
+        Ok(Self::Plain(Plain::new(socket)))
+    }
+
+    #[cfg(feature = "tls")]
+    fn secure(
+        conn: &Conn,
+        (socket, acceptor): (Arc<TcpStream>, &crate::tls::Acceptor),
+        slot: Arc<Slot>,
+        handshake: straumr_base::time::Timeout,
+        best: crate::HttpProtocol,
+    ) -> Result<Self, Failed> {
+        conn.phase(Phase::Handshake);
+        let end = Deadline::after(conn.now(), handshake);
+        conn.left(Wait(end, Budget::Handshake))?;
+        let stream = crate::tls::stream::Channel::accept(
+            acceptor.connection(best),
+            socket,
+            Some(slot),
+            end.earlier(conn.life.limits().total())
+                .expect("one connection clock"),
+            Arc::clone(conn.clock()),
+        );
+        let stream = stream.map_err(Failed::from);
+        // Name the connection's own budget if that is what ran out, but not
+        // if the server had ended the handshake before.
+        if !stream.as_ref().is_err_and(Failed::cut_short) {
+            conn.remaining()?;
+        }
+        let stream = stream?;
+        // The last flight can be done just too late.
+        conn.left(Wait(end, Budget::Handshake))?;
+        let info = Arc::clone(stream.info());
+        conn.life.whose().secured(&info);
+        Ok(Self::Tls(Box::new(std::cell::RefCell::new(stream)), info))
     }
 
     #[cfg(feature = "tls")]
     pub(crate) fn info(&self) -> Option<&Arc<crate::tls::Info>> {
         match self {
-            #[cfg(feature = "web")]
-            Self::Queued(..) => None,
             Self::Plain(_) => None,
             Self::Tls(_, info) => Some(info),
         }
     }
 
     /// Offer pending TLS output and return whether any still needs room.
-    pub(super) fn offer(&self) -> io::Result<bool> {
+    pub(crate) fn offer(&self) -> io::Result<bool> {
         match self {
             Self::Plain(_) => Ok(false),
-            #[cfg(feature = "web")]
-            Self::Queued(..) => Ok(false),
             #[cfg(feature = "tls")]
             Self::Tls(stream, _) => stream.borrow_mut().offer(),
         }
     }
 
-    pub(super) fn try_read(
+    pub(crate) fn try_read(
         &self,
         buf: &mut [u8],
         _left: straumr_base::time::Remaining,
         _reads: &mut usize,
     ) -> io::Result<Option<usize>> {
         match self {
-            Self::Plain(socket) => socket.try_read(buf),
-            #[cfg(feature = "web")]
-            Self::Queued(socket, ..) => socket.try_read(buf),
+            Self::Plain(plain) => plain.socket().try_read(buf),
             #[cfg(feature = "tls")]
             Self::Tls(stream, _) => stream.borrow_mut().try_read(buf, _left, _reads),
         }

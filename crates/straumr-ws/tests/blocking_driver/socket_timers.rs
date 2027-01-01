@@ -23,7 +23,9 @@ fn test_blocking_keepalive_runs_while_a_read_waits() {
         heard
     });
     guarded(near, |near| {
-        let conn = Connection::server().with_keepalive(pings(TICK).with_idle_timeout(TICK * 3));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(pings(TICK).with_idle_timeout(TICK * 3))
+            .server();
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
         let begun = Instant::now();
         assert!(matches!(
@@ -49,7 +51,9 @@ fn test_blocking_message_and_close_timeouts_need_no_read_timeout() {
     far.write_all(&client_frame(1, false, b"never finished"))
         .unwrap();
     guarded(near, |near| {
-        let conn = Connection::server().with_keepalive(Keepalive::new().with_message_timeout(TICK));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_message_timeout(TICK))
+            .server();
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
         assert!(matches!(
             ws.read(),
@@ -58,7 +62,9 @@ fn test_blocking_message_and_close_timeouts_need_no_read_timeout() {
     });
     let (near, _far) = unlimited();
     guarded(near, |near| {
-        let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(TICK));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_close_timeout(TICK))
+            .server();
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
         assert!(matches!(
             ws.finish(),
@@ -73,7 +79,9 @@ fn test_blocking_read_timeout_is_kept_across_a_ping() {
     let (mut near, _far) = unlimited();
     near.set_read_timeout(straumr_base::time::Timeout::After(TICK * 3));
     guarded(near, |near| {
-        let conn = Connection::server().with_keepalive(pings(TICK));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(pings(TICK))
+            .server();
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
         for _ in 0..2 {
             let begun = Instant::now();
@@ -114,7 +122,9 @@ fn test_blocking_keepalive_can_be_changed() {
 fn test_blocking_write_timeout_ends_a_send() {
     let (near, _far) = unlimited();
     guarded(near, |near| {
-        let conn = Connection::server().with_write_timeout(TICK * 2);
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_write_timeout(TICK * 2)
+            .server();
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
         let block = vec![7; 100_000];
         let (error, took) = loop {
@@ -149,7 +159,9 @@ fn test_blocking_write_timeout_covers_what_a_read_sends() {
     far.write_all(&client_frame(9, true, &[1; 100])).unwrap();
     straumr_test_support::fill(near.get_ref());
     guarded(near, |near| {
-        let conn = Connection::server().with_write_timeout(TICK * 2);
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_write_timeout(TICK * 2)
+            .server();
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
         let begun = Instant::now();
         let error = loop {

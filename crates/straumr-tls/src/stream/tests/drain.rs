@@ -42,7 +42,10 @@ fn a_tls_failure_is_repeated_with_its_cause() {
     ] {
         let mut stream = open(TLS13);
         let first = match cause {
-            Error::Truncated => stream.feed(&[]),
+            Error::Truncated => {
+                stream.get_mut().ended = true;
+                take_in(&mut stream)
+            }
             Error::Limit(TlsLimit::QuietBytes) => {
                 let result = stream.quiet.charge(MAX_QUIET.max() + 1).map(|_| 0);
                 stream.fed(result)

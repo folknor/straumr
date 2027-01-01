@@ -15,6 +15,7 @@ use crate::x509::{
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use straumr_base::time::UnixSecond;
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::{
     Oid, Reader, algorithm_identifier, encode_bit_string, encode_context, encode_integer,
@@ -106,17 +107,8 @@ fn good_roundtrip_and_verify() {
     // OCSP carries GeneralizedTime (the 15-byte `YYYYMMDDHHMMSSZ` form);
     // `Time::utc` builds the 13-byte UTCTime repr. Same instant, different
     // string - compare on the underlying Unix epoch.
-    assert_eq!(
-        single.this_update.to_unix_checked().unwrap(),
-        Time::utc(2026, 1, 1, 0, 0, 0).to_unix_checked().unwrap()
-    );
-    assert_eq!(
-        single
-            .next_update
-            .as_ref()
-            .map(|time| time.to_unix_checked().unwrap()),
-        Some(Time::utc(2026, 1, 8, 0, 0, 0).to_unix_checked().unwrap())
-    );
+    assert_eq!(single.this_update, Time::utc(2026, 1, 1, 0, 0, 0));
+    assert_eq!(single.next_update, Some(Time::utc(2026, 1, 8, 0, 0, 0)));
 
     // Signature verifies under the issuer key.
     resp.verify_signature_with(&signer.public_key()).unwrap();
@@ -177,10 +169,7 @@ fn revoked_with_reason_roundtrip() {
             reason,
         } => {
             // GeneralizedTime round-trip - compare on the instant.
-            assert_eq!(
-                revocation_time.to_unix_checked().unwrap(),
-                Time::utc(2026, 5, 1, 0, 0, 0).to_unix_checked().unwrap()
-            );
+            assert_eq!(*revocation_time, Time::utc(2026, 5, 1, 0, 0, 0));
             assert_eq!(*reason, Some(RevocationReason::KeyCompromise));
         }
         other => panic!("expected revoked, got {other:?}"),
@@ -291,7 +280,10 @@ fn a_response_is_signed_and_has_its_time() {
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
     let before = Time::utc(2025, 12, 31, 23, 59, 59);
     let after = Time::utc(2026, 1, 1, 0, 0, 1);
-    let (ancient, first) = (Time::utc(1969, 12, 31, 23, 59, 59), Time::from_unix(0));
+    let (ancient, first) = (
+        Time::utc(1969, 12, 31, 23, 59, 59),
+        Time::from_unix(UnixSecond::new(0)),
+    );
     let too_early = Fault::Time(TimeField::ThisUpdate, TimeRule::BeforeEpoch);
     let next_too_early = Fault::Time(TimeField::NextUpdate, TimeRule::BeforeEpoch);
     for (this_update, next_update, fault) in [

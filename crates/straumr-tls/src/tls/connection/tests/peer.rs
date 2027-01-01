@@ -417,7 +417,7 @@ impl Peer {
     /// What the Finished of TLS 1.3 says of `transcript` in this end's place.
     pub(crate) fn finished13(&self, transcript: &TranscriptHash) -> Vec<u8> {
         let Keys::Tls13(secret, _) = self.source.handshake(&self.conn) else {
-            unreachable!()
+            panic!("this is TLS 1.3")
         };
         let verify = secret.finished_verify_data(transcript);
         codec::Finished(verify.as_slice()).encode()

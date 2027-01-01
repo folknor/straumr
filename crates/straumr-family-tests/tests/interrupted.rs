@@ -237,19 +237,29 @@ async fn websockets_go_on() {
 
     let (near, _far) = tokio::io::duplex(1024);
     let (near, calls) = Cut::all(near);
-    let opening = ws::connect_until(near, "a.test", "/", &handshake, &within);
+    let opening = ws::connect_until(
+        near,
+        straumr_ws::Destination::new("a.test", "/").unwrap(),
+        &handshake,
+        &within,
+    );
     goes_on_until_its_time_is_up("connect", &calls, opening);
     let (_near, far) = tokio::io::duplex(1024);
     let (far, calls) = Cut::all(far);
-    let opening = ws::accept_until(far, &policy, &within);
+    let opening = ws::accept_until(far, straumr_ws::ServerOpening::new(), &policy, &within);
     goes_on_until_its_time_is_up("accept", &calls, opening);
 
     let (near, far) = tokio::io::duplex(1024);
     let ((near, calls), (far, _)) = (Cut::new(near), Cut::new(far));
     let handshake = ClientHandshake::template();
     let (near, far) = straumr_test_support::join_woken!(
-        ws::connect_until(near, "a.test", "/", &handshake, &within),
-        ws::accept_until(far, &policy, &within)
+        ws::connect_until(
+            near,
+            straumr_ws::Destination::new("a.test", "/").unwrap(),
+            &handshake,
+            &within
+        ),
+        ws::accept_until(far, straumr_ws::ServerOpening::new(), &policy, &within)
     );
     let (mut near, mut far) = (near.unwrap().0, far.unwrap().0);
     let (sent, heard) =

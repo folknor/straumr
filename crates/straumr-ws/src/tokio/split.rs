@@ -11,7 +11,7 @@ pub(super) struct Shared<S> {
     parked: ParkedLock<Parked<S>>,
     pub(super) wakers: Arc<Wakers>,
     clock: Arc<dyn Clock>,
-    start: crate::keepalive::Epoch,
+    start: crate::driver::epoch::Epoch,
     role: Role,
     limits: Limits,
 }
@@ -20,7 +20,7 @@ struct Parked<S> {
     core: Option<Box<Core<S>>>,
     stats: Stats,
     state: State,
-    panicked: Option<crate::DriverAborted>,
+    panicked: Option<crate::driver::DriverAborted>,
     admission: Admission,
 }
 
@@ -136,7 +136,7 @@ impl<'a, S> Checkout<'a, S> {
 
     // Announce the failure before releasing the lock to abort the engine.
     // Another setter can have failed first while this poll was inside a callback.
-    fn retire(&mut self, side: Side, cause: crate::DriverAborted) -> Afterwards {
+    fn retire(&mut self, side: Side, cause: crate::driver::DriverAborted) -> Afterwards {
         let shared = match &self.held {
             Some(Held::Split(shared, _)) => Some(*shared),
             _ => None,
@@ -168,7 +168,7 @@ impl<'a, S> Checkout<'a, S> {
 impl<S> Drop for Checkout<'_, S> {
     fn drop(&mut self) {
         if self.held.is_some() {
-            self.retire(Side::Recv, crate::DriverAborted::Poll)
+            self.retire(Side::Recv, crate::driver::DriverAborted::Poll)
                 .finish(true);
         }
     }
@@ -188,7 +188,7 @@ pub(super) fn set_whole<S>(ws: &mut WebSocket<S>, rules: Keepalive) {
         }
         Err(panic) => {
             checkout
-                .retire(Side::Recv, crate::DriverAborted::KeepaliveClock)
+                .retire(Side::Recv, crate::driver::DriverAborted::KeepaliveClock)
                 .finish(true);
             // panic: the setter owns its clock failure.
             resume_unwind(panic);
@@ -201,7 +201,6 @@ impl<S> Shared<S> {
         let mut core = ws.core;
         // While split, the sender needs access to a refusal even when the
         // receiver owns the core. Only a completed refusal can cross here.
-        // budget: fixed: only a completed refusal can cross a split
         let admission = core
             .refusal
             .take()
@@ -233,7 +232,7 @@ impl<S> Shared<S> {
         if parked.panicked.is_some() {
             return;
         }
-        parked.panicked = Some(crate::DriverAborted::KeepaliveClock);
+        parked.panicked = Some(crate::driver::DriverAborted::KeepaliveClock);
         let Some(core) = parked.core.take() else {
             // The poll owner publishes the abort and wakes both waiters.
             self.wakers.interrupt();
@@ -241,7 +240,7 @@ impl<S> Shared<S> {
         };
         drop(parked);
         Checkout::new(self, core)
-            .retire(Side::Recv, crate::DriverAborted::KeepaliveClock)
+            .retire(Side::Recv, crate::driver::DriverAborted::KeepaliveClock)
             .finish(true);
     }
 
@@ -279,7 +278,7 @@ impl<S> Shared<S> {
             return Err(io::Error::other(cause).into());
         }
         if !matches!(parked.admission, Admission::Vacant) {
-            return Err(Error::Send(crate::SendRefusal::Busy));
+            return Err(Error::Send(crate::engine::SendRefusal::Busy));
         }
         // An OwnedCloseFrame has a code and a reason of the wire
         // and fits the Close headroom. Only the writer checks initiation
@@ -417,11 +416,9 @@ impl<S> Access<'_, S> {
             let limit = shared.limits.max_output();
             match &mut item {
                 Message::Text(text) if text.capacity() as u64 > limit => {
-                    // budget: caller
                     *text = core::mem::take(text).into_boxed_str().into_string();
                 }
                 Message::Binary(bytes) if bytes.capacity() as u64 > limit => {
-                    // budget: caller
                     *bytes = core::mem::take(bytes).into_boxed_slice().into_vec();
                 }
 
@@ -456,15 +453,12 @@ impl<S> Access<'_, S> {
                 {
                     return Err(error);
                 }
-                // budget: fixed: at most one reservation and one existing
-                // boxed connection moved into the local Option.
                 let Some(boxed) = parked.core.take() else {
                     if let Some(message) = job.reservation() {
                         if let Err(error) = shared.check_reservation(&parked, &message) {
                             drop(parked);
                             return Err(error);
                         }
-                        // budget: fixed: one reservation, moving the bounded message
                         parked.admission =
                             Admission::Deferred(Box::new(Deferred::Waiting(message)));
                     } else {
@@ -475,7 +469,6 @@ impl<S> Access<'_, S> {
                     return Ok(Poll::Pending);
                 };
                 (
-                    // budget: caller
                     Checkout::new(shared, boxed),
                     Some(shared),
                     wakers.begin(side, mine),
@@ -550,10 +543,12 @@ impl<S> Access<'_, S> {
 
         let after = if caught.is_err() || wakers.interrupted() {
             if let Some(place) = &mut parked {
-                place.panicked.get_or_insert(crate::DriverAborted::Poll);
+                place
+                    .panicked
+                    .get_or_insert(crate::driver::DriverAborted::Poll);
             }
             drop(parked);
-            checkout.retire(side, crate::DriverAborted::Poll)
+            checkout.retire(side, crate::driver::DriverAborted::Poll)
         } else {
             // The peer may need to arm a timer this poll used up.
             turn.tell_other |= state != core.driver.phase.conn.state()
@@ -598,7 +593,9 @@ mod tests {
     #[tokio::test]
     async fn parked_send_does_not_retain_spare_capacity() {
         let (stream, _peer) = ::tokio::io::duplex(64);
-        let conn = Connection::server().with_limits(Limits::new().with_max_output(16));
+        let conn = crate::engine::ConnectionOptions::new()
+            .with_limits(Limits::new().with_max_output(16))
+            .server();
         let (recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).unwrap().split();
         let mut cx = Context::from_waker(Waker::noop());
         let mut bytes = Vec::with_capacity(1 << 20);
@@ -637,7 +634,7 @@ mod tests {
                 recv.access()
                     .receive(&mut cx, |_, _| {
                         send.start_send_unpin(Message::Close(Some(
-                            crate::OwnedCloseFrame::new(CloseCode::MANDATORY_EXTENSION, "")
+                            crate::engine::OwnedCloseFrame::new(CloseCode::MANDATORY_EXTENSION, "")
                                 .unwrap(),
                         )))
                         .unwrap();
@@ -656,7 +653,7 @@ mod tests {
                         assert!(matches!(
                             send.start_send_unpin(Message::text("refused")),
                             Err(Error::Send(
-                                crate::SendRefusal::ServerCannotInitiateMandatoryExtension
+                                crate::engine::SendRefusal::ServerCannotInitiateMandatoryExtension
                             ))
                         ));
                         Poll::Ready(())
@@ -685,11 +682,12 @@ mod tests {
         assert!(
             recv.access()
                 .receive(&mut cx, |core, _| {
-                    let frame = crate::OwnedCloseFrame::new(CloseCode::MANDATORY_EXTENSION, "");
+                    let frame =
+                        crate::engine::OwnedCloseFrame::new(CloseCode::MANDATORY_EXTENSION, "");
                     send.start_send_unpin(Message::Close(Some(frame.unwrap())))
                         .unwrap();
                     let conn = &mut core.driver.phase.conn;
-                    assert!(matches!(conn.poll(), Ok(crate::Event::Close(None))));
+                    assert!(matches!(conn.poll(), Ok(crate::engine::Event::Close(None))));
                     Poll::Ready(())
                 })
                 .is_ready()
@@ -704,9 +702,9 @@ mod tests {
             socket: &mut WebSocket<::tokio::io::DuplexStream>,
             half: &mut SendHalf<::tokio::io::DuplexStream>,
             reason: &'a str,
-            owned: &'a crate::OwnedCloseFrame,
+            owned: &'a crate::engine::OwnedCloseFrame,
         ) {
-            let frame = crate::CloseFrame::new(CloseCode::NORMAL, reason).unwrap();
+            let frame = crate::engine::CloseFrame::new(CloseCode::NORMAL, reason).unwrap();
             is_send(socket.close(CloseCode::NORMAL));
             is_send(socket.close(frame));
             is_send(socket.close(owned));

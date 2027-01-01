@@ -1,7 +1,14 @@
-use super::*;
-use crate::Origin;
+use super::{config::Table, snapshot::Usage, *};
+use crate::{
+    Bypass, Dialect, Origin, PacSource,
+    environment::{EnvironmentSnapshot, hold_variables},
+    pac_source::{Backend, Engines, ScriptKind},
+    work::Budget,
+};
+use std::ffi::OsString;
 use std::sync::Mutex;
 use std::time::Duration;
+use straumr_base::time::Cutoff;
 
 fn show(result: Result<Vec<Route>>) -> String {
     match result {
@@ -37,7 +44,7 @@ fn empty_first_copy_shadows_a_duplicate() {
 fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
     let vars = hold_variables(vars.iter().cloned());
     let snapshot = EnvironmentSnapshot::new(vars, ignore_case);
-    super::environment(&snapshot)
+    Table::environment(&snapshot)
 }
 
 #[test]
@@ -279,12 +286,12 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
     ] {
         let nested = Error::SystemRead(error.into());
         for budget in [Budget::Shortened, Budget::Whole] {
-            assert_eq!(nested.says().lasts(budget, ttl), once);
+            assert_eq!(budget.keeps(nested.says(), ttl), once);
         }
     }
     let late = Error::MacOsSettings(crate::NativeSettingsFailure::Deadline);
-    assert_eq!(late.says().lasts(Budget::Shortened, ttl), once);
-    assert_eq!(late.says().lasts(Budget::Whole, ttl), ttl);
+    assert_eq!(Budget::Shortened.keeps(late.says(), ttl), once);
+    assert_eq!(Budget::Whole.keeps(late.says(), ttl), ttl);
     let start = || crate::WorkerFailure::Start(std::io::Error::other("thread"));
     for here in [
         Error::KdeSettings {
@@ -296,7 +303,7 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
             crate::NativePacFailure::Worker(start()),
         )),
     ] {
-        assert_eq!(here.says().lasts(Budget::Whole, ttl), once);
+        assert_eq!(Budget::Whole.keeps(here.says(), ttl), once);
     }
 }
 
@@ -1048,11 +1055,11 @@ fn script_backends_and_the_options_they_use() {
         (true, false, true, [CfNetwork; 3]),
     ] {
         for (kind, want) in [Text, Location, Detect].into_iter().zip(expected) {
-            let backend = crate::pac::Engines::new(apple, windows, pac).backend(kind);
+            let backend = Engines::new(apple, windows, pac).backend(kind);
             assert!(backend == want);
             for web in [false, true] {
                 for system in [false, true] {
-                    let usage = plan::Usage {
+                    let usage = Usage {
                         kind,
                         backend,
                         web,

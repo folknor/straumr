@@ -27,8 +27,11 @@ Left out, on purpose:
   what a peer talks to: `crates/straumr-tls/src/lib.rs` denies `unwrap_used`, `expect_used`,
   `panic`, `unreachable`, `todo` and `unimplemented` for its modules `tls` and `stream`,
   `crates/straumr-pki/src/lib.rs` for its module `pki`,
-  and `crates/straumr-server/src/{web,streaming}.rs` for the application and streaming connections,
-  outside of tests. State there is held in a type that has what it needs, or its lack is
+  and `crates/straumr-server/src/{web,streaming}.rs` and `crates/straumr-server/src/blocking/{park,outbox}.rs` for the
+  application, the streaming connections and what parked ones rest on,
+  outside of tests. `clippy.toml` leaves tests out of the first three, so a module can deny all six in every build. Those of
+  `straumr-tls` do, and the library is held to them as it is built for its tests too. There is no such setting for `unreachable`: a test
+  there says with `panic!` what it found. State there is held in a type that has what it needs, or its lack is
   an `Error`. The lints do not see an index out of range, a slice of the wrong length, an
   overflow or an `assert!`, nor what the functions of other modules and crates do.
 - `print_stdout` and `print_stderr`: event logging goes through the optional
@@ -290,6 +293,50 @@ that the file may not know, and an import of the whole crate, also as `super::su
 `http-core-layer-root` finds every `use super::`. Tests are left out, as they put a message through both. The rules go by paths, and
 do not see a type of `h1` that comes in through a method.
 
+## Layers of straumr-server
+
+The application is above the streaming server, and that is above what both servers use, such as the admission, the
+events, the endpoints and the poller. `server-application-boundary` finds a path to `web` or `router` in
+anything else, and `server-streaming-boundary` one to `streaming`. The second holds for tests too. The callback server does not
+know the streaming one, nor the reverse, but the streaming one drives the connections of `blocking/`. Neither rule sees
+a type that comes in through a method.
+
+`server-event-errors` has the errors in events wrapped in a `Reported`, so that the derived `Debug` of an event
+shows no text of the application's. It goes by `io::Error` in the line of the field, and does not see one that is imported
+under another name.
+
+## Layers of straumr-ws
+
+`straumr-ws` has four, and its `lib.rs` gives their order: what all share, the `engine`, the `opening`, and the
+drivers. `ws-layer-shared`, `ws-layer-engine` and `ws-layer-opening` find a path to a later one, an import from
+the root of the crate, and a path over two parents. The first holds for every file that its rule does not name as
+belonging to a later layer, so a new one is held to it. In the engine nothing is visible to the crate alone, so
+whoever writes a driver of his own has all that the two here have. In the files that are the root of a layer
+`ws-layer-root` finds every `super`, a `pub(super)` among them, and `ws-names-what-it-uses` finds a `use super::*`
+in the engine and the openings outside of tests. The rules do not see an inherent method that a later layer gives to a
+type of the engine. `tests-in-modules` holds for the engine and the openings too.
+
+What a peer or a send makes grow there is reserved by `src/memory.rs`, which asks for the limit first and wipes
+what it gives up. `ws-growth-owner` finds the other ways to make memory grow, unless `// configured:` says on the line
+above what bounds one without any peer, such as a list that the application sets. It knows calls by name, and does not
+see memory that a function of another crate allocates, nor a conversion by `into`.
+
+## Layers of straumr-proxy
+
+The modules of `straumr-proxy` are layers too, in the order that its `lib.rs` gives. There is one rule
+for each, `proxy-layer-words` to `proxy-layer-connector`, and it finds a path to a module of a later layer.
+A file that no rule names is held to the first layer, so a new module gets its place in `brokkr.toml`.
+What failed is told in the words of the first two, so `error` stands beside them: it names them, they name
+it, and `proxy-layer-errors` finds the name of anything later in it.
+
+They go by the module that a path names. So `proxy-names-the-owner` finds whatever does not show it: an
+item by way of the root of the crate, a `use` of several modules at once, all that a parent has, and a path over
+two parents. In the files that are the root of a layer `proxy-layer-root` finds every `super`. Tests are left
+out. The rules do not see a method that a later layer gives to a type of an earlier one.
+
+`proxy-platform-owners` finds a `cfg` of an operating system in what opens connections and finds routes. Which
+engine and which settings a system has is decided in `pac/engine`, `pac_source` and `system`.
+
 ## Base64 and the calendar
 
 Both are in `straumr-base` and nowhere else. `base64-owner` finds a second alphabet, and
@@ -299,10 +346,10 @@ for tests, which check ours by it. In a build it only comes with the optional `u
 ## Locks
 
 `lock-owner` allows the plain mutex of the standard library only where a panic with the lock held means
-something, and a comment `// poison:` on the line above says what. Everything else is a `Lock` of
-`straumr-base`.
+something, and a comment `// poison:` on the line above says what. Everything else is a `Ranked` of
+`straumr-base`, or an `Exclusive` if nobody ever locks it and it is there to make a value `Sync`.
 
-In every crate a lock is a `Ranked`, of a class that the crate's `src/locks.rs` declares with
+A `Ranked` is of a class that the crate's `src/locks.rs` declares with
 `lock_classes!`, and with it the classes of the same crate that may be held when it is taken.
 `lock-rank` keeps the plain locks, and the declaration of a class, out of the other files. In
 builds with debug assertions, which the tests are, a lock that is taken out of order ends the
@@ -335,10 +382,14 @@ asks `straumr_base::nothing_locked()` first, unless one of these does so already
   ask before calling an application's clock. Use those functions for direct calls. The text rule
   `checked-clock` looks for bare calls by name, except for known receivers with methods of the
   same name and the system clock. An arm checks polling and destruction too.
+- A TLS connection makes every change of its engine within `foreign`, and drops it so: `Session` in `straumr-tls` owns
+  the engine with all that it has of the application, and lends it only to be asked and to trade buffers, which calls nobody. So a signer, a certificate verifier, a key log
+  and a source of randomness need nothing at the place that calls them. In return nobody feeds, writes to or drops a connection with a
+  lock held. The check is made as the step begins, so a lock that an engine took by itself would need one of its own.
 - A poll that wants to be called again wakes its task with `straumr_base::time::repoll`, which goes through
   `foreign` as well. `isolated-repoll` finds a direct `wake_by_ref`.
 
-A lock that is held for code of others on purpose, or that nobody ever locks, stays a plain one, with a
+A lock that is held for code of others on purpose stays a plain one of the standard library, with a
 comment `// unranked:` above that says why. The initialiser of a `OnceLock` or `LazyLock` is not
 checked either.
 

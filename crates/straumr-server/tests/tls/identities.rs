@@ -308,11 +308,7 @@ fn a_staple_is_renewed_under_the_same_device() {
                 shown
                     .peer_certificates()
                     .map(straumr_pki::CertChain::as_slice),
-                Some(
-                    straumr_tls::tls::Identity::from(id.clone())
-                        .chain()
-                        .as_slice()
-                )
+                Some(id.chain().as_slice())
             );
             shown
                 .peer_ocsp_response(straumr_pki::OcspIndex(0))

@@ -1,25 +1,25 @@
 //! The `Date` field: IMF-fixdate formatting and a per-second cache.
 //!
-//! The caller supplies the time as Unix seconds. The fixed layout and cache let both constructors stay `const`.
+//! The caller supplies the time. The fixed layout and cache let both constructors stay `const`.
 
 use crate::grammar::{parse_decimal, trim_ows};
 use std::fmt;
-use straumr_base::calendar;
+use straumr_base::{calendar, time::UnixSecond};
 
 /// A Retry-After value before conversion against the driver's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryAfter {
     DelaySeconds(u64),
-    UnixSeconds(u64),
+    At(UnixSecond),
 }
 impl RetryAfter {
     #[must_use]
-    pub fn parse(value: &str, now: u64) -> Option<Self> {
+    pub fn parse(value: &str, now: UnixSecond) -> Option<Self> {
         let s = trim_ows(value.as_bytes());
         if let Some(delay) = parse_decimal(s) {
             Some(Self::DelaySeconds(delay))
         } else {
-            HttpDate::parse_date(s, Some(now)).map(Self::UnixSeconds)
+            HttpDate::parse_date(s, Some(now)).map(Self::At)
         }
     }
 }
@@ -30,9 +30,10 @@ impl RetryAfter {
 /// # Examples
 ///
 /// ```
+/// use straumr_base::time::UnixSecond;
 /// use straumr_http_core::HttpDate;
 ///
-/// let d = HttpDate::from_unix_seconds(784_111_777);
+/// let d = HttpDate::at(UnixSecond::new(784_111_777));
 /// assert_eq!(d.as_str(), "Sun, 06 Nov 1994 08:49:37 GMT");
 /// assert_eq!(d.as_bytes().len(), 29);
 /// ```
@@ -53,21 +54,22 @@ fn decimal(value: &[u8]) -> Option<i64> {
 
 impl HttpDate {
     /// The last second IMF-fixdate can show, 9999-12-31T23:59:59Z.
-    pub const MAX_SECONDS: u64 = calendar::LAST_FOUR_DIGIT_SECOND;
+    pub const MAX: UnixSecond = calendar::LAST_FOUR_DIGIT_SECOND;
 
-    /// Parses IMF-fixdate, RFC 850 or asctime into seconds after the Unix epoch.
+    /// Parses IMF-fixdate, RFC 850 or asctime.
     /// RFC 850 years resolve to the latest matching year in which the date is at most
-    /// 50 years ahead of `now` (Unix seconds), to the second, per RFC 9110 section 5.6.7.
-    /// Parsing returns Unix time, which may exceed [Self::MAX_SECONDS] when a
+    /// 50 years ahead of `now`, to the second, per RFC 9110 section 5.6.7.
+    /// The result is not before 1970, and may exceed [`MAX`](Self::MAX) when a
     /// leap second rolls into the next year or a two-digit year resolves past
     /// 9999. Formatting clamps both cases to the last printable second.
-    /// Without the time now, such a year says no century, and the value is no date.
+    /// Without the time now, such a year says no century, and the value is no date. A time
+    /// before 1970 is that of a clock that was never set, and does not say which either.
     #[must_use]
-    pub fn parse_unix_seconds(value: &str, now: impl Into<Option<u64>>) -> Option<u64> {
+    pub fn parse(value: &str, now: impl Into<Option<UnixSecond>>) -> Option<UnixSecond> {
         Self::parse_date(trim_ows(value.as_bytes()), now.into())
     }
 
-    fn parse_date(value: &[u8], now: Option<u64>) -> Option<u64> {
+    fn parse_date(value: &[u8], now: Option<UnixSecond>) -> Option<UnixSecond> {
         // Set if the year has two digits.
         let mut clock = None;
         let (weekday, day, month, mut year, time) = match value {
@@ -127,7 +129,8 @@ impl HttpDate {
                     else {
                         return None;
                     };
-                    clock = Some(i64::try_from(now?.min(Self::MAX_SECONDS)).ok()?);
+                    let now = now.filter(|&now| now >= UnixSecond::EPOCH)?;
+                    clock = Some(now.min(Self::MAX));
                     (
                         weekday.as_slice(),
                         [*d1, *d2],
@@ -176,7 +179,7 @@ impl HttpDate {
         let second = decimal(&[*s1, *s2])?;
         let day = u8::try_from(decimal(&day)?).ok()?;
         let month_index = MONTHS.iter().position(|m| **m == month)?;
-        let month = u8::try_from(month_index + 1).ok()?;
+        let month = calendar::Month::new(u8::try_from(month_index + 1).ok()?)?;
         let leap = (hour, minute, second) == (23, 59, 60);
         let time = calendar::TimeOfDay::new(
             hour.try_into().ok()?,
@@ -185,13 +188,14 @@ impl HttpDate {
         )?;
         let second_of_day = i64::from(time.seconds()) + i64::from(leap);
         if let Some(now) = clock {
-            let (today_epoch, current) = calendar::EpochDay::split(i128::from(now))?;
-            let (this_year, this_month, today) = today_epoch.civil().fields();
-            let latest = this_year + 50;
+            let (today, current) = calendar::EpochDay::split(now);
+            let today = today.civil();
+            let latest = today.year() + 50;
             year = latest - (latest - year).rem_euclid(100);
             // Later in that very year than it is now is more than 50 years ahead.
             if year == latest
-                && (month, day, second_of_day) > (this_month, today, i64::from(current.seconds()))
+                && (month, day, second_of_day)
+                    > (today.month(), today.day(), i64::from(current.seconds()))
             {
                 year -= 100;
             }
@@ -201,47 +205,50 @@ impl HttpDate {
         if year < 1970 {
             return None;
         }
-        let days = calendar::CivilDate::new(year, month, day).ok()?.epoch();
-        if WEEKDAYS[usize::from(weekday_from_days(days.0) - 1)] != weekday {
+        let date = calendar::CivilDate::new(year, month, day).ok()?;
+        if WEEKDAYS[usize::from(weekday_from_days(date.epoch().0) - 1)] != weekday {
             return None;
         }
-        u64::try_from(days.at(time) + i128::from(leap)).ok()
+        date.at(time)?.checked_add(u64::from(leap))
     }
 
-    /// Formats `secs` seconds after the Unix epoch. Times after the year
-    /// 9999 are shown as its last second, the latest the format can hold.
+    /// Formats `time`. Times after the year 9999 are shown as its last second, the latest the
+    /// format can hold, and times before 1970 as its first, the earliest that
+    /// [`parse`](Self::parse) takes.
     ///
     /// # Examples
     ///
     /// ```
+    /// use straumr_base::time::UnixSecond;
     /// use straumr_http_core::HttpDate;
     ///
-    /// assert_eq!(HttpDate::from_unix_seconds(0).as_str(), "Thu, 01 Jan 1970 00:00:00 GMT");
-    /// assert_eq!(HttpDate::from_unix_seconds(u64::MAX).as_str(), "Fri, 31 Dec 9999 23:59:59 GMT");
+    /// assert_eq!(HttpDate::at(UnixSecond::EPOCH).as_str(), "Thu, 01 Jan 1970 00:00:00 GMT");
+    /// assert_eq!(HttpDate::at(UnixSecond::MAX).as_str(), "Fri, 31 Dec 9999 23:59:59 GMT");
     /// ```
     #[must_use]
-    pub const fn from_unix_seconds(secs: u64) -> Self {
-        let secs = if secs > Self::MAX_SECONDS {
-            Self::MAX_SECONDS
+    pub const fn at(time: UnixSecond) -> Self {
+        let time = if time.get() > Self::MAX.get() {
+            Self::MAX
+        } else if time.get() < UnixSecond::EPOCH.get() {
+            UnixSecond::EPOCH
         } else {
-            secs
+            time
         };
-        let (days, time) = calendar::EpochDay::split(secs as i128).expect("four digit year fits");
-        let (hour, minute, second) = time.fields();
-        let (year, month, day) = days.civil().fields();
+        let (days, time) = calendar::EpochDay::split(time);
+        let date = days.civil();
         let weekday = weekday_from_days(days.0);
         let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
         copy3(&mut out, 0, WEEKDAYS[(weekday - 1) as usize]);
-        two_digits(&mut out, 5, day as u64);
-        copy3(&mut out, 8, MONTHS[(month - 1) as usize]);
+        two_digits(&mut out, 5, date.day() as u64);
+        copy3(&mut out, 8, MONTHS[(date.month().number() - 1) as usize]);
         // Years 1970 to 9999 after the clamp.
         #[expect(clippy::cast_sign_loss, reason = "years 1970 to 9999")]
-        let year = year as u64;
+        let year = date.year() as u64;
         two_digits(&mut out, 12, year / 100);
         two_digits(&mut out, 14, year % 100);
-        two_digits(&mut out, 17, hour as u64);
-        two_digits(&mut out, 20, minute as u64);
-        two_digits(&mut out, 23, second as u64);
+        two_digits(&mut out, 17, time.hour() as u64);
+        two_digits(&mut out, 20, time.minute() as u64);
+        two_digits(&mut out, 23, time.second() as u64);
         Self(out)
     }
 
@@ -250,7 +257,8 @@ impl HttpDate {
     /// # Examples
     ///
     /// ```
-    /// assert!(straumr_http_core::HttpDate::from_unix_seconds(0).as_bytes().ends_with(b" GMT"));
+    /// use straumr_base::time::UnixSecond;
+    /// assert!(straumr_http_core::HttpDate::at(UnixSecond::EPOCH).as_bytes().ends_with(b" GMT"));
     /// ```
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 29] {
@@ -262,7 +270,8 @@ impl HttpDate {
     /// # Examples
     ///
     /// ```
-    /// assert!(straumr_http_core::HttpDate::from_unix_seconds(0).as_str().starts_with("Thu, "));
+    /// use straumr_base::time::UnixSecond;
+    /// assert!(straumr_http_core::HttpDate::at(UnixSecond::EPOCH).as_str().starts_with("Thu, "));
     /// ```
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -293,18 +302,20 @@ impl fmt::Display for HttpDate {
 /// # Examples
 ///
 /// ```
+/// use straumr_base::time::UnixSecond;
 /// use straumr_http_core::DateCache;
 ///
 /// let mut cache = DateCache::new();
-/// assert_eq!(cache.update(784_111_777).as_str(), "Sun, 06 Nov 1994 08:49:37 GMT");
+/// let [now, next] = [784_111_777, 784_111_778].map(UnixSecond::new);
+/// assert_eq!(cache.update(now).as_str(), "Sun, 06 Nov 1994 08:49:37 GMT");
 /// // Same second: the stored value, no formatting.
-/// assert_eq!(cache.update(784_111_777).as_str(), "Sun, 06 Nov 1994 08:49:37 GMT");
-/// assert_eq!(cache.update(784_111_778).as_str(), "Sun, 06 Nov 1994 08:49:38 GMT");
+/// assert_eq!(cache.update(now).as_str(), "Sun, 06 Nov 1994 08:49:37 GMT");
+/// assert_eq!(cache.update(next).as_str(), "Sun, 06 Nov 1994 08:49:38 GMT");
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DateCache {
     /// The second `date` shows; `None` before the first update.
-    second: Option<u64>,
+    second: Option<UnixSecond>,
     date: HttpDate,
 }
 
@@ -328,23 +339,24 @@ impl DateCache {
     pub const fn new() -> Self {
         Self {
             second: None,
-            date: HttpDate::from_unix_seconds(0),
+            date: HttpDate::at(UnixSecond::EPOCH),
         }
     }
 
-    /// The value for `unix_seconds`, reformatted only when the second
+    /// The value for `time`, reformatted only when the second
     /// differs from the last update.
     ///
     /// # Examples
     ///
     /// ```
     /// let mut cache = straumr_http_core::DateCache::new();
-    /// assert!(cache.update(1_000_000_000).as_str().contains("2001"));
+    /// let time = straumr_base::time::UnixSecond::new(1_000_000_000);
+    /// assert!(cache.update(time).as_str().contains("2001"));
     /// ```
-    pub fn update(&mut self, unix_seconds: u64) -> &HttpDate {
-        if self.second != Some(unix_seconds) {
-            self.date = HttpDate::from_unix_seconds(unix_seconds);
-            self.second = Some(unix_seconds);
+    pub fn update(&mut self, time: UnixSecond) -> &HttpDate {
+        if self.second != Some(time) {
+            self.date = HttpDate::at(time);
+            self.second = Some(time);
         }
         &self.date
     }
@@ -355,7 +367,7 @@ impl DateCache {
     ///
     /// ```
     /// let mut cache = straumr_http_core::DateCache::new();
-    /// let _ = cache.update(86_400);
+    /// let _ = cache.update(straumr_base::time::UnixSecond::new(86_400));
     /// assert_eq!(cache.current().as_str(), "Fri, 02 Jan 1970 00:00:00 GMT");
     /// ```
     #[must_use]
@@ -389,7 +401,13 @@ pub(crate) const fn weekday_from_days(days: i64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const MAX_SECONDS: u64 = HttpDate::MAX_SECONDS;
+    const MAX_SECONDS: i64 = HttpDate::MAX.get();
+    fn parse(value: &str, now: i64) -> Option<i64> {
+        HttpDate::parse(value, UnixSecond::new(now)).map(UnixSecond::get)
+    }
+    fn retry(value: &str, now: i64) -> Option<RetryAfter> {
+        RetryAfter::parse(value, UnixSecond::new(now))
+    }
 
     #[test]
     fn parsed_time_can_exceed_the_printable_year() {
@@ -397,21 +415,30 @@ mod tests {
             "Fri, 31 Dec 9999 23:59:60 GMT",
             "Saturday, 01-Jan-00 00:00:00 GMT",
         ] {
-            assert_eq!(
-                HttpDate::parse_unix_seconds(date, MAX_SECONDS),
-                Some(MAX_SECONDS + 1)
-            );
+            assert_eq!(parse(date, MAX_SECONDS), Some(MAX_SECONDS + 1));
         }
     }
 
     #[test]
     fn rolling_century() {
         let date = "Thursday, 01-Jan-70 00:00:00 GMT";
-        assert_eq!(HttpDate::parse_unix_seconds(date, 1_577_836_799), Some(0));
-        assert_eq!(HttpDate::parse_unix_seconds(date, 1_577_836_800), None);
+        assert_eq!(parse(date, 1_577_836_799), Some(0));
+        assert_eq!(parse(date, 1_577_836_800), None);
         assert_eq!(
-            RetryAfter::parse("Wednesday, 01-Jan-70 00:00:00 GMT", 1_577_836_800),
-            Some(RetryAfter::UnixSeconds(3_155_760_000))
+            retry("Wednesday, 01-Jan-70 00:00:00 GMT", 1_577_836_800),
+            Some(RetryAfter::At(UnixSecond::new(3_155_760_000)))
+        );
+    }
+
+    #[test]
+    fn a_clock_before_1970_says_no_century() {
+        let date = "Wednesday, 01-Jan-20 00:00:00 GMT";
+        assert_eq!(parse(date, 0), Some(1_577_836_800));
+        assert_eq!(parse(date, -1), None);
+        assert_eq!(HttpDate::parse(date, None), None);
+        assert_eq!(
+            parse("Wed, 01 Jan 2020 00:00:00 GMT", -1),
+            Some(1_577_836_800)
         );
     }
 
@@ -428,38 +455,35 @@ mod tests {
             ("Friday, 28-Feb-70 23:59:60 GMT", Some(3_160_857_600)),
             ("Thursday, 31-Dec-70 23:59:60 GMT", Some(31_536_000)),
         ] {
-            assert_eq!(HttpDate::parse_unix_seconds(date, now), seconds, "{date}");
+            assert_eq!(parse(date, now), seconds, "{date}");
         }
     }
 
     #[test]
     fn retry_after_distinguishes_relative_and_absolute_time() {
         assert_eq!(
-            RetryAfter::parse(" \t00123 ", 1_577_836_800),
+            retry(" \t00123 ", 1_577_836_800),
             Some(RetryAfter::DelaySeconds(123))
         );
         assert_eq!(
-            RetryAfter::parse("Thu, 01 Jan 1970 00:02:03 GMT", 1_577_836_800),
-            Some(RetryAfter::UnixSeconds(123))
+            retry("Thu, 01 Jan 1970 00:02:03 GMT", 1_577_836_800),
+            Some(RetryAfter::At(UnixSecond::new(123)))
         );
         for value in ["", "+1", "-1", "1,2", "18446744073709551616"] {
-            assert_eq!(RetryAfter::parse(value, 1_577_836_800), None);
+            assert_eq!(retry(value, 1_577_836_800), None);
         }
     }
     #[test]
     fn date_and_retry_after_trim_only_http_whitespace() {
         let date = "Thu, 01 Jan 1970 00:00:00 GMT";
-        assert_eq!(
-            HttpDate::parse_unix_seconds(&format!("\t{date} "), 1_577_836_800),
-            Some(0)
-        );
+        assert_eq!(parse(&format!("\t{date} "), 1_577_836_800), Some(0));
         for pad in ["\r", "\n", "\x0b", "\x0c", "\u{a0}", "\u{2003}"] {
             for padded in [format!("{pad}{date}"), format!("{date}{pad}")] {
-                assert_eq!(HttpDate::parse_unix_seconds(&padded, 1_577_836_800), None);
-                assert_eq!(RetryAfter::parse(&padded, 1_577_836_800), None);
+                assert_eq!(parse(&padded, 1_577_836_800), None);
+                assert_eq!(retry(&padded, 1_577_836_800), None);
             }
-            assert_eq!(RetryAfter::parse(&format!("{pad}42"), 1_577_836_800), None);
-            assert_eq!(RetryAfter::parse(&format!("42{pad}"), 1_577_836_800), None);
+            assert_eq!(retry(&format!("{pad}42"), 1_577_836_800), None);
+            assert_eq!(retry(&format!("42{pad}"), 1_577_836_800), None);
         }
     }
 
@@ -471,18 +495,11 @@ mod tests {
             "Saturday, 31-Dec-16 23:59:60 GMT",
             "Sat Dec 31 23:59:60 2016",
         ] {
-            assert_eq!(
-                HttpDate::parse_unix_seconds(date, 1_577_836_800),
-                Some(1_483_228_800)
-            );
+            assert_eq!(parse(date, 1_577_836_800), Some(1_483_228_800));
         }
         for time in ["23:59:61", "23:58:60", "22:59:60", "00:00:60", "24:00:00"] {
             let date = format!("Sat, 31 Dec 2016 {time} GMT");
-            assert_eq!(
-                HttpDate::parse_unix_seconds(&date, 1_577_836_800),
-                None,
-                "{date}"
-            );
+            assert_eq!(parse(&date, 1_577_836_800), None, "{date}");
         }
     }
 
@@ -493,17 +510,14 @@ mod tests {
             "Sunday, 06-Nov-94 08:49:37 GMT",
             "Sun Nov  6 08:49:37 1994",
         ] {
-            assert_eq!(
-                HttpDate::parse_unix_seconds(date, 1_577_836_800),
-                Some(784_111_777)
-            );
+            assert_eq!(parse(date, 1_577_836_800), Some(784_111_777));
         }
         for date in [
             "Mon, 06 Nov 1994 08:49:37 GMT",
             "Wed, 31 Feb 2027 00:00:00 GMT",
             "Sun, 06 Nov 1994 08:49:60 GMT",
         ] {
-            assert_eq!(HttpDate::parse_unix_seconds(date, 1_577_836_800), None);
+            assert_eq!(parse(date, 1_577_836_800), None);
         }
     }
 
@@ -518,30 +532,25 @@ mod tests {
             (MAX_SECONDS - 1, "Fri, 31 Dec 9999 23:59:58 GMT"),
             (MAX_SECONDS, "Fri, 31 Dec 9999 23:59:59 GMT"),
             (MAX_SECONDS + 1, "Fri, 31 Dec 9999 23:59:59 GMT"),
+            (-1, "Thu, 01 Jan 1970 00:00:00 GMT"),
+            (i64::MIN, "Thu, 01 Jan 1970 00:00:00 GMT"),
         ] {
-            assert_eq!(HttpDate::from_unix_seconds(secs).as_str(), text, "{secs}");
+            assert_eq!(HttpDate::at(UnixSecond::new(secs)).as_str(), text, "{secs}");
         }
     }
 
     /// The calendar matches a day-by-day walk from the epoch, so no month or
     /// leap-year boundary between 1970 and 9999 is off by one.
     #[test]
-    #[expect(
-        clippy::cast_possible_wrap,
-        clippy::cast_sign_loss,
-        reason = "days and years since 1970 are small and positive"
-    )]
     fn test_civil_from_days_matches_a_day_by_day_walk() {
-        let (mut y, mut m, mut d) = (1970u64, 1u64, 1u64);
+        let (mut y, mut m, mut d) = (1970, 1, 1);
         for days in 0..=MAX_SECONDS / 86_400 {
             let secs = days * 86_400 + (days * 7_919) % 86_400;
-            let date = HttpDate::from_unix_seconds(secs);
-            assert_eq!(
-                HttpDate::parse_unix_seconds(date.as_str(), 1_577_836_800),
-                Some(secs)
-            );
-            let (py, pm, pd) = calendar::EpochDay(days as i64).civil().fields();
-            assert_eq!((py as u64, pm as u64, pd as u64), (y, m, d), "day {days}");
+            let date = HttpDate::at(UnixSecond::new(secs));
+            assert_eq!(parse(date.as_str(), 1_577_836_800), Some(secs));
+            let civil = calendar::EpochDay(days).civil();
+            let civil = (civil.year(), civil.month().number(), civil.day());
+            assert_eq!(civil, (y, m, d), "day {days}");
             let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
             let len = match m {
                 2 if leap => 29,
@@ -564,13 +573,14 @@ mod tests {
     #[test]
     fn test_date_cache_reformats_only_on_a_new_second() {
         let mut cache = DateCache::new();
-        let a = *cache.update(10);
-        assert_eq!(cache.second, Some(10));
-        assert_eq!(*cache.update(10), a);
-        let b = *cache.update(11);
+        let [now, next] = [10, 11].map(UnixSecond::new);
+        let a = *cache.update(now);
+        assert_eq!(cache.second, Some(now));
+        assert_eq!(*cache.update(now), a);
+        let b = *cache.update(next);
         assert_ne!(a, b);
         // Going back in time is a new second too.
-        assert_eq!(*cache.update(10), a);
+        assert_eq!(*cache.update(now), a);
         assert_eq!(cache.current(), &a);
     }
 }

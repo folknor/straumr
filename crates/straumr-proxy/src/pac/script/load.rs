@@ -1,29 +1,33 @@
 //! Interpret a source and say what a failure to load it says.
 use super::{Runtime, Shared};
-use crate::{
-    LookupError as Error, PacFailureCause as Cause, ScriptFailure, TlsPolicy, error::Says,
-    pac::PortableSource as Source, system::HelperEnvironment,
-};
+use crate::error::{LookupError as Error, PacFailureCause as Cause, Says, ScriptFailure};
+use crate::helpers::HelperEnvironment;
+use crate::pac_source::PortableSource as Source;
 use std::sync::Arc;
 use straumr_base::time::Cutoff;
+use straumr_dial::TlsPolicy;
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 pub(super) mod discovery;
 /// What became of a source, and at which candidate if it was searched for.
 pub(super) struct Judged {
-    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(super) generation: crate::pac::Generation,
-    pub(super) discovery: crate::PacDiscovery,
+    pub(super) discovery: crate::error::PacDiscovery,
     pub(super) loaded: Loaded,
 }
 
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(
+        dead_code,
+        reason = "a script given as text is neither absent nor out of reach"
+    )
+)]
 pub(super) enum Loaded {
     Script(Shared),
     /// A search came to no script.
-    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     Absent,
     /// No way to the script.
-    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-    Unreachable(crate::PacUnreachable),
+    Unreachable(crate::error::PacUnreachable),
     Failed(Arc<Cause>),
 }
 impl Loaded {
@@ -36,7 +40,6 @@ impl Loaded {
     pub(super) fn says(&self) -> Option<Says> {
         match self {
             Self::Script(_) => None,
-            #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Self::Absent | Self::Unreachable(_) => Some(Says::Source),
             Self::Failed(why) => Some(why.says()),
         }
@@ -63,7 +66,6 @@ pub(super) fn load_source(
     #[cfg(all(not(test), windows))]
     let _ = (helpers, tls);
     Judged {
-        #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         generation: Default::default(),
         discovery: source.discovery(),
         loaded,

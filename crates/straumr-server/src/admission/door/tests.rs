@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Cancelled, ListensOn,
-    admission::{Change, Drain, Stage, Term, Why},
+    admission::{Before, Change, Drain, Reaches, Stage, Term, Why},
 };
 #[cfg(test)]
 use std::time::Duration;
@@ -29,7 +29,7 @@ thread_local! {
 /// A driver that only writes down whom it is to reach.
 #[derive(Default)]
 struct Nobody;
-impl Driver for Nobody {
+impl Reaches for Nobody {
     type Holder = ();
     #[cfg(all(feature = "web", feature = "tokio"))]
     type Handle = ();
@@ -115,8 +115,7 @@ fn server(
         drain_timeout: straumr_base::time::Timeout::After(STEP * 5),
         ..Admission::default()
     };
-    let hall = Arc::new(Hall::new(Nobody, Arc::default()));
-    hall.configure(clock, admission);
+    let hall = Arc::new(Hall::new(Nobody, clock, &admission, Before::default()));
     let (tx, events) = sync_channel(32);
     let sink = EventSink::new(tx);
     let closed = Rc::<Cell<u32>>::default();
@@ -487,7 +486,7 @@ fn whoever_has_come_is_counted_however_the_server_ends() {
             ListenerEvent::Rejected { total: 1, .. },
             ListenerEvent::Rejected {
                 total: 2,
-                reason: Reason::DriverDropped,
+                reason: AdmissionRejection::DriverDropped,
                 ..
             },
             ListenerEvent::Stopping { forced: true }

@@ -92,10 +92,10 @@ impl PathVerifier for Verifier {
 /// exemption drops the comparison with the name, which Windows is still told.
 fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a>, VerifierError> {
     let chain = server.chain().as_slice();
-    let (low, high) = decide::filetime(server.time());
+    let time = decide::filetime(server.time());
     let at = windows_sys::Win32::Foundation::FILETIME {
-        dwLowDateTime: low,
-        dwHighDateTime: high,
+        dwLowDateTime: time.low(),
+        dwHighDateTime: time.high(),
     };
     let mut name = decide::wide(&server.name().to_string())?;
     let store = Store::new()?;

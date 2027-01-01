@@ -1074,20 +1074,16 @@ fn test_conformance_table_is_not_trivial() {
 
 #[test]
 fn http_dates_match_the_calendar_reading() {
+    use straumr_base::time::UnixSecond;
     use straumr_http_core::{HttpDate, RetryAfter};
     use straumr_test_support::http_date::{DAY, Form, LAST, clock, date, delay, write};
     for second in [0, 951_782_400, 4_107_542_400, LAST] {
         for form in [Form::Fixdate, Form::Asctime, Form::Rfc850] {
             let text = write(form, second / DAY, &clock(second % DAY));
             assert_eq!(date(text.as_bytes(), Some(second)), Some((form, second)));
-            assert_eq!(
-                HttpDate::parse_unix_seconds(&text, Some(second)),
-                Some(second)
-            );
-            assert_eq!(
-                RetryAfter::parse(&text, second),
-                Some(RetryAfter::UnixSeconds(second))
-            );
+            let at = UnixSecond::new(second.cast_signed());
+            assert_eq!(HttpDate::parse(&text, at), Some(at));
+            assert_eq!(RetryAfter::parse(&text, at), Some(RetryAfter::At(at)));
         }
     }
     for text in [
@@ -1097,7 +1093,7 @@ fn http_dates_match_the_calendar_reading() {
         "+1",
     ] {
         assert_eq!(
-            RetryAfter::parse(text, 0),
+            RetryAfter::parse(text, UnixSecond::EPOCH),
             delay(text.as_bytes()).map(RetryAfter::DelaySeconds)
         );
     }

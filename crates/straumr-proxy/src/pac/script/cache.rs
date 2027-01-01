@@ -4,17 +4,19 @@ use super::load::discovery as fetch;
 use super::load::{Judged, Loaded, load_source};
 
 use super::Runtime;
-use crate::{
-    LookupError as Error, LookupResult as Result, PacFailureCause as Cause, ScriptFailure, Target,
-    TlsPolicy,
-    network_change::NetworkChanges,
-    pac::{Pac, PortableSource as Source, parse_pac_result},
-    system::HelperEnvironment,
-    tuning::pac as limits,
-    work::{Allowance, Errand, Flight, NotRun, Runner, Standing},
+use crate::error::{
+    LookupError as Error, LookupResult as Result, PacFailureCause as Cause, ScriptFailure,
 };
+use crate::helpers::HelperEnvironment;
+use crate::network_change::NetworkChanges;
+use crate::pac::{Pac, parse_pac_result};
+use crate::pac_source::PortableSource as Source;
+use crate::target::Target;
+use crate::tuning::pac as limits;
+use crate::work::{Allowance, Errand, Flight, NotRun, Runner, Standing};
 use std::{collections::HashMap, sync::Arc};
 use straumr_base::time::Cutoff;
+use straumr_dial::TlsPolicy;
 
 type CachedScript = Arc<Flight<Judged>>;
 pub(in crate::pac) struct Cache {
@@ -34,12 +36,12 @@ pub(in crate::pac) struct Cache {
 impl Cache {
     pub fn new(
         clock: Arc<dyn straumr_base::time::Clock>,
-        tuning: crate::PacTuning,
+        tuning: crate::tuning::PacTuning,
         helpers: HelperEnvironment,
         tls: TlsPolicy,
         network: NetworkChanges,
     ) -> Self {
-        let crate::PacTuning {
+        let crate::tuning::PacTuning {
             script,
             script_ttl,
             failure_ttl,
@@ -92,7 +94,7 @@ impl Cache {
                 // By the time of whoever has the load run, also for those who join with more.
                 move |judged, budget| match judged.loaded.says() {
                     None => script_ttl,
-                    Some(says) => says.lasts(budget, failure_ttl),
+                    Some(says) => budget.keeps(says, failure_ttl),
                 },
                 |_, ()| (),
                 |()| (),
@@ -137,8 +139,8 @@ impl Cache {
                 .min_by_key(|(at, _)| *at)
                 .map(|(_, key)| key.clone())
                 .ok_or_else(|| {
-                    source.failure(crate::PacFailureCause::Evaluate(
-                        crate::ScriptFailure::CacheCapacity,
+                    source.failure(crate::error::PacFailureCause::Evaluate(
+                        crate::error::ScriptFailure::CacheCapacity,
                     ))
                 })?;
             gone.extend(cache.remove(&oldest));
@@ -158,7 +160,7 @@ impl Cache {
         );
         let loaded = move |_: &Cutoff| Judged {
             generation: Default::default(),
-            discovery: crate::PacDiscovery::Wpad(None),
+            discovery: crate::error::PacDiscovery::Wpad(None),
             loaded: failure.map_or(Loaded::Absent, Loaded::failed),
         };
         futures_lite::future::block_on(self.join(&entry, &Runner::Caller, &mut time, loaded))
@@ -176,8 +178,8 @@ impl Cache {
         // Time that was spent before the load says nothing about the script,
         // so it is no failure to keep, nor a network without one.
         if entry.done().is_none() && time.is_spent() {
-            return Err(source.failure(crate::PacFailureCause::Evaluate(
-                crate::ScriptFailure::BudgetSpent,
+            return Err(source.failure(crate::error::PacFailureCause::Evaluate(
+                crate::error::ScriptFailure::BudgetSpent,
             )));
         }
         let (named, runtime, helpers) =
@@ -187,7 +189,7 @@ impl Cache {
         let joined = self.join(&entry, runner, time, load).await;
         let judged = joined.map_err(|error| {
             error.into_error(|e| {
-                let why = crate::WorkerFailure::Start(e);
+                let why = crate::error::WorkerFailure::Start(e);
                 source.failure(Cause::Evaluate(ScriptFailure::Worker(why)))
             })
         })?;
@@ -201,9 +203,7 @@ impl Cache {
                     Error::Script(why) => judged.discovery.failure(Cause::Evaluate(why)),
                     other => other,
                 }),
-            #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Loaded::Absent => Ok(Pac::Absent(judged.generation.clone())),
-            #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Loaded::Unreachable(why) => {
                 Ok(Pac::Unreachable(why.clone(), judged.generation.clone()))
             }
@@ -214,4 +214,6 @@ impl Cache {
 #[cfg(test)]
 pub(super) mod tests;
 #[cfg(test)]
-use crate::{error::Says, work::Budget};
+use crate::error::Says;
+#[cfg(test)]
+use crate::work::Budget;

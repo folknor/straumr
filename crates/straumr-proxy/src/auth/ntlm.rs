@@ -1,11 +1,12 @@
 //! NTLMv2 in Rust, for every platform, from the proxy's credentials. Never
 //! NTLMv1 or LM: a challenge that cannot be answered with v2 is refused.
-use crate::{
-    Credentials, LoginToken, Proxy,
-    auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
-};
+use crate::auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof};
+use crate::credentials::Credentials;
+use crate::proxy::Proxy;
+use crate::secret::LoginToken;
+use straumr_base::calendar::FileTime;
 use straumr_base::entropy::{EntropySource, OsRng};
-use straumr_base::time::WallClock;
+use straumr_base::time::{UnixSecond, UnixTime, WallClock};
 use straumr_base::wipe::Zeroizing;
 use straumr_crypto::hash::{
     Digest, Hmac, HmacKey,
@@ -61,8 +62,8 @@ impl std::fmt::Debug for Ntlm {
     }
 }
 impl LoginProvider for Ntlm {
-    fn select(&self, proxy: &Proxy) -> Option<crate::LoginIdentity> {
-        crate::LoginIdentity::configured(proxy).filter(|_| self.policy.allows(proxy))
+    fn select(&self, proxy: &Proxy) -> Option<crate::credentials::LoginIdentity> {
+        crate::credentials::LoginIdentity::configured(proxy).filter(|_| self.policy.allows(proxy))
     }
 
     fn schemes(&self) -> &[LoginScheme] {
@@ -80,7 +81,9 @@ impl LoginProvider for Ntlm {
             )?)),
             (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
             // Direct LoginProvider callers can request an unsupported scheme.
-            _ => Err(Error::Unsupported(crate::Incompatibility::ProviderScheme)),
+            _ => Err(Error::Unsupported(
+                crate::error::Incompatibility::ProviderScheme,
+            )),
         }
     }
 }
@@ -159,7 +162,7 @@ impl Client {
     ) -> Result<Self> {
         fn text(b: &[u8]) -> Result<&str> {
             std::str::from_utf8(b)
-                .map_err(|_| Error::Invalid(crate::HandshakeInput::NtlmCredentials))
+                .map_err(|_| Error::Invalid(crate::error::HandshakeInput::NtlmCredentials))
         }
         let user = text(&login.user)?;
         let (domain, user) = crate::auth::windows_account(user);
@@ -176,11 +179,11 @@ impl Client {
     }
 }
 impl Exchange for Client {
-    fn initial(&mut self) -> Result<crate::LoginOutput> {
+    fn initial(&mut self) -> Result<crate::auth::LoginOutput> {
         if !matches!(self.state, State::Negotiating) {
             return Err(Error::AuthenticationRequired);
         }
-        Ok(crate::LoginOutput {
+        Ok(crate::auth::LoginOutput {
             token: self.negotiate.clone().into(),
             proof: Proof::None,
         })
@@ -188,7 +191,7 @@ impl Exchange for Client {
     fn finish(self: Box<Self>, _: &[u8]) -> Result<()> {
         Ok(())
     }
-    fn respond(&mut self, challenge: &[u8]) -> Result<crate::LoginOutput> {
+    fn respond(&mut self, challenge: &[u8]) -> Result<crate::auth::LoginOutput> {
         if !matches!(self.state, State::Negotiating) {
             return Err(Error::AuthenticationRejected);
         }
@@ -202,7 +205,7 @@ impl Exchange for Client {
             straumr_base::time::unix(self.clock.as_ref()).map(filetime),
         )?;
         self.state = State::ProofIssued;
-        Ok(crate::LoginOutput {
+        Ok(crate::auth::LoginOutput {
             token,
             proof: Proof::Complete,
         })
@@ -253,8 +256,8 @@ fn negotiate() -> Vec<u8> {
     m
 }
 
-fn filetime(unix: std::time::Duration) -> u64 {
-    straumr_base::calendar::filetime(unix).unwrap_or(u64::MAX)
+fn filetime(time: UnixTime) -> u64 {
+    FileTime::at(time).unwrap_or(FileTime::MAX).ticks()
 }
 
 struct Parsed<'a> {
@@ -263,7 +266,9 @@ struct Parsed<'a> {
     info: &'a [u8],
 }
 fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
-    let bad = Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge));
+    let bad = Error::Protocol(crate::error::ProxyViolation::Ntlm(
+        crate::error::NtlmViolation::Challenge,
+    ));
     if m.len() < 48 || &m[..8] != SIGNATURE || m[8..12] != 2u32.to_le_bytes() {
         return Err(bad);
     }
@@ -273,7 +278,7 @@ fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
     // OEM strings would need the client's code page.
     if flags & UNICODE == 0 {
         return Err(Error::Unsupported(
-            crate::Incompatibility::NtlmWithoutUnicode,
+            crate::error::Incompatibility::NtlmWithoutUnicode,
         ));
     }
     let mut server = [0; 8];
@@ -284,8 +289,11 @@ fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
     let payload = |at| {
         let len = usize::from(u16_at(at));
         let offset = u32_at(at + 4) as usize;
-        let invalid =
-            || Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge));
+        let invalid = || {
+            Error::Protocol(crate::error::ProxyViolation::Ntlm(
+                crate::error::NtlmViolation::Challenge,
+            ))
+        };
         if offset < header {
             return Err(invalid());
         }
@@ -296,8 +304,8 @@ fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
         Ok((offset, bytes))
     };
     if flags & TARGET_INFO == 0 || u16_at(40) == 0 {
-        return Err(Error::Protocol(crate::ProxyViolation::Ntlm(
-            crate::NtlmViolation::TargetInfo,
+        return Err(Error::Protocol(crate::error::ProxyViolation::Ntlm(
+            crate::error::NtlmViolation::TargetInfo,
         )));
     }
     let (offset, info) = payload(40)?;
@@ -328,8 +336,8 @@ fn unicode_name(bytes: &[u8]) -> bool {
 /// has to give its NetBIOS names, but a client fails without them only if it wants
 /// integrity or confidentiality (section 3.1.5.1.2), of which HTTP uses neither.
 fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
-    use crate::NtlmViolation::{AvPairLength, TargetInfo, Timestamp};
-    let invalid = |why| Error::Protocol(crate::ProxyViolation::Ntlm(why));
+    use crate::error::NtlmViolation::{AvPairLength, TargetInfo, Timestamp};
+    let invalid = |why| Error::Protocol(crate::error::ProxyViolation::Ntlm(why));
     let mut out = Vec::new();
     let mut rest = info;
     loop {
@@ -374,12 +382,14 @@ fn authenticate(
         .map(|(_, v)| *v);
     let time = match stamp {
         Some(v) => v.try_into().map_err(|_| {
-            Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Timestamp))
+            Error::Protocol(crate::error::ProxyViolation::Ntlm(
+                crate::error::NtlmViolation::Timestamp,
+            ))
         })?,
         None => now
             .unwrap_or_else(|| {
                 straumr_diagnostics::report!(crate::telemetry::Event::ProxyClockUnavailable);
-                filetime(std::time::Duration::ZERO)
+                filetime(UnixSecond::EPOCH.into())
             })
             .to_le_bytes(),
     };
@@ -403,8 +413,8 @@ fn authenticate(
         info.extend_from_slice(
             &u16::try_from(value.len())
                 .map_err(|_| {
-                    Error::Protocol(crate::ProxyViolation::Ntlm(
-                        crate::NtlmViolation::AvPairLength,
+                    Error::Protocol(crate::error::ProxyViolation::Ntlm(
+                        crate::error::NtlmViolation::AvPairLength,
                     ))
                 })?
                 .to_le_bytes(),
@@ -442,8 +452,8 @@ fn authenticate(
     let header = 88;
     let total = header + lengths.iter().sum::<usize>();
     if total > usize::from(u16::MAX) {
-        return Err(Error::Protocol(crate::ProxyViolation::Ntlm(
-            crate::NtlmViolation::Challenge,
+        return Err(Error::Protocol(crate::error::ProxyViolation::Ntlm(
+            crate::error::NtlmViolation::Challenge,
         )));
     }
     let mut m = Zeroizing::new(Vec::with_capacity(total));
@@ -472,7 +482,9 @@ fn authenticate(
     m.extend_from_slice(
         &u32::try_from(total)
             .map_err(|_| {
-                Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge))
+                Error::Protocol(crate::error::ProxyViolation::Ntlm(
+                    crate::error::NtlmViolation::Challenge,
+                ))
             })?
             .to_le_bytes(),
     );
@@ -559,7 +571,7 @@ mod tests {
             authenticate(&c, &spec_challenge(), [0xaa; 8], None).unwrap()
         });
         assert_eq!(events, [crate::telemetry::Event::ProxyClockUnavailable]);
-        assert_eq!(filetime(std::time::Duration::MAX), u64::MAX);
+        assert_eq!(filetime(UnixSecond::MAX.into()), u64::MAX);
         let lm_off = u32::from_le_bytes(m[16..20].try_into().unwrap()) as usize;
         assert_eq!(&m[lm_off..lm_off + 24], &[0; 24]);
         assert_ne!(&m[72..88], &[0; 16]);

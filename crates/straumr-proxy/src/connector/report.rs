@@ -1,7 +1,7 @@
 //! Selection can fail before the first route, or between attempts.
+use crate::error::{ConnectError, ConnectFailure, FailedRoute, LookupError, TimeLimit};
 use crate::model::ProxyLookupFailure as Cause;
 use crate::telemetry::Event;
-use crate::{ConnectError, ConnectFailure, FailedRoute, LookupError, TimeLimit};
 use straumr_base::ids::ClientConnection;
 use straumr_diagnostics::report;
 

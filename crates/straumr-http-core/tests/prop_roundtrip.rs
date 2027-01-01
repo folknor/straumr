@@ -677,13 +677,14 @@ proptest! {
     #[test]
     fn prop_date_cache_equals_direct_formatting(
         seconds in proptest::collection::vec(
-            prop_oneof![0u64..=253_402_300_799, 1_700_000_000u64..1_700_000_005],
+            prop_oneof![0i64..=253_402_300_799, 1_700_000_000i64..1_700_000_005],
             1..40,
         ),
     ) {
         let mut cache = straumr_http_core::DateCache::new();
         for s in seconds {
-            let direct = straumr_http_core::HttpDate::from_unix_seconds(s);
+            let s = straumr_base::time::UnixSecond::new(s);
+            let direct = straumr_http_core::HttpDate::at(s);
             prop_assert_eq!(*cache.update(s), direct);
             prop_assert_eq!(*cache.current(), direct);
             prop_assert_eq!(direct.as_bytes().len(), 29);

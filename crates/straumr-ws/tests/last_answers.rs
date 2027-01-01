@@ -191,7 +191,12 @@ fn a_blocking_opening_hears_a_queued_refusal_or_waits_out_silence() {
         watched(patience() + LAST_ANSWER_TIME, move || {
             let handshake = ClientHandshake::template();
             let start = Instant::now();
-            let error = blocking::connect_with(near, "a.example", "/", &handshake).unwrap_err();
+            let error = blocking::connect_with(
+                near,
+                straumr_ws::Destination::new("a.example", "/").unwrap(),
+                &handshake,
+            )
+            .unwrap_err();
             if answers {
                 assert!(
                     matches!(&error, Error::Refused(reply) if reply.status() == 503),
@@ -242,8 +247,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
         let handshake = ClientHandshake::template();
         let error = blocking::connect_until(
             near,
-            "a.example",
-            "/",
+            straumr_ws::Destination::new("a.example", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::after(
                 std::sync::Arc::clone(straumr_host::SystemClock::shared()),

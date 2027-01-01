@@ -141,11 +141,13 @@ mod tests {
         let chain =
             straumr_pki::CertChain::new(alloc::vec![alloc::vec![1], alloc::vec![2]]).unwrap();
         assert_eq!(
-            CertificateList::encode(Some(&chain), Tls12(Role::Server), |_| unreachable!()),
+            CertificateList::encode(Some(&chain), Tls12(Role::Server), |_| panic!(
+                "no entry has extensions"
+            )),
             [11, 0, 0, 11, 0, 0, 8, 0, 0, 1, 1, 0, 0, 1, 2]
         );
         assert_eq!(
-            CertificateList::encode(None, Tls13(Role::Client), |_| unreachable!()),
+            CertificateList::encode(None, Tls13(Role::Client), |_| panic!("there is no entry")),
             [11, 0, 0, 4, 0, 0, 0, 0]
         );
         let encoded = CertificateList::encode(Some(&chain), Tls13(Role::Server), |i| {

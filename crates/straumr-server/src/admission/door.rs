@@ -3,11 +3,11 @@
 //! waits and starts by its own means, and decides nothing.
 use super::{
     AcceptBackoff, AdmissionQueue,
-    hall::{Driver, Hall, Seat},
+    hall::{Hall, Reaches, Seat},
 };
-use crate::model::AdmissionRejection as Reason;
+use crate::model::AdmissionRejection;
 use crate::{
-    Admission, EventSink, ListenerError, ListenerEvent, Peer, Streak, events::Failing,
+    Admission, EventSink, ListenerError, ListenerEvent, Peer, Reported, Streak, events::Failing,
     time::Deadline,
 };
 use std::{io, sync::Arc, time::Instant};
@@ -45,13 +45,13 @@ impl<S> Arrival<S> {
 }
 
 /// One that is to be served, for as long as the seat is there.
-pub(crate) struct Admitted<S, D: Driver> {
+pub(crate) struct Admitted<S, D: Reaches> {
     pub arrival: Arrival<S>,
     pub seat: Seat<D>,
 }
 
 /// What a driver has to do.
-pub(crate) enum Step<S, D: Driver> {
+pub(crate) enum Step<S, D: Reaches> {
     Admit(Admitted<S, D>),
     Wait(Wait),
     /// Nobody comes any more.
@@ -110,7 +110,7 @@ impl ListenerNumbers {
         self.0.iter().copied()
     }
 }
-pub(crate) struct Door<L, S, D: Driver> {
+pub(crate) struct Door<L, S, D: Reaches> {
     host: crate::clock::HostTime,
     hall: Arc<Hall<D>>,
     sink: EventSink,
@@ -131,7 +131,7 @@ pub(crate) struct Door<L, S, D: Driver> {
     holder: fn(&S, crate::events::Whose) -> D::Holder,
 }
 
-impl<L, S, D: Driver> Door<L, S, D> {
+impl<L, S, D: Reaches> Door<L, S, D> {
     pub fn new(
         (hall, sink): (Arc<Hall<D>>, EventSink),
         admission: Admission,
@@ -214,7 +214,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
                 if listener.accepts.failed_at(now) {
                     self.sink.emit(ListenerEvent::AcceptRetry {
                         listener: number,
-                        error,
+                        error: Reported::new(error),
                     });
                 }
                 return None;
@@ -239,7 +239,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
                 stream: None,
                 phase: crate::Phase::Setup,
                 cause: crate::FailureCause::wire(&error),
-                error,
+                error: Reported::new(error),
             });
             return None;
         }
@@ -267,8 +267,10 @@ impl<L, S, D: Driver> Door<L, S, D> {
                 Arc::clone(&error),
             ));
         }
-        self.sink
-            .emit(ListenerEvent::AcceptFailed { listener, error });
+        self.sink.emit(ListenerEvent::AcceptFailed {
+            listener,
+            error: Reported::new(error),
+        });
     }
 
     /// The last listener has failed. There is nothing more to do but to [close](Self::close).
@@ -321,7 +323,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         let now = loop {
             let now = queue.expire(
                 || hall.now(),
-                |peer| reject(sink, &peer, Reason::ExpiredInQueue),
+                |peer| reject(sink, &peer, AdmissionRejection::ExpiredInQueue),
             );
             if free > 0 {
                 break now;
@@ -365,7 +367,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         let key = arrival.origin.key;
         let holder = (self.holder)(&arrival.socket, arrival.whose(&self.sink));
         let Some(seat) = self.hall.enter(key, now, holder) else {
-            reject(&self.sink, &arrival, Reason::StoppedBeforeEntry);
+            reject(&self.sink, &arrival, AdmissionRejection::StoppedBeforeEntry);
             return None;
         };
         self.sink.accepted(key);
@@ -384,9 +386,9 @@ impl<L, S, D: Driver> Door<L, S, D> {
                 &self.sink,
                 &peer,
                 if self.failed.is_some() {
-                    Reason::ListenersFailed
+                    AdmissionRejection::ListenersFailed
                 } else {
-                    Reason::Shutdown
+                    AdmissionRejection::Shutdown
                 },
             );
         }
@@ -395,25 +397,27 @@ impl<L, S, D: Driver> Door<L, S, D> {
 }
 
 /// Whoever runs the server was dropped, or has panicked.
-impl<L, S, D: Driver> Drop for Door<L, S, D> {
+impl<L, S, D: Reaches> Drop for Door<L, S, D> {
     fn drop(&mut self) {
         // The path of one can have something to report.
         for listener in self.listeners.drain(..) {
             contain(|| drop(listener));
         }
         while let Some(peer) = self.queue.pop() {
-            contain(|| reject(&self.sink, &peer, Reason::DriverDropped));
+            contain(|| reject(&self.sink, &peer, AdmissionRejection::DriverDropped));
         }
         if let Some(fresh) = self.fresh.take() {
             contain(|| {
-                self.sink
-                    .reject(fresh.key.info(fresh.peer), Reason::DriverDropped);
+                self.sink.reject(
+                    fresh.key.info(fresh.peer),
+                    AdmissionRejection::DriverDropped,
+                );
             });
         }
     }
 }
 
-fn reject<S>(sink: &EventSink, peer: &Arrival<S>, reason: Reason) {
+fn reject<S>(sink: &EventSink, peer: &Arrival<S>, reason: AdmissionRejection) {
     sink.reject(peer.origin.key.info(peer.origin.peer), reason);
 }
 

@@ -2,29 +2,28 @@
 //! Complete each request before asking again. A new poll may start a
 //! different operation, leaving buffered data and held outcomes intact.
 
+use crate::transport::TransportFailure;
 use std::{io, time::Duration};
 
 use straumr_host::stream::{LAST_ANSWER_TIME, conclude};
 
-use crate::{
-    CloseFrame, IoFailure, IoOperation, OwnedCloseFrame, Resume,
-    close::CloseCode,
-    conn::{Connection, GiveUp, OutputLoss, Polled},
-    error::{Error, WsError, explanation},
-    keepalive::Millis,
-    tuning::{SEARCH_READ, SEARCH_RETRIES},
+use crate::engine::{
+    CloseCode, CloseFrame, Connection, GiveUp, Millis, OutputLoss, OwnedCloseFrame, Polled, WsError,
 };
+use crate::transport::IoOperation;
+use crate::tuning::{SEARCH_READ, SEARCH_RETRIES};
 
+pub(crate) mod epoch;
+pub(crate) mod error;
 pub(crate) mod opening;
 mod outcome;
 pub(crate) mod port;
+pub(crate) use error::{DriverAborted, Error, InterruptionCause, Resume};
 pub(crate) use outcome::HandBack;
 pub use outcome::{Goodbye, Output};
 mod output;
 mod receive;
 mod teardown;
-#[cfg(test)]
-use crate::keepalive::Epoch;
 use receive::Search;
 
 /// A request suspends the operation. A completed error belongs to its caller.
@@ -264,7 +263,7 @@ pub struct Open {
     delivery: Delivery,
 
     listening: Listening,
-    cut_short: Option<IoFailure>,
+    cut_short: Option<TransportFailure>,
     /// How often the transport has been flushed, whoever asked for it.
     flushes: u64,
 }
@@ -281,7 +280,7 @@ impl Session {
         conn.at(conn.last_sample());
         Self {
             phase: Open {
-                search: Search::new(conn.limits().close_search()),
+                search: Search::new(conn.close_search()),
                 conn,
                 delivery: Delivery::Reading,
                 listening: Listening::default(),
@@ -300,18 +299,18 @@ impl Session {
     ///
     /// A failed write and an outcome that is held stay what they are. So nothing
     /// is dropped here that somebody else made while handling the first panic.
-    pub fn abort(&mut self, cause: crate::DriverAborted) {
+    pub fn abort(&mut self, cause: crate::driver::DriverAborted) {
         let teardown = self.phase.conn.lingers() || self.can_shut_down();
 
-        // budget: fixed: one error
-        let error = IoFailure::new(IoOperation::Other, io::Error::other(cause));
+        let error = TransportFailure::new(IoOperation::Other, io::Error::other(cause));
         if self.phase.conn.write_failure().is_none() {
             self.phase.conn.abandon(OutputLoss::Write(error.clone()));
         }
         self.phase.conn.give_up(GiveUp::Transport);
         match self.phase.delivery {
             Delivery::Reading => {
-                self.phase.delivery = Delivery::Ended(self.phase.conn.write_failure());
+                self.phase.delivery =
+                    Delivery::Ended(self.phase.conn.write_failure().map(Error::from));
             }
             // Not an earlier failure of a write, which was told.
             Delivery::Ended(None) if teardown => self.phase.cut_short = Some(error),
@@ -343,11 +342,10 @@ impl Session {
     /// knows the reason itself, or a better one.
     pub fn lost<const B: bool>(&mut self, now: Duration, turn: &mut Attempts<B>, loss: io::Error) {
         if self.phase.conn.output_loss().is_none() {
-            // budget: fixed: one error
             self.abandon(
                 now,
                 turn,
-                OutputLoss::Write(IoFailure::new(IoOperation::Write, conclude(loss))),
+                OutputLoss::Write(TransportFailure::new(IoOperation::Write, conclude(loss))),
             );
         }
     }
@@ -406,7 +404,7 @@ impl Session {
     pub fn sendable(&mut self, now: Duration) -> Result<(), Error> {
         self.phase.conn.watch(now);
         if let Some(error) = self.phase.conn.write_failure() {
-            return Err(error);
+            return Err(error.into());
         }
         if self.phase.conn.is_open() {
             Ok(())

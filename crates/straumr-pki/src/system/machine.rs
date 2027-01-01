@@ -3,6 +3,7 @@
 //! Whatever Windows and macOS have in common before a system call is here, so that neither
 //! can leave out a check or do it in another order.
 use super::{Extra, PlatformError};
+use straumr_base::time::UnixSecond;
 
 use crate::pki::{Judgement, Presentation, TrustAnchor};
 use crate::system::VerifierError;
@@ -94,21 +95,19 @@ impl<'a> Server<'a> {
 pub(crate) struct CheckedTime<'a> {
     instant: &'a Time,
     #[cfg(any(test, windows, target_os = "macos"))]
-    unix: u64,
+    unix: UnixSecond,
 }
 
 impl<'a> CheckedTime<'a> {
     pub(super) fn new(instant: &'a Time) -> Result<Self, VerifierError> {
-        let _unix = instant
-            .to_unix_checked()
-            .filter(|seconds| *seconds <= Time::LAST_UTC_SECOND)
-            .ok_or_else(|| {
-                VerifierError::from(PlatformError::Input(crate::PlatformInput::VerificationTime))
-            })?;
+        let unix = instant.unix_second();
+        if !(UnixSecond::EPOCH..=Time::LAST_UTC_SECOND).contains(&unix) {
+            return Err(PlatformError::Input(crate::PlatformInput::VerificationTime).into());
+        }
         Ok(Self {
             instant,
             #[cfg(any(test, windows, target_os = "macos"))]
-            unix: _unix,
+            unix,
         })
     }
 
@@ -116,9 +115,9 @@ impl<'a> CheckedTime<'a> {
         self.instant
     }
 
-    /// Seconds since 1970, as macOS counts them but for the epoch. An `f64` holds each exactly.
+    /// As macOS counts them but for the epoch. An `f64` holds each exactly.
     #[cfg(any(test, windows, target_os = "macos"))]
-    pub(super) fn unix(self) -> u64 {
+    pub(super) fn unix_second(self) -> UnixSecond {
         self.unix
     }
 }

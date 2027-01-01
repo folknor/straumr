@@ -1,8 +1,7 @@
 use super::*;
-use crate::{
-    Negotiated,
-    driver::opening::{self, Phase, Progress},
-};
+use crate::driver::opening::{self, Phase, Progress};
+use crate::opening::Destination;
+use crate::opening::server::{Negotiated, ServerOpening};
 use port::Blocking;
 use straumr_base::time::Cutoff;
 use straumr_host::stream::{TransportTimeout, WritePolicy};
@@ -90,7 +89,7 @@ pub fn accept<S: Punctual>(stream: S) -> Result<WebSocket<S>, Error> {
 /// # let client = std::thread::spawn(move || {
 /// #     let hs = ClientHandshake::template().with_origin("https://app.example").unwrap();
 /// #     let stream = TimedSocket::new(std::net::TcpStream::connect(addr).unwrap()).unwrap();
-/// #     blocking::connect_with(stream, &addr.to_string(), "/chat", &hs).unwrap();
+/// #     blocking::connect_with(stream, straumr_ws::Destination::new(&addr.to_string(), "/chat").unwrap(), &hs).unwrap();
 /// # });
 /// let (stream, _) = listener.accept()?;
 /// let (ws, request) = blocking::accept_with(TimedSocket::new(stream)?, &policy)?;
@@ -103,16 +102,29 @@ pub fn accept_with<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
-    accept_by(stream, policy, &by_default(), TransportTimeout::Keep)
+    accept_by(
+        stream,
+        ServerOpening::new(),
+        policy,
+        &by_default(),
+        TransportTimeout::Keep,
+    )
 }
 
 fn by_default() -> Cutoff {
-    Cutoff::after(Arc::clone(SystemClock::shared()), crate::OPENING_TIMEOUT)
+    Cutoff::after(
+        Arc::clone(SystemClock::shared()),
+        crate::driver::opening::OPENING_TIMEOUT,
+    )
 }
 
 /// As [`accept_with`], overriding the stream timeouts for the opening.
 /// The connection inherits the cutoff clock. Use an independent clock
 /// that advances with the transport. The same clock preserves the exact deadline.
+///
+/// `opening` reads the request. So it has the number of the connection, and the most bytes that the
+/// request may have: [`ServerOpening::new`] has those of [`accept`]. It can have read the
+/// beginning already.
 ///
 /// # Errors
 ///
@@ -127,31 +139,33 @@ fn by_default() -> Cutoff {
 ///
 /// ```
 /// use std::{net::{TcpListener, TcpStream}, time::Duration};
-/// use straumr_ws::{AcceptPolicy, Cutoff, blocking::{self, TimedSocket}};
+/// use straumr_ws::{AcceptPolicy, Cutoff, ServerOpening, blocking::{self, TimedSocket}};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let _silent = TcpStream::connect(listener.local_addr()?)?;
 /// let socket = TimedSocket::new(listener.accept()?.0)?;
 /// let deadline = Cutoff::after(std::sync::Arc::clone(straumr_host::SystemClock::shared()), Duration::from_millis(10));
-/// let accepted = blocking::accept_until(socket, &AcceptPolicy::new(), &deadline);
+/// let accepted = blocking::accept_until(socket, ServerOpening::new(), &AcceptPolicy::new(), &deadline);
 /// assert!(accepted.unwrap_err().is_timeout());
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn accept_until<S: Punctual>(
     stream: S,
+    opening: ServerOpening,
     policy: &AcceptPolicy,
     deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
-    accept_by(stream, policy, deadline, TransportTimeout::Ignore)
+    accept_by(stream, opening, policy, deadline, TransportTimeout::Ignore)
 }
 
 fn accept_by<S: Punctual>(
     mut stream: S,
+    opening: ServerOpening,
     policy: &AcceptPolicy,
     deadline: &Cutoff,
     transport: TransportTimeout,
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
-    let phase = opening::Server::new(policy);
+    let phase = opening::Server::new(opening, policy);
     let phase_id = phase.id;
     let (driver, request) = run(
         phase,
@@ -184,8 +198,8 @@ fn accept_by<S: Punctual>(
     ))
 }
 
-/// Opens a WebSocket over `stream` as a client: writes the request for
-/// `path` on `host` with a fresh nonce, verifies the `101`, and returns
+/// Opens a WebSocket over `stream` as a client: writes the request for what
+/// [`WsUrl::over`](crate::WsUrl::over) makes of a URL with a fresh nonce, verifies the `101`, and returns
 /// the connection. It has the time that [`accept`] has, on the same terms, and
 /// [`connect_until`] is for any other.
 ///
@@ -201,7 +215,7 @@ fn accept_by<S: Punctual>(
 ///
 /// ```
 /// use std::net::TcpStream;
-/// use straumr_ws::{Error, Message, blocking::{self, TimedSocket}};
+/// use straumr_ws::{Destination, Error, Message, blocking::{self, TimedSocket}};
 ///
 /// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
 /// # let addr = listener.local_addr()?.to_string();
@@ -214,7 +228,7 @@ fn accept_by<S: Punctual>(
 /// #     }
 /// # });
 /// let stream = TimedSocket::new(TcpStream::connect(&addr)?)?;
-/// let mut ws = blocking::connect(stream, &addr, "/")?;
+/// let mut ws = blocking::connect(stream, Destination::new(&addr, "/")?)?;
 /// ws.send_text("hello")?;
 /// assert_eq!(ws.read()?, Message::Text("hello".into()));
 /// ws.close(straumr_ws::CloseCode::NORMAL)?;
@@ -223,9 +237,9 @@ fn accept_by<S: Punctual>(
 /// # server.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn connect<S: BoundedIo>(stream: S, host: &str, path: &str) -> Result<WebSocket<S>, Error> {
+pub fn connect<S: BoundedIo>(stream: S, to: Destination<'_>) -> Result<WebSocket<S>, Error> {
     let handshake = ClientHandshake::template();
-    connect_with(stream, host, path, &handshake).map(|(ws, _)| ws)
+    connect_with(stream, to, &handshake).map(|(ws, _)| ws)
 }
 
 /// As [`connect`] with reusable [`crate::ClientOptions`] (subprotocols,
@@ -240,7 +254,7 @@ pub fn connect<S: BoundedIo>(stream: S, host: &str, path: &str) -> Result<WebSoc
 ///
 /// ```
 /// use std::net::TcpStream;
-/// use straumr_ws::{ClientHandshake, blocking::{self, TimedSocket}};
+/// use straumr_ws::{ClientHandshake, Destination, blocking::{self, TimedSocket}};
 /// # use straumr_ws::AcceptPolicy;
 ///
 /// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -251,7 +265,7 @@ pub fn connect<S: BoundedIo>(stream: S, host: &str, path: &str) -> Result<WebSoc
 /// # });
 /// let hs = ClientHandshake::template().with_protocols(&["rpc.v2"])?.with_header("authorization", b"Bearer t")?;
 /// let stream = TimedSocket::new(TcpStream::connect(&addr)?)?;
-/// let (ws, protocol) = blocking::connect_with(stream, &addr, "/rpc", &hs)?;
+/// let (ws, protocol) = blocking::connect_with(stream, Destination::new(&addr, "/rpc")?, &hs)?;
 /// assert_eq!(protocol.as_deref(), Some("rpc.v2"));
 /// # drop(ws);
 /// # server.join().unwrap();
@@ -259,17 +273,16 @@ pub fn connect<S: BoundedIo>(stream: S, host: &str, path: &str) -> Result<WebSoc
 /// ```
 pub fn connect_with<S: BoundedIo>(
     stream: S,
-    host: &str,
-    path: &str,
-    handshake: &crate::ClientOptions,
-) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
-    connect_by(
-        stream,
-        crate::Destination::new(host, path)?,
-        handshake,
-        &by_default(),
-        TransportTimeout::Keep,
-    )
+    to: Destination<'_>,
+    handshake: &crate::opening::client::ClientOptions,
+) -> Result<
+    (
+        WebSocket<S>,
+        Option<crate::opening::client::SelectedProtocol>,
+    ),
+    Error,
+> {
+    connect_by(stream, to, handshake, &by_default(), TransportTimeout::Keep)
 }
 
 /// As [`connect_with`], with one absolute deadline for all of it, on the terms of
@@ -288,27 +301,32 @@ pub fn connect_with<S: BoundedIo>(
 /// See [`accept_until`].
 pub fn connect_until<S: BoundedIo>(
     stream: S,
-    host: &str,
-    path: &str,
-    handshake: &crate::ClientOptions,
+    to: Destination<'_>,
+    handshake: &crate::opening::client::ClientOptions,
     deadline: &Cutoff,
-) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
-    connect_by(
-        stream,
-        crate::Destination::new(host, path)?,
-        handshake,
-        deadline,
-        TransportTimeout::Ignore,
-    )
+) -> Result<
+    (
+        WebSocket<S>,
+        Option<crate::opening::client::SelectedProtocol>,
+    ),
+    Error,
+> {
+    connect_by(stream, to, handshake, deadline, TransportTimeout::Ignore)
 }
 
 fn connect_by<S: BoundedIo>(
     mut stream: S,
-    destination: crate::Destination<'_>,
-    handshake: &crate::ClientOptions,
+    destination: Destination<'_>,
+    handshake: &crate::opening::client::ClientOptions,
     deadline: &Cutoff,
     transport: TransportTimeout,
-) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
+) -> Result<
+    (
+        WebSocket<S>,
+        Option<crate::opening::client::SelectedProtocol>,
+    ),
+    Error,
+> {
     let client = opening::client(destination, handshake)?;
     let (driver, protocol) = run(
         opening::Client::new(client),
@@ -335,9 +353,9 @@ mod tests {
 
     #[test]
     fn an_opening_deferral_never_looks_for_a_last_answer() {
-        use crate::IoOperation::{Flush, Read as Input, Write as Output};
+        use crate::transport::IoOperation::{Flush, Read as Input, Write as Output};
         struct Stops {
-            at: crate::IoOperation,
+            at: crate::transport::IoOperation,
             clock: Arc<straumr_test_support::HandClock>,
             calls: usize,
             interrupt: bool,
@@ -396,7 +414,7 @@ mod tests {
                 };
                 let error = connect_by(
                     &mut stream,
-                    crate::Destination::new("a", "/").unwrap(),
+                    root(),
                     &sample_options(),
                     &Cutoff::from_engine(clock.handle(), end),
                     TransportTimeout::Keep,
@@ -412,14 +430,14 @@ mod tests {
                 );
                 assert_eq!(error.is_timeout(), expired);
                 let expected = if expired {
-                    crate::InterruptionCause::Timeout
+                    crate::driver::InterruptionCause::Timeout
                 } else {
-                    crate::InterruptionCause::Deferred
+                    crate::driver::InterruptionCause::Deferred
                 };
                 assert_eq!(
                     error.interruption(),
                     Some(crate::Interruption {
-                        resume: crate::Resume::RestartOpening,
+                        resume: crate::driver::Resume::RestartOpening,
                         cause: expected
                     })
                 );
@@ -477,17 +495,24 @@ mod tests {
                 let stream = Recalls { clock, lost };
                 let ignore = TransportTimeout::Ignore;
                 let error = if accepts {
-                    accept_by(stream, &AcceptPolicy::new(), &deadline, ignore).unwrap_err()
+                    accept_by(
+                        stream,
+                        ServerOpening::new(),
+                        &AcceptPolicy::new(),
+                        &deadline,
+                        ignore,
+                    )
+                    .unwrap_err()
                 } else {
-                    let destination = crate::Destination::new("a", "/").unwrap();
+                    let destination = root();
                     connect_by(stream, destination, &sample_options(), &deadline, ignore)
                         .unwrap_err()
                 };
                 assert_eq!(
                     error.interruption(),
                     Some(crate::Interruption {
-                        resume: crate::Resume::RestartOpening,
-                        cause: crate::InterruptionCause::Recalled
+                        resume: crate::driver::Resume::RestartOpening,
+                        cause: crate::driver::InterruptionCause::Recalled
                     }),
                     "{accepts} {lost} {end:?}"
                 );
@@ -518,8 +543,7 @@ mod tests {
                 panic!("nothing written")
             }
         }
-        let open =
-            |before| connect_with(Changing(before), "a", "/", &sample_options()).unwrap_err();
+        let open = |before| connect_with(Changing(before), root(), &sample_options()).unwrap_err();
         assert!(matches!(open(false), Error::Refused(r) if r.status() == 503));
         assert!(matches!(open(true), Error::Io(e) if e.kind() == io::ErrorKind::BrokenPipe));
     }
@@ -584,7 +608,7 @@ mod tests {
                     let end = Deadline::Never;
                     let opened = connect_by(
                         stream,
-                        crate::Destination::new("a", "/").unwrap(),
+                        root(),
                         &handshake,
                         &Cutoff::from_engine(clock.handle(), end),
                         TransportTimeout::Keep,
@@ -602,9 +626,9 @@ mod tests {
                         assert_eq!(
                             error.operation,
                             if flush {
-                                crate::IoOperation::Flush
+                                crate::transport::IoOperation::Flush
                             } else {
-                                crate::IoOperation::Write
+                                crate::transport::IoOperation::Write
                             }
                         );
                         let first = straumr_host::stream::ended_by(&error);
@@ -648,7 +672,7 @@ mod tests {
             let end = Deadline::after(clock.time(), whole);
             let opened = connect_by(
                 stream,
-                crate::Destination::new("a", "/").unwrap(),
+                root(),
                 &handshake,
                 &Cutoff::from_engine(clock.handle(), end),
                 TransportTimeout::Keep,
@@ -702,8 +726,7 @@ mod tests {
                     fail,
                     written: 0,
                 };
-                let result =
-                    connect_until(&mut stream, "a", "/", &sample_options(), &end).map(drop);
+                let result = connect_until(&mut stream, root(), &sample_options(), &end).map(drop);
                 assert_eq!(stream.written == 0, seconds == 0);
                 if seconds > 0 && fail {
                     assert!(
@@ -730,7 +753,7 @@ mod tests {
         clock.advance(step);
         assert!(end.expired());
         let error =
-            connect_until(Untimed(&mut socket), "a", "/", &sample_options(), &end).unwrap_err();
+            connect_until(Untimed(&mut socket), root(), &sample_options(), &end).unwrap_err();
         assert!(error.is_timeout());
         socket.set_write_timeout(straumr_base::time::Timeout::After(step));
         socket.write_all(b"still open").unwrap();
@@ -739,6 +762,7 @@ mod tests {
         let soon = Instant::now() + Duration::from_millis(20);
         let error = accept_by(
             socket,
+            ServerOpening::new(),
             &AcceptPolicy::new(),
             &Cutoff::from_engine(
                 Arc::clone(SystemClock::shared()),
@@ -750,7 +774,10 @@ mod tests {
         // real-time: the system clock also bounds this accept.
         assert!(Instant::now() >= soon);
     }
-    fn sample_options() -> crate::ClientOptions {
+    fn root() -> Destination<'static> {
+        Destination::new("a", "/").unwrap()
+    }
+    fn sample_options() -> crate::opening::client::ClientOptions {
         ClientHandshake::template().with_entropy(straumr_base::entropy::entropy_source(|bytes| {
             if bytes.len() == 16 {
                 bytes.copy_from_slice(b"the sample nonce");

@@ -278,6 +278,120 @@ fn signer(result: Result<(), Error>) -> impl Future<Output = Result<(), Error>> 
     poll_fn(move |_| Poll::Ready(result.take().expect("it was ready")))
 }
 
+/// The transport is read in the same poll as the descriptor is waited for.
+#[cfg(unix)]
+#[test]
+fn a_wait_of_the_application_has_no_part_in_the_poll() {
+    use super::super::apart::{Nosy, Seen};
+
+    /// Ready when it is told, by what it returned before.
+    struct Waiting(Nosy, Arc<Watch>);
+    impl Future for Waiting {
+        type Output = io::Result<()>;
+        fn poll(self: core::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            self.0.asked("the poll of a wait");
+            if self.1.go.load(Ordering::Relaxed) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        Signed,
+        GivenUp,
+        PeerLeft,
+        NeverAsked,
+    }
+    for end in [End::Signed, End::GivenUp, End::PeerLeft, End::NeverAsked] {
+        let seen = Arc::new(Seen::default());
+        let nosy = |name| Nosy(Arc::clone(&seen), name);
+        let watch = Arc::new(Watch::idle());
+        let (conn, pipe) = watched(Fault::Waits, true, false, &watch);
+        let pipe = Lent(Rc::new(RefCell::new(pipe)));
+        let owner = nosy("the end of the callback");
+        let go = Arc::clone(&watch);
+        let wait = move |_: Readiness| {
+            owner.asked("the callback");
+            Waiting(
+                Nosy(Arc::clone(&owner.0), "the end of a wait"),
+                Arc::clone(&go),
+            )
+        };
+        let clock = straumr_host::SystemClock;
+        let mut shaking = Box::pin(TlsStream::handshake_awaiting::<Lone, _>(
+            pipe.clone(),
+            conn,
+            &clock,
+            wait,
+        ));
+        let mut poll = || {
+            let mut cx = Context::from_waker(Waker::noop());
+            seen.beside(|| shaking.as_mut().poll(&mut cx).map(|done| done.is_ok()))
+        };
+        if end != End::NeverAsked {
+            assert!(poll().is_pending());
+            assert!(poll().is_pending());
+        }
+        match end {
+            End::Signed => {
+                watch.go.store(true, Ordering::Relaxed);
+                assert_eq!(poll(), Poll::Ready(true));
+            }
+            End::PeerLeft => {
+                pipe.0.borrow_mut().ended = true;
+                assert_eq!(poll(), Poll::Ready(false));
+            }
+            End::GivenUp | End::NeverAsked => {}
+        }
+        seen.beside(|| drop(shaking));
+        let mut expected = vec!["the end of the callback"];
+        if end != End::NeverAsked {
+            expected.extend(["the callback", "the end of a wait", "the poll of a wait"]);
+        }
+        seen.saw_nothing(&expected);
+    }
+}
+
+/// The signer has an answer, and the transport panics in the same poll.
+#[test]
+fn an_answer_beside_a_transport_that_panics_goes_apart() {
+    use super::super::apart::{Nosy, Seen};
+
+    struct Loud(#[expect(dead_code, reason = "only for its drop")] Nosy);
+    impl fmt::Debug for Loud {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Loud")
+        }
+    }
+    impl fmt::Display for Loud {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("loud")
+        }
+    }
+    impl core::error::Error for Loud {}
+
+    let seen = Arc::new(Seen::default());
+    let (conn, pipe) = unsigned(Fault::Waits, false, false);
+    let mut stream = parked(pipe, conn);
+    stream.get_mut().go_on();
+    stream.get_mut().broken = true;
+    let said = SignerFailure::new(Loud(Nosy(Arc::clone(&seen), "the answer")));
+    let (turn, mut storage) = (Turn::default(), Vec::new());
+    let mut wait =
+        Box::pin(stream.await_signer_async::<Lone>(signer(Err(said.into())), &turn, &mut storage));
+    seen.beside(|| {
+        panics(|| {
+            wait.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        });
+    });
+    seen.saw_nothing(&["the answer"]);
+}
+
 /// That says nothing, so there is nothing to wait for. One attempt is all it gets in a poll.
 #[test]
 fn an_interrupted_read_does_not_hold_up_a_signer() {

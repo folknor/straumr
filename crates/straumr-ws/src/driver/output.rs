@@ -20,8 +20,10 @@ impl Session {
                 }
                 OutputOp::Write => match self.phase.conn.at(now).advance_output(n) {
                     Ok(()) => {}
-                    Err(crate::AdvanceError::Count(e)) => self.failed(now, turn, op, e.into()),
-                    Err(crate::AdvanceError::Failed(error)) => {
+                    Err(crate::engine::AdvanceError::Count(e)) => {
+                        self.failed(now, turn, op, e.into());
+                    }
+                    Err(crate::engine::AdvanceError::Failed(error)) => {
                         if matches!(self.phase.delivery, Delivery::Reading) {
                             self.hold(Err(error));
                         }
@@ -54,7 +56,7 @@ impl Session {
         self.abandon(
             now,
             turn,
-            OutputLoss::Write(IoFailure::new(op.operation(), e)),
+            OutputLoss::Write(TransportFailure::new(op.operation(), e)),
         );
     }
 
@@ -78,7 +80,7 @@ impl Session {
 
     pub(crate) fn output_request(&self) -> OutputOp {
         match self.phase.conn.transport_action() {
-            crate::TransportAction::Write => OutputOp::Write,
+            crate::engine::TransportAction::Write => OutputOp::Write,
             _ => OutputOp::Flush, // includes an explicit flush on an empty queue
         }
     }
@@ -121,7 +123,7 @@ impl Session {
     ) -> Suspension<()> {
         let late = self.phase.conn.watch(now);
         if let Some(why) = self.phase.conn.output_loss() {
-            return Ok(Err(why.error()));
+            return Ok(Err(why.into()));
         }
         if matches!(turn.room, Room::Timeout(..))
             && let Room::Timeout(op, e) = std::mem::take(&mut turn.room)

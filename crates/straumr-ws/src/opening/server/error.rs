@@ -1,0 +1,260 @@
+//! What a server refuses, and how it says so.
+
+use std::fmt;
+
+use straumr_http_core::{HttpRule, OverLimit, RefusalStatus, h1::UpgradeAnswer};
+
+use crate::memory;
+use crate::model::PolicyRefusal;
+use crate::opening::{SubprotocolFault, fields};
+
+/// Why an opening handshake was refused.
+///
+/// On the server, answer with [`write_response`](RequestRefusal::write_response)
+/// (or, behind an HTTP layer, with [`status`](RequestRefusal::status) and
+/// [`response_fields`](RequestRefusal::response_fields)), then
+/// close the connection.
+///
+/// # Ending the connection
+///
+/// Do not just close the socket behind the response. If input is left in it, as behind a head that
+/// was too large, or if some still comes, the system answers with a reset, and the client may not
+/// get to read the refusal. Shut the write side down once the response is out, with the
+/// close_notify of TLS before that, and then read and throw away until the client closes too, for
+/// a limited time and number of bytes. The drivers of this crate do so, and so does straumr-server
+/// where it finds input unread.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{RequestRefusal, ServerHandshake};
+///
+/// let headers = [("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+///                ("Sec-WebSocket-Version", b"8"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ==")];
+/// let err = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", headers).unwrap_err();
+/// assert_eq!(err, RequestRefusal::UnsupportedVersion);
+/// assert_eq!(err.status(), 426);
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestRefusal {
+    /// The server could not retain the request.
+    AllocationFailed,
+    /// The request method is not `GET`.
+    NotGet,
+    /// The HTTP version is not 1.1.
+    UnsupportedHttpVersion,
+    /// The target is not a path and optional query, or it begins with two slashes, which could
+    /// be taken for a host.
+    UnsupportedTarget,
+    /// A `Sec-WebSocket-Extensions` field is malformed or has no offer. A valid one is declined.
+    InvalidExtension,
+    /// HTTP parsing failed before the WebSocket rules could be checked.
+    HttpHead(HttpRule),
+    /// The head has more bytes than whoever read it here allows: the
+    /// [`ServerOpening::max_request_head`](crate::ServerOpening::max_request_head) of a raw one, or
+    /// the ceiling of straumr-http-core for one that
+    /// [`ServerHandshake::from_request`](crate::ServerHandshake::from_request) puts together.
+    /// The HTTP limit determines the status (414 for a start line, 431 for the whole head).
+    HeadTooLarge(OverLimit),
+    /// No `Host` field.
+    MissingHost,
+    /// Repeated or invalid `Host` authority. An empty port, port zero and a name
+    /// with more than one dot at its end are invalid too, whatever the policy.
+    InvalidHost,
+    /// More than one `Origin` field.
+    RepeatedOrigin,
+    /// An `Origin` that is not visible ASCII.
+    InvalidOrigin,
+    /// No `Upgrade` field listing `websocket`.
+    MissingUpgrade,
+    /// An `Upgrade` field that is no list of protocols, whatever else it has.
+    InvalidUpgrade,
+    /// No `Connection` field listing `upgrade`.
+    MissingConnectionUpgrade,
+    /// A `Connection` field that is no list of tokens, whatever else it has.
+    InvalidConnection,
+    /// No `Sec-WebSocket-Key` field.
+    MissingKey,
+    /// More than one `Sec-WebSocket-Key` field.
+    RepeatedKey,
+    /// `Sec-WebSocket-Key` is not the base64 encoding of 16 bytes.
+    InvalidKey,
+    /// No `Sec-WebSocket-Version` field.
+    MissingVersion,
+    /// More than one `Sec-WebSocket-Version` field.
+    RepeatedVersion,
+    /// `Sec-WebSocket-Version` is not `13`.
+    UnsupportedVersion,
+    /// The `Sec-WebSocket-Protocol` offer, over all its fields.
+    InvalidProtocol(SubprotocolFault),
+    /// The upgrade request declares or expects a body. Invalid HTTP framing is
+    /// reported by [`HttpHead`](Self::HttpHead). The bytes after the head must be
+    /// WebSocket frames only, or a front proxy that reads the body would
+    /// disagree with this end about where the frames start (request
+    /// smuggling). Answer `400`.
+    UnexpectedBody,
+    /// The request was valid but the server policy refused it.
+    Policy(PolicyRefusal),
+}
+
+impl fmt::Display for RequestRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotGet => f.write_str("the opening handshake must be a GET request"),
+            Self::AllocationFailed => f.write_str("cannot allocate opening storage"),
+            Self::HttpHead(error) => error.fmt(f),
+            Self::UnsupportedHttpVersion => f.write_str("the request is not HTTP/1.1"),
+            Self::UnsupportedTarget => {
+                f.write_str("the request target is not a path with an optional query")
+            }
+            Self::InvalidExtension => write!(f, "malformed {}", fields::EXTENSIONS_FIELD),
+            Self::HeadTooLarge(limit) => limit.fmt(f),
+            Self::MissingHost => f.write_str("missing Host"),
+            Self::InvalidHost => f.write_str("repeated or invalid Host"),
+            Self::RepeatedOrigin => f.write_str("repeated Origin"),
+            Self::InvalidOrigin => f.write_str("invalid Origin"),
+            Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
+            Self::InvalidUpgrade => f.write_str("malformed Upgrade"),
+            Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
+            Self::InvalidConnection => f.write_str("malformed Connection"),
+            Self::MissingKey => write!(f, "missing {}", fields::KEY_FIELD),
+            Self::RepeatedKey => write!(f, "repeated {}", fields::KEY_FIELD),
+            Self::InvalidKey => write!(f, "{} is not 16 base64-encoded bytes", fields::KEY_FIELD),
+            Self::MissingVersion => write!(f, "missing {}", fields::VERSION_FIELD),
+            Self::RepeatedVersion => write!(f, "repeated {}", fields::VERSION_FIELD),
+            Self::UnsupportedVersion => {
+                write!(f, "{} must be {}", fields::VERSION_FIELD, fields::VERSION)
+            }
+            Self::InvalidProtocol(_) => f.write_str("invalid subprotocol offer"),
+            Self::UnexpectedBody => f.write_str("the upgrade request declares or expects a body"),
+            Self::Policy(PolicyRefusal::Origin) => {
+                f.write_str("the Origin is not allowed to connect")
+            }
+            Self::Policy(PolicyRefusal::ProtocolRequired) => {
+                f.write_str("none of the server's subprotocols was offered")
+            }
+            Self::Policy(PolicyRefusal::Host) => {
+                f.write_str("the Host is not one of this server's names")
+            }
+        }
+    }
+}
+
+/// `HttpHead` prints the rule itself, so it is no source as well: whoever prints
+/// the whole chain would read it twice.
+impl core::error::Error for RequestRefusal
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidProtocol(fault) => Some(fault),
+            _ => None,
+        }
+    }
+}
+impl straumr_base::QuotesNobody for RequestRefusal {}
+
+impl RequestRefusal {
+    /// HTTP parse and limit errors carry the status chosen by the HTTP layer.
+    /// A missing, repeated or unsupported WebSocket version gets 426, a refused Origin or Host
+    /// gets 403, allocation failure gets 503 and other opening errors get 400.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::RequestRefusal::InvalidKey.status(), 400);
+    /// assert_eq!(straumr_ws::RequestRefusal::UnsupportedVersion.status(), 426);
+    /// assert_eq!(straumr_ws::RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin).status(), 403);
+    /// ```
+    #[must_use]
+    pub const fn status(&self) -> RefusalStatus {
+        match self {
+            Self::AllocationFailed => RefusalStatus::SERVICE_UNAVAILABLE,
+            Self::MissingVersion | Self::RepeatedVersion | Self::UnsupportedVersion => {
+                RefusalStatus::UPGRADE_REQUIRED
+            }
+            Self::HttpHead(error) => RefusalStatus::for_request(*error),
+            Self::HeadTooLarge(limit) => limit.status(),
+            Self::Policy(PolicyRefusal::Origin | PolicyRefusal::Host) => RefusalStatus::FORBIDDEN,
+            Self::NotGet
+            | Self::UnsupportedHttpVersion
+            | Self::UnsupportedTarget
+            | Self::InvalidExtension
+            | Self::MissingHost
+            | Self::InvalidHost
+            | Self::RepeatedOrigin
+            | Self::InvalidOrigin
+            | Self::MissingUpgrade
+            | Self::InvalidUpgrade
+            | Self::MissingConnectionUpgrade
+            | Self::InvalidConnection
+            | Self::MissingKey
+            | Self::RepeatedKey
+            | Self::InvalidKey
+            | Self::InvalidProtocol(_)
+            | Self::UnexpectedBody
+            | Self::Policy(PolicyRefusal::ProtocolRequired) => RefusalStatus::BAD_REQUEST,
+        }
+    }
+
+    /// Additional handshake fields for an HTTP layer supplying its own
+    /// status line, empty body framing and Connection: close.
+    pub fn response_fields(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        fields::refusal_fields(self.status())
+    }
+
+    /// Appends the complete HTTP response refusing the request: the
+    /// [`status`](Self::status) line, upgrade and supported version for an
+    /// version that is not the supported one, an empty body, and `connection: close`.
+    /// [End the connection](Self#ending-the-connection) after writing it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut out = Vec::new();
+    /// straumr_ws::RequestRefusal::MissingUpgrade.write_response(&mut out);
+    /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    /// ```
+    pub fn write_response(&self, out: &mut Vec<u8>) {
+        write_refusal(self.status(), None, out);
+    }
+}
+
+/// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
+/// `content-length: 0`, `connection: close`, and `retry-after` when given.
+/// A 426 also advertises the WebSocket upgrade and supported version.
+/// For refusals a server decides itself: 403 by policy, 429 for a rate
+/// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
+/// with [`RequestRefusal::write_response`].) How to close behind it is said
+/// [there](RequestRefusal#ending-the-connection).
+///
+/// # Examples
+///
+/// ```
+/// let mut out = Vec::new();
+/// straumr_ws::write_refusal(straumr_http_core::RefusalStatus::SERVICE_UNAVAILABLE, Some(30), &mut out);
+/// assert_eq!(out, b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
+///     connection: close\r\nretry-after: 30\r\n\r\n");
+/// assert!(straumr_http_core::RefusalStatus::new(200).is_none());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn write_refusal(status: RefusalStatus, retry_after_seconds: Option<u32>, out: &mut Vec<u8>) {
+    let required = fields::required(status);
+    // configured: at most ten decimal digits
+    let delay = retry_after_seconds.map(|seconds| seconds.to_string());
+    let all = [
+        (fields::VERSION_FIELD, fields::VERSION.as_bytes()),
+        (
+            "retry-after",
+            delay.as_deref().unwrap_or_default().as_bytes(),
+        ),
+    ];
+    let own = &all[usize::from(!required)..1 + usize::from(delay.is_some())];
+    // A second Connection field adds upgrade to the existing close option.
+    let refusal = UpgradeAnswer::refusal(status, required.then_some(fields::WEBSOCKET), own)
+        .expect("fixed fields, a decimal delay, and a protocol for 426 alone");
+    memory::append(out, refusal.size(), |room| refusal.write(room));
+}

@@ -193,7 +193,7 @@ fn a_panic_after_completion_preserves_only_the_fact_of_completion() {
             assert!(conn.is_handshake_complete());
             catch_unwind(AssertUnwindSafe(|| {
                 conn.session
-                    .advance::<()>(|_, _| panic!("during a later step"))
+                    .advance::<()>(|_| panic!("during a later step"))
             }))
             .unwrap_err();
             is_over(conn);

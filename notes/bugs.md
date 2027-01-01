@@ -71,3 +71,13 @@ TLS and the proxy handshake repeat without a count, for a stated reason. The blo
 `retry_in_steps` (`crates/straumr-server/src/time.rs`), under its writes, its plain blocking transport and its TLS
 stream, goes round on `Attempt::Interrupted` until its `left` fails, which a timeout that is off never does. Either the
 document names it with its reason, or it gets the count.
+
+## BUG-415 - A settings program that could not be started for the limit of processes is not told as a failure of this host
+
+*Read, not reproduced.*
+
+On Unix a `fork` that fails for the limit of processes gives `EAGAIN`, which `straumr_host::failure::exhausted` does not
+know, since for a socket that code is no failure at all. So `SettingsProgramFailure::Spawn` with it
+(`crates/straumr-proxy/src/error/settings.rs`, `says`) counts as a failure of the source of the settings and not of this
+host, which a caller sees as another kind of error and which is remembered for longer. Spawning needs a question of its
+own, beside `exhausted`.

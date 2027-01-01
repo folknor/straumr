@@ -167,7 +167,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .name(format!("ws-rest-{i}"))
             .spawn(move || {
                 let stream = Counted::new(socket, &count);
-                let connection = connection.with_keepalive(keepalive);
+                let mut connection = connection;
+                connection.set_keepalive(keepalive, connection.last_sample());
                 let mut ws = WebSocket::from_upgraded(stream, &[], connection);
                 serve(&mut ws, &received).or_else(|e| {
                     // The peer goes away at the end.

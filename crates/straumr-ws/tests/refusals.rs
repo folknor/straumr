@@ -82,7 +82,13 @@ fn a_blocking_refusal_arrives_in_front_of_unread_input() {
                 std::sync::Arc::clone(straumr_host::SystemClock::shared()),
                 Duration::from_secs(60),
             );
-            blocking::accept_until(stream, &AcceptPolicy::new(), &deadline).map(drop)
+            blocking::accept_until(
+                stream,
+                straumr_ws::ServerOpening::new(),
+                &AcceptPolicy::new(),
+                &deadline,
+            )
+            .map(drop)
         });
         read_refusal(&mut client, status);
         drop(client);
@@ -151,6 +157,7 @@ fn a_client_that_never_closes_is_let_go() {
     let begun = Instant::now();
     let error = blocking::accept_until(
         stream,
+        straumr_ws::ServerOpening::new(),
         &AcceptPolicy::new(),
         &straumr_base::time::Cutoff::after(
             std::sync::Arc::clone(straumr_host::SystemClock::shared()),
@@ -186,7 +193,13 @@ mod polled {
             far.write_all(&requests()[0].0).await.unwrap();
             let begun = tokio::time::Instant::now();
             let deadline = within(Duration::from_millis(given));
-            let result = ws::accept_until(near, &AcceptPolicy::new(), &deadline).await;
+            let result = ws::accept_until(
+                near,
+                straumr_ws::ServerOpening::new(),
+                &AcceptPolicy::new(),
+                &deadline,
+            )
+            .await;
             assert!(matches!(result, Err(Error::Request(_))));
             let took = begun.elapsed();
             let takes = Duration::from_millis(takes);

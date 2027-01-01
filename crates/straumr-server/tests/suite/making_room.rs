@@ -78,7 +78,7 @@ fn start_with(
     admission: Admission,
     set: impl Fn(&mut TransportConfig),
 ) -> Served {
-    let identity = tls.then(|| Identity::self_signed(&["localhost"]).unwrap());
+    let identity = tls.then(|| Identity::self_signed_loopback(&["localhost"]).unwrap());
     let acceptor = identity.clone().map(|id| Acceptor::new(id).unwrap());
     let (listener, addr) = support::loopback();
     let (tx, events) = mpsc::sync_channel(64);

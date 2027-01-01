@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 use straumr_host::stream::{
-    transport::{TransportWaits, Watch, Way},
+    transport::{TransportWaits, Watch, Way, Woke},
     without_waiting,
 };
 
@@ -50,12 +50,15 @@ impl Watch for Watching {
     fn pause(&self, length: Duration) {
         self.0.now.advance(length);
     }
-    fn wait(&self, end: straumr_base::time::Deadline) -> io::Result<bool> {
+    fn wait(&self, end: straumr_base::time::Deadline) -> io::Result<Woke> {
         if let Some(error) = self.0.broken.take() {
             return Err(error);
         }
         let event = self.0.waits.borrow_mut().pop_front();
-        let ready = event.is_some();
+        let woke = match &event {
+            Some(_) => Woke::MaybeReady,
+            None => Woke::NothingSeen,
+        };
         match (event, end) {
             (Some(event), _) => event(&self.0),
             (None, straumr_base::time::Deadline::At(end)) => self.0.now.set(
@@ -64,7 +67,7 @@ impl Watch for Watching {
             ),
             (None, straumr_base::time::Deadline::Never) => panic!("this waits for ever"),
         }
-        Ok(ready)
+        Ok(woke)
     }
 }
 
@@ -212,8 +215,9 @@ fn test_blocking_read_sends_the_rest_of_a_message() {
 #[test]
 fn test_blocking_an_idle_close_follows_output_that_was_stuck() {
     let (ws, wire) = stuck(FOREVER);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
+        .server();
     let clock = wire.now.handle();
     let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, clock);
     wire.written.borrow_mut().clear();
@@ -321,8 +325,9 @@ fn test_blocking_last_look_comes_after_the_last_write() {
         let clock = HandClock::new();
         let time = Arc::clone(&clock);
         // An idle timeout that has passed for anybody who takes this for silence.
-        let conn = Connection::server()
-            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
+            .server();
         let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
         assert!(ws.send_text("x").unwrap_err().is_timeout());
         clock.advance(Duration::from_secs(60));
@@ -433,7 +438,9 @@ fn interrupted_read(deferred: bool) {
             clock: Arc::clone(&clock),
         };
         let idle = Keepalive::new().with_idle_timeout(Duration::from_secs(5));
-        let conn = Connection::server().with_keepalive(idle);
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(idle)
+            .server();
         WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle())
     };
     let recalled = |error: Error, resume| {
@@ -532,7 +539,9 @@ fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
 fn test_blocking_write_timeout_begins_with_the_pong_of_a_read() {
     let second = Duration::from_secs(1);
     let (ws, wire) = stuck(FOREVER);
-    let conn = Connection::server().with_write_timeout(second * 3);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_write_timeout(second * 3)
+        .server();
     let clock = wire.now.handle();
     let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, clock);
     let ping = client_frame(9, true, b"1");
@@ -582,9 +591,13 @@ fn test_blocking_timers_run_behind_a_write_without_a_mark() {
     for idle in [true, false] {
         let (socket, _peer) = unlimited();
         let conn = if idle {
-            Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(short * 4))
+            straumr_ws::ConnectionOptions::new()
+                .with_keepalive(Keepalive::new().with_idle_timeout(short * 4))
+                .server()
         } else {
-            Connection::server().with_write_timeout(short * 4)
+            straumr_ws::ConnectionOptions::new()
+                .with_write_timeout(short * 4)
+                .server()
         };
         let mut ws = WebSocket::from_upgraded(Bare(socket, 3), &[], conn);
         assert!(ws.send_text("stuck!").unwrap_err().is_timeout());
@@ -634,9 +647,10 @@ fn test_blocking_close_deadline_within_a_stuck_write_ends_the_reading() {
     let (ws, wire) = stuck(FOREVER);
     let clock = HandClock::new();
     let time = Arc::clone(&clock);
-    let conn = Connection::server()
-        .with_limits(Limits::new().with_close_search(0))
-        .with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_close_timeout(CLOSING))
+        .with_close_search(0)
+        .server();
     let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
     assert!(ws.close(CloseCode::NORMAL).unwrap_err().is_timeout());
     let close = client_frame(8, true, &close_payload(1000, ""));
@@ -655,8 +669,9 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
     let (ws, wire) = stuck(FOREVER);
     let clock = HandClock::new();
     let time = Arc::clone(&clock);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
+        .server();
     let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
     assert!(ws.send_text("x").unwrap_err().is_timeout());
     let interrupts = Cell::new(0);

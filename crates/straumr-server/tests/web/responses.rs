@@ -206,7 +206,7 @@ fn web_contract_conditional_fields_are_one_list() {
                 modified: None,
                 extent: None,
             },
-            Some(std::time::SystemTime::UNIX_EPOCH),
+            Some(straumr_base::time::UnixSecond::EPOCH.into()),
         )
     };
     for invalid in [

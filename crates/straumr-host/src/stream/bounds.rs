@@ -4,8 +4,9 @@ use super::{
     transport::Way,
     verdict::{News, is, marked},
 };
-use std::{fmt, io, sync::Arc, thread, time::Duration};
+use std::{fmt, io, thread, time::Duration};
 use straumr_base::{
+    ids::TransportId,
     panics::Contained,
     time::{Cutoff, Deadline},
 };
@@ -16,13 +17,13 @@ thread_local! {
 }
 
 /// What `own` is for a call that goes on with what an earlier one had left. That is taken by this.
-pub(super) fn goes_on(transport: &Arc<()>, way: Way, mut own: Own) -> Own {
+pub(super) fn goes_on(transport: TransportId, way: Way, mut own: Own) -> Own {
     // Without the stack nothing is kept.
     let _gone = BOUNDS.try_with(|all| {
         all.here(|all| {
             for active in all {
                 active.saved.retain(|kept| {
-                    let taken = kept.way == way && Arc::ptr_eq(&kept.transport, transport);
+                    let taken = kept.way == way && kept.transport == transport;
                     if taken {
                         own = own.min(kept.own);
                     }
@@ -72,7 +73,7 @@ pub(super) struct Mark {
 /// The ends that a call of one transport in one direction had when it was cut.
 #[derive(Clone, Debug)]
 pub(super) struct Kept {
-    pub(super) transport: Arc<()>,
+    pub(super) transport: TransportId,
     pub(super) way: Way,
     pub(super) own: Own,
 }
@@ -193,7 +194,7 @@ struct Active {
 ///     write: straumr_host::stream::WritePolicy::FinalAttempt,
 ///     transport: straumr_host::stream::TransportTimeout::Keep,
 /// };
-/// let error = read.within_io(Some(bound), || socket.read(&mut [0])).unwrap_err();
+/// let error = read.within(Some(bound), || socket.read(&mut [0]))?.unwrap_err();
 /// assert!(read.resume(&error));
 /// # Ok(())
 /// # }
@@ -217,21 +218,50 @@ impl fmt::Debug for Operation {
     }
 }
 
-impl Operation {
-    /// As [`within`](Self::within), with an I/O result from the transport.
-    pub fn within_io<T>(
-        &mut self,
-        bound: Option<Bound>,
-        work: impl FnOnce() -> io::Result<T>,
-    ) -> io::Result<T> {
-        self.within(bound, work)?
-    }
+/// The thread is at its end, in the destructor of a thread-local value, and there is nowhere left
+/// to keep a [`Bound`]. The work was not done. Unlike what a transport says of itself this is
+/// about the thread, and it says nothing of the stream.
+///
+/// As an I/O error it has this as its payload and is final to
+/// [`after_read`](crate::stream::after_read) and [`after_write`](crate::stream::after_write): the
+/// call cannot be made again here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NoWaitScope;
 
+impl fmt::Display for NoWaitScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the thread ends and can bound no wait any more")
+    }
+}
+
+impl std::error::Error for NoWaitScope
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for NoWaitScope {}
+
+impl From<NoWaitScope> for io::Error {
+    fn from(error: NoWaitScope) -> Self {
+        Self::other(error)
+    }
+}
+
+impl Operation {
     /// Does `work` within `bound`. All synchronous calls on this thread
     /// inherit enclosing bounds, but for what is done [`apart`](crate::stream::apart).
-    /// During thread teardown the scope can be unavailable. Then this
-    /// returns an error without invoking `work`.
-    pub fn within<T>(&mut self, bound: Option<Bound>, work: impl FnOnce() -> T) -> io::Result<T> {
+    ///
+    /// # Errors
+    ///
+    /// Without a place for the bound, when the thread is nearly gone. `work` was not done then, and
+    /// this is as it was. What `work` itself says of a stream is in the result of it.
+    pub fn within<T>(
+        &mut self,
+        bound: Option<Bound>,
+        work: impl FnOnce() -> T,
+    ) -> Result<T, NoWaitScope> {
         /// Takes the bound away, after a panic too, and keeps what was not used.
         struct Ends<'a>(&'a mut Vec<Kept>);
         impl Drop for Ends<'_> {
@@ -242,19 +272,22 @@ impl Operation {
                 }
             }
         }
-        self.call = None;
-        self.cutoff = bound.as_ref().map(|b| Contained::new(b.cutoff.clone()));
+        let cutoff = bound.as_ref().map(|b| Contained::new(b.cutoff.clone()));
         // Distinguish calls even across nested scopes and threads without
         // allocating a fresh reference count for every successful read.
         let call = straumr_base::ids::WaitId::next();
-        let active = Active {
-            bound: bound.map(Contained::new),
-            call,
-            saved: std::mem::take(&mut self.saved),
-        };
-        if BOUNDS.try_with(|all| all.push(active)).is_err() {
-            return Err(io::Error::other("thread wait scope unavailable"));
-        }
+        let bound = bound.map(Contained::new);
+        // Nothing of this changes before there is a scope.
+        let saved = &mut self.saved;
+        let entered = BOUNDS.try_with(|all| {
+            all.push(Active {
+                bound,
+                call,
+                saved: std::mem::take(saved),
+            });
+        });
+        entered.map_err(|_| NoWaitScope)?;
+        (self.call, self.cutoff) = (None, cutoff);
         let ends = Ends(&mut self.unused);
         let done = work();
         drop(ends);

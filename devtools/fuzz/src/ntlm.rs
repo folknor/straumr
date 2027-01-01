@@ -1,9 +1,12 @@
 //! What the NTLM login of straumr-proxy makes of the challenge of a proxy, by MS-NLMP. The second
 //! reading says whether the challenge can be answered, and then takes the answer apart and does
 //! its sums again.
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use straumr_base::entropy::entropy_source;
+use straumr_base::{
+    entropy::entropy_source,
+    time::{UnixSecond, UnixTime},
+};
 use straumr_crypto::hash::{
     Digest, Hmac, HmacKey,
     legacy::{Md4, Md5},
@@ -21,8 +24,8 @@ struct Still;
 const NOW: u64 = 1_577_836_800;
 const FILETIME: u64 = (NOW + 11_644_473_600) * 10_000_000;
 impl WallClock for Still {
-    fn unix(&self) -> Option<Duration> {
-        Some(Duration::from_secs(NOW))
+    fn unix(&self) -> Option<UnixTime> {
+        Some(UnixSecond::new(NOW.cast_signed()).into())
     }
 }
 const DRAWN: [u8; 8] = [0xa5; 8];

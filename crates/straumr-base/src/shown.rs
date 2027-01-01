@@ -242,9 +242,14 @@ impl fmt::Debug for Shown<'_> {
     }
 }
 
-/// A single escaped line of at most 512 bytes for an operator, with each error of a chain as
-/// [`Shown`] prints it: only the `Debug` of types that are [`QuotesNobody`] and standard I/O kinds and codes
-/// are trusted.
+/// An error with its causes for a log: a single escaped line of at most 512 bytes, with each error of the
+/// chain as [`Shown`] prints it. Only the `Debug` of types that are [`QuotesNobody`] and standard I/O
+/// kinds and codes are trusted. Of any other error it says that there is one, and not what.
+///
+/// It is for diagnosis and not for reading aloud: names of types and fields, and no sentences. An
+/// error whose `Debug` shows its own cause is followed by that cause once more.
+/// [`WithCauses`](crate::WithCauses) prints the sentences, for whoever may see all that they quote.
+///
 /// Traversal stops after sixteen errors even if a foreign source points to itself.
 /// A source implementation must still return promptly.
 pub struct OperatorError<'a>(&'a (dyn Error + 'static));

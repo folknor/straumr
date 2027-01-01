@@ -583,7 +583,7 @@ mod tests {
             let again = match &read {
                 ReadEpoch12::Application(_) => ReadEpoch12::Application(key()),
                 ReadEpoch12::Plaintext => ReadEpoch12::Plaintext,
-                _ => unreachable!(),
+                _ => panic!("not one of the two above"),
             };
             assert_eq!(outcome(read, &[], 2), (refused(wrong), false));
             assert_eq!(outcome(again, &[], 1), (refused(right), false));

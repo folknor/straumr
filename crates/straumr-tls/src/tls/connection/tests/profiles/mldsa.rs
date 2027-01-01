@@ -144,7 +144,7 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
     let roots = roots_of(&ca.ca(&ca));
     let leaf = Party::new("leaf", ML65);
     let SigningKey::MlDsa(key) = leaf.key() else {
-        unreachable!()
+        panic!("the leaf has an ML-DSA key")
     };
     let external =
         |schemes| Identity::new(vec![ca.leaf(&leaf)], SigningKey::External { schemes }).unwrap();

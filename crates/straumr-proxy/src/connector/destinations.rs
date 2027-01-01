@@ -1,6 +1,12 @@
 //! Local SOCKS resolution and address refusal policy.
-use super::*;
+use super::{ProxyConnector, attempt::AttemptProgress};
+use crate::error::{HandshakeError as H, RouteResult as Result, RouteStep};
 use crate::host::Family;
+use crate::logins::Permit;
+use crate::network::Means;
+use crate::socks::{Socks5Reply, SocksReply};
+use crate::target::Target;
+use std::net::SocketAddr;
 
 pub(super) struct Destinations {
     pub current: Target,
@@ -30,7 +36,9 @@ impl Destinations {
             {
                 addresses
                     .find(|address| Family::of(address.ip()) == Family::V4)
-                    .ok_or(H::Unsupported(crate::Incompatibility::Ipv6ThroughSocks4))?
+                    .ok_or(H::Unsupported(
+                        crate::error::Incompatibility::Ipv6ThroughSocks4,
+                    ))?
             } else {
                 first
             };

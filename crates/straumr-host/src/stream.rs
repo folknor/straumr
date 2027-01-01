@@ -40,10 +40,10 @@ pub use apart::apart;
 pub use ask::{Asked, ask, come_again, put_off};
 #[cfg(feature = "blocking")]
 pub use blocking::{Blocking, SelfDriven};
-pub use bounds::{Bound, BoundedIo, Cut, Operation, TransportTimeout, WritePolicy};
+pub use bounds::{Bound, BoundedIo, Cut, NoWaitScope, Operation, TransportTimeout, WritePolicy};
 pub use budget::Budget;
 pub use ending::{Confirmation, Delivery, EndCall, OutputEnd, Punctual, WriteEnd};
-pub use exchange::{Exchanged, Step, exchange};
+pub use exchange::{Exchanged, Look, Step, exchange};
 pub use loss::{ask_past_loss, read_past_loss, read_until_loss, say_loss, waits_past_loss};
 pub use suspension::without_waiting;
 pub use verdict::{

@@ -7,17 +7,17 @@
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::{Duration, SystemTime},
 };
 
 use futures_lite::future::block_on;
+use straumr_base::time::UnixSecond;
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Seed, Target, turn};
 use straumr_http_core::EntityTag;
 use straumr_server::{
     BodyError, BodyLimit, FieldError, Method,
     web::{
         RawPath, Request,
-        conditional::{Extent, Modified, Plan, Selected, plan},
+        conditional::{Extent, Plan, Selected, plan},
         forwarded::{Forwarding, Origin, Policy, WalkProblem},
         headers,
         multipart::{HeaderBytes, Limits, PartCount},
@@ -811,17 +811,14 @@ fn conditional(data: &[u8], marks: &mut Marks) {
     };
     let expected = expected();
     let selected_tag = own.map(|own| EntityTag::parse(own).expect("a tag"));
+    let at = |second: u64| UnixSecond::new(second.cast_signed());
     let read = fields::request_with(method, &sent, |head| {
         let selected = Selected {
             tag: selected_tag.as_ref(),
-            modified: modified.map(Modified),
+            modified: modified.map(at),
             extent: len.map(Extent),
         };
-        plan(
-            head,
-            selected,
-            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(NOW)),
-        )
+        plan(head, selected, Some(at(NOW).into()))
     });
     assert_eq!(read, expected);
     for (_, value) in &sent {

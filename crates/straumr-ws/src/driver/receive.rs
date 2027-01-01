@@ -1,4 +1,6 @@
+use super::error::explanation;
 use super::*;
+
 /// Input is still read, for a Close only, until there is none or the search
 /// has cost its allowance. A late caller can find an answer given in time,
 /// and a peer that floods cannot keep the connection.
@@ -34,14 +36,17 @@ impl Session {
             self.phase
                 .conn
                 .write_failure()
-                .unwrap_or(Error::Protocol(e))
+                .map_or(Error::Protocol(e), Error::from)
         }));
     }
 
     pub(super) fn give_up(&mut self, now: Duration, why: GiveUp, error: Error) {
         self.phase.conn.at(now);
         let error = match self.phase.conn.write_failure() {
-            Some(lost) => explanation(error).unwrap_or(lost),
+            Some(lost) => {
+                let lost = Error::from(lost);
+                explanation(error).unwrap_or(lost)
+            }
             None => error,
         };
         self.phase.conn.give_up(why);
@@ -82,7 +87,7 @@ impl Session {
                 if lingering && e.kind() == io::ErrorKind::UnexpectedEof {
                     // Still end our output even if the peer omitted close_notify.
                     if !self.departed(&e) {
-                        self.phase.cut_short = Some(IoFailure::new(IoOperation::Read, e));
+                        self.phase.cut_short = Some(TransportFailure::new(IoOperation::Read, e));
                     }
                     self.phase.conn.departed();
                 } else if lingering && self.departed(&e) {
@@ -92,8 +97,7 @@ impl Session {
                     self.phase.conn.give_up(GiveUp::Transport);
                     // The Close has already been delivered. Only finish
                     // is still reading, and it owns this failure.
-                    // budget: fixed: one error
-                    self.phase.cut_short = Some(IoFailure::new(IoOperation::Read, e));
+                    self.phase.cut_short = Some(TransportFailure::new(IoOperation::Read, e));
                 } else {
                     // A blocking timeout is a `Timeout`, so this is the end.
                     self.give_up(
@@ -197,8 +201,13 @@ impl Session {
         &mut self,
         now: Duration,
         turn: &mut Attempts<B>,
-    ) -> Suspension<crate::Message> {
-        self.receive(now, turn, Connection::poll_message, crate::Message::Close)
+    ) -> Suspension<crate::engine::Message> {
+        self.receive(
+            now,
+            turn,
+            Connection::poll_message,
+            crate::engine::Message::Close,
+        )
     }
 
     /// As [`Self::message`], reusing caller storage for data.
@@ -207,12 +216,12 @@ impl Session {
         now: Duration,
         turn: &mut Attempts<B>,
         into: &mut Vec<u8>,
-    ) -> Suspension<crate::Received> {
+    ) -> Suspension<crate::engine::Received> {
         self.receive(
             now,
             turn,
             |conn| conn.poll_into(into),
-            crate::Received::Close,
+            crate::engine::Received::Close,
         )
     }
 

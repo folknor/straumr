@@ -211,10 +211,11 @@ The installed SSH program interprets raw options, configuration files and
 version-dependent user names at launch. It can reject a validated command. The first session-ending error is returned once; subsequent
 calls return `Error::Disconnected`.
 
-Each error's `Display` describes its own layer; `WithCauses` prints it with every
-cause behind it. SSH output can include account names, hosts and paths. For logs
-that should omit this text, use `Error::metadata`. Its `kind`, `session` and
-`status` fields are available separately. `Error::LocalFile` carries the failed
+For a log use `Error::metadata`, which omits the text of SSH. That can include account names, hosts and
+paths. Its `kind`, `session` and `status` fields are available separately. `OperatorError` says less: of
+an error of this crate only that there is one, since its `Debug` quotes paths. Each error's `Display`
+describes its own layer, and `WithCauses` prints it with every cause behind it, for whoever may read all
+of that. `Error::LocalFile` carries the failed
 operation, path and a `LocalFault`. Match `LocalFault::ShortPrefix { required, actual }`
 to inspect a local resume mismatch or `LocalFault::Io` for the underlying I/O error.
 

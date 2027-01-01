@@ -1,9 +1,44 @@
 //! The proxy settings of macOS System Configuration, whose dictionary
-//! `cfnetwork` copies and turns into plain values.
+//! `store` copies and turns into plain values.
 use super::{Origin, PacSource, SystemSettings};
-use crate::Bypass;
-use crate::{RouteSlot, secret::SecretText};
+use crate::bypass::Bypass;
+use crate::routing::RouteSlot;
+use crate::secret::SecretText;
 use std::collections::BTreeMap;
+
+#[cfg(target_os = "macos")]
+mod store;
+#[cfg(target_os = "macos")]
+pub(super) use store::settings as read;
+
+/// The script of the network when DHCP names none, as configd has it.
+const WELL_KNOWN: &str = "http://wpad/wpad.dat";
+
+/// The script that automatic discovery stands for. While discovery is on and
+/// no script is configured, configd publishes the one it found as if it were
+/// configured. It turns discovery off when a script is configured, so a
+/// location that comes with discovery on is always a discovered one. An
+/// application can ask for discovery on a machine that has it off: then a
+/// configured script is not an answer.
+pub(super) fn discovered(
+    settings: &Settings,
+) -> crate::error::LookupResult<crate::pac_source::ScriptLocation> {
+    let invalid = || {
+        crate::pac_source::Source::Detect
+            .native_failure(crate::error::NativePacFailure::ScriptLocation)
+    };
+    if let Some(settings) = self::settings(settings) {
+        let rules = settings
+            .rules()
+            .map_err(crate::error::LookupError::InvalidSystemSettings)?;
+        match &rules.discovery {
+            crate::system::Discovery::Found(url) => return Ok(url.clone()),
+            crate::system::Discovery::Unreadable => return Err(invalid()),
+            crate::system::Discovery::Search | crate::system::Discovery::Off => {}
+        }
+    }
+    crate::pac_source::ScriptLocation::discovered(WELL_KNOWN).ok_or_else(invalid)
+}
 
 /// What a key of the settings holds. No Debug: a value can hold a login.
 #[cfg_attr(test, derive(Clone))]
@@ -58,23 +93,25 @@ impl Settings {
     /// settings, and the same one when it could not ask for them. Only the
     /// `status` that it leaves behind tells the two apart. Taken for no settings,
     /// a failure would send every target past the proxy.
-    pub(super) fn unless_failed(self, status: i32) -> crate::LookupResult<Self> {
+    pub(super) fn unless_failed(self, status: i32) -> crate::error::LookupResult<Self> {
         /// `kSCStatusOK`: empty settings are stored.
         const OK: i32 = 0;
         /// `kSCStatusNoKey`: none are.
         const NO_KEY: i32 = 1004;
         if self.0.is_empty() && !matches!(status, OK | NO_KEY) {
-            return Err(crate::LookupError::MacOsSettings(
-                crate::NativeSettingsFailure::Store(status.into()),
+            return Err(crate::error::LookupError::MacOsSettings(
+                crate::error::NativeSettingsFailure::Store(status.into()),
             ));
         }
         Ok(self)
     }
 }
 
-fn detected(url: &str) -> crate::Discovery {
-    crate::ScriptLocation::discovered(url)
-        .map_or(crate::Discovery::Unreadable, crate::Discovery::Found)
+fn detected(url: &str) -> crate::system::Discovery {
+    crate::pac_source::ScriptLocation::discovered(url).map_or(
+        crate::system::Discovery::Unreadable,
+        crate::system::Discovery::Found,
+    )
 }
 
 pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
@@ -99,7 +136,7 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
     {
         return Some(SystemSettings::unreadable(Origin::MacOs));
     }
-    let mut s = crate::SystemRules::new(Origin::MacOs);
+    let mut s = crate::system::SystemRules::new(Origin::MacOs);
     for (name, key) in [
         ("HTTP", RouteSlot::Http),
         ("HTTPS", RouteSlot::Https),
@@ -116,14 +153,14 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
             }
             _ => s.proxies.set(
                 key,
-                crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+                crate::routing::ProxySlot::Invalid(crate::routing::SlotFailure::Malformed),
             ),
         }
     }
     s.discovery = if values.on("ProxyAutoDiscoveryEnable") {
-        crate::Discovery::Search
+        crate::system::Discovery::Search
     } else {
-        crate::Discovery::Off
+        crate::system::Discovery::Off
     };
     if values.on("ProxyAutoConfigEnable") {
         // System Configuration drops the text of a script that has a location.
@@ -132,9 +169,9 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
             // Bind it to this read, including any decode failure.
             Some(url) if s.auto_detect() => {
                 s.discovery = match url {
-                    Some(url) if url.trim().is_empty() => crate::Discovery::Search,
+                    Some(url) if url.trim().is_empty() => crate::system::Discovery::Search,
                     Some(url) => detected(url),
-                    None => crate::Discovery::Unreadable,
+                    None => crate::system::Discovery::Unreadable,
                 };
                 None
             }
@@ -146,7 +183,7 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
                 // Discovery finds locations only, so somebody configured this
                 // text, and discovery must not answer in its place.
                 Some(text) => {
-                    s.discovery = crate::Discovery::Off;
+                    s.discovery = crate::system::Discovery::Off;
                     Some(
                         text.filter(|t| !t.trim().is_empty())
                             .map_or(PacSource::Unreadable, PacSource::inline),
@@ -156,8 +193,8 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
             },
         };
     }
-    if s.discovery == crate::Discovery::Search {
-        s.discovery = detected(super::native_pac::WELL_KNOWN);
+    if s.discovery == crate::system::Discovery::Search {
+        s.discovery = detected(WELL_KNOWN);
     }
     let exceptions = match values.0.get("ExceptionsList") {
         Some(Value::List(list)) => list.as_slice(),
@@ -178,7 +215,7 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::{Route, Target};
+    use crate::{LookupError as Error, NativePacFailure, PacFailureCause, Route, Target};
 
     pub(in crate::system) fn of<'a>(
         values: impl IntoIterator<Item = (&'a str, Value)>,
@@ -192,6 +229,39 @@ pub(super) mod tests {
         Value::Text(text.into())
     }
     use Value::Number;
+
+    #[test]
+    fn only_a_discovered_script_answers_discovery() {
+        let found = || Some(text("http://dhcp.x/p.pac"));
+        let ask = |discovery, enabled, location: Option<Value>| {
+            let flag = |on| Value::Number(i64::from(on));
+            let values = [
+                ("ProxyAutoDiscoveryEnable", Some(flag(discovery))),
+                ("ProxyAutoConfigEnable", Some(flag(enabled))),
+                ("ProxyAutoConfigURLString", location),
+            ];
+            discovered(&of(values
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?)))))
+        };
+        for (discovery, enabled, location, expected) in [
+            (true, true, found(), "http://dhcp.x/p.pac"),
+            // A script that is configured, and one that is off.
+            (false, true, found(), WELL_KNOWN),
+            (true, false, found(), WELL_KNOWN),
+            (true, true, None, WELL_KNOWN),
+            (true, true, Some(text(" ")), WELL_KNOWN),
+            (false, true, Some(Value::Other), WELL_KNOWN),
+        ] {
+            assert_eq!(&*ask(discovery, enabled, location).unwrap(), expected);
+        }
+        assert!(matches!(
+            ask(true, true, Some(Value::Other)),
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, PacFailureCause::Native(NativePacFailure::ScriptLocation))
+        ));
+        assert_eq!(&*discovered(&Settings::default()).unwrap(), WELL_KNOWN);
+    }
 
     #[test]
     fn an_unreadable_port_is_not_a_missing_port() {
@@ -475,19 +545,19 @@ pub(super) mod tests {
     #[cfg(any(feature = "pac", target_os = "macos"))]
     #[track_caller]
     pub(in crate::system) fn only_the_script_answers(values: &Settings) {
-        let resolver = crate::Resolver::builder()
+        let resolver = crate::resolver::Resolver::builder()
             .environment([("", ""); 0])
             .settings(settings(values).unwrap())
             .build();
         let ask = |url| resolver.lookup(&Target::parse(url).unwrap());
-        let proxy = Route::Proxy(crate::Proxy::parse("http://pac.example:3128").unwrap());
+        let proxy = Route::Proxy(crate::proxy::Proxy::parse("http://pac.example:3128").unwrap());
         assert_eq!(ask("http://a.example/").unwrap(), [proxy]);
         let broken = ask("http://broken.example/");
         assert!(
             matches!(
                 broken,
-                Err(crate::LookupError::PacLookup {
-                    discovery: crate::PacDiscovery::Inline,
+                Err(crate::error::LookupError::PacLookup {
+                    discovery: crate::error::PacDiscovery::Inline,
                     ..
                 })
             ),

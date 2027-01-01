@@ -474,18 +474,16 @@ fn a_shared_error_says_what_happened() {
 #[test]
 fn a_shared_error_of_the_transport_says_what_happened() {
     use std::io::Read;
-    use straumr_base::Lock;
     use straumr_pki::RootCertStore;
     use straumr_tls::{
         TlsStream,
         tls::{ClientConfig, ClientPolicy, Connection, Trust},
     };
     /// Reads fail with the error, once there is one.
-    struct Fails(std::net::TcpStream, Arc<Lock<Option<io::Error>>>);
+    struct Fails(std::net::TcpStream, std::sync::mpsc::Receiver<io::Error>);
     impl Read for Fails {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let failed = self.1.lock().take();
-            failed.map_or_else(|| self.0.read(buf), Err)
+            self.1.try_recv().map_or_else(|_| self.0.read(buf), Err)
         }
     }
     impl io::Write for Fails {
@@ -496,7 +494,7 @@ fn a_shared_error_of_the_transport_says_what_happened() {
             self.0.flush()
         }
     }
-    let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+    let identity = crate::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
@@ -513,12 +511,12 @@ fn a_shared_error_of_the_transport_says_what_happened() {
                 let tcp = std::net::TcpStream::connect(address).unwrap();
                 TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
             });
-            let fails = Arc::new(Lock::new(None));
-            let tcp = Fails(listener.accept().unwrap().0, Arc::clone(&fails));
+            let (fail, fails) = std::sync::mpsc::channel();
+            let tcp = Fails(listener.accept().unwrap().0, fails);
             let mut stream =
                 TlsStream::new(tcp, acceptor.connection(crate::HttpProtocol::Http1).conn).unwrap();
             let _peer = peer.join().unwrap();
-            *fails.lock() = Some(error);
+            fail.send(error).unwrap();
             stream.read(&mut [0]).unwrap_err()
         })
     };

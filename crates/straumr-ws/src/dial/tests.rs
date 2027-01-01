@@ -1,11 +1,11 @@
 use super::*;
-use crate::ClientHandshake;
+use crate::opening::client::ClientHandshake;
 
 #[test]
 fn connector_rejection_is_specific_to_dial() {
     assert!(matches!(
         connector_origin(&WsUrl::parse("ws://xn--a/").unwrap()),
-        Err(crate::UrlError::Connector)
+        Err(crate::opening::UrlError::Connector)
     ));
 }
 
@@ -47,7 +47,7 @@ fn test_connector_mapping_preserves_routing_and_wire_target() {
         assert!(origin.dial_host().eq_ignore_ascii_case(ws.host()));
         let mut request = Vec::new();
         ClientHandshake::with_nonce([0; 16])
-            .write_request(ws.authority(), ws.target(), &mut request)
+            .write_request(ws.over(ws.transport()).unwrap(), &mut request)
             .unwrap();
         assert!(request.starts_with(format!("GET {wire} HTTP/1.1\r\n").as_bytes()));
     }
@@ -123,10 +123,8 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
     for kind in [TimedOut, WouldBlock, BrokenPipe] {
-        use crate::driver::{
-            Output, OutputOp, ReadFeedback,
-            port::{Input, Polled, Port},
-        };
+        use crate::driver::port::{Input, Polled, Port};
+        use crate::driver::{Output, OutputOp, ReadFeedback};
         let mut io: Box<dyn Duplex> = Box::new(Fails(kind));
         let mut port = Polled {
             stream: &mut &mut io,
@@ -145,7 +143,7 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
             let first = straumr_host::stream::ended_by(&error);
             assert_eq!(first.is_some(), kind != BrokenPipe);
             assert_eq!(first.unwrap_or(&error).kind(), kind);
-            assert!(!crate::Error::from(error).is_timeout());
+            assert!(!crate::driver::Error::from(error).is_timeout());
         }
     }
 }

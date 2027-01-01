@@ -1,4 +1,8 @@
-use super::*;
+use super::{Origin, PacSource, SystemSettings, desktop::KdeEnvironment};
+use crate::bypass::{Bypass, Dialect};
+use crate::routing::RouteSlot;
+use std::collections::BTreeMap;
+use straumr_base::wipe::Zeroizing;
 /// Whether options such as `[$i]` or `[$ie]` have the one that locks a value
 /// against the files that come later.
 pub(super) fn locks(options: &str) -> bool {
@@ -67,7 +71,7 @@ pub(super) fn merge_kde<E>(
 
 pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
     let get = |key: &str| values.get(key).map_or("", |(value, _)| value.as_str());
-    let mut s = crate::SystemRules::new(Origin::Kde);
+    let mut s = crate::system::SystemRules::new(Origin::Kde);
     if values.contains_key("") {
         return Some(SystemSettings::unreadable(Origin::Kde));
     }
@@ -114,7 +118,9 @@ pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSett
                         Some(url) => s.set_endpoint(key, url, None),
                         None => s.proxies.set(
                             key,
-                            crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+                            crate::routing::ProxySlot::Invalid(
+                                crate::routing::SlotFailure::Malformed,
+                            ),
                         ),
                     }
                 } else {
@@ -152,7 +158,7 @@ pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSett
             let url = get("proxy config script");
             s.pac = Some(PacSource::location(url).unwrap_or(PacSource::Unreadable));
         }
-        "3" => s.discovery = crate::Discovery::Search,
+        "3" => s.discovery = crate::system::Discovery::Search,
         _ => return Some(SystemSettings::unreadable(Origin::Kde)),
     }
     Some(s.into())

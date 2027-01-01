@@ -2,8 +2,9 @@
 //! of reports can be counted there and delivered when the outermost turn has returned the core.
 
 use crate::model::WsFailure;
+use crate::model::{PolicyRefusal, Role};
 use crate::telemetry::Event;
-use crate::{PolicyRefusal, Role};
+use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_base::ids::ConnectionId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,10 +51,12 @@ impl Report {
     }
 }
 
-/// A source may fail before a connection exists. This observation still
-/// has to wait for the outermost Tokio turn like any other.
-pub(crate) fn entropy_unavailable() {
-    Notice::EntropyUnavailable.send();
+/// Fills `dest` from a source that has no connection yet, or that others ask as well. Its failure
+/// has no number, and still has to wait for the outermost Tokio turn like any other report.
+pub(crate) fn draw(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), EntropyError> {
+    source
+        .try_fill(dest)
+        .inspect_err(|_| Notice::EntropyUnavailable.send())
 }
 
 #[derive(Clone, Copy)]
@@ -86,9 +89,17 @@ pub(crate) use deferred::Reports;
 
 #[cfg(feature = "tokio")]
 mod deferred {
-    use super::*;
+    #[cfg(test)]
+    use crate::model::{PolicyRefusal, Role, WsFailure};
+    use crate::reports::Notice;
+    #[cfg(test)]
+    use crate::reports::Report;
+    #[cfg(test)]
+    use crate::telemetry::Event;
     use crate::tuning::REPORTS_KEPT as KEPT;
     use std::cell::RefCell;
+    #[cfg(test)]
+    use straumr_base::ids::ConnectionId;
 
     #[cfg(test)]
     impl Reports {
@@ -141,10 +152,9 @@ mod deferred {
         static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn count(notice: Notice) -> bool {
+    pub(in crate::reports) fn count(notice: Notice) -> bool {
         PENDING.with_borrow_mut(|pending| {
             let Some(pending) = pending else { return false };
-            // budget: fixed: at most KEPT notices in fixed thread-local storage.
             pending.push(notice);
             true
         })
@@ -217,7 +227,7 @@ mod deferred {
         let connection = ConnectionId::next();
         let (_, events) = straumr_diagnostics::gather(|| {
             let turn = Reports::begin();
-            entropy_unavailable();
+            Notice::EntropyUnavailable.send();
             Report::EntropyUnavailable.send(connection);
             turn.finish();
         });

@@ -1,40 +1,38 @@
 //! Authentication schemes and the progression of one CONNECT login.
-mod attempt;
-mod basic;
 mod challenge;
-mod credentials;
 mod digest;
+mod exchange;
+mod judgement;
 mod nonces;
 mod ntlm;
 mod policy;
+mod request;
 mod route;
 #[cfg(windows)]
 mod sspi;
 mod verdict;
 
-use crate::{
-    HandshakeInput, Incompatibility, LoginToken, Proxy, ProxyViolation, secret::SecretBuf,
-};
+use crate::credentials::LoginIdentity;
+use crate::error::{HandshakeInput, Incompatibility, ProxyViolation};
+use crate::proxy::Proxy;
+use crate::secret::{LoginToken, SecretBuf};
 use std::fmt;
 
-pub(crate) use attempt::{
-    Active, Attempt, Change, Disclosure, Plan, Prepared, PreparedStep, Unsent,
-};
 pub(crate) use challenge::Challenges;
-pub use credentials::Credentials;
-pub(crate) use credentials::{ConfiguredLogins, SocksPassword, SocksUser};
 use digest::Session;
+pub(crate) use exchange::Active;
+pub(crate) use judgement::{Judgement, LoginAction, Refusal, Sent};
 pub(crate) use nonces::{Answer, FollowUp, Nonces, Offer, Opening, Seen, Stale};
 pub use ntlm::Ntlm;
 pub use policy::LoginPolicy;
-pub(crate) use route::{Decision, Gate, HttpLogin, Login, RouteLogin, Selected};
+pub(crate) use request::{Change, Disclosure, Prepared, PreparedStep, RequestLogin, Unsent};
+pub(crate) use route::{Gate, RouteLogin, Selected};
 #[cfg(windows)]
 pub use sspi::{Sspi, SspiFailure, SspiOperation};
+pub(crate) use verdict::LastVerdict;
 pub use verdict::LoginVerdict;
-pub(crate) use verdict::{Judgement, News, Refusal, Sent};
 
-/// As they are sent. Those of a peer are compared without regard to case.
-const BASIC: &str = "Basic";
+/// As it is sent. That of a peer is compared without regard to case.
 const DIGEST: &str = "Digest";
 
 /// A scheme whose token exchange is bound to the connection.
@@ -110,14 +108,14 @@ impl fmt::Display for LoginError {
         match self {
             Self::AuthenticationRequired => f.write_str("there is no login for the proxy"),
             Self::AuthenticationRejected => {
-                fmt::Display::fmt(&crate::HandshakeError::ExchangeRejected, f)
+                fmt::Display::fmt(&crate::error::HandshakeError::ExchangeRejected, f)
             }
-            Self::Denied(_) => f.write_str(crate::HandshakeError::PROVIDER_DENIED),
+            Self::Denied(_) => f.write_str(crate::error::HandshakeError::PROVIDER_DENIED),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
             Self::Entropy(_) => f.write_str("no random numbers for the login"),
-            Self::Other(_) => f.write_str(crate::HandshakeError::PROVIDER_FAILED),
+            Self::Other(_) => f.write_str(crate::error::HandshakeError::PROVIDER_FAILED),
         }
     }
 }
@@ -146,18 +144,18 @@ impl LoginError {
         Self::Denied(cause.into())
     }
 }
-impl From<crate::ConnectError> for LoginError {
-    fn from(error: crate::ConnectError) -> Self {
+impl From<crate::error::ConnectError> for LoginError {
+    fn from(error: crate::error::ConnectError) -> Self {
         Self::other(error)
     }
 }
-impl From<crate::RouteError> for LoginError {
-    fn from(error: crate::RouteError) -> Self {
+impl From<crate::error::RouteError> for LoginError {
+    fn from(error: crate::error::RouteError) -> Self {
         Self::other(error)
     }
 }
-impl From<crate::HandshakeError> for LoginError {
-    fn from(error: crate::HandshakeError) -> Self {
+impl From<crate::error::HandshakeError> for LoginError {
+    fn from(error: crate::error::HandshakeError) -> Self {
         Self::other(error)
     }
 }
@@ -166,15 +164,15 @@ impl From<std::io::Error> for LoginError {
         Self::other(error)
     }
 }
-impl News {
+impl LastVerdict {
     /// Interpret a provider failure with the identity and proof of this exchange.
     fn provider(
         &mut self,
         identity: LoginIdentity,
         proof: Proof,
         error: LoginError,
-    ) -> crate::HandshakeError {
-        use crate::HandshakeError as Error;
+    ) -> crate::error::HandshakeError {
+        use crate::error::HandshakeError as Error;
         match error {
             LoginError::AuthenticationRequired => Error::AuthenticationRequired,
             LoginError::AuthenticationRejected => {
@@ -213,28 +211,13 @@ pub struct LoginOutput {
     pub proof: Proof,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Identity {
-    Configured,
-    Independent,
-}
-/// Whether the provider uses the password guarded by this proxy's login turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LoginIdentity(Identity);
 impl LoginIdentity {
-    pub const INDEPENDENT: Self = Self(Identity::Independent);
+    /// That of the password of this proxy, if it has one.
     pub fn configured(proxy: &Proxy) -> Option<Self> {
-        proxy
-            .http_password()
-            .is_some()
-            .then_some(Self(Identity::Configured))
+        proxy.http_password().is_some().then_some(Self::CONFIGURED)
     }
     fn disclosed(self, proof: Proof) -> bool {
         self.is_configured() && proof != Proof::None
-    }
-    /// Whether a provider denial blocks the configured password.
-    pub fn is_configured(self) -> bool {
-        self.0 == Identity::Configured
     }
 }
 
@@ -301,7 +284,7 @@ mod tests {
             let message = cause.to_string();
             assert!(!message.contains("private"));
             assert_eq!(
-                News::none()
+                LastVerdict::none()
                     .provider(LoginIdentity::INDEPENDENT, Proof::None, cause)
                     .to_string(),
                 message

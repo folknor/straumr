@@ -30,8 +30,8 @@ const MAX_OUTPUT: usize = 256 * 1024;
 const INPUT: usize = 4096;
 const RETAIN: usize = 4096;
 
-fn configured(conn: Connection) -> Connection {
-    conn.with_limits(
+fn configured(mut conn: Connection) -> Connection {
+    conn.set_limits(
         Limits::new()
             .try_with_max_frame(MAX_MESSAGE as u64)
             .unwrap()
@@ -40,13 +40,13 @@ fn configured(conn: Connection) -> Connection {
             .try_with_input_buffer(INPUT)
             .unwrap()
             .with_retain(RETAIN),
-    )
-    .with_keepalive(
-        Keepalive::new()
-            .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
-            .with_idle_timeout(Duration::from_secs(600))
-            .with_message_timeout(Duration::from_secs(120)),
-    )
+    );
+    let keepalive = Keepalive::new()
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
+        .with_idle_timeout(Duration::from_secs(600))
+        .with_message_timeout(Duration::from_secs(120));
+    conn.set_keepalive(keepalive, conn.last_sample());
+    conn
 }
 
 /// What has happened. A workload in which nothing works any more meets every bound.

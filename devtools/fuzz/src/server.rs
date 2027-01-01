@@ -772,7 +772,7 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
         stop: mut stop_at,
         time,
     } = script;
-    let clock = HandClock::dated(Duration::from_secs(1_800_000_000));
+    let clock = HandClock::dated(straumr_base::time::UnixSecond::new(1_800_000_000));
     let mut config = setup.config(&clock);
     config.transport.connection_timeout = time;
     let stop = StopSource::new();

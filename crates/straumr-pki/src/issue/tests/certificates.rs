@@ -5,6 +5,7 @@ use crate::x509::fault::{
     ExtensionsField, NameField, NameRule, PartyNameField, PartyNameRule, TextName,
 };
 use alloc::vec::Vec;
+use straumr_base::time::UnixSecond;
 use straumr_crypto::der::{Oid, encode_bit_string, encode_integer, encode_sequence};
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -13,7 +14,11 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
     let key = crate::test_util::p384_key(b"serial");
     let signer = CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("issuer");
-    let dates = Validity::new(Time::from_unix(0), Time::from_unix(1000)).unwrap();
+    let dates = Validity::new(
+        Time::from_unix(UnixSecond::new(0)),
+        Time::from_unix(UnixSecond::new(1000)),
+    )
+    .unwrap();
     let issue = |serial| {
         Certificate::fixture_self_hosts(
             &signer,

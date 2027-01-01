@@ -28,7 +28,8 @@ use straumr_base::{
 /// A place that comes free is offered to the first of them, and only that one is woken. The
 /// offer is no claim: the place stays free in its connection, which can expire or be evicted
 /// as if there were none. It only hides the place from the others that can wait. In the same
-/// order one caller at a time has the turn to dial.
+/// order one caller at a time has the turn to decide on a dial, and those who can share that wait
+/// for it. Who can is up to the [`Scheduler`].
 ///
 /// Nobody can say whether a caller is still polled. A future that is kept and not polled, in
 /// a `select!` for one, must not keep the others from a connection. So an offer and a turn
@@ -45,8 +46,8 @@ pub(crate) struct Waiting {
 struct Table {
     plan: Scheduler,
     ports: BTreeMap<WaiterId, Port>,
-    dial: Option<Weak<dyn Driven>>,
-    finished: Option<Finished>,
+    /// The transports that the plan keeps.
+    finished: BTreeMap<Stamp, Finished>,
     attended: bool,
     attendant: Option<Waker>,
 }
@@ -55,6 +56,8 @@ struct Port {
     waker: Option<CallerWaker>,
     failure: Option<Error>,
     cap: Option<Weak<dyn Room>>,
+    /// Its own.
+    dial: Option<Weak<dyn Driven>>,
 }
 pub(crate) struct Waiter {
     waiting: Arc<Waiting>,
@@ -144,10 +147,14 @@ impl Table {
             .collect();
         Calls { offered, wakers }
     }
-    fn fail(&mut self, error: &Error) -> Vec<CallerWaker> {
-        let mut calls: Vec<_> = self
-            .plan
-            .fail()
+    /// Whose turn it is now, and the attendant, which sees to the end of that.
+    fn turn(&mut self, next: Option<WaiterId>) -> Vec<CallerWaker> {
+        let next = next.and_then(|id| self.wake(id));
+        let attendant = self.attendant.take().map(CallerWaker::from);
+        next.into_iter().chain(attendant).collect()
+    }
+    fn fail(&mut self, told: Vec<WaiterId>, error: &Error) -> Vec<CallerWaker> {
+        let mut calls: Vec<_> = told
             .into_iter()
             .filter_map(|id| {
                 let port = self.ports.get_mut(&id)?;
@@ -179,12 +186,18 @@ impl Waiting {
     }
     #[cfg(test)]
     fn join(self: Arc<Self>, after: Option<Stamp>) -> Waiter {
-        self.admit(after, &Permits::new(1)).unwrap()
+        self.admit(after, Network::default(), &Permits::new(1))
+            .unwrap()
     }
-    pub(crate) fn admit(self: Arc<Self>, after: Option<Stamp>, free: &Permits) -> Option<Waiter> {
+    pub(crate) fn admit(
+        self: Arc<Self>,
+        after: Option<Stamp>,
+        network: Network,
+        free: &Permits,
+    ) -> Option<Waiter> {
         let permit = free.try_take()?;
         let mut t = self.lock();
-        let id = t.plan.arrive(after)?;
+        let id = t.plan.arrive(after, network)?;
         t.ports.insert(id, Port::default());
         drop(t);
         Some(Waiter {
@@ -247,7 +260,7 @@ impl Waiting {
     }
     pub(crate) fn dial_polled(&self, id: WaiterId) {
         let mut t = self.lock();
-        if t.plan.turn == Turn::Dialing(id) {
+        if Scheduler::owns(&t.plan.dials, id) {
             t.plan.polled(id);
         }
     }
@@ -264,9 +277,11 @@ impl Waiting {
                 t.attendant = None;
                 Task::Over
             }
-            Duty::Wait(end) => Task::Wait(end),
-            Duty::Clear => Task::TakeDown(t.finished.take()),
-            Duty::Dial => Task::Dial(Weak::clone(t.dial.as_ref().unwrap())),
+            Duty::Wait(end) => {
+                let dials = t.ports.values().filter_map(|port| port.dial.clone());
+                Task::Wait(end, dials.collect())
+            }
+            Duty::Clear(opened) => Task::TakeDown(t.finished.remove(&opened)),
             Duty::Wake(next) => Task::Wake(next.and_then(|id| t.wake(id))),
         }
     }
@@ -274,26 +289,26 @@ impl Waiting {
         let gone = Error::new(crate::Reason::Local(crate::LocalKind::Task));
         let mut t = self.lock();
         t.attended = false;
-        let wakers = t.fail(&gone);
-        let finished = t.finished.take();
-        let dial = t.dial.take().and_then(|d| d.upgrade());
+        let told = t.plan.fail_all();
+        let wakers = t.fail(told, &gone);
+        let finished = std::mem::take(&mut t.finished);
+        let ports = t.ports.values_mut();
+        let dials: Vec<_> = ports.filter_map(|port| port.dial.take()).collect();
         drop(t);
-        discard(finished);
-        if let Some(dial) = dial {
-            dial.lost(gone);
+        self.clear(finished.into_values());
+        for dial in dials.iter().filter_map(Weak::upgrade) {
+            dial.lost(gone.clone());
         }
         wake_all(wakers);
     }
-    fn clear(&self, finished: Option<Finished>) {
-        discard(finished);
+    /// The plan counts this as one teardown, until all of them are gone.
+    pub(crate) fn clear(&self, finished: impl IntoIterator<Item = Finished>) {
+        finished.into_iter().for_each(discard);
         let mut t = self.lock();
-        if t.plan.turn != Turn::Clearing {
-            return;
-        }
-        let wake = t.plan.pass().and_then(|id| t.wake(id));
-        let attendant = t.attendant.take().map(CallerWaker::from);
+        let next = t.plan.cleared();
+        let wake = t.turn(next);
         drop(t);
-        wake_all(wake.into_iter().chain(attendant));
+        wake_all(wake);
     }
 }
 impl Waiter {
@@ -317,6 +332,30 @@ impl Waiter {
         discard(old);
         self
     }
+    /// The one that has decided to dial has the room for it, and the connector is asked only now.
+    pub(crate) fn dialing(self) -> Self {
+        let mut t = self.waiting.lock();
+        let next = t.plan.dial(self.id);
+        let wake = t.turn(next);
+        drop(t);
+        wake_all(wake);
+        self.ticket()
+    }
+    /// See [`Scheduler::hold`].
+    pub(crate) fn hold(&self) -> bool {
+        let mut t = self.waiting.lock();
+        let held = t.plan.hold(self.id);
+        let next = t.plan.turn.owner().filter(|next| *next != self.id);
+        let wake = t.turn(next);
+        drop(t);
+        wake_all(wake);
+        held
+    }
+    /// Tells the one that the turn was left to.
+    pub(crate) fn yielded(&self, to: WaiterId) {
+        let wake = self.waiting.lock().turn(Some(to));
+        wake_all(wake);
+    }
     pub(crate) fn watch(&self, waker: &Waker) {
         let waker = CallerWaker::new(waker);
         let mut t = self.waiting.lock();
@@ -327,7 +366,7 @@ impl Waiter {
     }
     pub(crate) fn immediate(&self, hidden: bool, now: Reading) -> bool {
         let mut t = self.waiting.lock();
-        t.plan.handover.is_none()
+        t.plan.quiet()
             && t.plan
                 .decide(self.id, false, hidden, now, self.waiting.turn)
                 == Admission::Dial
@@ -342,10 +381,9 @@ impl Waiter {
         let action = t
             .plan
             .decide(self.id, fallback, hidden, now, self.waiting.turn);
-        let finished = if matches!(action, Admission::Collect | Admission::Discard) {
-            t.finished.take()
-        } else {
-            None
+        let finished = match &action {
+            Admission::Collect(opened) | Admission::Discard(opened) => t.finished.remove(opened),
+            _ => None,
         };
         (action, finished)
     }
@@ -359,10 +397,10 @@ impl Waiter {
     }
     pub(crate) fn dials(&self, dial: Weak<dyn Driven>) -> Option<Error> {
         let mut t = self.waiting.lock();
-        if t.plan.dial(self.id) {
-            t.dial = Some(dial);
-        }
-        t.ports[&self.id].failure.clone()
+        t.ports.get_mut(&self.id).and_then(|port| {
+            port.dial = Some(dial);
+            port.failure.clone()
+        })
     }
     pub(crate) fn id(&self) -> WaiterId {
         self.id
@@ -380,21 +418,19 @@ impl Waiter {
         number: Stamp,
         end: Deadline,
     ) {
-        let mut finished = Some(Finished { transport, ticket });
+        let finished = Finished { transport, ticket };
         let mut t = self.waiting.lock();
         if t.plan.finish(self.id, number, end) {
-            std::mem::swap(&mut t.finished, &mut finished);
+            t.finished.insert(number, finished);
+        } else {
+            drop(t);
+            discard(finished);
         }
-        drop(t);
-        discard(finished);
     }
     pub(crate) fn fail(&self, error: &Error) -> Vec<CallerWaker> {
         let mut t = self.waiting.lock();
-        if t.plan.turn.owner() != Some(self.id) {
-            return Vec::new();
-        }
-        t.dial = None;
-        t.fail(error)
+        let told = t.plan.fail(self.id);
+        t.fail(told, error)
     }
     pub(crate) fn fallback(&self, opened: Stamp) -> Vec<CallerWaker> {
         let mut t = self.waiting.lock();
@@ -424,30 +460,28 @@ impl Drop for Waiter {
     fn drop(&mut self) {
         let mut t = self.waiting.lock();
         let port = t.ports.remove(&self.id).unwrap();
-        if t.plan.turn.owner() == Some(self.id) {
-            t.dial = None;
-        }
-        let (offered, clears, next) = t.plan.leave(self.id);
-        let finished = if clears { t.finished.take() } else { None };
-        let wake = next.and_then(|id| t.wake(id));
-        let attendant = t.attendant.take().map(CallerWaker::from);
+        let left = t.plan.leave(self.id);
+        let finished = left.clears.then(|| std::mem::take(&mut t.finished));
+        let wake = t.turn(left.next);
         drop(t);
         self.permit = None;
-        if offered && let Some(cap) = port.cap.as_ref().and_then(Weak::upgrade) {
+        if left.offered
+            && let Some(cap) = port.cap.as_ref().and_then(Weak::upgrade)
+        {
             drop(cap.withdraw(self.id));
         }
         discard(port);
-        wake_all(wake.into_iter().chain(attendant));
-        if clears {
-            self.waiting.clear(finished);
+        wake_all(wake);
+        if let Some(finished) = finished {
+            self.waiting.clear(finished.into_values());
         }
     }
 }
 enum Task {
-    /// Until then, or until it is called.
-    Wait(Deadline),
+    /// Until then, or until it is called. Before that it looks after these, which are all the dials
+    /// under way, whoever goes by which.
+    Wait(Deadline, Vec<Weak<dyn Driven>>),
     Wake(Option<CallerWaker>),
-    Dial(Weak<dyn Driven>),
     TakeDown(Option<Finished>),
     Over,
 }
@@ -483,16 +517,19 @@ impl Future for Attendant {
                     gate.clear(finished);
                     continue;
                 }
-                Task::Wait(end) => end,
-                Task::Dial(dial) => {
-                    let Some(dial) = dial.upgrade() else {
-                        return Poll::Pending;
-                    };
-                    let Some(end) = dial.help(now) else {
+                Task::Wait(mut end, dials) => {
+                    let mut helped = false;
+                    for dial in dials.iter().filter_map(Weak::upgrade) {
+                        match dial.help(now) {
+                            Some(next) => end = end.earlier(next).unwrap_or(Deadline::At(now)),
+                            None => helped = true,
+                        }
+                    }
+                    if helped {
                         // Others have their turn on this thread as well.
                         straumr_base::time::repoll(cx.waker());
                         return Poll::Pending;
-                    };
+                    }
                     end
                 }
             };
@@ -523,7 +560,7 @@ mod tests {
         let waiting = Arc::new(Waiting::default());
         waiting.lock().plan.last = u64::MAX;
         let free = Permits::new(1);
-        assert!(waiting.admit(None, &free).is_none());
+        assert!(waiting.admit(None, Network::default(), &free).is_none());
         assert_eq!(free.available(), 1);
     }
 

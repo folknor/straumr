@@ -3,10 +3,8 @@
 use super::*;
 #[cfg(any(feature = "dial", feature = "tokio"))]
 use crate::driver::port;
-use crate::driver::{
-    Output, ReadFeedback,
-    port::{Heard, Port},
-};
+use crate::driver::port::{Heard, Port};
+use crate::driver::{Output, ReadFeedback};
 
 impl<P: Phase> Session<Opening<P>> {
     pub(crate) fn attempt<T: Port>(

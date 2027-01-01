@@ -4,7 +4,7 @@ mod timers;
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct WaiterId(u64);
 
-use super::Reply;
+use super::{NoPlace, Reply};
 use crate::{locks::TurnsLock, time::Deadline};
 use futures_lite::future::block_on;
 use std::{
@@ -450,67 +450,6 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// There is no place under a [`Concurrency`] limit. A handler or layer that
-/// returns this, or an [`io::Error`] with it as its cause, answers 503.
-#[derive(Clone)]
-#[non_exhaustive]
-pub enum NoPlace {
-    /// All are taken, and as many wait as may.
-    Full,
-    /// None was free in time.
-    TimedOut,
-    /// The system has no thread to give that would keep the time of the wait.
-    NoThread(Arc<io::Error>),
-    /// The timer stopped before the wait ended.
-    TimerStopped,
-}
-impl fmt::Debug for NoPlace {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Full => f.write_str("Full"),
-            Self::TimedOut => f.write_str("TimedOut"),
-            Self::TimerStopped => f.write_str("TimerStopped"),
-            Self::NoThread(error) => f
-                .debug_tuple("NoThread")
-                .field(&straumr_base::Shown::new(error))
-                .finish(),
-        }
-    }
-}
-impl fmt::Display for NoPlace {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Full => "every place under the concurrency limit is taken",
-            Self::TimedOut => "no place under the concurrency limit was free in time",
-            Self::NoThread(_) => "no thread could be started for a wait with a timeout",
-            Self::TimerStopped => "the timer stopped while waiting for a place",
-        })
-    }
-}
-impl std::error::Error for NoPlace
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::NoThread(error) => Some(&**error),
-            Self::Full | Self::TimedOut | Self::TimerStopped => None,
-        }
-    }
-}
-impl straumr_base::QuotesNobody for NoPlace {}
-impl From<NoPlace> for io::Error {
-    fn from(error: NoPlace) -> Self {
-        let kind = match &error {
-            NoPlace::Full => io::ErrorKind::WouldBlock,
-            NoPlace::TimedOut => io::ErrorKind::TimedOut,
-            NoPlace::NoThread(error) => error.kind(),
-            NoPlace::TimerStopped => io::ErrorKind::Other,
-        };
-        Self::new(kind, error)
-    }
-}
 /// A 503 with this as its [`refusal`](Reply::refusal).
 impl From<NoPlace> for Reply {
     fn from(error: NoPlace) -> Self {

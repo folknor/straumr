@@ -2,24 +2,26 @@
 //! request admission share the shutdown lock. No application code executes under it, including on
 //! failed spawn and worker unwind.
 
-use super::endpoint::{Bell, Endpoint, Security, Source};
-use super::*;
-use crate::goodbye::Place;
-use crate::locks::{AcceptWakeLock, BellsLock};
+use super::bell::Bell;
+use super::endpoint::{Endpoint, WakeBy};
 #[cfg(feature = "web")]
-use crate::locks::{OnEvictLock, OnStopLock};
+use super::park::Poller;
+use super::source::{Inbound, Source};
+use super::*;
+use crate::goodbye::Disposition;
+use crate::locks::{BellsLock, PublicationLock};
 use crate::{
-    ListenerError, ListenerEvent, ServerStats, Streak, WaitsFor,
+    Admission, DrainReport, ListenerError, ListenerEvent, Reported, ServerStats, Streak, WaitsFor,
     admission::{
-        Admitted, Arrival, Change, Door, Drain, Driver as Reaches, Hall, Registry, Seat, Step,
-        Term, Why,
+        Admitted, Arrival, Before, Change, Door, Drain, Hall, Pending, Reaches, Registry, Seat,
+        Step, Term, Why,
     },
     events::{Counts, Failing},
     threads::Threads,
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 use std::task::Waker;
@@ -29,13 +31,21 @@ use straumr_host::{Timer, Watched};
 
 pub(crate) use crate::admission::Origin;
 
+/// How a server ends what a connection waits for, short of cutting it off, which shuts both
+/// sides of any socket.
+#[derive(Clone, Copy)]
+enum Interruption {
+    /// By its socket.
+    Direct(WakeBy),
+    /// The connection waits on the poller alone, which tells it, and says goodbye itself.
+    #[cfg(feature = "h2")]
+    Poller,
+}
+
 pub(crate) struct Entry {
     whose: Whose,
     socket: Endpoint,
-    /// The connection says goodbye itself, and is told that it has to by the
-    /// poller. Only force shuts its socket.
-    #[cfg(feature = "web")]
-    polite: bool,
+    interruption: Interruption,
     /// This server has shut both sides of the socket.
     shut: bool,
     /// Wakes a handler that waits for an answer, on something else than the socket. It is always
@@ -44,63 +54,41 @@ pub(crate) struct Entry {
 }
 impl Entry {
     fn direct(&self) -> bool {
-        #[cfg(feature = "web")]
-        {
-            !self.polite
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            true
-        }
+        matches!(self.interruption, Interruption::Direct(_))
     }
-    fn new(socket: &Endpoint, whose: Whose) -> Self {
+    fn new(inbound: &Inbound, whose: Whose) -> Self {
         Self {
             whose,
-            socket: socket.clone(),
-            #[cfg(feature = "web")]
-            polite: false,
+            socket: inbound.endpoint(),
+            interruption: Interruption::Direct(inbound.wake_by()),
             shut: false,
             waiting: None,
         }
     }
-    fn wake(&mut self, force: bool) -> io::Result<()> {
-        #[cfg(feature = "web")]
-        if self.polite && !force {
-            return Ok(());
+    fn interrupt(&mut self) -> io::Result<()> {
+        match self.interruption {
+            Interruption::Direct(by) => self.shut(by),
+            #[cfg(feature = "h2")]
+            Interruption::Poller => Ok(()),
         }
-        self.shut |= self.socket.wake(force)?;
+    }
+    fn shut(&mut self, by: WakeBy) -> io::Result<()> {
+        self.shut |= self.socket.wake(by)?;
         Ok(())
     }
 }
 
-/// How the threads of a server are reached.
-#[derive(Default)]
+/// How the threads of a server are reached. It holds none of what it wakes: whoever keeps the
+/// server's registry for longer keeps no descriptor and no thread of it.
 pub(crate) struct Blocking {
     changed: Signal,
-    accept_wake: AcceptWakeLock<Option<Arc<Bell>>>,
-    /// Those that no handler has at the moment. There are none before the server serves, and
-    /// none after it.
+    /// That of the accept loop, which has it for as long as it runs.
+    accept: Weak<Bell>,
+    /// Those that no handler has at the moment. None once the server has drained.
     bells: BellsLock<Option<Vec<Arc<Bell>>>>,
-    /// Told of every stop, outside the registry lock.
+    /// Where the connections of a web server wait, and the output of its sessions.
     #[cfg(feature = "web")]
-    on_stop: OnStopLock<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Told of every eviction by connection id, outside the registry lock.
-    /// A shut socket wakes no readiness wait on Windows, so a connection
-    /// parked there has to be handed back by the one who parked it.
-    #[cfg(feature = "web")]
-    on_evict: OnEvictLock<Option<EvictHook>>,
-}
-
-#[cfg(feature = "web")]
-type EvictHook = Arc<dyn Fn(crate::ConnectionId) + Send + Sync>;
-
-impl Blocking {
-    fn wake_accept(&self) {
-        let wake = self.accept_wake.lock().clone();
-        if let Some(socket) = wake {
-            socket.ring();
-        }
-    }
+    poller: Weak<Poller>,
 }
 /// What is left to do for a connection once the registry is free.
 pub(crate) struct Call {
@@ -119,8 +107,8 @@ impl Reaches for Blocking {
     fn wake(entry: &mut Entry, id: crate::ConnectionId, why: Why, reading: bool) -> Option<Call> {
         let wake = match why {
             Why::Stop if !reading => Ok(()),
-            Why::Stop | Why::Evict => entry.wake(false),
-            Why::Cut => entry.wake(true),
+            Why::Stop | Why::Evict => entry.interrupt(),
+            Why::Cut => entry.shut(WakeBy::Both),
         };
         let failure = wake.err().map(|error| (entry.whose.clone(), error));
         let evicted = (why == Why::Evict).then_some(id);
@@ -146,11 +134,14 @@ impl Reaches for Blocking {
             }
         }
         wake_all(waiting);
+        // One that waits on the poller runs again and sees that it is closing, whether or not its
+        // shut socket reads as ready. On Windows that wakes no readiness wait at all.
         #[cfg(feature = "web")]
-        if !evicted.is_empty() {
-            let hook = self.on_evict.lock().clone();
-            if let Some(hook) = hook {
-                evicted.into_iter().for_each(|id| hook(id));
+        if !evicted.is_empty()
+            && let Some(poller) = self.poller.upgrade()
+        {
+            for id in evicted {
+                poller.notify(id);
             }
         }
         #[cfg(not(feature = "web"))]
@@ -160,13 +151,14 @@ impl Reaches for Blocking {
         if change != Change::Room {
             self.changed.notify_all();
         }
-        self.wake_accept();
+        if let Some(bell) = self.accept.upgrade() {
+            bell.ring();
+        }
         #[cfg(feature = "web")]
-        if change == Change::Stopped {
-            let hook = self.on_stop.lock().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
+        if change == Change::Stopped
+            && let Some(poller) = self.poller.upgrade()
+        {
+            poller.stopping();
         }
     }
     fn expired(&self) {
@@ -174,110 +166,24 @@ impl Reaches for Blocking {
     }
 }
 
-/// May outlive the server, including after a fatal accept error.
-#[derive(Clone)]
-pub struct ShutdownHandle(Arc<Hall<Blocking>>);
-
-impl ShutdownHandle {
-    #[cfg(test)]
-    pub(crate) fn detached() -> Self {
-        let stop = Events::default().stop;
-        stop.configure(
-            Arc::new(straumr_host::SystemClock),
-            crate::Admission::default(),
-        );
-        stop
-    }
-
-    /// See [`Hall::configure`].
-    pub(crate) fn configure(&self, clock: Arc<dyn Clock>, admission: crate::Admission) {
-        self.0.configure(clock, admission);
-    }
-
-    pub(crate) fn now(&self) -> straumr_base::time::Reading {
-        self.0.now()
-    }
-
-    fn lock(&self) -> RankedGuard<'_, Registry<Entry>> {
-        self.0.lock()
-    }
-
-    /// Stop admission and wake idle and partial head readers. Admitted
-    /// exchanges get the drain budget measured from the first stop.
-    pub fn shutdown(&self) {
-        self.0.shutdown();
-    }
-
-    /// Stop immediately, cancel callbacks cooperatively and shut all sockets.
-    /// What is cut off is told [`Cancelled::Forced`], unless the drain time has
-    /// ended before.
-    pub fn abort(&self) {
-        self.0.abort();
-    }
-
-    /// To watch for the stop, without the means to cause one. It can be taken at any time, and
-    /// is also what the requests of a web server have in `web::ContextInfo::stop`.
-    /// Dropping the server or failing to start it also signals this token.
-    pub fn token(&self) -> crate::StopToken {
-        self.0.token()
-    }
-
-    /// Run `hook` on every stop, after the sockets have been woken.
-    #[cfg(feature = "web")]
-    pub(crate) fn on_stop(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self.0.driver.on_stop.lock() = Some(Arc::new(hook));
-    }
-
-    /// Run `hook` with the id of every evicted connection, after its socket
-    /// has been woken.
-    #[cfg(feature = "web")]
-    pub(crate) fn on_evict(&self, hook: impl Fn(crate::ConnectionId) + Send + Sync + 'static) {
-        *self.0.driver.on_evict.lock() = Some(Arc::new(hook));
-    }
-
-    /// Give the connections `drain` for the rest of their work after a stop,
-    /// also after one that has come already.
-    #[cfg(test)]
-    pub(crate) fn set_drain(&self, drain: straumr_base::time::Timeout) {
-        self.lock().drain = drain;
-    }
-
-    /// See [`Registry::deadline`]. This looks at no clock.
-    #[cfg(feature = "web")]
-    pub(crate) fn deadline(&self) -> Result<Deadline, Cancelled> {
-        self.0.deadline()
-    }
-
-    /// See [`Hall::check`].
-    pub(crate) fn check(
-        &self,
-        clock: impl FnOnce() -> straumr_base::time::Reading,
-    ) -> Result<(straumr_base::time::Reading, Deadline), Cancelled> {
-        self.0.check(clock)
-    }
-
-    /// Whether the server stops or wants this connection's place for another.
-    /// A connection that reads a head has been woken for that.
-    #[cfg(feature = "web")]
-    pub(crate) fn woken(&self, id: crate::ConnectionId) -> bool {
-        let state = self.lock();
-        state.woken(id)
-    }
-
-    /// How many connections the server has, and what it has turned away or could not tell.
-    pub fn stats(&self) -> ServerStats {
-        ServerStats::new(Arc::clone(&self.0.counts))
-    }
-    fn left(&self) -> usize {
-        self.lock().count()
+impl Blocking {
+    /// Without a poller, as the callback server is.
+    fn new(accept: Weak<Bell>) -> Self {
+        Self {
+            changed: Signal::default(),
+            accept,
+            bells: BellsLock::new(Some(Vec::new())),
+            #[cfg(feature = "web")]
+            poller: Weak::new(),
+        }
     }
 
     /// A bell for a handler that waits for its client too, if somebody has left one.
     pub(super) fn spare_bell(&self) -> Option<Arc<Bell>> {
-        self.0.driver.bells.lock().as_mut()?.pop()
+        self.bells.lock().as_mut()?.pop()
     }
     pub(super) fn keep_bell(&self, bell: Arc<Bell>) {
-        let mut bells = self.0.driver.bells.lock();
+        let mut bells = self.bells.lock();
         let left = match &mut *bells {
             Some(kept) if kept.len() < crate::tuning::SPARE_BELLS => {
                 kept.push(bell);
@@ -289,26 +195,150 @@ impl ShutdownHandle {
         // Closed without the lock.
         drop(left);
     }
+}
+
+/// Stops a server and waits for its connections, from any thread. May outlive the server,
+/// including after a fatal accept error, and keeps nothing of it then but its numbers: no
+/// descriptor, not its event channel and not its clock.
+#[derive(Clone)]
+pub struct ShutdownHandle(Arc<Control>);
+
+struct Control {
+    stop: crate::StopSource,
+    counts: Arc<Counts>,
+    phase: PublicationLock<Phases>,
+}
+
+/// Who decides on a stop. The lock around this is held for nothing but that: whoever asks the hall
+/// for anything has let go of it.
+enum Phases {
+    /// Nobody yet, so it is written down for the hall to begin with. The server may never serve.
+    Unpublished(Pending),
+    /// The hall, and only that from here on. Whoever runs the server has it, and every connection
+    /// for as long as it is registered, so it is gone once there is nothing left to stop or to
+    /// wait for.
+    Published(Weak<Hall<Blocking>>),
+}
+
+impl ShutdownHandle {
+    fn new(counts: Arc<Counts>) -> Self {
+        Self(Arc::new(Control {
+            stop: crate::StopSource::new(),
+            counts,
+            phase: PublicationLock::new(Phases::Unpublished(Pending::default())),
+        }))
+    }
+
+    /// The hall that is to stop, unless there is none any more, or there is none yet: then
+    /// `change` is all there is to do, and to tell the application.
+    fn stop_with(&self, change: fn(Pending) -> Pending) -> Option<Arc<Hall<Blocking>>> {
+        let mut phase = self.0.phase.lock();
+        match &mut *phase {
+            Phases::Published(hall) => return hall.upgrade(),
+            Phases::Unpublished(pending) => *pending = change(*pending),
+        }
+        // The server may have been stopped before, and that is to be told once.
+        let first = self.0.stop.mark();
+        drop(phase);
+        if first {
+            self.0.stop.notify();
+        }
+        None
+    }
+
+    fn hall(&self) -> Option<Arc<Hall<Blocking>>> {
+        match &*self.0.phase.lock() {
+            Phases::Published(hall) => hall.upgrade(),
+            Phases::Unpublished(_) => None,
+        }
+    }
+
+    /// Stop admission and wake idle and partial head readers. Admitted
+    /// exchanges get the drain budget measured from the first stop. Before the server serves it
+    /// only has this written down, and ends as soon as it does.
+    pub fn shutdown(&self) {
+        if let Some(hall) = self.stop_with(Pending::shutdown) {
+            hall.shutdown();
+        }
+    }
+
+    /// Stop immediately, cancel callbacks cooperatively and shut all sockets.
+    /// What is cut off is told [`Cancelled::Forced`], unless the drain time has
+    /// ended before.
+    pub fn abort(&self) {
+        if let Some(hall) = self.stop_with(Pending::abort) {
+            hall.abort();
+        }
+    }
+
+    /// To watch for the stop, without the means to cause one. It can be taken at any time, and
+    /// is also what the requests of a web server have in `web::ContextInfo::stop`.
+    /// Dropping the server or failing to start it also signals this token.
+    pub fn token(&self) -> crate::StopToken {
+        self.0.stop.token()
+    }
+
+    /// How many connections the server has, and what it has turned away or could not tell.
+    pub fn stats(&self) -> ServerStats {
+        ServerStats::new(Arc::clone(&self.0.counts))
+    }
 
     /// Wait without stopping. Returns remaining registered connections.
     /// Zero is final only after stop. A handler counts itself, so wait from
     /// outside handlers. Application-owned worker threads need their own join.
     pub fn wait(&self, timeout: straumr_base::time::Timeout) -> usize {
-        let Some(clock) = self.0.configured() else {
-            // Registration cannot begin until the clock is published.
-            return 0;
-        };
-        self.wait_on(clock, timeout)
+        // Nobody is registered without a hall.
+        self.hall()
+            .map_or(0, |hall| hall.wait_on(hall.clock(), timeout))
     }
 
     /// The same by the system's time, whatever that of the server says.
     #[cfg(feature = "stub")]
     pub(crate) fn wait_really(&self, timeout: straumr_base::time::Timeout) -> usize {
         let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
-        self.wait_on(&clock, timeout)
+        self.hall().map_or(0, |hall| hall.wait_on(&clock, timeout))
+    }
+}
+
+impl Hall<Blocking> {
+    /// That of a server that listens nowhere.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Arc<Self> {
+        Self::detached_on(Arc::new(straumr_host::SystemClock))
+    }
+    #[cfg(test)]
+    pub(crate) fn detached_on(clock: Arc<dyn Clock>) -> Arc<Self> {
+        Arc::new(Self::new(
+            Blocking::new(Weak::new()),
+            clock,
+            &Admission::default(),
+            Before::default(),
+        ))
     }
 
-    fn wait_on(&self, clock: &Arc<dyn Clock>, timeout: straumr_base::time::Timeout) -> usize {
+    /// Give the connections `drain` for the rest of their work after a stop,
+    /// also after one that has come already.
+    #[cfg(test)]
+    pub(crate) fn set_drain(&self, drain: straumr_base::time::Timeout) {
+        self.lock().drain = drain;
+    }
+
+    /// Whether the server stops or wants this connection's place for another.
+    /// A connection that reads a head has been woken for that.
+    #[cfg(feature = "web")]
+    pub(crate) fn woken(&self, id: crate::ConnectionId) -> bool {
+        self.lock().woken(id)
+    }
+
+    fn left(&self) -> usize {
+        self.lock().count()
+    }
+
+    fn wait_on(
+        self: &Arc<Self>,
+        clock: &Arc<dyn Clock>,
+        timeout: straumr_base::time::Timeout,
+    ) -> usize {
         let deadline = Deadline::after(straumr_base::time::now(clock.as_ref()), timeout);
         let mut sleeper = self.sleeper(clock);
         loop {
@@ -326,16 +356,16 @@ impl ShutdownHandle {
 
     /// For a thread that sleeps until something happens to the registry, or a time comes on
     /// `clock`.
-    pub(crate) fn sleeper(&self, clock: &Arc<dyn Clock>) -> Sleeper {
+    pub(crate) fn sleeper(self: &Arc<Self>, clock: &Arc<dyn Clock>) -> Sleeper {
         Sleeper::new(
-            Connections(self.clone()),
+            Registered(Arc::clone(self)),
             straumr_host::BlockingClock::require(Arc::clone(clock)),
         )
     }
 
     /// Wait for the connections after a stop, until they have ended or are cut off.
-    fn drained(&self, term: &Term<Blocking>) -> crate::DrainReport {
-        let mut sleeper = self.sleeper(self.0.clock());
+    fn drained(self: &Arc<Self>, term: &Term<Blocking>) -> DrainReport {
+        let mut sleeper = self.sleeper(self.clock());
         loop {
             sleeper.begin();
             match term.drain(self.now()) {
@@ -352,8 +382,8 @@ impl ShutdownHandle {
     }
 
     /// Sleep until a stop, until `end`, or until `cap` by the time of the system.
-    fn pause(&self, end: Deadline, cap: Instant) {
-        let mut sleeper = self.sleeper(self.0.clock());
+    fn pause(self: &Arc<Self>, end: Deadline, cap: Instant) {
+        let mut sleeper = self.sleeper(self.clock());
         sleeper.begin();
         let _late = sleeper.sleep(end, Some(straumr_host::SystemWake::at(cap)), |state| {
             !state.stopped()
@@ -361,23 +391,22 @@ impl ShutdownHandle {
     }
 }
 
-/// See [`ShutdownHandle::sleeper`].
-pub(crate) type Sleeper = straumr_host::Sleeper<Connections>;
+/// See [`Hall::sleeper`].
+pub(crate) type Sleeper = straumr_host::Sleeper<Registered>;
 
-/// The registry, for who sleeps until it changes. It is not the handle's that this can be done,
-/// which is public.
-pub(crate) struct Connections(ShutdownHandle);
-impl Watched for Connections {
+/// The registry, for who sleeps until it changes.
+pub(crate) struct Registered(Arc<Hall<Blocking>>);
+impl Watched for Registered {
     type State = Registry<Entry>;
     fn lock(&self) -> RankedGuard<'_, Registry<Entry>> {
         self.0.lock()
     }
     fn changed(&self) -> &Signal {
-        &self.0.0.driver.changed
+        &self.0.driver.changed
     }
 }
 
-#[derive(Clone)]
+/// What a server has for the outside before it serves.
 pub(crate) struct Events {
     pub stop: ShutdownHandle,
     pub sink: EventSink,
@@ -386,30 +415,57 @@ impl Default for Events {
     fn default() -> Self {
         let counts = Arc::new(Counts::of_server());
         let sink = EventSink::counting(Arc::clone(&counts));
-        let driver = Blocking::default();
-        let hall = Hall::new(driver, counts);
         Self {
-            stop: ShutdownHandle(Arc::new(hall)),
+            stop: ShutdownHandle::new(counts),
             sink,
         }
     }
 }
 
-/// Only the server being started owns this. A handle, a worker or another
-/// copy of Events must neither trigger the stop nor postpone it.
+/// Only the server being started owns this. A handle or a worker must neither trigger the stop
+/// nor postpone it.
 pub(crate) struct Startup(Option<ShutdownHandle>);
 
 impl Startup {
-    fn begin(mut self, sink: EventSink, listeners: Vec<crate::ListensOn>) -> Term<Blocking> {
-        let stop = self.0.take().expect("one start per server");
-        Term::begin(stop.0, sink, listeners)
+    /// Build the hall, which begins with what was asked of the server until now, and have every
+    /// handle know it. This is settled under one lock, so no stop is lost in between. From there
+    /// on the term sees to the end of the server.
+    fn begin(
+        mut self,
+        driver: Blocking,
+        clock: Arc<dyn Clock>,
+        admission: &Admission,
+        sink: EventSink,
+        listeners: Vec<crate::ListensOn>,
+    ) -> (Arc<Hall<Blocking>>, Term<Blocking>) {
+        let control = self.0.as_ref().expect("one start per server");
+        let mut phase = control.0.phase.lock();
+        let Phases::Unpublished(pending) = &*phase else {
+            unreachable!("only this publishes, and it is gone after that")
+        };
+        let hall = Arc::new(Hall::new(
+            driver,
+            clock,
+            admission,
+            Before {
+                counts: Arc::clone(&control.0.counts),
+                stop: control.0.stop.clone(),
+                pending: *pending,
+            },
+        ));
+        *phase = Phases::Published(Arc::downgrade(&hall));
+        drop(phase);
+        self.0 = None;
+        let term = Term::begin(Arc::clone(&hall), sink, listeners);
+        (hall, term)
     }
 }
 
 impl Drop for Startup {
+    /// This asks no clock of the application's.
     fn drop(&mut self) {
-        if let Some(stop) = &self.0 {
-            stop.0.never_started();
+        if let Some(stop) = self.0.take() {
+            stop.shutdown();
         }
     }
 }
@@ -430,7 +486,7 @@ impl Events {
 pub(crate) struct Slot {
     pub whose: Whose,
     /// Keeps the channel open that `whose` only knows of.
-    pub(super) events: Events,
+    pub(super) sink: EventSink,
     socket: Endpoint,
     // Fields drop in declaration order. Release admission after dropping the
     // worker's socket reference.
@@ -441,20 +497,15 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    pub(crate) fn stop(&self) -> &ShutdownHandle {
-        &self.events.stop
+    /// The server of it. A connection that hands its slot to another thread and asks for
+    /// [`woken`](Hall::woken) after that keeps this: holding on to the slot itself would keep it
+    /// taken, and could hide a panic over there from its last owner.
+    pub(crate) fn hall(&self) -> &Arc<Hall<Blocking>> {
+        &self.seat.hall
     }
 
     pub fn socket(&self) -> &Endpoint {
         &self.socket
-    }
-    #[cfg(feature = "tls")]
-    pub fn tcp(&self) -> Option<Arc<TcpStream>> {
-        match self.socket() {
-            Endpoint::Tcp(socket, _) => Some(std::sync::Arc::<_>::clone(socket)),
-            #[cfg(unix)]
-            Endpoint::Unix(_) => None,
-        }
     }
     #[cfg(all(test, feature = "web", feature = "tls"))]
     pub fn phase(&self, phase: Phase) {
@@ -483,12 +534,12 @@ impl Slot {
     /// makes it do so but by force. If the server has shut the socket already, there
     /// is nothing left to shut, and macOS makes an error of trying. One that was evicted
     /// can still have a goodbye to say.
-    pub fn closing(&self) -> Place {
+    pub fn closing(&self) -> Disposition {
         let (evicted, shut) = self.seat.close(|entry| entry.shut);
         match (shut, evicted) {
-            (true, _) => Place::Shut,
-            (false, true) => Place::Wanted,
-            (false, false) => Place::Kept,
+            (true, _) => Disposition::Shut,
+            (false, true) => Disposition::Wanted,
+            (false, false) => Disposition::Kept,
         }
     }
 
@@ -505,12 +556,11 @@ impl Slot {
         self.seat.reading(Entry::direct).0
     }
 
-    /// From here on the connection never waits but on the poller, and says
-    /// goodbye itself if the server stops or wants the place.
-    #[cfg(feature = "web")]
+    /// See [`Life::never_waits`](crate::life::Life::never_waits).
     #[cfg(feature = "h2")]
     pub fn never_waits(&self) {
-        self.seat.update(|entry| entry.polite = true);
+        self.seat
+            .update(|entry| entry.interruption = Interruption::Poller);
     }
 
     /// Whether another peer is to have the place. That peer waits for it.
@@ -534,21 +584,15 @@ impl Slot {
     pub fn called_back(&self) -> bool {
         self.seat.reading(Entry::direct).1
     }
-    /// The handle to ask [`ShutdownHandle::woken`] once the slot may belong to
-    /// another thread. Holding on to the slot itself would keep it taken, and
-    /// could hide a panic over there from its last owner.
-    #[cfg(feature = "web")]
-    pub fn handle(&self) -> ShutdownHandle {
-        self.stop().clone()
-    }
 
     pub fn stopping(&self) -> bool {
-        self.stop().0.stopped()
+        self.hall().stopped()
     }
 
     #[cfg(feature = "tls")]
     pub fn remaining(&self) -> Result<straumr_base::time::Remaining, Cancelled> {
-        let (now, end) = self.stop().check(|| self.stop().now())?;
+        let hall = self.hall();
+        let (now, end) = hall.check(|| hall.now())?;
         Ok(end.left(now).expect("one server clock"))
     }
 }
@@ -563,19 +607,11 @@ pub(crate) enum Fate {
 }
 #[cfg(all(test, feature = "tls"))]
 impl Slot {
-    pub fn register(socket: Endpoint, reading_head: bool, clock: Arc<dyn Clock>) -> Self {
-        let now = straumr_base::time::now(clock.as_ref());
-        let events = Events::default();
-        events.stop.configure(clock, crate::Admission::default());
-        let seat = events
-            .stop
-            .0
-            .enter(
-                crate::test_key(1, 0),
-                now,
-                Entry::new(&socket, Whose::default()),
-            )
-            .expect("nobody has stopped it");
+    pub fn register(inbound: &Inbound, reading_head: bool, clock: Arc<dyn Clock>) -> Self {
+        let hall = Hall::detached_on(clock);
+        let entry = Entry::new(inbound, Whose::default());
+        let seat = hall.enter(crate::test_key(1, 0), hall.now(), entry);
+        let seat = seat.expect("nobody has stopped it");
         if !reading_head {
             assert!(seat.claim());
         }
@@ -585,22 +621,22 @@ impl Slot {
                 ..Whose::default()
             },
             panicked: AtomicBool::new(false),
-            socket,
+            socket: inbound.endpoint(),
             seat,
-            events,
+            sink: EventSink::default(),
             record: Default::default(),
         }
     }
     pub fn set_drain(&self, drain: straumr_base::time::Timeout) {
-        self.stop().set_drain(drain);
+        self.hall().set_drain(drain);
     }
     pub fn meet(&self, fate: Fate) {
         match fate {
-            Fate::Stopped => self.stop().shutdown(),
-            Fate::Forced => self.stop().abort(),
+            Fate::Stopped => self.hall().shutdown(),
+            Fate::Forced => self.hall().abort(),
             Fate::Evicted => {
                 self.seat.force_eviction();
-                self.seat.update(|entry| entry.wake(false)).unwrap();
+                self.seat.update(Entry::interrupt).unwrap();
             }
         }
     }
@@ -611,6 +647,29 @@ impl Drop for Slot {
         if std::thread::panicking() {
             self.panicked(self.current());
         }
+    }
+}
+
+/// A connection that has its place and its thread, and whose transport is yet to be opened, which
+/// takes it: then whoever has the slot knows nothing of how it came. Both are of the same
+/// connection, for only the accept loop makes one.
+pub(crate) struct Unopened {
+    // The socket goes before the place.
+    inbound: Inbound,
+    slot: Arc<Slot>,
+}
+impl Unopened {
+    pub fn slot(&self) -> &Arc<Slot> {
+        &self.slot
+    }
+    pub(super) fn into_inbound(self) -> (Inbound, Arc<Slot>) {
+        (self.inbound, self.slot)
+    }
+    /// Without an accept loop.
+    #[cfg(all(test, feature = "tls"))]
+    pub fn register(inbound: Inbound, reading_head: bool, clock: Arc<dyn Clock>) -> Self {
+        let slot = Arc::new(Slot::register(&inbound, reading_head, clock));
+        Self { inbound, slot }
     }
 }
 
@@ -625,7 +684,8 @@ pub struct Server {
     listener: TcpListener,
     config: Config,
     events: Events,
-    security: Security,
+    #[cfg(feature = "tls")]
+    acceptor: Option<crate::tls::Acceptor>,
     number: crate::ListenerId,
 }
 
@@ -644,16 +704,13 @@ impl Server {
         // Listen::ready owns the mode change for every source, once the
         // listener has its final number for setup errors.
         let events = Events::default();
-        events.stop.configure(
-            Arc::clone(config.transport.clocks.clock()),
-            config.admission,
-        );
         Self {
             startup: events.startup(),
             listener,
             config,
             events,
-            security: Security::Plain,
+            #[cfg(feature = "tls")]
+            acceptor: None,
             number: crate::ListenerId::default(),
         }
     }
@@ -690,7 +747,7 @@ impl Server {
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn with_tls(mut self, acceptor: crate::tls::Acceptor) -> Self {
-        self.security = Security::Tls(acceptor);
+        self.acceptor = Some(acceptor);
         self
     }
 
@@ -722,11 +779,12 @@ impl Server {
     {
         // Both constructors validated the immutable listener configuration.
         let (listen, config) = self.into_listener();
-        listen.ready()?.serve(move |slot, origin| {
-            let driver = Driver::attached(config.clone(), origin.start, slot);
+        listen.ready()?.serve(move |unopened, origin| {
+            let slot = Arc::clone(unopened.slot());
+            let driver = Driver::attached(config.clone(), origin.start, &slot);
             match Transport::open(
                 &driver.io,
-                slot,
+                unopened,
                 config.admission.handshake_timeout,
                 crate::HttpProtocol::Http1,
             ) {
@@ -744,10 +802,17 @@ impl Server {
     pub(crate) fn into_listener(self) -> (Listen, Config) {
         let config = self.config;
         let idle = config.worker_idle_timeout;
+        #[cfg(feature = "tls")]
+        let source = match self.acceptor {
+            Some(acceptor) => Source::Tls(self.listener, acceptor),
+            None => Source::Tcp(self.listener),
+        };
+        #[cfg(not(feature = "tls"))]
+        let source = Source::Tcp(self.listener);
         let listen = Listen {
             startup: self.startup,
             threads: Threads::of_server(idle, self.events.sink.weak()),
-            sources: vec![Source::Tcp(self.listener, self.security)],
+            sources: vec![source],
             first: self.number,
             events: self.events,
             transport: config.transport.clone(),
@@ -775,12 +840,12 @@ pub(crate) struct Listen {
     pub behind: Box<dyn std::any::Any + Send>,
 }
 
-/// A [`Listen`] that nothing can keep from listening any more. It owns the bell until it
-/// serves: a stop from before that has left word in the registry.
+/// A [`Listen`] that nothing can keep from listening any more.
 pub(crate) struct Ready {
     listen: Listen,
     numbers: crate::admission::ListenerNumbers,
     wake: Arc<Bell>,
+    driver: Blocking,
 }
 
 impl Listen {
@@ -796,27 +861,37 @@ impl Listen {
                 ListenerError::wrap(number, crate::ListenerOperation::Prepare, e.into())
             })?;
         }
+        let wake = Arc::new(open()?);
         Ok(Ready {
             numbers,
-            wake: Arc::new(open()?),
+            driver: Blocking::new(Arc::downgrade(&wake)),
+            wake,
             listen: self,
         })
     }
 }
 
 impl Ready {
+    /// Its connections wait there. Whoever runs the server has it.
+    #[cfg(feature = "web")]
+    pub fn with_poller(mut self, poller: &Arc<Poller>) -> Self {
+        self.driver.poller = Arc::downgrade(poller);
+        self
+    }
+
     /// Run until stopped, then drain. Returns the connections left over.
     /// Each connection gets one of the threads for `run` and then for what that returns,
     /// which may take the slot along to other threads: this one has let go of
     /// it by then. The last to hold it reports a panic, so nobody else may.
     pub fn serve<N: FnOnce()>(
         self,
-        run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
-    ) -> io::Result<crate::DrainReport> {
+        run: impl Fn(Unopened, Origin) -> N + Send + Sync + 'static,
+    ) -> io::Result<DrainReport> {
         let Self {
             listen,
             wake,
             numbers,
+            driver,
         } = self;
         // A path is removed only if nobody listens there. So whatever unwinds, `behind` is dropped
         // after the sources, which the door has later: what is bound first goes last.
@@ -825,55 +900,53 @@ impl Ready {
             behind,
             sources,
             first: _,
-            events,
+            events: Events { stop, sink },
             transport,
             admission,
             threads: workers,
         } = listen;
+        // Whoever runs the server needs no handle of it.
+        drop(stop);
         // The application's, whose drop may look at the stop or wait for it. So that is told
         // first, also if this unwinds.
-        let starter = Starter {
+        let run = Arc::new(run);
+        let on = numbers.iter().zip(&sources);
+        let on = on.map(|(source, bound)| bound.listens_on(source));
+        let clock = Arc::clone(transport.clocks.clock());
+        let starter;
+        let (hall, term) = startup.begin(driver, clock, &admission, sink.clone(), on.collect());
+        starter = Starter {
             host: Default::default(),
-            run: Arc::new(run),
+            run,
             workers,
-            events: events.clone(),
+            hall: Arc::clone(&hall),
+            sink,
             transport,
             listener_poll_retry: admission.listener_poll_retry,
             worker_retry: admission.worker_retry,
         };
-        let Events { stop, sink } = &events;
-        let on = numbers.iter().zip(&sources);
-        let on = on.map(|(source, bound)| bound.listens_on(source));
-        let term = startup.begin(sink.clone(), on.collect());
-        *stop.0.driver.accept_wake.lock() = Some(Arc::clone(&wake));
-        let bells = Bells::open(&stop.0.driver);
+        let bells = Bells(&hall.driver);
         let mut door = Door::new(
-            (Arc::clone(&stop.0), sink.clone()),
+            (Arc::clone(&hall), starter.sink.clone()),
             admission,
             starter.transport.connection_timeout,
             (numbers, sources),
             Entry::new,
         );
         let waited = starter.accept(&mut door, &wake);
-        drop(stop.0.driver.accept_wake.lock().take());
+        drop(wake);
         let result = waited.and(term.close(door));
         drop(behind);
-        let over = stop.drained(&term);
+        let over = hall.drained(&term);
         drop(bells);
         // Any drop of the application's may panic. A server that has drained says so last.
-        drop((starter, events));
+        drop((starter, hall));
         term.finish(result, over)
     }
 }
 
 /// The server keeps spare bells for as long as this is there.
 struct Bells<'a>(&'a Blocking);
-impl<'a> Bells<'a> {
-    fn open(driver: &'a Blocking) -> Self {
-        *driver.bells.lock() = Some(Vec::new());
-        Self(driver)
-    }
-}
 impl Drop for Bells<'_> {
     fn drop(&mut self) {
         let left = self.0.bells.lock().take();
@@ -886,7 +959,8 @@ struct Starter<R> {
     host: crate::clock::HostTime,
     run: Arc<R>,
     workers: Threads,
-    events: Events,
+    hall: Arc<Hall<Blocking>>,
+    sink: EventSink,
     transport: crate::TransportConfig,
     listener_poll_retry: crate::NonZeroDuration,
     worker_retry: crate::NonZeroDuration,
@@ -894,19 +968,19 @@ struct Starter<R> {
 
 impl<R, N> Starter<R>
 where
-    R: Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
+    R: Fn(Unopened, Origin) -> N + Send + Sync + 'static,
     N: FnOnce(),
 {
     /// Until the server stops or can go on no more. That no listener is left is for the door to
     /// say.
     fn accept(
         &self,
-        door: &mut Door<Source, Endpoint, Blocking>,
+        door: &mut Door<Source, Inbound, Blocking>,
         wake: &Arc<Bell>,
     ) -> io::Result<()> {
-        let Events { stop, sink } = &self.events;
+        let Self { hall, sink, .. } = self;
         let mut timer = Timer::new(
-            straumr_host::BlockingClock::require(Arc::clone(stop.0.clock())),
+            straumr_host::BlockingClock::require(Arc::clone(hall.clock())),
             wake.waker(),
         );
         let mut waits = Failing::default();
@@ -932,11 +1006,11 @@ where
                 continue;
             }
             let until = timer.wait(wait.until);
-            use rustix::event::{PollFd, PollFlags, poll};
+            use rustix::event::poll;
             // Made for each wait, since it borrows the listeners from the door, which gives
             // them up in between. It is one allocation, mostly beside an accept and a poll.
             let mut fds = Vec::with_capacity(door.positions() + 1);
-            fds.push(PollFd::new(&wake.0, PollFlags::IN));
+            fds.push(wake.poll_fd());
             fds.extend(door.open(wait.now).map(|(_, source)| source.poll_fd()));
             // It may have passed since, which is no wait at all.
             let Some(timeout) = until.left(wait.retry.map(straumr_host::SystemWake::at)) else {
@@ -961,12 +1035,14 @@ where
                         return Err(error);
                     }
                     if waits.failed() {
-                        let waits_for = WaitsFor::Listeners;
-                        sink.emit(ListenerEvent::PollWaitFailed { waits_for, error });
+                        sink.emit(ListenerEvent::PollWaitFailed {
+                            waits_for: WaitsFor::Listeners,
+                            error: Reported::new(error),
+                        });
                     }
                     // Without a wait nobody is accepted either, whatever a listener's own
                     // pause says.
-                    stop.pause(wait.until, self.retry_at(self.listener_poll_retry));
+                    hall.pause(wait.until, self.retry_at(self.listener_poll_retry));
                     continue;
                 }
             }
@@ -988,26 +1064,30 @@ where
     /// Start a connection.
     fn start(
         &self,
-        Admitted { arrival, seat }: Admitted<Endpoint, Blocking>,
-        door: &Door<Source, Endpoint, Blocking>,
+        Admitted { arrival, seat }: Admitted<Inbound, Blocking>,
+        door: &Door<Source, Inbound, Blocking>,
     ) {
-        let Events { stop, sink } = &self.events;
-        let whose = arrival.whose(sink);
-        let Arrival { socket, origin, .. } = arrival;
+        let whose = arrival.whose(&self.sink);
+        let Arrival {
+            socket: inbound,
+            origin,
+        } = arrival;
         let slot = Slot {
             whose,
             panicked: AtomicBool::new(false),
-            socket,
+            socket: inbound.endpoint(),
             seat,
-            events: self.events.clone(),
+            sink: self.sink.clone(),
             record: Default::default(),
         };
         let transport = &self.transport;
         if let Err(error) = slot.socket().setup(transport.tcp, transport.write_timeout) {
+            // The socket goes before the place.
+            drop(inbound);
             // Not for a peer that has gone. If a stop has shut the connection,
             // nothing that fails afterwards is worth a word. And that is no reason
             // to keep everybody else waiting: it costs one accepted peer each time.
-            if slot.closing() != Place::Shut {
+            if slot.closing() != Disposition::Shut {
                 slot.failure(Failed::wire(error));
             }
             return;
@@ -1022,7 +1102,11 @@ where
                 // Drop application state before releasing registration on unwind too.
                 let slot = Arc::new(slot);
                 let worker = worker;
-                let then = worker(&slot, origin);
+                let unopened = Unopened {
+                    inbound,
+                    slot: Arc::clone(&slot),
+                };
+                let then = worker(unopened, origin);
                 drop(worker);
                 drop(slot);
                 then();
@@ -1030,9 +1114,11 @@ where
             Err(error) => {
                 slot.failure(Failed::internal(error).at(Phase::Spawn));
                 // The peer is not to wait for the end of the pause.
+                drop(inbound);
                 drop(slot);
                 // Not past the end of anybody's wait.
-                stop.pause(door.next_deadline(), self.retry_at(self.worker_retry));
+                self.hall
+                    .pause(door.next_deadline(), self.retry_at(self.worker_retry));
             }
         }
     }

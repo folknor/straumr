@@ -14,6 +14,7 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use straumr_base::entropy::OsRng;
+use straumr_base::time::UnixSecond;
 use straumr_crypto::{
     der::Oid,
     ec::{CurveId, EcdsaPrivateKey},
@@ -241,7 +242,10 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
     let name = crate::ReferenceName::parse("server.example").unwrap();
     let chain = |chain| crate::CertChain::new(chain).unwrap();
     let (good, long) = (chain(vec![vec![0]; 64]), chain(vec![vec![0]; 65]));
-    let (now, late) = (Time::fixture(), Time::from_unix(253_402_300_800));
+    let (now, late) = (
+        Time::fixture(),
+        Time::from_unix(UnixSecond::new(253_402_300_800)),
+    );
     let machine = super::Machine::unasked();
     let rules = crate::ChainRules::implicit(crate::signature_registry::SignaturePolicy::modern());
     // None of the certificates can be read.
@@ -252,7 +256,7 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
             .unwrap_err()
     };
     let before = Time::utc(1969, 12, 31, 23, 59, 59);
-    let never = Time::from_unix(u64::MAX);
+    let never = Time::from_unix(UnixSecond::MAX);
     for outside in [&before, &late, &never] {
         let VerifierError::Unavailable(cause) = ask(outside) else {
             panic!("no fault of the certificate");
@@ -262,7 +266,10 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
             crate::PlatformError::Input(crate::PlatformInput::VerificationTime)
         );
     }
-    let (first, last) = (Time::from_unix(0), Time::utc(9999, 12, 31, 23, 59, 59));
+    let (first, last) = (
+        Time::from_unix(UnixSecond::new(0)),
+        Time::utc(9999, 12, 31, 23, 59, 59),
+    );
     for within in [&first, &now, &last] {
         let VerifierError::Refused(refusal) = ask(within) else {
             panic!("a leaf that cannot be read");
@@ -891,7 +898,7 @@ mod on_windows {
         let later = Time::utc(2050, 1, 1, 0, 0, 0);
         // Windows picks which fault to name, as in `system_private_root`.
         assert!(at(&later).is_err());
-        let never = Time::from_unix(u64::MAX);
+        let never = Time::from_unix(UnixSecond::MAX);
         assert!(matches!(at(&never), Err(VerifierError::Unavailable(_))));
     }
 

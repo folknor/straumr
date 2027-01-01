@@ -152,7 +152,7 @@ impl OriginHost {
     }
 }
 
-/// See [`Connector::router`].
+/// See [`Router::route`].
 pub type Routing<'a> = Pin<Box<dyn Future<Output = ConnectResult<Routed>> + Send + 'a>>;
 
 /// Which of several ways to an origin a request goes. Two requests can share a connection if
@@ -233,9 +233,10 @@ pub trait Router: Send + Sync {
     fn route<'a>(&'a self, path: &'a RoutePath, deadline: &'a Cutoff) -> Routing<'a>;
 }
 
-/// Counts the times at which all that a [`Router`] has answered became void, as when the network
-/// is another one. A client remembers the answers for the paths of recent requests, and asks again
-/// for each path once this has [advanced](Self::advance). Clones have the count in common.
+/// Counts the times at which the network became another one, or all that a [`Router`] has answered
+/// became void for another reason. A client remembers the answers for the paths of recent requests,
+/// and asks again for each path once this has [advanced](Self::advance). A request from after that
+/// shares no dial from before it, nor the failure of one. Clones have the count in common.
 ///
 /// A router whose answers hold for good has one that it never advances.
 #[derive(Clone, Debug, Default)]
@@ -245,7 +246,8 @@ impl RouteChanges {
         Self::default()
     }
     /// All answers to questions from before this call are void. Connections that are open stay,
-    /// for whichever path is found to go their way.
+    /// for whichever path is found to go their way. Dials under way go on for the requests that
+    /// were there.
     pub fn advance(&self) {
         self.0.fetch_add(1, SeqCst);
     }
@@ -273,8 +275,8 @@ impl RouteWatch<'_> {
     }
 }
 
-/// When a question was asked, by the [`RouteChanges`] of those who answer it. Two of them are equal
-/// if they are of clones of one and it has not advanced in between.
+/// When a question was asked or work began, by the [`RouteChanges`] of the connector. Two of them are
+/// equal if they are of clones of one and it has not advanced in between.
 #[derive(Clone, Debug)]
 pub struct RouteEpoch {
     changes: RouteChanges,
@@ -285,6 +287,15 @@ impl RouteEpoch {
     pub fn holds(&self) -> bool {
         self.count == self.changes.count()
     }
+    /// That of now, by the same changes.
+    pub fn renewed(&self) -> Self {
+        self.changes.watch().epoch()
+    }
+    /// Whether what began in this one is good for whoever came in `other`, since it is no earlier
+    /// one. Of two that are of different changes that is not known, and the answer is no.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.count >= other.count && Arc::ptr_eq(&self.changes.0, &other.changes.0)
+    }
 }
 impl PartialEq for RouteEpoch {
     fn eq(&self, other: &Self) -> bool {
@@ -293,27 +304,44 @@ impl PartialEq for RouteEpoch {
 }
 impl Eq for RouteEpoch {}
 
-/// Who finds the ways to an origin path by path, and what says that the answers are void. See
-/// [`Connector::router`].
+/// What says that the network is another one, and who finds the ways to an origin if they depend on
+/// the path. See [`Connector::routes`].
 ///
-/// Remembered answers go by the changes alone. So a connector that gives clones of one
+/// Remembered answers and dials go by the changes alone. So a connector that gives clones of one
 /// [`RouteChanges`] for an origin again and again promises that as long as it has not advanced, what
 /// any of the routers beside it has answered is good for all of them.
+///
+/// The connector keeps the changes. With new ones for each request no answer would be remembered
+/// and no dial shared.
 #[derive(Clone, Copy)]
 pub struct RouteSource<'a> {
-    router: &'a dyn Router,
+    router: Option<&'a dyn Router>,
     changes: &'a RouteChanges,
 }
 impl<'a> RouteSource<'a> {
-    /// The connector keeps the changes. New ones for each request would have it asked each time.
-    pub fn new(router: &'a dyn Router, changes: &'a RouteChanges) -> Self {
-        Self { router, changes }
+    /// All paths of the origin go one way.
+    pub fn of_origin(changes: &'a RouteChanges) -> Self {
+        Self {
+            router: None,
+            changes,
+        }
     }
-    /// Another router, such as one around the first, whose answers become void along with those.
-    pub fn with_router(self, router: &'a dyn Router) -> Self {
-        Self { router, ..self }
+    /// The router is asked about each path.
+    pub fn by_path(router: &'a dyn Router, changes: &'a RouteChanges) -> Self {
+        Self {
+            router: Some(router),
+            changes,
+        }
     }
-    pub fn router(self) -> &'a dyn Router {
+    /// For a connector around another one: `outer` in place of the router, whose answers become void
+    /// along with those of the one that it asks. Where there is no router there will be none.
+    pub fn around(self, outer: &'a dyn Router) -> Self {
+        Self {
+            router: self.router.map(|_| outer),
+            ..self
+        }
+    }
+    pub fn router(self) -> Option<&'a dyn Router> {
         self.router
     }
     pub fn changes(self) -> RouteWatch<'a> {
@@ -356,6 +384,38 @@ impl Routed {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn an_epoch_covers_its_own_and_earlier_ones_of_the_same_changes() {
+        let changes = RouteChanges::new();
+        let early = changes.watch().epoch();
+        assert!(early.covers(&early.renewed()));
+        changes.advance();
+        let late = early.renewed();
+        assert!(late.covers(&early) && !early.covers(&late));
+        assert!(late.holds() && !early.holds());
+        let other = RouteChanges::new().watch().epoch();
+        assert!(!late.covers(&other) && !other.covers(&early));
+    }
+
+    #[test]
+    fn a_source_has_a_router_around_another_one_alone() {
+        struct Nowhere(u8);
+        impl Router for Nowhere {
+            fn route<'a>(&'a self, _: &'a RoutePath, _: &'a Cutoff) -> Routing<'a> {
+                unreachable!("nobody asks")
+            }
+        }
+        let changes = RouteChanges::new();
+        let [inner, outer] = [1, 2].map(Nowhere);
+        assert_ne!(inner.0, outer.0);
+        let plain = RouteSource::of_origin(&changes).around(&outer);
+        assert!(plain.router().is_none());
+        let routed = RouteSource::by_path(&inner, &changes).around(&outer);
+        assert!(std::ptr::addr_eq(routed.router().unwrap(), &outer));
+        assert!(routed.changes().epoch() == changes.watch().epoch());
+    }
+
     #[test]
     fn target_belongs_to_the_sanitized_url() {
         for bad in ["https://example.test/%zz", "http://example.test/?x=%"] {

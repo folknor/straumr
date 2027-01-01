@@ -179,7 +179,12 @@ fn pki_public_hosts() {
         // The same chain on its own, at the time the handshake judged it.
         let chain = tls.connection().peer_certificates().unwrap();
         let leaf = Certificate::from_der((chain.leaf()).to_vec()).unwrap();
-        let past = leaf.validity().not_after().to_unix_checked().unwrap() + 1;
+        let past = leaf
+            .validity()
+            .not_after()
+            .unix_second()
+            .checked_add(1)
+            .unwrap();
         let check = |policy: &CertificatePolicy, name, time: &Time| {
             let name = ReferenceName::parse(name).unwrap();
             policy

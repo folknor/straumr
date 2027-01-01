@@ -5,8 +5,14 @@
 //! status of a refusal, and would have to look at the error again. Nor does it say whether the
 //! next route may be tried. That also depends on how far the proxy had come, so
 //! `Standing::leaves_next` decides it.
-use super::*;
+use super::{
+    DialTarget, HandshakeError, HandshakeInput, Incompatibility, ProxyTlsFault, RouteError,
+    RouteStep,
+};
 use crate::model::ProxyRouteFailure as Cause;
+use crate::socks::SocksReply;
+use std::io;
+use straumr_dial::TlsPeer;
 use straumr_dial::{DialKind, socket::InvalidAddress};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -340,10 +340,9 @@ impl Read {
     fn sound(&self, usage: Use, now: &Time) -> Verdict {
         let positive = self.cert.serial_number().is_positive();
         let valid = self.cert.validity();
-        // `None` is before 1970.
-        let now = now.to_unix_checked();
-        let current = valid.not_before().to_unix_checked() <= now
-            && now <= valid.not_after().to_unix_checked();
+        let now = now.unix_second();
+        let current =
+            valid.not_before().unix_second() <= now && now <= valid.not_after().unix_second();
         let admitted = SignaturePolicy::modern()
             .admit_key(usage, &self.key)
             .is_ok();

@@ -7,7 +7,7 @@ use straumr_server::{
 type HandlerDecision = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 
 fn main() -> std::io::Result<()> {
-    let identity = Identity::self_signed(&["localhost"])?;
+    let identity = Identity::self_signed_loopback(&["localhost"])?;
     print!("{}", identity.certificate_pem());
     Server::bind("127.0.0.1:8443", Config::default())?
         .with_tls(Acceptor::new(identity)?)

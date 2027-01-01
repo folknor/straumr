@@ -9,7 +9,8 @@ use core::time::Duration;
 
 use common::{client_frame, decode_frames};
 use straumr_ws::{
-    CloseCode, Connection, Event, Keepalive, Limits, Millis, State, Tick, WsError, frame::Opcode,
+    CloseCode, Connection, ConnectionOptions, Event, Keepalive, Limits, Millis, State, Tick,
+    WsError, frame::Opcode,
 };
 
 fn secs(s: u64) -> Duration {
@@ -34,14 +35,18 @@ fn test_keepalive_unset_no_deadlines() {
     let mut conn = Connection::server();
     assert_eq!(conn.on_time(Millis(1_000_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), None);
-    let conn = Connection::server().with_keepalive(editor_tool());
+    let conn = ConnectionOptions::new()
+        .with_keepalive(editor_tool())
+        .server();
     // No tick yet: the timers have no start.
     assert_eq!(conn.next_deadline(), None);
 }
 
 #[test]
 fn test_keepalive_ping_carries_tick_and_is_sent_once() {
-    let mut conn = Connection::server().with_keepalive(editor_tool());
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(editor_tool())
+        .server();
     assert_eq!(conn.on_time(Millis(5)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(30_005)));
     assert_eq!(conn.on_time(Millis(30_004)), Ok(Tick::Nothing));
@@ -58,7 +63,9 @@ fn test_keepalive_ping_carries_tick_and_is_sent_once() {
 
 #[test]
 fn test_keepalive_input_resets_idle_and_ping() {
-    let mut conn = Connection::server().with_keepalive(editor_tool());
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(editor_tool())
+        .server();
     let _on_time_result = conn.on_time(Millis(0));
     let _feed_result = conn.at(secs(29)).feed(&client_frame(0xA, true, b""));
     assert!(matches!(conn.poll(), Ok(Event::Pong(_))));
@@ -72,8 +79,9 @@ fn test_keepalive_input_resets_idle_and_ping() {
 
 #[test]
 fn test_keepalive_idle_timeout_queues_close_1001_once() {
-    let mut conn =
-        Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(secs(10)));
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(secs(10)))
+        .server();
     let _on_time_result = conn.on_time(Millis(0));
     let e = conn.on_time(Millis(10_000)).unwrap_err();
     assert_eq!(
@@ -90,7 +98,7 @@ fn test_keepalive_idle_timeout_queues_close_1001_once() {
 
 #[test]
 fn test_keepalive_close_timeout_sends_nothing_more() {
-    let mut conn = straumr_test_ws::client([1; 32]).with_keepalive(Keepalive::new());
+    let mut conn = straumr_test_ws::client([1; 32]);
     let _on_time_result = conn.on_time(Millis(100));
     conn.at(Duration::from_millis(200))
         .close(CloseCode::NORMAL)
@@ -110,7 +118,7 @@ fn test_keepalive_close_timeout_sends_nothing_more() {
 #[test]
 fn test_keepalive_slow_message_fails_1008() {
     let k = Keepalive::new().with_message_timeout(secs(10));
-    let mut conn = Connection::server().with_keepalive(k);
+    let mut conn = ConnectionOptions::new().with_keepalive(k).server();
     let _on_time_result = conn.on_time(Millis(0));
     let _feed_result = conn.at(secs(1)).feed(&client_frame(0x1, false, b"part"));
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
@@ -130,7 +138,7 @@ fn test_keepalive_slow_message_fails_1008() {
 #[test]
 fn test_keepalive_completed_message_clears_deadline() {
     let k = Keepalive::new().with_message_timeout(secs(10));
-    let mut conn = Connection::server().with_keepalive(k);
+    let mut conn = ConnectionOptions::new().with_keepalive(k).server();
     let _on_time_result = conn.on_time(Millis(0));
     let _feed_result = conn.feed(&client_frame(0x1, false, b"a"));
     drop(conn.poll());
@@ -147,14 +155,16 @@ fn test_keepalive_completed_message_clears_deadline() {
 
 #[test]
 fn test_keepalive_clock_backwards_and_saturation() {
-    let mut conn =
-        Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(secs(10)));
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(secs(10)))
+        .server();
     let _on_time_result = conn.on_time(Millis(50_000));
     // Time going backwards is no time passing.
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(60_000)));
-    let mut conn =
-        Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(Timeout::Off));
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Timeout::Off))
+        .server();
     let _on_time_result = conn.on_time(Millis(u64::MAX - 1));
     assert_eq!(conn.on_time(Millis(u64::MAX - 1)), Ok(Tick::Nothing));
 }
@@ -204,8 +214,9 @@ fn test_stalled_message_times_out_by_default() {
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xF0]);
 
     // `straumr_base::time::Timeout::Off` turns it off.
-    let mut conn =
-        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Timeout::Off));
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_message_timeout(Timeout::Off))
+        .server();
     assert_eq!(conn.at(secs(1)).feed(&part), part.len());
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert!(conn.on_time(Millis(0)).is_ok());
@@ -217,7 +228,7 @@ fn test_close_timeout_bounds_unwritten_output_after_idle_timeout() {
     // After an idle timeout the Close 1001 is queued; a peer that never
     // reads it must not keep the transport open forever.
     let k = Keepalive::new().with_idle_timeout(Duration::from_secs(75));
-    let mut conn = Connection::server().with_keepalive(k);
+    let mut conn = ConnectionOptions::new().with_keepalive(k).server();
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
     assert_eq!(conn.on_time(Millis(75_000)), Err(WsError::IdleTimeout));
     assert!(!conn.should_close_transport());
@@ -236,9 +247,10 @@ fn test_keepalive_ping_refused_by_full_output_moves_deadline_on() {
     let k = Keepalive::new()
         .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
         .with_idle_timeout(Duration::from_secs(75));
-    let mut conn = Connection::server()
+    let mut conn = ConnectionOptions::new()
         .with_limits(Limits::new().with_max_output(100))
-        .with_keepalive(k);
+        .with_keepalive(k)
+        .server();
     conn.send_binary(&[0; 98]).unwrap();
     assert_eq!(conn.buffered_output(), 100);
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
@@ -251,7 +263,9 @@ fn test_close_wait_starts_at_failed_read() {
     // A read that fails after a quiet period must still give the peer the
     // whole close timeout to read the Close, not one measured from the
     // last tick before the read.
-    let mut conn = Connection::server().with_keepalive(Keepalive::new());
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new())
+        .server();
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
     let _feed_result = conn.at(secs(20)).feed(&[0x81, 0x00]); // unmasked: a protocol error
     assert!(conn.poll().is_err());
@@ -283,8 +297,9 @@ fn test_close_timeout_without_keepalive() {
 /// The largest time does not switch the idle timeout off.
 #[test]
 fn test_idle_timeout_at_largest_time() {
-    let mut conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)))
+        .server();
     assert!(conn.on_time(Millis(0)).is_ok());
     assert_eq!(conn.on_time(Millis(u64::MAX)), Err(WsError::IdleTimeout));
 }
@@ -306,7 +321,9 @@ fn test_set_keepalive_counts_from_its_time() {
     assert_eq!(conn.on_time(Millis(60_000)), Err(WsError::MessageTimeout));
 
     // A Ping is due again for the new silence, and a close deadline that runs stays.
-    let mut conn = Connection::server().with_keepalive(editor_tool());
+    let mut conn = ConnectionOptions::new()
+        .with_keepalive(editor_tool())
+        .server();
     conn.on_time(Millis(0)).unwrap();
     let first = conn.next_deadline().unwrap();
     assert_eq!(conn.on_time(first), Ok(Tick::PingQueued));
@@ -323,7 +340,9 @@ fn test_set_keepalive_counts_from_its_time() {
 /// Queued output alone is no peer that does not read.
 #[test]
 fn test_write_timeout_needs_a_failed_attempt() {
-    let mut conn = Connection::server().with_write_timeout(secs(10));
+    let mut conn = ConnectionOptions::new()
+        .with_write_timeout(secs(10))
+        .server();
     conn.send_text("x").unwrap();
     assert_eq!(conn.on_time(Millis(1_000_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), None);
@@ -337,7 +356,9 @@ fn test_write_timeout_needs_a_failed_attempt() {
     assert_eq!(conn.state(), State::Closed);
     assert!(conn.output().is_empty());
     // Off is off.
-    let mut conn = Connection::server().with_write_timeout(Timeout::Off);
+    let mut conn = ConnectionOptions::new()
+        .with_write_timeout(Timeout::Off)
+        .server();
     conn.send_text("x").unwrap();
     conn.output_blocked(Millis(0)).unwrap();
     conn.output_blocked(Millis(u64::MAX)).unwrap();
@@ -345,11 +366,12 @@ fn test_write_timeout_needs_a_failed_attempt() {
 }
 
 #[test]
-fn test_live_keepalive_builder_restarts_at_the_last_sample() {
+fn a_change_of_the_keepalive_starts_the_idle_time_over() {
     let mut conn = Connection::server();
     conn.on_time(Millis(100)).unwrap();
     conn.on_time(Millis(900)).unwrap();
-    let conn = conn.with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+    let keepalive = Keepalive::new().with_idle_timeout(Duration::from_secs(1));
+    conn.set_keepalive(keepalive, conn.last_sample());
     assert_eq!(conn.next_deadline(), Some(Millis(1900)));
 }
 
@@ -359,7 +381,7 @@ fn buffered_work_suppresses_idle_but_does_not_extend_a_fragment() {
         .with_idle_timeout(secs(1))
         .with_message_timeout(secs(2));
     for complete in [true, false] {
-        let mut conn = Connection::server().with_keepalive(rules);
+        let mut conn = ConnectionOptions::new().with_keepalive(rules).server();
         conn.feed_all(&client_frame(1, false, b"a"));
         conn.feed_all(&client_frame(9, true, b"1"));
         conn.feed_all(&client_frame(9, true, b"2"));

@@ -511,7 +511,7 @@ async fn launch_step<T: Send + 'static, E: Into<Error> + Send + 'static>(
 fn begin(options: &SessionOptions) -> Result<(Alarm, Deadline)> {
     let clock = match &options.clock {
         Some(clock) => Arc::clone(clock),
-        None => Arc::new(TokioClock::try_current().map_err(|e| PipeStage::Launch.error(e))?),
+        None => Arc::new(TokioClock::try_current().map_err(|e| PipeStage::Launch.error(e.into()))?),
     };
     let timer = Alarm::off(clock);
     let deadline = Deadline::after(timer.reading(), options.connect_timeout.get());
@@ -715,13 +715,18 @@ impl Sftp {
         child::faults::started();
         let (stdin, stdout) = crate::process::streams(stdio.stdin, stdio.stdout)?;
         let stdin = TokioClock::register(|| ChildStdin::from_std(stdin))
+            .unwrap_or_else(|error| Err(error.into()))
             .map_err(|e| PipeStage::Register(Stream::Stdin).error(e))?;
         let stdout = TokioClock::register(|| ChildStdout::from_std(stdout))
+            .unwrap_or_else(|error| Err(error.into()))
             .map_err(|e| PipeStage::Register(Stream::Stdout).error(e))?;
         #[cfg(not(windows))]
         let stderr = stdio
             .stderr
-            .map(|pipe| TokioClock::register(|| ::tokio::process::ChildStderr::from_std(pipe)))
+            .map(|pipe| {
+                TokioClock::register(|| ::tokio::process::ChildStderr::from_std(pipe))
+                    .unwrap_or_else(|error| Err(error.into()))
+            })
             .transpose()
             .map_err(|e| PipeStage::Register(Stream::Stderr).error(e))?;
         crate::process::check_stderr(diagnostics.collects(), stderr.is_some())?;

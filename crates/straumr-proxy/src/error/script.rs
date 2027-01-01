@@ -1,5 +1,9 @@
 //! Script discovery, transport and evaluation failures.
-use super::*;
+use super::{FileFailure, Says, SettingsHelper, SettingsProgramFailure, WorkerFailure};
+#[cfg(feature = "pac")]
+use std::sync::Arc;
+use std::{fmt, io};
+
 /// How the PAC script was selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -42,6 +46,9 @@ pub enum PacFailureCause {
     Evaluate(ScriptFailure),
     Native(NativePacFailure),
 }
+
+/// `ERROR_WINHTTP_AUTODETECTION_FAILED`: a search of WinHTTP that found no script.
+pub(crate) const WINHTTP_FOUND_NO_SCRIPT: u32 = 12180;
 
 /// How it is known that a script cannot be reached.
 #[derive(Clone, Debug)]
@@ -351,7 +358,7 @@ pub enum PacFetchFailure {
     /// whether the time for the lookup [ended](straumr_http::Error::is_timeout) it and
     /// whether the server had [redirected](straumr_http::Error::redirected) it before.
     /// If the system gave up on a silent address before that, the kind is
-    /// [`Connect`](straumr_http::ErrorKind::Connect), over a [`DialError::Silent`].
+    /// [`Connect`](straumr_http::ErrorKind::Connect), over a [`DialError::Silent`](straumr_dial::socket::DialError::Silent).
     #[cfg(feature = "pac")]
     Http(straumr_http::Error),
 }

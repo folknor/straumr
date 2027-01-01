@@ -15,40 +15,13 @@
 //! left out: it has a meaning only at the very start.
 use super::{Reader, Reply, chunks::Chunks};
 use crate::Head;
+pub use crate::issues::InvalidField;
 use futures_lite::{AsyncRead, Stream, io::Cursor};
 use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
 };
-
-/// A single-line field contained a CR, LF or NUL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvalidField {
-    Id,
-    Name,
-}
-impl std::fmt::Display for InvalidField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let field = match self {
-            Self::Id => "id",
-            Self::Name => "name",
-        };
-        write!(f, "event {field} contains CR, LF or NUL")
-    }
-}
-impl std::error::Error for InvalidField
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-}
-impl straumr_base::QuotesNobody for InvalidField {}
-impl From<InvalidField> for io::Error {
-    fn from(error: InvalidField) -> Self {
-        Self::new(io::ErrorKind::InvalidData, error)
-    }
-}
 
 /// One event with multiline data and optional single-line fields.
 pub struct Event<'a> {

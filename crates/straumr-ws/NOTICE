@@ -15,7 +15,7 @@ raised to the message limit; limits and keepalive set on the client handshake;
 messages moved out instead of copied; frames the connection queues by itself
 (Pongs, keepalive Pings) not counted against the caller's output budget; the
 blocking driver's timeouts, write failures, idle clock, and close deadline
-rewritten. New: src/tokio.rs, src/driver/, src/url.rs, the examples,
+rewritten. New: src/tokio.rs, src/driver/, src/opening/url.rs, the examples,
 src/tokio/handshake.rs, src/driver/tests.rs, everything in autobahn/,
 tools/, tests/async_driver/ and tests/blocking_driver/, and
 tests/{async_driver,async_model,blocking_driver,connections,node}.rs.
@@ -27,5 +27,5 @@ Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf
 License: Apache-2.0 OR MIT (LICENSES/parse-net-APACHE, LICENSES/parse-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
-src/grammar.rs retains token and field grammar tests. Host and Origin
+src/opening/grammar.rs retains token and field grammar tests. Host and Origin
 parsing and their tests moved to straumr-http-core.

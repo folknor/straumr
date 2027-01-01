@@ -13,8 +13,8 @@ use std::{future::poll_fn, io, pin::Pin, sync::Arc};
 
 use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, ClientOpening, Clock, Connection, Cutoff, DialError, Error,
-    HeadReadError, Keepalive, Message, blocking, tokio as ws,
+    AcceptPolicy, ClientHandshake, ClientOpening, Clock, Connection, ConnectionOptions, Cutoff,
+    DialError, Error, Fed, Keepalive, Message, ServerOpening, blocking, tokio as ws,
 };
 
 use crate::{
@@ -124,7 +124,7 @@ fn keepalive() -> Keepalive {
 
 fn options() -> straumr_ws::ClientOptions {
     ClientHandshake::template()
-        .with_keepalive(keepalive())
+        .with_connection(ConnectionOptions::new().with_keepalive(keepalive()))
         .with_entropy(straumr_ws::entropy::entropy_source(|bytes| {
             bytes.fill(0);
             Ok(())
@@ -132,11 +132,12 @@ fn options() -> straumr_ws::ClientOptions {
 }
 
 fn handshake() -> ClientHandshake {
-    ClientHandshake::with_nonce([0; 16]).with_keepalive(keepalive())
+    ClientHandshake::with_nonce([0; 16])
+        .with_connection(ConnectionOptions::new().with_keepalive(keepalive()))
 }
 
 fn policy() -> AcceptPolicy {
-    AcceptPolicy::new().with_keepalive(keepalive())
+    AcceptPolicy::new().with_connection(ConnectionOptions::new().with_keepalive(keepalive()))
 }
 
 /// What the bytes say, one after the other: with how many of them it is settled, how, what has to
@@ -149,29 +150,29 @@ struct Reference {
 
 fn reference(accepts: bool, bytes: &[u8]) -> Reference {
     if accepts {
-        let mut acceptor = straumr_ws::Acceptor::with_policy(policy());
-        for n in 1..=bytes.len() {
-            match acceptor.accept(&bytes[..n]) {
-                Ok(None) => {}
-                Ok(Some(accepted)) => {
-                    return Reference {
-                        settled: Some((n, Out::Opened)),
-                        output: accepted.response,
-                        connection: Some(accepted.connection),
-                    };
+        let mut opening = ServerOpening::new();
+        for (at, byte) in bytes.iter().enumerate() {
+            let accepted = match opening.feed(std::slice::from_ref(byte)) {
+                Ok(Fed::More(more)) => {
+                    opening = more;
+                    continue;
                 }
-                Err(HeadReadError::Accepted) => unreachable!("first acceptance ends the loop"),
-                Err(HeadReadError::BufferShrank) => unreachable!("it only grows"),
-                Err(HeadReadError::Rejected(refused)) => {
+                Ok(Fed::Done(requested)) => requested.accept(&policy()),
+                Err(refused) => Err(refused),
+            };
+            let (out, output, connection) = match accepted {
+                Ok(accepted) => (Out::Opened, accepted.response, Some(accepted.connection)),
+                Err(refused) => {
                     let mut output = Vec::new();
                     refused.write_response(&mut output);
-                    return Reference {
-                        settled: Some((n, Out::Request)),
-                        output,
-                        connection: None,
-                    };
+                    (Out::Request, output, None)
                 }
-            }
+            };
+            return Reference {
+                settled: Some((at + 1, out)),
+                output,
+                connection,
+            };
         }
         return Reference {
             settled: None,
@@ -186,10 +187,13 @@ fn reference(accepts: bool, bytes: &[u8]) -> Reference {
     .unwrap();
     let output = opening.request().to_vec();
     for (at, byte) in bytes.iter().enumerate() {
-        let (out, connection) = match opening.feed(&[*byte]) {
-            Ok(None) => continue,
-            Ok(Some(opened)) => (Out::Opened, Some(opened.connection)),
-            Err(error) => (opened::<()>(Err(error)).unwrap_err(), None),
+        let (out, connection) = match opening.feed(std::slice::from_ref(byte)) {
+            Ok(Fed::More(more)) => {
+                opening = more;
+                continue;
+            }
+            Ok(Fed::Done(opened)) => (Out::Opened, Some(opened.connection)),
+            Err(error) => (opened::<()>(Err(error.into())).unwrap_err(), None),
         };
         return Reference {
             settled: Some((at + 1, out)),
@@ -613,13 +617,23 @@ fn openings(data: &[u8], marks: &mut Marks) {
                 &Cutoff::after(shared(), straumr_base::time::Timeout::Off),
             );
             let opened = opened(match mode {
-                Mode::TimedConnect if until => {
-                    blocking::connect_until(stream, HOST, "/", &options(), end).map(|(ws, _)| ws)
+                Mode::TimedConnect if until => blocking::connect_until(
+                    stream,
+                    straumr_ws::Destination::new(HOST, "/").unwrap(),
+                    &options(),
+                    end,
+                )
+                .map(|(ws, _)| ws),
+                Mode::TimedConnect => blocking::connect_with(
+                    stream,
+                    straumr_ws::Destination::new(HOST, "/").unwrap(),
+                    &options(),
+                )
+                .map(|(ws, _)| ws),
+                _ if until => {
+                    blocking::accept_until(stream, straumr_ws::ServerOpening::new(), &policy(), end)
+                        .map(|(ws, _)| ws)
                 }
-                Mode::TimedConnect => {
-                    blocking::connect_with(stream, HOST, "/", &options()).map(|(ws, _)| ws)
-                }
-                _ if until => blocking::accept_until(stream, &policy(), end).map(|(ws, _)| ws),
                 _ => blocking::accept_with(stream, &policy()).map(|(ws, _)| ws),
             });
             futures_lite::future::block_on(done(&line, opened))
@@ -628,8 +642,12 @@ fn openings(data: &[u8], marks: &mut Marks) {
             if mode == Mode::Over {
                 let stream = Blocking(line.clone());
                 let end = &Cutoff::after(shared(), straumr_base::time::Timeout::Off);
-                let over =
-                    blocking::connect_until(blocking::Untimed(stream), HOST, "/", &options(), end);
+                let over = blocking::connect_until(
+                    blocking::Untimed(stream),
+                    straumr_ws::Destination::new(HOST, "/").unwrap(),
+                    &options(),
+                    end,
+                );
                 return done(&line, opened(over).map(|(ws, _)| ws)).await;
             }
             let dialer = drivers::dialer(line.clone(), false, shared())
@@ -647,11 +665,23 @@ fn openings(data: &[u8], marks: &mut Marks) {
                 match mode {
                     Mode::Connect => {
                         let stream = line.clone();
-                        let work = ws::connect_until(stream, HOST, "/", &options(), &cutoff).await;
+                        let work = ws::connect_until(
+                            stream,
+                            straumr_ws::Destination::new(HOST, "/").unwrap(),
+                            &options(),
+                            &cutoff,
+                        )
+                        .await;
                         done(&line, opened(work).map(|(ws, _)| ws)).await
                     }
                     Mode::Accept => {
-                        let work = ws::accept_until(line.clone(), &policy(), &cutoff).await;
+                        let work = ws::accept_until(
+                            line.clone(),
+                            straumr_ws::ServerOpening::new(),
+                            &policy(),
+                            &cutoff,
+                        )
+                        .await;
                         done(&line, opened(work).map(|(ws, _)| ws)).await
                     }
                     _ => {

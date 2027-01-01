@@ -1,0 +1,77 @@
+//! What a script may be given in place of what this host says.
+use std::{net::IpAddr, sync::Arc};
+use straumr_base::time::Cutoff;
+pub use straumr_host::dns::Unresolved as PacNameFailure;
+
+/// The addresses of a name. None are there if it does not exist.
+pub(crate) type Resolve = dyn Fn(&str) -> Result<Vec<IpAddr>, PacNameFailure> + Send + Sync;
+type Probe = dyn Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync;
+pub(crate) type HostName = dyn Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync;
+
+/// External inputs of portable scripts. Defaults consult the host. Fetch
+/// lookups are separate from the DNS answers visible to JavaScript.
+#[derive(Clone, Default)]
+pub struct PacInputs {
+    pub(crate) dates: Option<Arc<DateSources>>,
+    pub(crate) dns: Option<Arc<Resolve>>,
+    pub(crate) probe: Option<Arc<Probe>>,
+    pub(crate) host: Option<Arc<HostName>>,
+    pub(crate) fetch: Option<Arc<dyn straumr_dial::Resolver>>,
+}
+impl std::fmt::Debug for PacInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacInputs")
+            .field("dates", &self.dates.is_some())
+            .field("dns", &self.dns.is_some())
+            .field("probe", &self.probe.is_some())
+            .field("host", &self.host.is_some())
+            .field("fetch", &self.fetch.is_some())
+            .finish()
+    }
+}
+impl PacInputs {
+    /// Unix milliseconds and offset east of UTC in seconds at Unix seconds.
+    pub fn dates(
+        mut self,
+        millis: impl Fn() -> i64 + Send + Sync + 'static,
+        offset: impl Fn(i64) -> i32 + Send + Sync + 'static,
+    ) -> Self {
+        self.dates = Some(Arc::new(DateSources {
+            millis: Box::new(millis),
+            offset: Box::new(offset),
+        }));
+        self
+    }
+    pub fn dns(
+        mut self,
+        lookup: impl Fn(&str) -> Result<Vec<IpAddr>, PacNameFailure> + Send + Sync + 'static,
+    ) -> Self {
+        self.dns = Some(Arc::new(lookup));
+        self
+    }
+    /// Choose the source for the supplied probe destination, without sending traffic.
+    pub fn probe(
+        mut self,
+        probe: impl Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync + 'static,
+    ) -> Self {
+        self.probe = Some(Arc::new(probe));
+        self
+    }
+    /// Qualified local name for domain discovery after the lease search.
+    pub fn hostname(
+        mut self,
+        host: impl Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.host = Some(Arc::new(host));
+        self
+    }
+    pub fn fetch_resolver(mut self, resolver: Arc<dyn straumr_dial::Resolver>) -> Self {
+        self.fetch = Some(resolver);
+        self
+    }
+}
+
+pub(crate) struct DateSources {
+    pub(crate) millis: Box<dyn Fn() -> i64 + Send + Sync>,
+    pub(crate) offset: Box<dyn Fn(i64) -> i32 + Send + Sync>,
+}

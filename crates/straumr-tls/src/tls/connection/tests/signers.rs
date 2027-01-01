@@ -47,6 +47,8 @@ enum Does {
     PanicsOnResume,
     PanicsOnReadiness,
     PanicsOnDrop,
+    PanicsOnResumeAndDrop,
+    PanicsAs(&'static str),
 }
 
 struct Device {
@@ -69,6 +71,8 @@ impl HandshakeSigner for Device {
             Does::PanicsOnStart => panic!("start"),
             Does::Refuses(error) => Err(error.clone()),
             Does::PanicsOnDrop => Ok(Box::new(Brittle)),
+            Does::PanicsAs(name) => Ok(Box::new(Named(name, Arc::clone(&self.asked)))),
+            Does::PanicsOnResumeAndDrop => Ok(Box::new(Hopeless(Brittle))),
             does => Ok(Box::new(Op(does.clone()))),
         }
     }
@@ -431,6 +435,130 @@ impl Drop for Brittle {
 
 impl crate::tls::KeyLog for Brittle {
     fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
+}
+
+/// It panics when it is asked, and once more as it goes.
+struct Hopeless(Brittle);
+impl SignOp for Hopeless {
+    fn resume(&mut self) -> Result<SignProgress, crate::tls::SignerFailure> {
+        panic!("resume")
+    }
+}
+
+/// It counts that it goes, and panics there with its name.
+struct Named(&'static str, Arc<AtomicUsize>);
+impl Drop for Named {
+    fn drop(&mut self) {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        std::panic::panic_any(self.0);
+    }
+}
+impl SignOp for Named {
+    fn resume(&mut self) -> Result<SignProgress, crate::tls::SignerFailure> {
+        Ok(SignProgress::Pending)
+    }
+}
+impl crate::tls::KeyLog for Named {
+    fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
+}
+
+/// Two panics at a time would end the process. The first is the one that goes on, and the
+/// connection has ended by then.
+#[test]
+fn of_several_panics_of_the_application_the_first_goes_on() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for at_server in [true, false] {
+        let (identity, _) = device(Does::PanicsOnResumeAndDrop);
+        let (mut conn, _) = suspended(identity, at_server);
+        let panic = catch_unwind(AssertUnwindSafe(|| conn.drive()))
+            .err()
+            .unwrap();
+        assert_eq!(panic.downcast_ref(), Some(&"resume"));
+        assert!(!conn.session.is_live());
+    }
+
+    // The engine has the key log, whose panic comes before that of the operation.
+    for dropped in [false, true] {
+        let (identity, asked) = device(Does::PanicsAs("the operation"));
+        let logs = Arc::new(AtomicUsize::new(0));
+        let log = Named("the key log", Arc::clone(&logs));
+        let (_, mut server) = greeted_logged(identity, true, Some(Arc::new(log)));
+        assert!(matches!(server.drive(), Ok(Step::WantSigner(None))));
+        let first = |end: std::thread::Result<()>| {
+            assert_eq!(end.unwrap_err().downcast_ref(), Some(&"the key log"));
+            // The device was asked once, and its operation went once.
+            assert_eq!(asked.load(Ordering::Relaxed), 2);
+            assert_eq!(logs.load(Ordering::Relaxed), 1);
+        };
+        if dropped {
+            first(catch_unwind(AssertUnwindSafe(|| drop(server))));
+            continue;
+        }
+        let queued = server.pending_output();
+        let end = || server.abort(AlertDescription::InternalError);
+        first(catch_unwind(AssertUnwindSafe(end)));
+        assert!(!server.session.is_live());
+        let alert = AlertOutcome::Queued(AlertDescription::InternalError);
+        assert_eq!(server.fatal_alert_outcome(), alert);
+        assert!(server.pending_output() > queued);
+    }
+
+    // A connection that goes while the thread unwinds adds nothing to that.
+    let (identity, _) = device(Does::PanicsOnDrop);
+    let (mut conn, _) = suspended(identity, true);
+    assert!(matches!(conn.drive(), Ok(Step::WantSigner(None))));
+    let panic = catch_unwind(AssertUnwindSafe(move || {
+        let _conn = conn;
+        panic!("another")
+    }));
+    assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"another"));
+}
+
+/// The device is there until its last operation has gone, which may have to tell it.
+#[test]
+fn an_operation_goes_before_its_signer() {
+    struct Owner(Arc<AtomicUsize>);
+    struct Prompt(alloc::sync::Weak<Owner>, Arc<AtomicUsize>);
+    impl HandshakeSigner for Arc<Owner> {
+        fn schemes(&self) -> Vec<SignatureScheme> {
+            vec![SCHEME]
+        }
+        fn start_sign(
+            &self,
+            _: SignatureScheme,
+            _: &[u8],
+            _: &dyn EntropySource,
+        ) -> Result<Box<dyn SignOp>, SignerFailure> {
+            Ok(Box::new(Prompt(Arc::downgrade(self), Arc::clone(&self.0))))
+        }
+    }
+    impl SignOp for Prompt {
+        fn resume(&mut self) -> Result<SignProgress, SignerFailure> {
+            Ok(SignProgress::Pending)
+        }
+    }
+    impl Drop for Prompt {
+        fn drop(&mut self) {
+            let there = usize::from(self.0.upgrade().is_some());
+            self.1.fetch_add(there, Ordering::Relaxed);
+        }
+    }
+    let ends: [fn(Connection); 4] = [
+        drop,
+        |mut conn| conn.forget(),
+        |mut conn| conn.abort_with_alert(AlertDescription::InternalError),
+        |mut conn| conn.close().unwrap(),
+    ];
+    for end in ends {
+        let told = Arc::new(AtomicUsize::new(0));
+        let owner = Arc::new(Arc::new(Owner(Arc::clone(&told))));
+        let identity = Identity::with_signer(vec![leaf()], owner).unwrap();
+        // The connection is all that has the device by now.
+        let (mut conn, _) = suspended(identity, true);
+        assert!(matches!(conn.drive(), Ok(Step::WantSigner(None))));
+        end(conn);
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+    }
 }
 
 /// The other way round: no operation is left in a connection whose engine panics as it goes.

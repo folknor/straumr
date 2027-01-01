@@ -10,14 +10,14 @@ const ROUNDS: usize = 40;
 struct Peers {
     /// The most connections of the client at a time.
     most: usize,
-    choices: Lock<Stream>,
+    choices: std::sync::Mutex<Stream>,
     live: Arc<AtomicUsize>,
-    peers: Lock<Vec<DuplexStream>>,
+    peers: std::sync::Mutex<Vec<DuplexStream>>,
 }
 impl Connector for Peers {
     fn connect(&self, _: Target) -> Connect<'_> {
         let (steps, way) = {
-            let mut choices = self.choices.lock();
+            let mut choices = self.choices.lock().unwrap();
             (choices.index(6), choices.index(8))
         };
         Box::pin(async move {
@@ -30,7 +30,7 @@ impl Connector for Peers {
             let before = self.live.fetch_add(1, SeqCst);
             assert!(before < self.most, "more sockets than there may be");
             let (io, peer) = tokio::io::duplex(4096);
-            self.peers.lock().push(peer);
+            self.peers.lock().unwrap().push(peer);
             let live = Arc::clone(&self.live);
             let io = Io {
                 inner: io.compat(),
@@ -51,7 +51,7 @@ impl Connector for Peers {
 async fn call(client: &Client, peers: &Peers, choices: &mut Stream) {
     // A server closes one of its connections, whoever is on it.
     let closes = choices.index(4) == 0;
-    drop(closes.then(|| peers.peers.lock().pop()));
+    drop(closes.then(|| peers.peers.lock().unwrap().pop()));
     let host = ["a.test", "b.test"][choices.index(2)];
     let after = (choices.index(8) == 0).then(|| client.pool.lost());
     let mut caller = acquiring(client.clone(), host, after, Timeout::Off);
@@ -110,9 +110,9 @@ fn crowd(streams: u32, per_host: usize, most: usize) {
     let live = Arc::<AtomicUsize>::default();
     let peers = Arc::new(Peers {
         most,
-        choices: Lock::new(Stream::seeded(1)),
+        choices: std::sync::Mutex::new(Stream::seeded(1)),
         live: Arc::clone(&live),
-        peers: Lock::default(),
+        peers: std::sync::Mutex::default(),
     });
     let mut cfg = Config {
         connector: Arc::<Peers>::clone(&peers),

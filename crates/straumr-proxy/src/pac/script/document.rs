@@ -1,11 +1,10 @@
 //! Direct document transport for PAC. No resolver or proxy connector is constructed.
 use super::{Runtime, limits};
-use crate::{
-    FileFailure, PacFetchFailure, TlsPolicy,
-    work::aside::{aside, bounded::read_within},
-};
+use crate::error::{FileFailure, PacFetchFailure};
+use crate::work::aside::{aside, bounded::read_within};
 use std::sync::Arc;
 use straumr_base::time::Cutoff;
+use straumr_dial::TlsPolicy;
 
 // File reads retain their permit even if the lookup gives up.
 static FILE_READS: straumr_base::Capacity = straumr_base::Capacity::new(limits::fetch::READERS);
@@ -101,12 +100,12 @@ fn judge(error: impl Into<ResponseFailure>) -> FetchFailure {
 /// Nothing interrupts the read of a file whose server is gone, or of a pipe that
 /// nobody writes to, so it runs on a thread that may be left behind.
 fn read_file(
-    path: Arc<crate::pac::input::FilePath>,
+    path: Arc<crate::pac_source::FilePath>,
     budget: &Cutoff,
 ) -> Result<Vec<u8>, FileFailure> {
     let end = budget.clone();
     let mut bytes = aside(budget, &FILE_READS, move |_slot| {
-        let file = std::fs::File::open(&path.0).map_err(FileFailure::Open)?;
+        let file = std::fs::File::open(path.path()).map_err(FileFailure::Open)?;
         Ok::<_, FileFailure>(read_within(file, limits::SCRIPT_BYTES, &end)?)
     })??;
     Ok(std::mem::take(&mut *bytes))
@@ -118,7 +117,7 @@ fn read_file(
 /// broken decides if traffic may go past it, and that is judged here from what the connections
 /// did. A script that it has got itself it can give as text.
 pub(super) fn fetch(
-    location: &crate::ScriptLocation,
+    location: &crate::pac_source::ScriptLocation,
     budget: &Cutoff,
     tls: &TlsPolicy,
     runtime: &Runtime,

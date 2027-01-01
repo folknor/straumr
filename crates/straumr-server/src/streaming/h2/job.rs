@@ -5,7 +5,8 @@ use crate::{
     BodyError, Cancelled, HandoffRefused,
     exchange::BLOCK,
     failure::Failed,
-    streaming::upload::{UploadFailure, UploadState},
+    reports::UploadFailure,
+    streaming::upload::UploadState,
     streaming::{
         Config, Reader, Reply, Service, Whose,
         blocks::{Block, Blocks, LastBlock},

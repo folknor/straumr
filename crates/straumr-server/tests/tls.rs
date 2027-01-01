@@ -61,7 +61,7 @@ type Finish = fn(
 type ContextAnswer = Decision<Finish>;
 
 fn identity() -> Identity {
-    Identity::self_signed(&["localhost", "::1"]).unwrap()
+    Identity::self_signed_loopback(&["localhost", "::1"]).unwrap()
 }
 
 fn describe(info: Option<&Info>) -> String {
@@ -768,7 +768,7 @@ fn waiting_for_a_slot() {
         let id = identity();
         let clock = HandClock::new();
         let acceptor = Acceptor::new(id.clone()).unwrap();
-        let (server, events, stats) = timed(Some(&clock), kind, acceptor, budget, 1);
+        let (server, events, stats) = timed(Some(&clock), kind, acceptor.clone(), budget, 1);
         let holder = connect(server.addr, trust(&id)).unwrap();
         eventually("the server's end of the handshake", || {
             let id = stats.server().expect("a running server has an identity");
@@ -779,8 +779,11 @@ fn waiting_for_a_slot() {
         let waiting = tcp(server.addr);
         until_one_waits(server.addr, &events);
         clock.advance(budget * 2);
+        // It gets the certificate that is there as it begins, not that of its arrival.
+        let renewed = identity();
+        acceptor.set_identity(renewed.clone()).unwrap();
         drop(holder);
-        let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
+        let client = Connection::client(&trust(&renewed).build().unwrap()).unwrap();
         ask(&mut TlsStream::new(waiting, client).unwrap());
         server.finish();
     }
@@ -1042,7 +1045,7 @@ fn identities_and_configuration() {
     }
     let other = refused(&[b"http/1.1", b"other"]);
     assert_eq!(other, Some(InvalidSetting::UnknownProtocol));
-    assert!(Identity::self_signed(&["not a name"]).is_err());
+    assert!(Identity::self_signed_loopback(&["not a name"]).is_err());
 }
 
 /// What a driver would not speak is never agreed on, whoever makes the handshake.

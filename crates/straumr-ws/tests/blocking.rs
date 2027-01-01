@@ -10,8 +10,8 @@ use std::{
 
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, Keepalive, Message, OriginPolicy,
-    OwnedCloseFrame, RequestRefusal, WsError,
+    AcceptPolicy, ClientHandshake, CloseCode, Connection, ConnectionOptions, Error, Keepalive,
+    Message, OriginPolicy, OwnedCloseFrame, RequestRefusal, WsError,
     blocking::{self, TimedSocket},
 };
 
@@ -42,7 +42,12 @@ fn test_blocking_echo_round_trip_and_close() {
     let hs = ClientHandshake::template()
         .with_origin(&format!("http://{addr}"))
         .unwrap();
-    let (mut ws, protocol) = blocking::connect_with(stream, &addr, "/echo", &hs).unwrap();
+    let (mut ws, protocol) = blocking::connect_with(
+        stream,
+        straumr_ws::Destination::new(&addr, "/echo").unwrap(),
+        &hs,
+    )
+    .unwrap();
     assert_eq!(protocol, None);
     ws.send_text("hello").unwrap();
     assert_eq!(ws.read().unwrap(), Message::from("hello"));
@@ -81,7 +86,12 @@ fn test_blocking_foreign_origin_refused_403() {
     let hs = ClientHandshake::template()
         .with_origin("https://evil.example")
         .unwrap();
-    let e = blocking::connect_with(stream, &addr, "/", &hs).unwrap_err();
+    let e = blocking::connect_with(
+        stream,
+        straumr_ws::Destination::new(&addr, "/").unwrap(),
+        &hs,
+    )
+    .unwrap_err();
     assert!(
         matches!(e, Error::Refused(ref reply) if reply.status() == 403),
         "{e}"
@@ -113,7 +123,12 @@ fn test_blocking_policy_selects_protocol() {
         .unwrap()
         .with_header("authorization", b"Bearer t")
         .unwrap();
-    let (_ws, protocol) = blocking::connect_with(stream, &addr, "/rpc?x=1", &hs).unwrap();
+    let (_ws, protocol) = blocking::connect_with(
+        stream,
+        straumr_ws::Destination::new(&addr, "/rpc?x=1").unwrap(),
+        &hs,
+    )
+    .unwrap();
     assert_eq!(protocol.as_deref(), Some("rpc.v2"));
     assert_eq!(
         straumr_test_support::joined("the server", straumr_test_support::patience(), server),
@@ -126,8 +141,11 @@ fn test_blocking_idle_timeout_through_read_timeout() {
     let (l, addr) = listener();
     let server = thread::spawn(move || {
         let stream = TimedSocket::new(l.accept().unwrap().0).unwrap();
-        let policy = AcceptPolicy::new()
-            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_millis(150)));
+        let policy =
+            AcceptPolicy::new()
+                .with_connection(ConnectionOptions::new().with_keepalive(
+                    Keepalive::new().with_idle_timeout(Duration::from_millis(150)),
+                ));
         let (mut ws, _) = blocking::accept_with(stream, &policy).unwrap();
         // Not before the client's request has come, however long that takes.
         ws.get_mut()
@@ -142,7 +160,8 @@ fn test_blocking_idle_timeout_through_read_timeout() {
         }
     });
     let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
-    let mut ws = blocking::connect(stream, &addr, "/").unwrap();
+    let mut ws =
+        blocking::connect(stream, straumr_ws::Destination::new(&addr, "/").unwrap()).unwrap();
     // Say nothing; the server gives up and sends 1001.
     let got = straumr_test_support::joined("the server", straumr_test_support::patience(), server);
     assert!(

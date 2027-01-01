@@ -1,5 +1,5 @@
 use super::{
-    NoValue, Refusal, Upgraded, Values, blocking,
+    MetadataOnly, NoValue, Refusal, SettledErrorTooLarge, Upgraded, Values, blocking,
     blocks::Owed,
     chunks::Chunks,
     filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work},
@@ -262,38 +262,6 @@ impl ReplyBody {
         }
     }
 }
-
-/// A length supplied for HEAD or 304 cannot provide representation bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MetadataOnly;
-impl std::fmt::Display for MetadataOnly {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("only a representation length was supplied")
-    }
-}
-impl std::error::Error for MetadataOnly
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-}
-impl straumr_base::QuotesNobody for MetadataOnly {}
-
-/// A filtered upload error exceeded the settlement limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettledErrorTooLarge;
-impl std::fmt::Display for SettledErrorTooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("filtered upload error exceeds the settlement limit")
-    }
-}
-impl std::error::Error for SettledErrorTooLarge
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-}
-impl straumr_base::QuotesNobody for SettledErrorTooLarge {}
 
 /// What went wrong with a request, beside the reply that came of it.
 #[derive(Default)]
@@ -586,7 +554,7 @@ impl Reply {
     pub(crate) fn for_method(&mut self, method: &Method) {
         match &self.body {
             ReplyBody::Promised(_) if *method != Method::HEAD && self.response.status() != 304 => {
-                self.replace(crate::invalid_response());
+                self.replace(crate::exchange::invalid_response());
                 self.trouble().error =
                     Some(io::Error::new(io::ErrorKind::InvalidInput, MetadataOnly));
             }

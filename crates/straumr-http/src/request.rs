@@ -1,8 +1,9 @@
 use super::*;
 use crate::error::Unbuilt;
 use bytes::Bytes;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use straumr_base::base64;
+use straumr_base::time::UnixTime;
 use straumr_base::wipe::Zeroizing;
 
 pub use straumr_http_core::HeaderInput;
@@ -303,14 +304,12 @@ pub(crate) fn singleton(headers: &HeaderMap, name: HeaderName) -> Singleton<'_> 
 pub enum RetryAfterError {
     Repeated,
     Invalid,
-    UnrepresentableDate,
 }
 impl std::fmt::Display for RetryAfterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Repeated => "multiple Retry-After fields",
             Self::Invalid => "invalid Retry-After value",
-            Self::UnrepresentableDate => "Retry-After date outside the system clock range",
         })
     }
 }
@@ -322,10 +321,11 @@ where
 }
 impl straumr_base::QuotesNobody for RetryAfterError {}
 
-/// The suggested wait, with `Ok(None)` only when no field was supplied.
+/// The suggested wait, with `Ok(None)` only when no field was supplied. `now` can be a
+/// [`SystemTime`](std::time::SystemTime).
 pub fn retry_after(
     headers: &HeaderMap,
-    now: SystemTime,
+    now: impl Into<UnixTime>,
 ) -> std::result::Result<Option<Duration>, RetryAfterError> {
     let value = match singleton(headers, RETRY_AFTER) {
         Singleton::Missing => return Ok(None),
@@ -334,17 +334,11 @@ pub fn retry_after(
     };
     let s = value.to_str().map_err(|_| RetryAfterError::Invalid)?;
     use straumr_http_core::RetryAfter;
-    let unix = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+    let now = now.into();
     Ok(Some(
-        match RetryAfter::parse(s, unix).ok_or(RetryAfterError::Invalid)? {
+        match RetryAfter::parse(s, now.second()).ok_or(RetryAfterError::Invalid)? {
             RetryAfter::DelaySeconds(delay) => Duration::from_secs(delay),
-            RetryAfter::UnixSeconds(when) => std::time::UNIX_EPOCH
-                .checked_add(Duration::from_secs(when))
-                .ok_or(RetryAfterError::UnrepresentableDate)?
-                .duration_since(now)
-                .unwrap_or_default(),
+            RetryAfter::At(when) => UnixTime::from(when).since(now).unwrap_or_default(),
         },
     ))
 }
@@ -426,10 +420,20 @@ mod tests {
     #[test]
     fn retry_delay_needs_one_usable_value() {
         let mut fields = HeaderMap::new();
-        let delay = |h: &HeaderMap| retry_after(h, SystemTime::UNIX_EPOCH);
+        let delay = |h: &HeaderMap| {
+            retry_after(
+                h,
+                std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(750),
+            )
+        };
         assert_eq!(delay(&fields), Ok(None));
         fields.insert(RETRY_AFTER, HeaderValue::from_static("1"));
         assert_eq!(delay(&fields), Ok(Some(Duration::from_secs(1))));
+        let date = HeaderValue::from_static("Thu, 01 Jan 1970 00:00:01 GMT");
+        assert_eq!(
+            delay(&HeaderMap::from_iter([(RETRY_AFTER, date)])),
+            Ok(Some(Duration::from_millis(250)))
+        );
         for other in ["1", "2"] {
             let mut pair = fields.clone();
             pair.append(RETRY_AFTER, other.parse().unwrap());

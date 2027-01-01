@@ -14,7 +14,7 @@
 //! its error and cannot know what that means: the same rules hold for what a peer
 //! sent and for what the application is about to send. Whoever drives an engine
 //! knows, and decides what to report. An error has its cause in `source()`:
-//! [`WithCauses`] prints both, as it does for any error.
+//! [`WithCauses`] prints both, as it does for any error, and [`OperatorError`] is for a log.
 //!
 //! ```
 //! use straumr_http_core::{Response, h1::{ServerConn, ServerEvent}};
@@ -76,7 +76,7 @@ mod tuning;
 
 /// Bytes that several owners share, see [`Response::body`].
 pub use bytes::Bytes;
-pub use straumr_base::WithCauses;
+pub use straumr_base::{OperatorError, WithCauses};
 
 pub use coding::ContentCoding;
 pub use date::{DateCache, HttpDate, RetryAfter};

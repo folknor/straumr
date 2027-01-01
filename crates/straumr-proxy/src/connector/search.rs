@@ -11,20 +11,22 @@
 //!
 //! At most one attempt still has its turn, and it is the one that began last.
 use super::{
-    Candidate, Connected, ProxyConnector, Reached, Service, Tunnel,
-    attempt::{Attempt, AttemptProgress, Ended, Judged, Plan, Share},
+    Connected, ProxyConnector, Tunnel,
+    attempt::{AttemptProgress, Ended, Judged, RouteAttempt, RoutePlan, Share},
+    choice::{Choice, RouteCandidate},
     job::{self, Rest},
     report::SelectionFailure,
-    verdict::{Evidence, Reach, Standing, told},
+    service::{Reached, Service},
+    verdict::{Asked, Evidence, Reach, Standing, told},
+    way::Way,
 };
+use crate::down::{DownList, Mark, Reader};
+use crate::error::{ConnectError, FailedRoute, RouteError as Error};
 use crate::model::ProxyRoute;
+use crate::network::Means;
+use crate::proxy::{Proxy, Route};
+use crate::target::Target;
 use crate::telemetry::Event;
-use crate::{
-    ConnectError, FailedRoute, Proxy, Route, RouteError as Error, Target,
-    connector::network::Means,
-    down::{DownList, Mark, Reader},
-    route::Way,
-};
 use std::{
     future::poll_fn,
     sync::Arc,
@@ -39,8 +41,8 @@ use policy::{Allocation, Policy};
 /// Only remembered refusals are known before dialing. Stop at the first
 /// candidate whose outcome would depend on a peer.
 pub(super) fn check(
-    order: Vec<Candidate<'_>>,
-    blocked: impl Fn(&super::Choice, &Proxy) -> Option<Error>,
+    order: Vec<RouteCandidate<'_>>,
+    blocked: impl Fn(&Choice, &Proxy) -> Option<Error>,
 ) -> Result<(), ConnectError> {
     let mut policy = Policy::new(order);
     while let Some((start, candidate)) = policy.next() {
@@ -91,10 +93,10 @@ struct Running<'a, F: Service> {
     /// Which one it was to begin.
     order: Start,
     /// Of its route.
-    candidate: Candidate<'a>,
+    candidate: RouteCandidate<'a>,
     place: ProxyRoute,
     begun: straumr_base::time::Reading,
-    attempt: Arc<Attempt>,
+    attempt: Arc<RouteAttempt>,
     /// `None` for a direct connection.
     proxy: Option<Arc<AttemptProgress>>,
     /// Others can poll it too. What comes of it is judged here alone.
@@ -156,7 +158,7 @@ pub(super) struct Search<'a, F: Service> {
     connector: &'a ProxyConnector,
     target: &'a Target,
     means: &'a Means,
-    plan: &'a Plan,
+    plan: &'a RoutePlan,
     /// Of the network that this began on, also if there is another one before the end.
     down: DownList,
     reader: Reader,
@@ -170,9 +172,9 @@ impl<'a, F: Service> Search<'a, F> {
         connector: &'a ProxyConnector,
         target: &'a Target,
         means: &'a Means,
-        plan: &'a Plan,
+        plan: &'a RoutePlan,
         (down, reader): (DownList, Reader),
-        order: Vec<Candidate<'a>>,
+        order: Vec<RouteCandidate<'a>>,
     ) -> Self {
         Self {
             connector,
@@ -254,12 +256,13 @@ impl<'a, F: Service> Search<'a, F> {
         };
         let place = candidate.place(self.means.context.connection());
         let first = match candidate.route {
-            Route::Direct => {
-                crate::RouteStep::Dial(crate::DialTarget::Origin, crate::DialStep::Lookup)
-            }
-            Route::Proxy(_) => crate::RouteStep::Login,
+            Route::Direct => crate::error::RouteStep::Dial(
+                crate::error::DialTarget::Origin,
+                crate::error::DialStep::Lookup,
+            ),
+            Route::Proxy(_) => crate::error::RouteStep::Login,
         };
-        let attempt = Arc::new(Attempt::new(plan, first));
+        let attempt = Arc::new(RouteAttempt::new(plan, first));
         let current = Arc::clone(&attempt);
         // All that the work needs is its own: others can have it while nobody polls this.
         let (connector, means) = (self.connector.clone(), self.means.clone());
@@ -378,7 +381,7 @@ impl<'a, F: Service> Search<'a, F> {
             error,
             standing
                 .refusal
-                .map(|reply| crate::HandshakeError::Socks(reply).into()),
+                .map(|reply| crate::error::HandshakeError::Socks(reply).into()),
         );
         if last {
             self.policy.decide(index, order, &error);
@@ -441,7 +444,7 @@ impl<'a, F: Service> Search<'a, F> {
                     error,
                     standing
                         .refusal
-                        .map(|reply| crate::HandshakeError::Socks(reply).into()),
+                        .map(|reply| crate::error::HandshakeError::Socks(reply).into()),
                 );
                 over.push(Over {
                     running,
@@ -490,7 +493,7 @@ impl<'a, F: Service> Search<'a, F> {
             });
         }
         if let Some(seen) = &running.proxy
-            && standing.asked == Some(super::attempt::Asked::Tunnel)
+            && standing.asked == Some(Asked::Tunnel)
         {
             seen.down.failed_for(self.target, &seen.proxy);
             if let (Some(waited), Route::Proxy(proxy)) = (unanswered, running.candidate.route) {

@@ -119,7 +119,7 @@ fn the_close_timeout_ends_the_wait_of_a_stream() {
         near.set_nonblocking(true).unwrap();
         let clock = HandClock::new();
         let stream = Stuck {
-            socket: endpoint::Endpoint::Tcp(Arc::new(near), Security::Plain),
+            socket: endpoint::Endpoint::Tcp(Arc::new(near)),
             waits: TransportWaits::default(),
             clock: Arc::clone(&clock),
             tries: Cell::new(0),
@@ -141,7 +141,7 @@ fn without_room<S: straumr_host::stream::BoundedIo>(
     set_write_timeout: fn(&mut S, Timeout, bool),
     close: fn(&mut S) -> io::Result<()>,
 ) {
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
@@ -208,18 +208,14 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
         without_room(
             |acceptor, socket, clock| {
                 socket.set_nonblocking(true).unwrap();
-                let security = Security::Tls(acceptor.clone());
-                let socket = endpoint::Endpoint::Tcp(Arc::new(socket), security);
-                let slot = Arc::new(Slot::register(socket, false, clock.handle()));
+                let inbound = Inbound::Tls(Arc::new(socket), acceptor.clone());
+                let unopened = Unopened::register(inbound, false, clock.handle());
                 let mut config = Config::default();
                 config.transport.clocks.monotonic = Some(clock.handle());
                 let admission = crate::Admission::default();
-                let link = Link::open(
-                    &slot,
-                    admission,
-                    crate::life::Life::attached(&config.transport, clock.time(), &slot),
-                    &config,
-                );
+                let life =
+                    crate::life::Life::attached(&config.transport, clock.time(), unopened.slot());
+                let link = Link::open(unopened, admission, life, &config);
                 let (link, _) = link.map_err(Failed::into_error).unwrap();
                 Stream::new(
                     link,

@@ -1,5 +1,5 @@
 //! One call of a blocking transport, from its first attempt to the error that says why it ended.
-use super::{Own, TransportWaits, Until, Vain, Watch, Way};
+use super::{Own, TransportWaits, Until, Vain, Watch, Way, Woke};
 use crate::stream::Budget;
 use std::{
     io::{self, ErrorKind},
@@ -28,30 +28,10 @@ impl Pacing {
 }
 /// What the sample immediately before an I/O attempt permits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::stream) enum Opportunity {
+enum Opportunity {
     Barred,
     AttemptOnly,
     AttemptAndWait,
-}
-
-impl Opportunity {
-    /// A hard barrier takes precedence over the ordinary last look.
-    /// Unrelated limits cannot authorize an attempt.
-    pub(in crate::stream) fn at(
-        now: straumr_base::time::Reading,
-        end: Deadline,
-        bar: Deadline,
-        may_wait: bool,
-    ) -> Option<Self> {
-        let (barred, expired) = (bar.passed(now)?, end.passed(now)?);
-        Some(if barred {
-            Self::Barred
-        } else if !may_wait || expired {
-            Self::AttemptOnly
-        } else {
-            Self::AttemptAndWait
-        })
-    }
 }
 
 /// What came of an attempt that never waits.
@@ -88,10 +68,9 @@ pub trait Attempts {
     fn attempt(&mut self) -> io::Result<Attempt<Self::Done>>;
 
     /// Waits until the transport may be ready for what the last attempt lacked, or until `end` on its
-    /// clock. It may come back before that. True says that the transport claims to be ready, or that the next
-    /// attempt is to find out what has become of it. What happened since the last attempt
+    /// clock. It may come back before that. What happened since the last attempt
     /// began must end the wait. An error is final, except [`Interrupted`](ErrorKind::Interrupted).
-    fn wait(&mut self, end: Deadline) -> io::Result<bool>;
+    fn wait(&mut self, end: Deadline) -> io::Result<Woke>;
 
     /// Leaves the transport alone, for no more than `length` of the system's time: this is
     /// about a thread that would spin, and a clock that stands still must not hold it.
@@ -126,6 +105,21 @@ struct Limits {
     may_wait: bool,
 }
 
+impl Limits {
+    /// By one sample for both ends. The bar takes precedence over the ordinary last look. `None`
+    /// if `now` is of another clock, which allows nothing.
+    fn opportunity(&self, now: Reading) -> Option<Opportunity> {
+        let (barred, expired) = (self.bar.passed(now)?, self.end.passed(now)?);
+        Some(if barred {
+            Opportunity::Barred
+        } else if !self.may_wait || expired {
+            Opportunity::AttemptOnly
+        } else {
+            Opportunity::AttemptAndWait
+        })
+    }
+}
+
 enum Ended<T> {
     Done(T),
     /// With the last answer of [`Attempts::look`].
@@ -147,7 +141,7 @@ impl TransportWaits {
     /// ```
     /// use std::{io, sync::{Arc, mpsc}, time::Duration};
     /// use straumr_base::time::{Clock, Deadline, Timeout, now};
-    /// use straumr_host::{SystemClock, stream::transport::{Attempt, Attempts, Pacing, TransportWaits, Watch}};
+    /// use straumr_host::{SystemClock, stream::transport::{Attempt, Attempts, Pacing, TransportWaits, Watch, Woke}};
     ///
     /// struct Bytes<'a>(&'a mpsc::Receiver<u8>, Option<u8>);
     /// impl Attempts for Bytes<'_> {
@@ -160,10 +154,10 @@ impl TransportWaits {
     ///             Err(_) => Err(io::ErrorKind::UnexpectedEof.into()),
     ///         }
     ///     }
-    ///     fn wait(&mut self, end: Deadline) -> io::Result<bool> {
+    ///     fn wait(&mut self, end: Deadline) -> io::Result<Woke> {
     ///         let left = end.left(now(&SystemClock)).expect("the clock of the call");
     ///         self.1 = self.0.recv_timeout(left.capped(Duration::from_secs(1))).ok();
-    ///         Ok(self.1.is_some())
+    ///         Ok(if self.1.is_some() { Woke::MaybeReady } else { Woke::NothingSeen })
     ///     }
     ///     fn pause(&mut self, length: Duration) -> io::Result<()> {
     ///         Ok(std::thread::sleep(length))
@@ -274,9 +268,8 @@ fn complete<A: Attempts>(
     let mut turn_over = Ok(());
     loop {
         let outer = steps.look()?;
-        let (end, may_wait) = (limits.end, limits.may_wait);
-        let turn = if [outer, end, limits.bar] == [Deadline::Never; 3] {
-            if may_wait {
+        let turn = if [outer, limits.end, limits.bar] == [Deadline::Never; 3] {
+            if limits.may_wait {
                 Opportunity::AttemptAndWait
             } else {
                 Opportunity::AttemptOnly
@@ -288,7 +281,7 @@ fn complete<A: Attempts>(
                 // It has just passed, and the next look says why.
                 continue;
             }
-            Opportunity::at(now, end, limits.bar, may_wait).expect("one transport clock")
+            limits.opportunity(now).expect("one transport clock")
         };
         if turn == Opportunity::Barred {
             return Ok(Ended::NotNow(outer));
@@ -312,7 +305,7 @@ fn complete<A: Attempts>(
         if turn == Opportunity::AttemptOnly {
             return Ok(Ended::NotNow(outer));
         }
-        let end = end.earlier(outer).expect("one transport clock");
+        let end = limits.end.earlier(outer).expect("one transport clock");
         let left = match end {
             Deadline::Never => Remaining::Unlimited,
             Deadline::At(_) => end.left(now()).expect("one transport clock"),
@@ -325,9 +318,9 @@ fn complete<A: Attempts>(
             steps.pause(left.capped(A::PACING.length()))
         } else {
             let start = steps.measure();
-            steps.wait(end).map(|ready| {
+            steps.wait(end).map(|woke| {
                 let took = steps.measure().saturating_duration_since(start);
-                vain.waited(ready, took.expect("one measure"));
+                vain.waited(woke, took.expect("one measure"));
             })
         };
         match waited {

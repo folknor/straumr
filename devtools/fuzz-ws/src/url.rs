@@ -18,10 +18,9 @@ fn url(data: &[u8], marks: &mut Marks) {
     let written = written.split(['/', '?']).next().unwrap();
     let after = written.rsplit(']').next().unwrap();
     assert!(after.matches(':').count() < 2, "{text}");
-    let scheme = if u.scheme() == straumr_ws::Scheme::Wss {
-        "wss"
-    } else {
-        "ws"
+    let scheme = match u.transport() {
+        straumr_ws::Transport::Tls => "wss",
+        straumr_ws::Transport::Plain => "ws",
     };
     let again = format!("{scheme}://{}{}", u.authority(), u.target());
     assert_eq!(WsUrl::parse(&again), Ok(u.clone()), "{again}");
@@ -33,7 +32,10 @@ fn url(data: &[u8], marks: &mut Marks) {
     }
     let mut request = Vec::new();
     ClientHandshake::with_nonce([0; 16])
-        .write_request(u.authority(), u.target(), &mut request)
+        .write_request(
+            straumr_ws::Destination::new(u.authority(), u.target()).unwrap(),
+            &mut request,
+        )
         .expect("a parsed URL can be requested");
     // A server reads the same, but for a path like an authority.
     match ServerHandshake::from_head(&request) {

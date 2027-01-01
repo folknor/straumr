@@ -16,7 +16,7 @@ use crate::life::{Guard, Life};
 use crate::time::{Budget, Halt, Transfer, Wait};
 use crate::{
     ConnectionError, EventSink, ListenerEvent, Phase, Security, Stopped,
-    admission::{Admitted, Arrival, Change, Door, Drain, Driver, Hall, Origin, Step, Term, Why},
+    admission::{Admitted, Arrival, Before, Door, Drain, Hall, Origin, Step, Term, Tokio},
     events::Counts,
     failure::{Failed, departed},
     goodbye::{self, Closes, Goodbye},
@@ -32,8 +32,8 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use straumr_base::panics::discard;
 use straumr_base::time::{Alarm, Clock};
-use straumr_base::{nothing_locked, panics::discard};
 use straumr_host::{SystemClock, TokioClock};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -41,45 +41,6 @@ use tokio::{
     sync::Notify,
     task::JoinSet,
 };
-
-/// How the tasks of a server are reached.
-#[derive(Default)]
-pub(crate) struct Tokio {
-    /// It keeps a wake that comes while the one who runs the server is busy.
-    changed: Notify,
-}
-impl Driver for Tokio {
-    /// Told once if the connection has to make room.
-    type Holder = Arc<Notify>;
-    type Handle = Arc<Notify>;
-    fn handle(holder: &Arc<Notify>) -> Arc<Notify> {
-        Arc::clone(holder)
-    }
-    type Call = Arc<Notify>;
-    fn wake(
-        holder: &mut Arc<Notify>,
-        _: crate::ConnectionId,
-        why: Why,
-        _: bool,
-    ) -> Option<Arc<Notify>> {
-        match why {
-            // The stop has a token for that, and the server drops the tasks that are left.
-            Why::Stop | Why::Cut => None,
-            Why::Evict => Some(Arc::clone(holder)),
-        }
-    }
-    fn call(&self, wakes: Vec<Arc<Notify>>) {
-        // Of tasks. One that has ended meanwhile is not there to notice.
-        nothing_locked();
-        wakes.iter().for_each(|wake| wake.notify_one());
-    }
-    fn ring(&self, _: Change) {
-        self.changed.notify_one();
-    }
-    fn expired(&self) {
-        self.changed.notify_one();
-    }
-}
 
 #[cfg(test)]
 pub(super) fn evict_idle_connection() {
@@ -142,7 +103,7 @@ impl Owner for Caller {
     }
 }
 
-struct Socket<'a, S, O> {
+struct TaskWire<'a, S, O> {
     stream: S,
     cfg: &'a Config,
     life: Life,
@@ -152,7 +113,7 @@ struct Socket<'a, S, O> {
     owner: O,
     inlet: Inlet,
 }
-impl<S: AsyncRead + AsyncWrite + Unpin, O> Socket<'_, S, O> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O> TaskWire<'_, S, O> {
     /// Wait for input, unless this is for a head and the server ends that.
     async fn input(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
         let head = self.life.reading();
@@ -170,7 +131,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Socket<'_, S, O> {
         }
     }
 }
-impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for TaskWire<'_, S, O> {
     fn has_input(&self, unread: bool) -> bool {
         unread && !self.inlet.eof
     }
@@ -438,7 +399,7 @@ fn poll_write(
         .map(|wrote| straumr_base::Transfer::Write.count(data.len(), wrote))
 }
 
-impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'a, S, O> {
+impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for TaskWire<'a, S, O> {
     type Handoff = O::Handoff;
     type Http2 = &'a Http2;
     fn life(&self) -> &Life {
@@ -560,7 +521,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'a, S, O> 
         self.owner.takes(upgrade)
     }
 }
-impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for Socket<'_, S, O> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for TaskWire<'_, S, O> {
     type Inline = Infallible;
     fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
         Some(Patience::terms(self.cfg))
@@ -630,7 +591,7 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     mut info: ContextInfo,
     host: Host<'a, S, O>,
 ) -> impl Future<Output = Result<Over<S, O>, Failed>> {
-    let wire = Socket {
+    let wire = TaskWire {
         stream,
         cfg,
         stop: host.life.token().stopped(),
@@ -763,8 +724,17 @@ impl Engine {
             .validate_listeners(self.listener, listeners.len())?;
         let clock = own_clock(&mut self.config);
         let config = Arc::new(self.config.clone());
-        let hall = Arc::new(Hall::new(Tokio::default(), Arc::clone(&self.counts)));
-        hall.configure(Arc::clone(&clock), self.admission);
+        let before = Before {
+            counts: Arc::clone(&self.counts),
+            ..Before::default()
+        };
+        let hall = Hall::new(
+            Tokio::default(),
+            Arc::clone(&clock),
+            &self.admission,
+            before,
+        );
+        let hall = Arc::new(hall);
         // They are the application's, and their drop may look at the stop or wait for it.
         let mut shutdown = Box::pin(shutdown);
         let accept = Arc::new(accept);
@@ -807,7 +777,7 @@ impl Engine {
                         () = shutdown.as_mut() => break,
                         _ = tasks.join_next(), if !tasks.is_empty() => continue,
                         _ = poll_fn(|cx| alarm.poll(cx)) => continue,
-                        () = hall.driver.changed.notified() => continue,
+                        () = hall.driver.changed() => continue,
                         // real-time: for the system's sake, and the time of the runtime may be paused.
                         () = async { SystemClock.sleep_until(retry.unwrap_or(wait.now)).await }, if retry.is_some() => continue,
                         (index, result) = next_accept(&door, wait.now) => {
@@ -944,7 +914,7 @@ impl Engine {
                         biased;
                         _ = tasks.join_next(), if !tasks.is_empty() => {}
                         _ = poll_fn(|cx| alarm.poll(cx)) => {}
-                        () = hall.driver.changed.notified() => {}
+                        () = hall.driver.changed() => {}
                     }
                 }
             }

@@ -1,16 +1,18 @@
 //! WPAD candidate ordering and interpretation of named and guessed documents.
-use super::super::{
+use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, load_text};
+use crate::error::{PacFetchFailure, PacUnreachable};
+use crate::pac::script::{
     ENTRY_POINT,
     document::{FetchFailure, decode, fetch},
 };
-use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, load_text};
-use crate::{PacFetchFailure, PacUnreachable, TlsPolicy, pac::wpad};
+use crate::pac::wpad;
 use std::sync::Arc;
 use straumr_base::time::Cutoff;
+use straumr_dial::TlsPolicy;
 /// Somebody said that the script is there: the settings, the application or
 /// the lease of this network.
 pub(super) fn load_named(
-    url: &crate::ScriptLocation,
+    url: &crate::pac_source::ScriptLocation,
     budget: &Cutoff,
     runtime: &Runtime,
     tls: &TlsPolicy,
@@ -46,8 +48,10 @@ pub(in crate::pac::script) fn search(
                 let loaded = match candidate.url() {
                     None => Loaded::failed(Cause::Fetch(PacFetchFailure::Location)),
                     Some(url) => match at {
-                        crate::WpadCandidate::Lease { .. } => load_named(url, budget, runtime, tls),
-                        crate::WpadCandidate::Guess { .. } => {
+                        crate::error::WpadCandidate::Lease { .. } => {
+                            load_named(url, budget, runtime, tls)
+                        }
+                        crate::error::WpadCandidate::Guess { .. } => {
                             load_guessed(url, budget, runtime, tls)
                         }
                     },
@@ -56,8 +60,8 @@ pub(in crate::pac::script) fn search(
             }
         };
         let at = candidate.map(|at| match at {
-            crate::WpadCandidate::Lease { index } => (Stage::LeaseFetch, index),
-            crate::WpadCandidate::Guess { index } => (Stage::GuessFetch, index),
+            crate::error::WpadCandidate::Lease { index } => (Stage::LeaseFetch, index),
+            crate::error::WpadCandidate::Guess { index } => (Stage::GuessFetch, index),
         });
         match &loaded {
             Loaded::Absent => continue,
@@ -73,14 +77,14 @@ pub(in crate::pac::script) fn search(
         }
         return Judged {
             generation,
-            discovery: crate::PacDiscovery::Wpad(candidate),
+            discovery: crate::error::PacDiscovery::Wpad(candidate),
             loaded,
         };
     }
     // Every candidate is judged, so the time does not matter any more.
     Judged {
         generation,
-        discovery: crate::PacDiscovery::Wpad(None),
+        discovery: crate::error::PacDiscovery::Wpad(None),
         loaded: Loaded::Absent,
     }
 }
@@ -89,7 +93,7 @@ pub(in crate::pac::script) fn search(
 /// else, also at the end of a redirect: a host that takes every name sends
 /// everybody to its front page.
 fn load_guessed(
-    url: &crate::ScriptLocation,
+    url: &crate::pac_source::ScriptLocation,
     budget: &Cutoff,
     runtime: &Runtime,
     tls: &TlsPolicy,

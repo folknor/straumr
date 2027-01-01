@@ -13,6 +13,7 @@ mod diagnostics;
 mod feed_all;
 mod handshake;
 mod keepalive;
+mod own_driver;
 mod prop;
 mod reassembly;
 #[cfg(feature = "tokio")]

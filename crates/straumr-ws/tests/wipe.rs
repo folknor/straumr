@@ -107,26 +107,34 @@ fn exercise() {
             (&malformed, malformed.len()),
             (&switch, switch.len() - 1),
         ] {
-            use straumr_ws::{ClientHandshake, ClientOpening, Error};
+            use straumr_ws::{ClientHandshake, ClientOpening, Fed, NotOpened};
 
             let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
-            let mut opening = ClientOpening::new(
+            let opening = ClientOpening::new(
                 handshake,
                 straumr_ws::Destination::new("example.org", "/").unwrap(),
             )
             .unwrap();
-            let mut ends = answer.as_bytes()[..len].chunks(1);
-            let end = ends.find_map(|byte| opening.feed(byte).transpose());
+            let mut opening = Some(opening);
+            let end = answer.as_bytes()[..len].chunks(1).find_map(|byte| {
+                match opening.take().unwrap().feed(byte) {
+                    Ok(Fed::More(more)) => {
+                        opening = Some(more);
+                        None
+                    }
+                    Ok(Fed::Done(opened)) => Some(Ok(opened)),
+                    Err(error) => Some(Err(error)),
+                }
+            });
             match end {
                 None => assert!(len < answer.len()),
                 Some(Ok(_)) => assert_eq!(answer, &switch),
-                Some(Err(Error::Refused(refused))) => {
+                Some(Err(NotOpened::Refused(refused))) => {
                     assert_eq!(answer, &refusal);
                     assert_eq!(refused.header("set-cookie"), Some(small.as_bytes()));
                     drop(refused.clone());
                 }
-                Some(Err(Error::Response(_))) => assert_eq!(answer, &malformed),
-                Some(Err(other)) => panic!("{other:?}"),
+                Some(Err(NotOpened::Response(_))) => assert_eq!(answer, &malformed),
             }
         }
         let mut conn = Connection::server();

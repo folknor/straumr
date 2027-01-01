@@ -65,7 +65,7 @@ pub(crate) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 ///     prepared.sign_with_rng(&signer, &mut source)
 /// }
 /// # let hour = Validity::new(
-/// #     straumr_pki::x509::Time::from_unix(0), straumr_pki::x509::Time::from_unix(3600)).unwrap();
+/// #     straumr_pki::x509::Time::from_unix(straumr_base::time::UnixSecond::new(0)), straumr_pki::x509::Time::from_unix(straumr_base::time::UnixSecond::new(3600))).unwrap();
 /// # assert!(root(&straumr_base::entropy::OsRng, &hour).is_ok());
 /// ```
 #[non_exhaustive]

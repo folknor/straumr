@@ -115,7 +115,8 @@ pub trait HandshakeSigner: Send + Sync {
 /// held for a moment longer by whoever waits on it.
 ///
 /// No method may wait, nor may [`start_sign`](HandshakeSigner::start_sign) or the drop: they
-/// run on an executor, or on a thread whose deadline nobody can keep meanwhile.
+/// run on an executor, or on a thread whose deadline nobody can keep meanwhile. They run apart from
+/// the read or write of the connection, so a stream of the signer's own has none of its timeouts.
 /// [`readiness`](Self::readiness) should mean that a call makes progress. One that is always
 /// ready has the operation called again and again.
 pub trait SignOp: Send {
@@ -429,7 +430,8 @@ impl SignOp for ReadySignOp {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use core::cell::Cell;

@@ -753,29 +753,6 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
     }
 }
 
-#[cfg(feature = "web")]
-#[test]
-fn standalone_web_socket_uses_one_connection_deadline() {
-    use crate::streaming::drive::{Config, Wire};
-    use futures_lite::future::block_on;
-
-    let cfg = Config {
-        transport: crate::TransportConfig {
-            connection_timeout: straumr_base::time::Timeout::After(ms(10)),
-            clocks: clocks(),
-            ..Default::default()
-        },
-        ..Config::default()
-    };
-    let mut stream = Script::new(GET);
-    stream.delay[0] = ms(6);
-    let mut wire = &mut link::Link::new(stream, &cfg, Whose::default(), Default::default());
-    let request_budget = Window(Deadline::after(clock(), ms(100)), Budget::Head);
-    assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
-    let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-}
-
 #[test]
 fn an_incomplete_request_never_reads_past_eof() {
     for input in [
@@ -852,10 +829,8 @@ fn a_zero_write_budget_never_counts_as_a_disconnect() {
         ..Config::default()
     };
     let driver = driver(config, straumr_base::time::Reading::system());
-    let transport = Some(Transport::Plain(endpoint::Endpoint::Tcp(
-        std::sync::Arc::new(socket),
-        endpoint::Security::Plain,
-    )));
+    let socket = endpoint::Endpoint::Tcp(std::sync::Arc::new(socket));
+    let transport = Some(Transport::Plain(outlet::Plain::new(socket)));
     Context::new(&driver, transport.as_ref(), true)
         .check()
         .unwrap();
@@ -914,8 +889,8 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
     let register = |events: &EventSink| {
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = Arc::new(listener.accept().unwrap().0);
-        let endpoint = endpoint::Endpoint::Tcp(socket, endpoint::Security::Plain);
-        let mut slot = Slot::register(endpoint, true, hand::clock());
+        let inbound = source::Inbound::Plain(endpoint::Endpoint::Tcp(socket));
+        let mut slot = Slot::register(&inbound, true, hand::clock());
         slot.whose.events = events.weak();
         Arc::new(slot)
     };

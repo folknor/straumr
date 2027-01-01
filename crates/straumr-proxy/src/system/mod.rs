@@ -1,98 +1,44 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
-//! are apart, so every format is tested on every host.
-use crate::{Bypass, LookupResult as Result, ManualProxies, Route, RouteSlot, Scheme, Target};
+//! are apart, so every format is tested on every host. Which of them this system has is said
+//! here alone.
+use crate::bypass::Bypass;
+use crate::error::LookupResult as Result;
+#[cfg(any(unix, windows, test))]
+use crate::pac_source::PacSource;
 #[cfg(any(unix, test))]
-use crate::{Proxy, ProxySlot, proxy::Vocabulary};
+use crate::proxy::Proxy;
+use crate::proxy::Route;
+#[cfg(any(unix, test))]
+use crate::routing::ProxySlot;
+#[cfg(any(unix, test))]
+use crate::routing::RouteSlot;
+use crate::routing::{ManualProxies, Origin};
+use crate::target::Target;
 use straumr_base::time::Cutoff;
 
 #[cfg(target_os = "macos")]
-pub(crate) mod cfnetwork;
-mod helpers;
+pub(crate) mod core_foundation;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
-#[cfg(any(target_os = "macos", test))]
-mod native_pac;
-#[cfg(any(
-    test,
-    all(unix, not(target_os = "macos")),
-    all(feature = "pac", not(any(windows, target_os = "macos")))
-))]
-pub(crate) mod nmcli;
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+mod native;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod posix;
-#[cfg(any(
-    test,
-    all(unix, not(target_os = "macos")),
-    all(feature = "pac", not(any(windows, target_os = "macos")))
-))]
-pub(crate) mod query;
-// The Windows test build needs it only for the WPAD tests.
-#[cfg(any(
-    all(unix, any(test, not(target_os = "macos"))),
-    all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
-))]
-pub(crate) mod process;
 #[cfg(windows)]
-pub(crate) mod winhttp;
+mod windows;
 #[cfg(any(windows, test))]
 mod wininet;
 
-pub(crate) use helpers::HelperEnvironment;
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+pub(crate) use native::DesktopReader;
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) use posix::read as read_posix;
+pub(crate) use posix::DesktopReader;
 
-/// Where the selected proxy settings came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Origin {
-    Windows,
-    MacOs,
-    /// The GSettings schema `org.gnome.system.proxy`, which MATE and other
-    /// desktops share with GNOME.
-    Gnome,
-    Kde,
-    NetworkManager,
-    Application,
+/// The script that automatic discovery stands for on this machine now.
+#[cfg(target_os = "macos")]
+pub(crate) fn discovered_script() -> Result<crate::pac_source::ScriptLocation> {
+    macos::discovered(&macos::read()?)
 }
-
-impl Origin {
-    pub(crate) fn default_scheme(self, slot: RouteSlot) -> Scheme {
-        match slot {
-            // Destination keys, including FTP gateways without an explicit scheme.
-            RouteSlot::Http | RouteSlot::Https | RouteSlot::Ftp => Scheme::Http,
-            RouteSlot::Fallback => match self {
-                Self::Windows | Self::Application => Scheme::Socks4,
-                Self::Gnome | Self::Kde | Self::NetworkManager | Self::MacOs => Scheme::Socks5h,
-            },
-        }
-    }
-    fn dialect(self) -> crate::Dialect {
-        use crate::Dialect;
-        match self {
-            Self::Windows => Dialect::WinInet,
-            Self::MacOs => Dialect::MacOs,
-            Self::Gnome => Dialect::GSettings,
-            Self::Kde => Dialect::Kde,
-            Self::Application | Self::NetworkManager => Dialect::NoProxy,
-        }
-    }
-}
-
-impl From<Origin> for crate::model::ProxySettingsOrigin {
-    fn from(origin: Origin) -> Self {
-        match origin {
-            Origin::Windows => Self::Windows,
-            Origin::MacOs => Self::MacOs,
-            Origin::Gnome => Self::Gnome,
-            Origin::Kde => Self::Kde,
-            Origin::NetworkManager => Self::NetworkManager,
-            Origin::Application => Self::Application,
-        }
-    }
-}
-
-#[cfg(any(unix, windows, test))]
-use crate::PacSource;
 
 /// Automatic discovery, including the answer captured by System Configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,10 +46,8 @@ pub enum Discovery {
     #[default]
     Off,
     Search,
-    #[cfg(any(target_os = "macos", test))]
     #[non_exhaustive]
-    Found(crate::ScriptLocation),
-    #[cfg(any(target_os = "macos", test))]
+    Found(crate::pac_source::ScriptLocation),
     #[non_exhaustive]
     Unreadable,
 }
@@ -114,7 +58,7 @@ pub enum SystemSettings {
     Configured(Box<SystemRules>),
     Unreadable {
         origin: Origin,
-        cause: crate::SettingCause,
+        cause: crate::routing::SettingCause,
     },
 }
 impl From<SystemRules> for SystemSettings {
@@ -129,7 +73,7 @@ impl From<SystemRules> for SystemSettings {
 pub struct SystemRules {
     pub origin: Origin,
     pub discovery: Discovery,
-    pub pac: Option<crate::PacSource>,
+    pub pac: Option<crate::pac_source::PacSource>,
     pub proxies: ManualProxies,
     pub bypass: Bypass,
 }
@@ -144,21 +88,6 @@ impl std::fmt::Debug for SystemRules {
             .finish()
     }
 }
-/// Where the KDE file came from, without disclosing a path. Shared
-/// ordinals count from zero in the original XDG_CONFIG_DIRS order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DesktopRoot {
-    DefaultShared,
-    Shared(usize),
-    ConfigHome,
-    Home,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DesktopIssue {
-    InvalidDesktopEncoding,
-    Relative(DesktopRoot),
-    MissingUserRoot,
-}
 
 impl SystemSettings {
     pub fn origin(&self) -> Origin {
@@ -167,13 +96,13 @@ impl SystemSettings {
             Self::Unreadable { origin, .. } => *origin,
         }
     }
-    pub fn rules(&self) -> std::result::Result<&SystemRules, crate::SystemProblem> {
+    pub fn rules(&self) -> std::result::Result<&SystemRules, crate::routing::SystemProblem> {
         match self {
             Self::Configured(r) => Ok(r),
-            Self::Unreadable { origin, cause } => Err(crate::SystemProblem {
+            Self::Unreadable { origin, cause } => Err(crate::routing::SystemProblem {
                 origin: *origin,
                 cause: *cause,
-                field: crate::SettingField::Source,
+                field: crate::routing::SettingField::Source,
                 index: None,
             }),
         }
@@ -182,7 +111,7 @@ impl SystemSettings {
     fn unreadable(origin: Origin) -> Self {
         Self::Unreadable {
             origin,
-            cause: crate::SettingCause::Malformed,
+            cause: crate::routing::SettingCause::Malformed,
         }
     }
     /// Read this machine's settings. None when there are none, and an error
@@ -214,29 +143,9 @@ impl SystemSettings {
         crate::work::check_blocking(end.clock().as_ref())?;
         straumr_diagnostics::told_after(|| Self::read_now(end))
     }
+
     fn read_now(end: &Cutoff) -> Result<Option<Self>> {
-        #[cfg(windows)]
-        {
-            native_read(end, crate::LookupError::WinHttpSettings, winhttp::read)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            native_read(end, crate::LookupError::MacOsSettings, || {
-                cfnetwork::settings().map(|values| macos::settings(&values))
-            })
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let snapshot = crate::input::EnvironmentSnapshot::process();
-            let helpers = HelperEnvironment::session(&snapshot);
-            let vars = crate::input::DesktopEnvironment::from_snapshot(snapshot);
-            posix::read(end, &vars, &helpers)
-        }
-        #[cfg(not(any(windows, unix)))]
-        {
-            let _ = end;
-            Ok(None)
-        }
+        DesktopReader::standalone().read(end)
     }
     #[cfg(any(test, all(unix, not(target_os = "macos"))))]
     fn covers_more_than_ftp(&self) -> bool {
@@ -251,7 +160,7 @@ impl SystemSettings {
             return Ok(vec![Route::Direct]);
         }
         self.rules()
-            .map_err(crate::LookupError::InvalidSystemSettings)?
+            .map_err(crate::error::LookupError::InvalidSystemSettings)?
             .after_environment(target)
     }
 }
@@ -294,9 +203,9 @@ impl SystemRules {
         let refused = matches!(
             self.pac,
             Some(
-                crate::PacSource::Unreadable
-                    | crate::PacSource::InvalidLocation
-                    | crate::PacSource::TooLong
+                crate::pac_source::PacSource::Unreadable
+                    | crate::pac_source::PacSource::InvalidLocation
+                    | crate::pac_source::PacSource::TooLong
             )
         );
         before_script
@@ -307,11 +216,9 @@ impl SystemRules {
         self.proxies
             .routes(&self.bypass, crate::bypass::Context::AlreadyApplied, target)
             .map_err(|(slot, failure)| {
-                crate::LookupError::InvalidSystemSettings(crate::SystemProblem::slot(
-                    self.origin,
-                    slot,
-                    failure,
-                ))
+                crate::error::LookupError::InvalidSystemSettings(
+                    crate::routing::SystemProblem::slot(self.origin, slot, failure),
+                )
             })
     }
     #[cfg(any(unix, test))]
@@ -320,7 +227,7 @@ impl SystemRules {
             slot,
             proxy.map_or_else(
                 |error| {
-                    ProxySlot::Invalid(crate::SlotFailure::Endpoint {
+                    ProxySlot::Invalid(crate::routing::SlotFailure::Endpoint {
                         cause: error.into(),
                         index: None,
                     })
@@ -344,23 +251,9 @@ impl SystemRules {
         let default = self.origin.default_scheme(slot);
         self.store(
             slot,
-            Proxy::parse_endpoint(
-                value,
-                default,
-                Vocabulary::System(self.origin),
-                separate_port,
-            ),
+            Proxy::parse_endpoint(value, default, self.origin.vocabulary(), separate_port),
         );
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn wide(text: &str) -> Vec<u16> {
-    // A script URL may contain a token. Never release a partial buffer.
-    let mut wide = Vec::with_capacity(text.len() + 1);
-    wide.extend(text.encode_utf16());
-    wide.push(0);
-    wide
 }
 
 #[cfg(test)]
@@ -410,13 +303,11 @@ mod tests {
 #[cfg(any(target_os = "macos", windows, test))]
 fn native_read(
     end: &Cutoff,
-    error: fn(crate::NativeSettingsFailure) -> crate::LookupError,
+    error: fn(crate::error::NativeSettingsFailure) -> crate::error::LookupError,
     query: impl FnOnce() -> Result<Option<SystemSettings>> + Send + 'static,
 ) -> Result<Option<SystemSettings>> {
-    use crate::{
-        NativeSettingsFailure as Failure,
-        work::aside::{Unanswered, aside},
-    };
+    use crate::error::NativeSettingsFailure as Failure;
+    use crate::work::aside::{Unanswered, aside};
     static READS: straumr_base::Capacity =
         straumr_base::Capacity::new(crate::tuning::SETTINGS_READERS);
     aside(end, &READS, move |_slot| query()).map_err(|why| {
@@ -429,7 +320,7 @@ fn native_read(
 
 #[test]
 fn windows_read_checks_its_budget_before_calling_the_system() {
-    use crate::{LookupError::WinHttpSettings, NativeSettingsFailure::Deadline};
+    use crate::error::{LookupError::WinHttpSettings, NativeSettingsFailure::Deadline};
     let clock = straumr_test_support::HandClock::new();
     let end = Cutoff::after(clock.handle(), std::time::Duration::ZERO);
     assert!(matches!(

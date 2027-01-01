@@ -11,7 +11,9 @@ use rustix::event::PollFlags;
 use std::{io, sync::Arc, thread, time::Duration};
 use straumr_base::time::Clock;
 use straumr_base::time::Timeout;
-use straumr_host::stream::transport::{Attempt as Came, Attempts, Pacing, TransportWaits, Watch};
+use straumr_host::stream::transport::{
+    Attempt as Came, Attempts, Pacing, TransportWaits, Watch, Woke,
+};
 
 /// What came of an attempt, or what the socket has to be ready for before the next.
 pub(crate) enum Attempt<T> {
@@ -171,7 +173,7 @@ where
             }
         })
     }
-    fn wait(&mut self, end: Deadline) -> io::Result<bool> {
+    fn wait(&mut self, end: Deadline) -> io::Result<Woke> {
         let call = self.call;
         let step = step(call.clock.as_ref(), call.slice, self.wants, end);
         call.socket.wait(self.wants, step)
@@ -219,7 +221,7 @@ impl Watch for BothWays {
         // real-time: as above.
         thread::sleep(length.min(most).min(Pacing::LAYERED.length()));
     }
-    fn wait(&self, end: Deadline) -> io::Result<bool> {
+    fn wait(&self, end: Deadline) -> io::Result<Woke> {
         self.socket.wait(Self::WANTS, self.step(end))
     }
 }
@@ -228,7 +230,7 @@ impl Watch for BothWays {
 mod tests {
     use super::*;
     use crate::tuning::PAUSE;
-    use crate::{Cancelled, blocking::endpoint::Security, clock::system};
+    use crate::{Cancelled, clock::system};
     use std::{
         cell::Cell,
         io::ErrorKind,
@@ -242,7 +244,7 @@ mod tests {
 
     fn pair() -> (Endpoint, TcpStream) {
         let (socket, peer) = tcp_pair();
-        (Endpoint::Tcp(socket, Security::Plain), peer)
+        (Endpoint::Tcp(socket), peer)
     }
     /// The same, before the server's end is made an endpoint.
     fn tcp_pair() -> (Arc<TcpStream>, TcpStream) {
@@ -448,12 +450,16 @@ mod tests {
         let short = Duration::from_millis(5);
         let start = Instant::now();
         let watch = BothWays {
-            socket: Endpoint::Tcp(Arc::new(near), Security::Plain),
+            socket: Endpoint::Tcp(Arc::new(near)),
             clock: system(),
             slice: HOUR,
             outer: Deadline::after(straumr_base::time::TimeBase::System.reading(start), short),
         };
-        assert!(!watch.wait(Deadline::Never).unwrap(), "there is room");
+        assert_eq!(
+            watch.wait(Deadline::Never).unwrap(),
+            Woke::NothingSeen,
+            "there is room"
+        );
         assert!(start.elapsed() >= short);
     }
 

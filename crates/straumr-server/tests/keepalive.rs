@@ -14,9 +14,11 @@ use crate::bind::Loopback as _;
 mod dial;
 use crate::dial::Dial as _;
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use straumr_server::web::runtime::Opening;
 use straumr_server::web::{
     App,
-    runtime::{Opened, Opening, Server},
+    runtime::{Opened, Server},
 };
 use tokio::net::{TcpListener, TcpStream};
 

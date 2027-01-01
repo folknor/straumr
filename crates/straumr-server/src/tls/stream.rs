@@ -3,8 +3,9 @@ use super::{Info, Offered};
 use crate::{
     blocking::{
         self,
-        endpoint::{self, Endpoint, Security},
+        endpoint::{self, Endpoint},
         listener::Slot,
+        outlet::Outlet,
         taken::{Attempt, ReadNow, Taken},
     },
     pace::{Pace, Paced},
@@ -18,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::time::Clock;
+use straumr_host::stream::transport::Woke;
 use straumr_host::{
     socket::{at_once, write_failed},
     stream::{BoundedIo, transport::TransportWaits},
@@ -54,9 +56,8 @@ struct Wire {
     restless: bool,
     /// Sending the close_notify, which a stop is no reason to leave out.
     closing: bool,
-    /// Where the output of a parked session goes.
-    #[cfg(feature = "web")]
-    outbox: Option<Arc<crate::streaming::outbox::Outbox>>,
+    /// Where the records go.
+    outlet: Outlet,
 }
 
 impl Wire {
@@ -90,11 +91,9 @@ impl Wire {
 
     /// Shut the write side, behind all output.
     fn shut(&self) -> io::Result<()> {
-        #[cfg(feature = "web")]
-        if let Some(outbox) = &self.outbox {
-            return outbox.finish().map_err(|e| outbox.reported(e));
-        }
-        crate::goodbye::WriteEnd::send(|| self.socket.shutdown(std::net::Shutdown::Write))
+        self.outlet.finish(|| {
+            crate::goodbye::WriteEnd::send(|| self.socket.shutdown(std::net::Shutdown::Write))
+        })
     }
 
     /// One write to the socket, of what goes into one.
@@ -233,20 +232,23 @@ impl Wire {
             if wait.is_zero() {
                 return attempt(Ok(None));
             }
-            if endpoint::wait(&*self.socket, flags, wait)? {
+            if endpoint::wait(&*self.socket, flags, wait)? == Woke::MaybeReady {
                 budget()?;
                 attempt(op().map(Some))
             } else {
                 attempt(first.map(Some))
             }
         });
+        let result = match result {
+            Err(late @ Halt::Budget(Budget::Write)) => match self.outlet.fail(late) {
+                Ok(told) => return Err(told),
+                Err(late) => Err(late),
+            },
+            other => other,
+        };
         match result {
             Ok(Some(t)) => Ok(t),
             Ok(None) => Err(ErrorKind::WouldBlock.into()),
-            #[cfg(feature = "web")]
-            Err(e @ Halt::Budget(Budget::Write)) if let Some(outbox) = &self.outbox => {
-                Err(outbox.reported(outbox.fail(e)))
-            }
             Err(e @ Halt::Budget(_)) => {
                 let kind = if direction == Budget::TlsRead {
                     ErrorKind::WouldBlock
@@ -282,10 +284,7 @@ impl Read for Wire {
         // which still has to say goodbye. Anybody else's end is the peer's,
         // unless the server has cut the connection off.
         if n == 0 {
-            #[cfg(feature = "web")]
-            if let Some(outbox) = &self.outbox {
-                outbox.check().map_err(|e| outbox.reported(e))?;
-            }
+            self.outlet.check()?;
             self.remaining().map_err(|e| self.bridge(e))?;
             if self.called_back() {
                 return Err(self.bridge(Halt::CalledBack));
@@ -307,11 +306,7 @@ impl Write for Wire {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        #[cfg(feature = "web")]
-        if let Some(outbox) = &self.outbox {
-            return outbox.check().map_err(|e| outbox.reported(e));
-        }
-        Ok(())
+        self.outlet.check()
     }
 }
 impl Wire {
@@ -321,13 +316,9 @@ impl Wire {
             return at_once(|| self.send(buf));
         }
         // Whole, whether or not there is room. What fails here ends the stream.
-        #[cfg(feature = "web")]
-        if let Some(outbox) = &self.outbox {
+        if self.outlet.is_queued() {
             self.remaining().map_err(|e| self.bridge(e))?;
-            if let Some(n) = outbox
-                .push(buf, self.write_end)
-                .map_err(|e| outbox.reported(e))?
-            {
+            if let Some(n) = self.outlet.push(buf, self.write_end)? {
                 return Ok(n);
             }
         }
@@ -435,7 +426,7 @@ impl Stream {
         let call = Taken {
             waits: &self.waits,
             // It is only waited for.
-            socket: Endpoint::Tcp(Arc::clone(&self.channel.socket), Security::Plain),
+            socket: Endpoint::Tcp(Arc::clone(&self.channel.socket)),
             slice: crate::clock::look(&*clock).capped(straumr_base::time::MAX_WAIT),
             clock,
         };
@@ -474,8 +465,7 @@ impl Channel {
             probe: None,
             restless: false,
             closing: false,
-            #[cfg(feature = "web")]
-            outbox: None,
+            outlet: Outlet::Socket,
         };
         let tls =
             TlsStream::new_awaiting_on(wire, conn, signer_clock.as_ref(), |wire, signer, buf| {
@@ -549,8 +539,15 @@ impl Channel {
     }
 
     #[cfg(feature = "web")]
-    pub(crate) fn queue(&mut self, outbox: Arc<crate::streaming::outbox::Outbox>) {
-        self.tls.get_mut().outbox = Some(outbox);
+    pub(crate) fn set_outlet(&mut self, outlet: Outlet) {
+        self.tls.get_mut().outlet = outlet;
+    }
+    pub(crate) fn outlet(&self) -> &Outlet {
+        &self.tls.get_ref().outlet
+    }
+    #[cfg(feature = "web")]
+    pub(crate) fn socket(&self) -> &Arc<TcpStream> {
+        &self.socket
     }
 
     /// Every transport operation in this call returns immediately.
@@ -622,11 +619,7 @@ impl Channel {
     ) -> io::Result<Option<usize>> {
         self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.get_mut().probe = Some(*reads);
-        #[cfg(feature = "web")]
-        let parked = self.tls.get_ref().outbox.is_some();
-        #[cfg(not(feature = "web"))]
-        let parked = false;
-        let result = if parked {
+        let result = if self.outlet().is_queued() {
             Self::ready(self.tls.try_read(buf)).map(|read| read.map(straumr_tls::Received::count))
         } else {
             self.read_at_once(buf).map(|read| match read {
@@ -742,11 +735,8 @@ impl blocking::Stream for Channel {
         self.tls.write(data)
     }
     fn has_left(&self) -> bool {
-        #[cfg(feature = "web")]
-        if let Some(outbox) = &self.tls.get_ref().outbox {
-            return !self.tls.output_owed() && outbox.has_left();
-        }
-        !self.tls.output_owed() && endpoint::has_left(&*self.socket)
+        let sent = || endpoint::has_left(&*self.socket);
+        !self.tls.output_owed() && self.outlet().has_left(sent)
     }
     fn paces(&self) -> bool {
         true

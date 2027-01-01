@@ -17,7 +17,7 @@ use straumr_fuzz_engine::{
     wire::{End as Over, Wire},
 };
 use straumr_ws::{
-    Clock, Connection, Error, Keepalive, Message, WsError, blocking,
+    Clock, Connection, ConnectionOptions, Error, Keepalive, Message, WsError, blocking,
     frame::{FrameHeader, Opcode},
     tokio as ws,
 };
@@ -252,7 +252,10 @@ impl AsyncWrite for Peer {
             return line.poll_write(cx, bytes);
         }
         self.request.extend_from_slice(bytes);
-        if let Ok(Some(accepted)) = straumr_ws::accept(&self.request) {
+        if let Ok(straumr_ws::Fed::Done(request)) =
+            straumr_ws::ServerOpening::new().feed(&self.request)
+            && let Ok(accepted) = request.accept(&straumr_ws::AcceptPolicy::new())
+        {
             self.reply = io::Cursor::new(accepted.response);
         }
         Poll::Ready(Ok(bytes.len()))
@@ -295,7 +298,8 @@ pub fn open(
     clock: Arc<dyn Clock>,
     keepalive: Keepalive,
 ) -> blocking::WebSocket<blocking::Blocking<blocking::Dialled>> {
-    let handshake = straumr_ws::ClientHandshake::template().with_keepalive(keepalive);
+    let handshake = straumr_ws::ClientHandshake::template()
+        .with_connection(ConnectionOptions::new().with_keepalive(keepalive));
     let opened = blocking::dial(URL, &handshake, &dialer(line, true, clock));
     opened.unwrap().0
 }

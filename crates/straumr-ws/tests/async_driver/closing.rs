@@ -94,8 +94,9 @@ async fn test_async_deadline_survives_every_budget_boundary() {
 async fn test_async_flush_ends_with_the_connection() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off))
+        .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();
@@ -309,7 +310,9 @@ async fn a_receive_waits_a_second_for_the_peers_close() {
 async fn a_loss_beside_a_read_ends_both_halves() {
     let off = Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off);
     let stream = Eager::default();
-    let conn = Connection::server().with_keepalive(off);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(off)
+        .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();
@@ -344,7 +347,9 @@ async fn a_finish_does_not_wait_for_an_answer() {
         s.endless = client_frame(0xA, true, b"");
     });
     let off = Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off);
-    let conn = Connection::server().with_keepalive(off);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(off)
+        .server();
     let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     let start = Instant::now();
     assert!(ws.send("x").await.is_err());
@@ -500,7 +505,9 @@ async fn test_async_slow_writer_does_not_hide_a_close() {
 async fn test_async_finish_lets_the_close_survive_unread_input() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let policy = AcceptPolicy::new().with_limits(Limits::new().with_max_message(1000));
+    let policy = AcceptPolicy::new().with_connection(
+        straumr_ws::ConnectionOptions::new().with_limits(Limits::new().with_max_message(1000)),
+    );
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let (mut ws, _) = ws::accept_with(stream, &policy).await.unwrap();
@@ -509,7 +516,11 @@ async fn test_async_finish_lets_the_close_survive_unread_input() {
         error
     });
     let stream = TcpStream::connect(&addr).await.unwrap();
-    let (mut recv, mut send) = ws::connect(stream, &addr, "/").await.unwrap().split();
+    let (mut recv, mut send) =
+        ws::connect(stream, straumr_ws::Destination::new(&addr, "/").unwrap())
+            .await
+            .unwrap()
+            .split();
     let sending = tokio::spawn(async move {
         drop(send.send(vec![0u8; 8 << 20]).await);
     });

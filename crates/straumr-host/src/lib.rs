@@ -21,9 +21,10 @@ mod timer;
 mod tuning;
 
 #[cfg(feature = "tokio")]
-pub use clock::TokioClock;
+pub use clock::{TokioClock, TokioUnavailable};
 pub use sleeper::{Alone, SleepOutcome, Sleeper, Watched};
-pub use system::SystemClock;
+pub use straumr_base::{OperatorError, WithCauses};
+pub use system::{SystemClock, TimerUnavailable};
 pub use thread::{NamedThread, ThreadHandle, ThreadRole};
 pub use timer::{BlockingClock, SystemWake, Timer, TimerWait};
 pub use tuning::SAMPLE;
@@ -33,19 +34,20 @@ mod tests {
     use straumr_diagnostics::{Event, set_observer};
     /// There is one observer for the whole process. This is it for as long as the guard lives.
     pub(crate) fn observe(observer: fn(Event)) -> impl Drop {
-        use straumr_base::Lock;
-        static TURN: Lock<()> = Lock::new(());
-        static OBSERVER: Lock<fn(Event)> = Lock::new(|_| {});
+        use std::sync::{Mutex, PoisonError};
+        static TURN: Mutex<()> = Mutex::new(());
+        static OBSERVER: Mutex<fn(Event)> = Mutex::new(|_| {});
         struct Turn(#[expect(dead_code, reason = "held")] std::sync::MutexGuard<'static, ()>);
         impl Drop for Turn {
             fn drop(&mut self) {
-                *OBSERVER.lock() = |_| {};
+                *OBSERVER.lock().unwrap() = |_| {};
             }
         }
-        let turn = TURN.lock();
-        *OBSERVER.lock() = observer;
+        // A test that failed with it is no reason for the next one to.
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        *OBSERVER.lock().unwrap() = observer;
         let _already = set_observer(|event| {
-            let observer = *OBSERVER.lock();
+            let observer = *OBSERVER.lock().unwrap();
             observer(event.retain());
         });
         Turn(turn)

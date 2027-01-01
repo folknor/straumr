@@ -3,7 +3,8 @@
 //! A future says only that it is pending. If nobody tells the executor what for, the
 //! connection sleeps on. So there is one way to wait, [`ParkCell::wait`], which takes the
 //! reason and gives the `Pending` for it.
-use super::super::{
+
+use crate::blocking::{
     outbox::Outbox,
     park::{Interest, Times},
 };

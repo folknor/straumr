@@ -435,6 +435,45 @@ fn a_change_of_network_reaches_the_paths_that_clients_remember() {
     assert_eq!(seen(), (6, [2, 2]));
 }
 
+/// The proxy of the old network takes a request for a tunnel and is silent. The next request asks
+/// it too, and does not wait for what the first one hears.
+#[test]
+fn a_change_of_network_parts_the_dials_of_two_requests() {
+    use std::{net::TcpListener, thread};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let resolver = explicit(&format!("http://{address}"));
+    let client = BlockingClient::try_new(Config {
+        connector: Arc::new(HttpConnector::new(ProxyConnector::new(resolver.clone()))),
+        protocol: straumr_http::ProtocolPolicy::NegotiateHttp2OverTls,
+        ..Config::default()
+    })
+    .unwrap();
+    let asked = || {
+        let mut peer =
+            straumr_test_support::Peer::accept(&listener, straumr_test_support::patience());
+        let head = head_so_far(&mut peer);
+        assert!(head.starts_with(b"CONNECT far.test:443 "));
+        peer
+    };
+    let send = || {
+        let request = Request::get("https://far.test/").unwrap();
+        client.send(request).err().expect("no tunnel").kind()
+    };
+    thread::scope(|scope| {
+        let first = scope.spawn(send);
+        let old = asked();
+        resolver.network_changed();
+        let second = scope.spawn(send);
+        let new = asked();
+        drop(old);
+        assert_eq!(first.join().unwrap(), straumr_http::ErrorKind::Proxy);
+        assert!(!second.is_finished());
+        drop(new);
+        assert_eq!(second.join().unwrap(), straumr_http::ErrorKind::Proxy);
+    });
+}
+
 /// Without a script the route is that of the origin, and a connection can be used
 /// again for another path.
 #[test]

@@ -1,3 +1,11 @@
+# Who denies these lints for a module means what ships. Its tests are left out here, so that no
+# `cfg_attr` has to lift them from the whole build for the tests. None of these is for
+# `unreachable!`: a test says with `panic!` what it found. Clippy knows a module of tests by a plain
+# `#[cfg(test)]`, so a second condition is an attribute of its own.
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
 # Every option of a socket that can have a peer. macOS refuses them all once the
 # connection is shut in both directions, which the peer can do at any moment. docs/lints.md
 # says what to do instead. `allow-invalid` is for what a platform or a feature lacks.

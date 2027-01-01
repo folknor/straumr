@@ -3,6 +3,7 @@
 use super::drive::{Next, Port, ReadMode, Search, Shaking, Stop};
 use super::*;
 use std::io::{Read, Write};
+use straumr_base::panics::{Contained, discard};
 use straumr_base::time::Clock;
 use straumr_host::SystemClock;
 use straumr_host::stream::{
@@ -33,7 +34,10 @@ fn reading(mut call: impl FnMut() -> io::Result<usize>) -> Result<usize, Stop<Pa
             Err(error) => error,
         };
         let needs = match after_read(&reason) {
-            AfterRead::Interrupted => continue,
+            AfterRead::Interrupted => {
+                discard(reason);
+                continue;
+            }
             AfterRead::NotReady => Needs::Input,
             AfterRead::Deferred => Needs::Retry,
             AfterRead::Recalled => Needs::Recalled,
@@ -52,7 +56,10 @@ fn writing<T>(mut call: impl FnMut() -> io::Result<T>) -> Result<T, Stop<Pause>>
             Err(error) => error,
         };
         let needs = match after_write(&reason) {
-            AfterWrite::Interrupted => continue,
+            AfterWrite::Interrupted => {
+                discard(reason);
+                continue;
+            }
             AfterWrite::NoRoom => Needs::Room,
             AfterWrite::Deferred => Needs::Retry,
             AfterWrite::Final => return Err(Stop::Failed(reason)),
@@ -207,6 +214,10 @@ impl<S: Read + Write> TlsStream<S> {
     /// If both are there it can report both. A `wait` that reports one of them should not
     /// prefer a signer whose descriptor is always ready.
     ///
+    /// `wait` uses the transport, so it is a part of this call and within the bounds of whoever makes
+    /// that. What it does with another stream it does within `straumr_host::stream::apart`. The signer
+    /// itself, the verifier and the key log run apart already.
+    ///
     /// A single read may also contain application data and a fatal error after
     /// the last handshake message. In that case construction fails and drops
     /// the data. Only a successfully constructed stream can deliver buffered data.
@@ -222,10 +233,12 @@ impl<S: Read + Write> TlsStream<S> {
         io: S,
         conn: Connection,
         clock: &dyn Clock,
-        mut wait: impl FnMut(&mut S, &SignerWait<'_>, Option<SignerInput<'_>>) -> io::Result<Awaited>,
+        wait: impl FnMut(&mut S, &SignerWait<'_>, Option<SignerInput<'_>>) -> io::Result<Awaited>,
     ) -> Result<Self, StreamError> {
+        // Its calls are a part of this one. What it owns is the application's, and goes apart.
+        let mut wait = Contained::new(wait);
         let mut stream = Self::start(io, conn);
-        match stream.shake_hands(clock, &mut wait) {
+        match stream.shake_hands(clock, &mut *wait) {
             Ok(()) => Ok(stream),
             Err(error) => Err(StreamError(stream.never_opened(error))),
         }
@@ -275,16 +288,14 @@ impl<S: Read + Write> TlsStream<S> {
             let signer = schedule.remaining()?;
             let room = self.signer_room();
             let mut filled = None;
-            let slot = (room != 0).then_some(SignerInput {
-                buf: &mut storage[..room],
-                filled: &mut filled,
-            });
+            let slot = SignerInput::new(&mut storage[..room], &mut filled);
             let mut looked = true;
             let awaited = match wait(&mut self.io, &signer, slot) {
                 Ok(awaited) => awaited,
                 // It has not looked yet whether the handshake may go on. What it has read
                 // before that is taken in all the same.
                 Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    discard(error);
                     looked = false;
                     Awaited::Waiting
                 }

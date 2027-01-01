@@ -1,6 +1,7 @@
-use crate::{SocksReply, model::ProxyPacShortage as Shortage};
+use crate::model::ProxyPacShortage as Shortage;
+use crate::socks::SocksReply;
 use std::{fmt, io, sync::Arc};
-use straumr_dial::{TlsPeer, socket::DialError};
+use straumr_dial::TlsPeer;
 use straumr_host::failure::exhausted;
 use straumr_http_core::{HttpRule, InvalidLimit, UsageError};
 
@@ -34,7 +35,7 @@ impl ScriptFailure {
 
 impl PacFailureCause {
     pub(crate) fn says(&self) -> Says {
-        use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
+        use crate::error::{PacFetchFailure as Fetch, WpadFailure as Discovery};
         match self {
             Self::Discovery(Discovery::Hostname(e)) if exhausted(e) => Says::Host,
             Self::Discovery(Discovery::Hostname(_)) => Says::Source,
@@ -119,23 +120,6 @@ pub(crate) enum Says {
     /// That all places which there are for such work are taken.
     Full,
 }
-impl Says {
-    /// How long such a failure is kept, where one that says something is kept for `ttl`. One
-    /// that says nothing is for those who shared the work, and the next one tries again.
-    pub(crate) fn lasts(
-        self,
-        budget: crate::work::Budget,
-        ttl: straumr_base::time::Timeout,
-    ) -> straumr_base::time::Timeout {
-        use crate::work::Budget;
-        match (self, budget) {
-            (Self::Source, _) | (Self::Time, Budget::Whole) => ttl,
-            (Self::Here | Self::Host | Self::Full, _) | (Self::Time, Budget::Shortened) => {
-                straumr_base::time::Timeout::After(std::time::Duration::ZERO)
-            }
-        }
-    }
-}
 
 /// A closed list of reasons, each with its fixed text.
 macro_rules! reasons {
@@ -156,6 +140,7 @@ macro_rules! reasons {
     };
 }
 
+mod connect;
 mod discovery;
 mod stage;
 #[cfg(feature = "http-connector")]
@@ -167,6 +152,7 @@ mod protocol;
 mod script;
 mod settings;
 mod worker;
+pub use connect::*;
 pub use dial::*;
 pub use protocol::*;
 pub use script::*;
@@ -248,9 +234,9 @@ pub enum LookupError {
     /// The CONNECT authority or a field cannot be written.
     InvalidConnect(UsageError),
     /// A named environment setting could not be read as a proxy.
-    InvalidEnvironment(crate::VariableProblem),
+    InvalidEnvironment(crate::routing::VariableProblem),
     /// A system settings source supplied an unusable proxy setting.
-    InvalidSystemSettings(crate::SystemProblem),
+    InvalidSystemSettings(crate::routing::SystemProblem),
     /// A system settings helper failed to provide readable settings.
     SettingsProgram {
         program: SettingsHelper,
@@ -258,7 +244,7 @@ pub enum LookupError {
     },
     /// The `kioslaverc` files of KDE could not be read.
     KdeSettings {
-        root: Option<crate::DesktopRoot>,
+        root: Option<crate::error::DesktopRoot>,
         cause: FileFailure,
     },
     /// System Configuration of macOS did not give its proxy settings.
@@ -529,7 +515,7 @@ pub enum HandshakeError {
     /// provider [uses](crate::LoginProvider::select) the credentials
     /// of the proxy.
     LoginDenied {
-        identity: crate::LoginIdentity,
+        identity: crate::credentials::LoginIdentity,
         cause: Box<dyn std::error::Error + Send + Sync>,
     },
     /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
@@ -685,9 +671,9 @@ pub enum RouteError {
     /// Looking up or reaching `target` failed, and `source` says whose failure
     /// that was.
     ///
-    /// After [`DialError::Local`], such as an option that cannot be set, a local
+    /// After [`DialError::Local`](straumr_dial::socket::DialError::Local), such as an option that cannot be set, a local
     /// policy or a resource that ran out, no route behind this one is tried. After the
-    /// others one can be, if no proxy has answered yet. [`DialError::NoRoute`] says nothing
+    /// others one can be, if no proxy has answered yet. [`DialError::NoRoute`](straumr_dial::socket::DialError::NoRoute) says nothing
     /// about a proxy, which is not marked down for it. A dial that the time cut short is [`Self::Timeout`].
     #[non_exhaustive]
     Dial {

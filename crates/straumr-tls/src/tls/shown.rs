@@ -49,7 +49,7 @@ mod tests {
             SigningKey::Ecdsa(key) => CertSigner::Ecdsa(key),
             SigningKey::Rsa(key) => CertSigner::Rsa(key),
             SigningKey::MlDsa(key) => CertSigner::MlDsa(key),
-            SigningKey::External { .. } | SigningKey::Device { .. } => unreachable!(),
+            SigningKey::External { .. } | SigningKey::Device { .. } => panic!("the key is here"),
         }
     }
 

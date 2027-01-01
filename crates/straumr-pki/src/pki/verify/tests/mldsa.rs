@@ -6,11 +6,16 @@ use crate::x509::{
     SignatureAlgorithm, extension,
 };
 use crate::{CertificatePolicy, CertificateReason, RootCertStore, StoreError};
+use straumr_base::time::UnixSecond;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 
 fn validity() -> Validity {
-    Validity::new(Time::from_unix(1), Time::from_unix(1000)).unwrap()
+    Validity::new(
+        Time::from_unix(UnixSecond::new(1)),
+        Time::from_unix(UnixSecond::new(1000)),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -78,7 +83,7 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
             Err(StoreError::ForbiddenKeyUsage(bit))
         );
         let error = verify
-            .verify_server_path(&[bad], &Time::from_unix(100))
+            .verify_server_path(&[bad], &Time::from_unix(UnixSecond::new(100)))
             .unwrap_err();
         assert_eq!(error.reason(), &CertificateReason::ForbiddenKeyUsage(bit));
     }

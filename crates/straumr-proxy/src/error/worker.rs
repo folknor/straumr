@@ -1,5 +1,7 @@
 //! Failures shared by worker threads and bounded file reads.
-use super::*;
+use super::Says;
+use std::{fmt, io};
+use straumr_host::failure::exhausted;
 /// Why nothing came of work on a thread of its own, which such work gets where nothing would
 /// interrupt it. It says nothing about what was to be read or asked. Another try can succeed,
 /// so it is not remembered.

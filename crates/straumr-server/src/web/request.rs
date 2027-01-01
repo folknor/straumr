@@ -5,7 +5,7 @@ use super::{
     Body, CollectionLimits, ContextInfo, NoValue, Params, RawPath, Threads, Values, Whose,
 };
 use crate::OwnedRequestHead;
-use crate::streaming::request::{Delivery, Driver};
+use crate::streaming::request::{Delivery, DispatchContext};
 use std::sync::Arc;
 
 impl Request {
@@ -17,7 +17,7 @@ impl Request {
             info: pending.info,
             threads: Some(pending.threads),
             route_unknown_expectations: pending.route_unknown_expectations,
-            driver: pending.driver,
+            context: pending.context,
             values: Values::new(),
             params: Params::default(),
         }
@@ -39,7 +39,7 @@ pub struct Request {
     /// caller. None means those of the chain of layers it is given to, or the
     /// process-wide default.
     pub(super) threads: Option<Threads>,
-    driver: Driver,
+    context: DispatchContext,
 }
 
 impl std::fmt::Debug for Request {
@@ -144,11 +144,11 @@ impl Request {
     }
     /// Keep the constraint through nested calls, even on another thread.
     pub(super) fn blocking(&self) -> bool {
-        self.driver.blocking
+        self.context.blocking
     }
 
     pub(super) fn restrict_to_blocking(&mut self) {
-        self.driver.blocking = true;
+        self.context.blocking = true;
     }
 
     /// The connection context assigned at construction, including for nested calls.
@@ -158,7 +158,7 @@ impl Request {
 
     /// HTTP/2 stream number for this request, absent for HTTP/1 and synthetic requests.
     pub fn stream_id(&self) -> Option<crate::StreamId> {
-        self.driver.stream
+        self.context.stream
     }
 
     /// The `:scheme` of an HTTP/2 request, as the client has it. Absent for ordinary
@@ -169,7 +169,7 @@ impl Request {
     /// evidence of how the client is connected: the `tls` of [`ContextInfo`] is, for this connection.
     /// A server that no proxy stands before can refuse a request where the two differ.
     pub fn http2_scheme(&self) -> Option<straumr_http_core::Scheme> {
-        self.driver.scheme
+        self.context.scheme
     }
 
     /// Construct an in-process request with an explicit connection context.
@@ -196,13 +196,13 @@ impl Request {
             values: Values::new(),
             route_unknown_expectations: false,
             threads: None,
-            driver: Driver::default(),
+            context: DispatchContext::default(),
         })
     }
     /// What goes wrong with a request that no driver has made reaches the diagnostics
     /// alone. That it was refused is for its caller to see, in the reply.
     pub(crate) fn whose(&self) -> Whose {
-        self.driver.whose(&self.info)
+        self.context.whose(&self.info)
     }
     /// Run this request's offloaded synchronous work, and its reply's
     /// synchronous body, on `threads` instead of [`Threads::shared`]. It is for a request made

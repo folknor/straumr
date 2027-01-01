@@ -191,7 +191,10 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
         }
     });
     let url = format!("ws://{server}/ws?v=1");
-    let request = request().with_keepalive(Keepalive::new().with_idle_timeout(HOUR));
+    let request = request().with_connection(
+        straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_idle_timeout(HOUR)),
+    );
     let begun = Instant::now();
 
     let clock = Arc::new(Leap {

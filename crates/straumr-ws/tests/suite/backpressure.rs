@@ -6,12 +6,14 @@ use crate::common;
 use common::{client_frame, decode_frames, drive};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
-    CloseCode, Connection, Event, Limits, Message, MessageKind, OwnedCloseFrame, PreparedMessage,
-    SendRefusal, State, frame::Opcode,
+    CloseCode, Connection, ConnectionOptions, Event, Limits, Message, MessageKind, OwnedCloseFrame,
+    PreparedMessage, SendRefusal, State, frame::Opcode,
 };
 
 fn budgeted(bytes: u64) -> Connection {
-    Connection::server().with_limits(Limits::new().with_max_output(bytes))
+    ConnectionOptions::new()
+        .with_limits(Limits::new().with_max_output(bytes))
+        .server()
 }
 
 #[test]
@@ -175,8 +177,9 @@ fn test_detach_message_matches_event_both_paths() {
 
 #[test]
 fn test_detach_message_after_feed_refused() {
-    let mut conn =
-        Connection::server().with_limits(Limits::new().try_with_input_buffer(256).unwrap());
+    let mut conn = ConnectionOptions::new()
+        .with_limits(Limits::new().try_with_input_buffer(256).unwrap())
+        .server();
     let frame = client_frame(0x2, true, &[5; 100]);
     let _feed_result = conn.feed(&frame);
     assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
@@ -188,10 +191,11 @@ fn test_detach_message_after_feed_refused() {
 
 #[test]
 fn test_prepared_message_broadcast_and_refusals() {
-    let msg = PreparedMessage::text_with(
+    let msg = PreparedMessage::new(
         &"x".repeat(300),
-        &Limits::new().try_with_send_frame(125).unwrap(),
-    );
+        &straumr_ws::PreparationLimits::from(&Limits::new().try_with_send_frame(125).unwrap()),
+    )
+    .unwrap();
     let mut a = Connection::server();
     let mut b = Connection::server();
     a.send_prepared(&msg).unwrap();
@@ -252,7 +256,7 @@ fn test_send_owned_messages_and_to_message() {
         ]
     );
     assert!(matches!(
-        conn.send(&Message::Close(None)),
+        conn.send(Message::Close(None)),
         Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
 
@@ -334,7 +338,7 @@ fn test_release_memory_keeps_pending_frees_idle() {
 #[test]
 fn test_retain_shrinks_buffers_after_burst() {
     let limits = Limits::new().with_retain(4096);
-    let mut conn = Connection::server().with_limits(limits);
+    let mut conn = ConnectionOptions::new().with_limits(limits).server();
     conn.send_binary(&[0; 100_000]).unwrap();
     let n = conn.output().len();
     conn.advance_output(n).unwrap();
@@ -356,12 +360,14 @@ fn test_retain_shrinks_buffers_after_burst() {
 
 #[test]
 fn test_input_buffer_limit_bounds_feed() {
-    let mut conn =
-        Connection::server().with_limits(Limits::new().try_with_input_buffer(256).unwrap());
+    let mut conn = ConnectionOptions::new()
+        .with_limits(Limits::new().try_with_input_buffer(256).unwrap())
+        .server();
     assert_eq!(conn.feed(&[0x81; 1000]), 256);
     // A 125-byte control frame still fits whole.
-    let mut conn =
-        Connection::server().with_limits(Limits::new().try_with_input_buffer(256).unwrap());
+    let mut conn = ConnectionOptions::new()
+        .with_limits(Limits::new().try_with_input_buffer(256).unwrap())
+        .server();
     let ping = client_frame(0x9, true, &[1; 125]);
     let (events, _) = drive(&mut conn, &[&ping], false);
     assert_eq!(events, [common::Ev::Ping(vec![1; 125])]);
@@ -381,27 +387,36 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
     ] {
         let payload = vec![9; len];
         let limits = Limits::new().try_with_send_frame(max).unwrap();
-        let prepared = PreparedMessage::binary_with(&payload, &limits);
+        let prepared =
+            PreparedMessage::new(&payload, &straumr_ws::PreparationLimits::from(&limits)).unwrap();
         assert_eq!(prepared.encoded_len(), len + headers);
         assert_eq!(prepared.is_empty(), payload.is_empty());
         assert_eq!(
-            PreparedMessage::try_binary(&payload, &limits, len + headers),
+            PreparedMessage::new(
+                &payload,
+                &straumr_ws::PreparationLimits::from(&limits).with_max_encoded(len + headers)
+            ),
             Ok(prepared.clone())
         );
         assert_eq!(
-            PreparedMessage::try_binary(&payload, &limits, len + headers - 1),
+            PreparedMessage::new(
+                &payload,
+                &straumr_ws::PreparationLimits::from(&limits).with_max_encoded(len + headers - 1)
+            ),
             Err(straumr_ws::ValueError::TooLarge)
         );
         for masked in [false, true] {
             let expected = len + headers + if masked { count * 4 } else { 0 };
-            let endpoint = || {
-                if masked {
+            let endpoint = |limits| {
+                let mut conn = if masked {
                     straumr_test_ws::client([4; 32])
                 } else {
                     Connection::server()
-                }
+                };
+                conn.set_limits(limits);
+                conn
             };
-            let mut short = endpoint().with_limits(limits.with_max_output(expected as u64 - 1));
+            let mut short = endpoint(limits.with_max_output(expected as u64 - 1));
             assert_eq!(
                 short.send_binary(&payload),
                 Err(SendRefusal::TooLarge {
@@ -410,7 +425,7 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
                 })
             );
             assert!(short.output().is_empty());
-            let mut exact = endpoint().with_limits(limits.with_max_output(expected as u64));
+            let mut exact = endpoint(limits.with_max_output(expected as u64));
             exact.send_binary(&payload).unwrap();
             assert_eq!(exact.output().len(), expected);
             if !masked {
@@ -482,9 +497,10 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
         bytes.fill(7);
         Ok(())
     });
-    let mut client = Connection::try_client_with_entropy(source)
-        .unwrap()
-        .with_limits(Limits::new().try_with_send_frame(125).unwrap());
+    let mut client = ConnectionOptions::new()
+        .with_limits(Limits::new().try_with_send_frame(125).unwrap())
+        .client_numbered(straumr_ws::ConnectionId::next(), source)
+        .unwrap();
 
     client.feed_all(&common::server_frame(0x9, true, b"first"));
     assert!(matches!(client.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"first"));
@@ -576,8 +592,8 @@ fn test_pong_behind_user_frame_kept() {
 fn test_client_full_output_fits_masked_pong_and_close() {
     // A client's masked Pong and Close are 131 bytes each: both must fit
     // above a full output budget.
-    let mut conn =
-        straumr_test_ws::client([7; 32]).with_limits(Limits::new().with_max_output(1000));
+    let mut conn = straumr_test_ws::client([7; 32]);
+    conn.set_limits(Limits::new().with_max_output(1000));
     conn.send_binary(&[0; 992]).unwrap();
     assert_eq!(conn.buffered_output(), 1000);
     let mut ping = vec![0x89, 125];
@@ -634,7 +650,7 @@ fn send_ahead_and_reservation_use_the_encoders_budget() {
             .unwrap()
             .with_send_ahead(0)
             .with_max_output(size);
-        conn = conn.with_limits(limits);
+        conn.set_limits(limits);
         conn.feed_all(&ping);
         assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
         let automatic = conn.buffered_output();
@@ -653,4 +669,98 @@ fn send_ahead_and_reservation_use_the_encoders_budget() {
         );
         assert_eq!(conn.output(), queued);
     }
+}
+
+/// The budgets of an open connection can go below what it holds. That stays, and the new ones hold
+/// for everything from there on.
+#[test]
+fn lowered_limits_leave_what_is_there_and_hold_from_then_on() {
+    // A loan is over the new budget, and is still taken over whole.
+    for fragmented in [false, true] {
+        let mut conn = Connection::server();
+        if fragmented {
+            conn.feed_all(&client_frame(1, false, &[b'a'; 20]));
+            conn.feed_all(&client_frame(0, true, &[b'a'; 20]));
+        } else {
+            conn.feed_all(&client_frame(1, true, &[b'a'; 40]));
+        }
+        assert!(matches!(conn.poll(), Ok(Event::Text(text)) if text.len() == 40));
+        conn.set_limits(Limits::new().with_max_message(10).with_max_output(6));
+        let mut own = Vec::new();
+        assert_eq!(
+            conn.detach_message(&mut own).unwrap(),
+            Some(MessageKind::Text)
+        );
+        assert_eq!(own, [b'a'; 40]);
+        conn.feed_all(&client_frame(1, true, &[b'a'; 11]));
+        assert_eq!(
+            conn.poll().unwrap_err(),
+            straumr_ws::WsError::MessageTooLarge
+        );
+        // A Close has room of its own.
+        assert_eq!(conn.output(), [0x88, 2, 0x03, 0xf1]);
+    }
+
+    // Output that is partly written goes out in order, and nothing more is taken before there is room.
+    let mut conn = Connection::server();
+    conn.send_binary(&[1; 300]).unwrap();
+    let queued = conn.output().to_vec();
+    conn.advance_output(100).unwrap();
+    conn.set_limits(Limits::new().with_max_output(50));
+    assert_eq!(conn.output(), &queued[100..]);
+    assert_eq!(conn.send_binary(&[2; 10]), Err(SendRefusal::Busy));
+    conn.advance_output(queued.len() - 100 - 38).unwrap();
+    conn.send_binary(&[2; 10]).unwrap();
+    assert_eq!(conn.output().len(), 50);
+    assert_eq!(conn.send_binary(b""), Err(SendRefusal::Busy));
+    conn.close(CloseCode::NORMAL).unwrap();
+    let close = common::server_frame(8, true, &common::close_payload(1000, ""));
+    assert!(conn.output().ends_with(&close));
+    assert_eq!(conn.output().len(), 54);
+}
+
+/// One message for connections that were set up in different ways. Each keeps to its own limits, and a
+/// refusal by one changes nothing for another.
+#[test]
+fn a_prepared_message_meets_the_limits_of_each_recipient() {
+    let small = Limits::new().try_with_send_frame(125).unwrap();
+    let pieces = PreparedMessage::new(
+        &"x".repeat(300),
+        &straumr_ws::PreparationLimits::from(&small),
+    )
+    .unwrap();
+    let whole = PreparedMessage::new(&"x".repeat(300), &Default::default()).unwrap();
+    let recipient = |limits| ConnectionOptions::new().with_limits(limits).server();
+    let (mut usual, mut narrow, mut short) = (
+        recipient(Limits::new()),
+        recipient(small),
+        recipient(small.with_max_output(200)),
+    );
+    for (message, fits) in [(&pieces, true), (&whole, false)] {
+        usual.send_prepared(message).unwrap();
+        let sent = narrow.send(message);
+        if fits {
+            sent.unwrap();
+        } else {
+            assert_eq!(sent, Err(SendRefusal::PreparedFrameTooLarge));
+        }
+        assert!(short.send(message).is_err());
+        assert!(short.output().is_empty() && short.is_open());
+    }
+    assert_eq!(
+        usual.output(),
+        [pieces.as_bytes(), whole.as_bytes()].concat()
+    );
+    assert_eq!(narrow.output(), pieces.as_bytes());
+    // What one has written is none of the others' business.
+    usual.advance_output(pieces.encoded_len()).unwrap();
+    assert_eq!(usual.output(), whole.as_bytes());
+    narrow.wipe();
+    assert_eq!(pieces.payload_len(), 300);
+    let (events, _) = drive(
+        &mut straumr_test_ws::client([3; 32]),
+        &[pieces.as_bytes(), whole.as_bytes()],
+        false,
+    );
+    assert_eq!(events, vec![common::Ev::Text("x".repeat(300)); 2]);
 }

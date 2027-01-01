@@ -53,7 +53,7 @@ impl Connection<'_> {
             info: self.info.clone(),
             threads: self.threads.clone(),
             route_unknown_expectations: self.cfg.exchange.route_unknown_expectations,
-            driver: Driver {
+            context: DispatchContext {
                 scheme,
                 blocking,
                 stream: whose.stream,
@@ -71,7 +71,7 @@ pub(crate) struct Pending {
     pub threads: Threads,
     pub(crate) info: ContextInfo,
     pub(crate) route_unknown_expectations: bool,
-    pub(crate) driver: Driver,
+    pub(crate) context: DispatchContext,
 }
 impl Pending {
     pub(super) fn attach(self, body: Body) -> Delivery {
@@ -130,19 +130,19 @@ impl ContextInfo {
 /// What the driver supplies beyond the public connection context. Keeping
 /// this on the request preserves it when a layer calls another app.
 #[derive(Default)]
-pub(crate) struct Driver {
+pub(crate) struct DispatchContext {
     pub(crate) scheme: Option<straumr_http_core::Scheme>,
     pub(crate) blocking: bool,
     pub(crate) stream: Option<crate::StreamId>,
     events: crate::events::WeakSink,
     busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    reports: Option<Arc<crate::streaming::Reports>>,
+    reports: Option<Arc<crate::reports::Reports>>,
 }
 pub(crate) fn uncoded_token() -> &'static str {
     straumr_http_core::ContentCoding::Identity.token()
 }
 
-impl Driver {
+impl DispatchContext {
     pub(crate) fn whose(&self, info: &ContextInfo) -> Whose {
         Whose {
             stream: self.stream,

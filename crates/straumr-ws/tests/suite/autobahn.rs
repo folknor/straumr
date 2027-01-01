@@ -630,8 +630,8 @@ fn run(case: &Case, pieces: &[&[u8]]) -> (Vec<Ev>, Vec<(Opcode, Vec<u8>)>) {
         straumr_test_ws::client([3; 32])
     } else {
         Connection::server()
-    }
-    .with_limits(case.limits);
+    };
+    conn.set_limits(case.limits);
     let (events, out) = drive(&mut conn, pieces, case.eof);
     let replies = decode_frames(&out)
         .into_iter()

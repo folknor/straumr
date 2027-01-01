@@ -435,7 +435,7 @@ async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     let mut cfg = crate::TransportConfig::default();
     cfg.clocks.monotonic = Some(clock.handle());
     cfg.write_timeout = straumr_base::time::Timeout::After(10 * second);
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())

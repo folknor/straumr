@@ -589,7 +589,7 @@ fn many_wait_one_after_the_other() {
 #[test]
 fn a_goodbye_behind_other_records_ends_the_wait() {
     use straumr_tls::{TlsStream, tls::ClientPolicy, tls::Connection};
-    let id = straumr_server::tls::Identity::self_signed(&["localhost"]).unwrap();
+    let id = straumr_server::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
     let config = Config {
         cancel_on_disconnect: true,
         ..Config::default()

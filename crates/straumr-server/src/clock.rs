@@ -2,9 +2,9 @@ use std::{
     cell::RefCell,
     fmt,
     sync::{Arc, LazyLock},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
-use straumr_base::time::{Clock, WallClock};
+use straumr_base::time::{Clock, UnixTime, WallClock};
 use straumr_host::SystemClock;
 use straumr_http_core::{DateCache, HttpDate};
 
@@ -88,13 +88,13 @@ impl Clocks {
 
     /// The wall time, if it is known.
     #[must_use]
-    pub fn time(&self) -> Option<SystemTime> {
-        SystemTime::UNIX_EPOCH.checked_add(straumr_base::time::unix(self.wall.as_ref())?)
+    pub fn time(&self) -> Option<UnixTime> {
+        straumr_base::time::unix(self.wall.as_ref())
     }
 
     pub(crate) fn date(&self) -> Option<HttpDate> {
-        let seconds = straumr_base::time::unix(self.wall.as_ref())?.as_secs();
-        Some(DATE.with(|cache| *cache.borrow_mut().update(seconds)))
+        let second = self.time()?.second();
+        Some(DATE.with(|cache| *cache.borrow_mut().update(second)))
     }
 
     /// How long a wait for a socket may take before the clock is asked again, for one that

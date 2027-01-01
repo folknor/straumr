@@ -7,10 +7,11 @@ fn reuse_requires_every_input_buffer_to_be_empty() {
         let mut s = open(version);
         assert!(s.reusable_client());
         s.get_mut().say(b"ab");
-        let wire = core::mem::take(&mut s.get_mut().inbox);
-        s.feed(&wire[..1]).unwrap();
+        let rest = s.get_mut().inbox.split_off(1);
+        take_in(&mut s).unwrap();
         assert!(!s.reusable_client(), "partial record");
-        s.feed(&wire[1..]).unwrap();
+        s.get_mut().inbox = rest;
+        take_in(&mut s).unwrap();
         assert!(!s.reusable_client(), "application data in the engine");
         let mut byte = [0];
         s.read_exact(&mut byte).unwrap();
@@ -29,8 +30,7 @@ fn into_parts_returns_all_unread_plaintext_once() {
         for taken in 0..=3 {
             let mut s = open(version);
             s.get_mut().say(b"abc");
-            let wire = core::mem::take(&mut s.get_mut().inbox);
-            s.feed(&wire).unwrap();
+            take_in(&mut s).unwrap();
             let mut prefix = [0; 3];
             s.read_exact(&mut prefix[..taken]).unwrap();
             assert_eq!(&prefix[..taken], &b"abc"[..taken]);
@@ -70,8 +70,8 @@ fn handoff_returns_plaintext_before_the_peers_goodbye() {
         let mut s = open(version);
         s.get_mut().say(b"abc");
         say_goodbye(&mut s);
-        let wire = core::mem::take(&mut s.get_mut().inbox);
-        s.feed(&wire).unwrap();
+        take_in(&mut s).unwrap();
+        assert!(s.connection().received_close_notify());
         let mut first = [0];
         s.read_exact(&mut first).unwrap();
         assert_eq!(&first, b"a");
@@ -112,8 +112,7 @@ fn changing_transport_preserves_quiet_room_and_plaintext_order() {
     for taken in 0..=1 {
         let mut s = open(TLS13);
         s.get_mut().say(b"abc");
-        let wire = core::mem::take(&mut s.get_mut().inbox);
-        s.feed(&wire).unwrap();
+        take_in(&mut s).unwrap();
         s.quiet.0 = MAX_QUIET.max();
         s.read_exact(&mut [0; 1][..taken]).unwrap();
         let mut s = s.try_map_transport(Ok).unwrap();

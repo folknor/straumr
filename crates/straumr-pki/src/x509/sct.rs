@@ -505,8 +505,8 @@ impl Sct {
     /// with the key of its issuer the `TBSCertificate` of its precertificate.
     fn verify(&self, entry: Entry<'_>, logs: &[CtLog], now: &Time) -> SctVerification {
         // No timestamp is before 1970, so to such a clock all of them are to come.
-        let past = |now: u64| u128::from(self.timestamp.0) <= u128::from(now) * 1000;
-        if !now.to_unix_checked().is_some_and(past) {
+        let now_ms = i128::from(now.unix_second().get()) * 1000;
+        if i128::from(self.timestamp.0) > now_ms {
             return SctVerification::FutureTimestamp;
         }
         let Some(log) = logs.iter().find(|log| log.id == self.log_id) else {

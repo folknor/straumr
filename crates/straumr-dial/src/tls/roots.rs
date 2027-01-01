@@ -187,7 +187,6 @@ mod tests {
     use super::*;
     use futures_lite::future::{block_on, poll_once};
     use std::sync::mpsc;
-    use straumr_base::Lock;
     use straumr_test_support::{patience, watched};
 
     #[test]
@@ -436,11 +435,11 @@ mod tests {
             aborted: false,
         };
         type Logger = Box<dyn FnOnce() + Send>;
-        static LOGGER: Lock<Option<Logger>> = Lock::new(None);
+        static LOGGER: std::sync::Mutex<Option<Logger>> = std::sync::Mutex::new(None);
         // The only observer of the unit tests.
         straumr_diagnostics::set_observer(|event| {
             if event == SKIPPED {
-                let logger = LOGGER.lock().take();
+                let logger = LOGGER.lock().unwrap().take();
                 logger.into_iter().for_each(|logger| logger());
             }
         })
@@ -451,7 +450,7 @@ mod tests {
             let other = Configured::within(places);
             let (tell, told) = mpsc::channel();
             let own = Arc::clone(&same);
-            *LOGGER.lock() = Some(Box::new(move || {
+            *LOGGER.lock().unwrap() = Some(Box::new(move || {
                 let got = [&*own, &other].map(|roots| block_on(roots.get(works)).is_ok());
                 tell.send(got).unwrap();
             }));

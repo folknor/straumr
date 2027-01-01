@@ -150,12 +150,13 @@ impl Plan {
     }
 
     fn connection(self) -> Connection {
-        let connection = if self.server {
+        let mut connection = if self.server {
             Connection::server()
         } else {
             client([0; 32])
         };
-        connection.with_keepalive(keepalive())
+        connection.set_keepalive(keepalive(), connection.last_sample());
+        connection
     }
 }
 

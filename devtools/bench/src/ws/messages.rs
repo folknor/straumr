@@ -39,8 +39,8 @@ use std::time::Duration;
 use straumr_bench::figure::field;
 use straumr_host::stream::BoundedIo;
 use straumr_ws::{
-    Connection, Keepalive, Limits, Message, MessageKind, NonZeroDuration, PreparedMessage,
-    Received, blocking, tokio as ws,
+    Connection, ConnectionOptions, Keepalive, Limits, Message, MessageKind, NonZeroDuration,
+    PreparedMessage, Received, blocking, tokio as ws,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -90,21 +90,21 @@ impl Load {
     }
 
     fn connection(&self) -> Result<Connection, Failure> {
-        let connection = match self.plan.side {
-            Side::Server => Connection::server(),
-            Side::Client => Connection::try_client().map_err(|e| e.to_string())?,
-        };
-        let connection = connection.with_limits(Self::limits(&self.plan)?);
-        if !self.keepalive {
-            return Ok(connection);
+        let mut options = ConnectionOptions::new().with_limits(Self::limits(&self.plan)?);
+        if self.keepalive {
+            // Armed on every connection, and due on none.
+            let hour =
+                NonZeroDuration::new(Duration::from_secs(3600)).ok_or("an hour is not zero")?;
+            options = options.with_keepalive(
+                Keepalive::new()
+                    .with_ping_interval(hour)
+                    .with_idle_timeout(2 * hour.get()),
+            );
         }
-        // Armed on every connection, and due on none.
-        let hour = NonZeroDuration::new(Duration::from_secs(3600)).ok_or("an hour is not zero")?;
-        Ok(connection.with_keepalive(
-            Keepalive::new()
-                .with_ping_interval(hour)
-                .with_idle_timeout(2 * hour.get()),
-        ))
+        match self.plan.side {
+            Side::Server => Ok(options.server()),
+            Side::Client => options.client().map_err(|e| e.to_string()),
+        }
     }
 
     /// The length and the kind. The bytes come back in an echo, where the other
@@ -213,12 +213,16 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let (message, prepared) = match plan.content {
         Content::Text | Content::Wide => {
             let text = String::from_utf8(plan.payload()).map_err(|e| e.to_string())?;
-            let prepared = PreparedMessage::text_with(&text, &limits);
+            let prepared =
+                PreparedMessage::new(&text, &straumr_ws::PreparationLimits::from(&limits))
+                    .map_err(|e| e.to_string())?;
             (Message::Text(text), prepared)
         }
         Content::Binary | Content::Ping => {
             let data = plan.payload();
-            let prepared = PreparedMessage::binary_with(&data, &limits);
+            let prepared =
+                PreparedMessage::new(&data, &straumr_ws::PreparationLimits::from(&limits))
+                    .map_err(|e| e.to_string())?;
             (Message::Binary(data), prepared)
         }
     };

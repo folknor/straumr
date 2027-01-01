@@ -239,7 +239,7 @@ fn verification_time(
     clock: &dyn crate::tls::WallClock,
 ) -> Result<Time, Error> {
     fixed
-        .or_else(|| straumr_base::time::unix(clock).map(|now| Time::from_unix(now.as_secs())))
+        .or_else(|| straumr_base::time::unix(clock).map(|now| Time::from_unix(now.second())))
         .ok_or(Error::NoVerificationTime)
 }
 

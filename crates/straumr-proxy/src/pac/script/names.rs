@@ -1,12 +1,9 @@
 //! The names that a script looks up. All of it is on the script's own thread but the
 //! lookups, which have one each: the system's resolver has no time limit.
 use super::{BUDGET, RUNTIME, Refused, Runtime, fell_short, limits, spend};
+use crate::error::WorkerFailure;
 use crate::model::ProxyPacShortage as Shortage;
-use crate::{
-    WorkerFailure,
-    work::aside::Completion,
-    work::aside::{Unanswered, Underway, begin},
-};
+use crate::work::aside::{Completion, Unanswered, Underway, begin};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},

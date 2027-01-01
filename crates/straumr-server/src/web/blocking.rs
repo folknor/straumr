@@ -79,10 +79,11 @@ use crate::{
     InvalidSetting, ListenerEvent,
     blocking::{
         ShutdownHandle,
-        endpoint::{self, Security},
         listener::{Events, Startup},
+        outbox::Outbox,
+        source::Source,
     },
-    streaming::{Service as _, blocking::Engine, outbox::Outbox},
+    streaming::{Service as _, blocking::Engine},
 };
 use std::{
     io,
@@ -118,7 +119,7 @@ pub struct Server {
     /// than [`crate::BLOCK`] bytes counts as that. The default is 32 MiB, as much as a
     /// WebSocket queues for its peer by default.
     pub session_output: usize,
-    places: Vec<endpoint::Source>,
+    sources: Vec<Source>,
     #[cfg(unix)]
     paths: Paths,
     events: Events,
@@ -140,7 +141,7 @@ impl Server {
                 crate::NonZeroDuration::new(crate::tuning::streaming::DEFAULT_POLL_RETRY).unwrap()
             },
             session_output: crate::tuning::streaming::DEFAULT_SESSION_OUTPUT,
-            places: Vec::new(),
+            sources: Vec::new(),
             #[cfg(unix)]
             paths: Paths::default(),
             events,
@@ -150,8 +151,7 @@ impl Server {
     /// Also serve HTTP on this listener.
     #[must_use]
     pub fn tcp(mut self, listener: TcpListener) -> Self {
-        self.places
-            .push(endpoint::Source::Tcp(listener, Security::Plain));
+        self.sources.push(Source::Tcp(listener));
         self
     }
 
@@ -161,8 +161,7 @@ impl Server {
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn tls(mut self, listener: TcpListener, acceptor: crate::tls::Acceptor) -> Self {
-        self.places
-            .push(endpoint::Source::Tcp(listener, Security::Tls(acceptor)));
+        self.sources.push(Source::Tls(listener, acceptor));
         self
     }
 
@@ -170,7 +169,7 @@ impl Server {
     #[cfg(unix)]
     #[must_use]
     pub fn unix(mut self, listener: UnixListener) -> Self {
-        self.places.push(endpoint::Source::Unix(listener));
+        self.sources.push(Source::Unix(listener));
         self
     }
 
@@ -220,7 +219,7 @@ impl Server {
         self.config.transport.clocks.check_blocking()?;
         self.app.check_blocking()?;
         self.admission
-            .validate_listeners(self.listener, self.places.len())
+            .validate_listeners(self.listener, self.sources.len())
     }
 
     /// Bytes a parked session can leave to the server, including the minimum
@@ -246,7 +245,7 @@ impl Server {
             worker_idle_timeout: self.worker_idle_timeout,
             poll_retry: self.poll_retry,
             session_output: self.session_output,
-            places: self.places,
+            sources: self.sources,
             #[cfg(unix)]
             paths: self.paths,
             events: self.events,
@@ -268,7 +267,7 @@ fn every_setting_of_the_server_is_known() {
         worker_idle_timeout,
         poll_retry,
         session_output,
-        places: _,
+        sources: _,
         #[cfg(unix)]
             paths: _,
         events: _,

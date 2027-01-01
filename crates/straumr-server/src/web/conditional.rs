@@ -2,7 +2,7 @@
 
 use super::field::unique;
 use crate::{Method, RequestMessage};
-use std::time::SystemTime;
+use straumr_base::time::{UnixSecond, UnixTime};
 use straumr_http_core::{EntityTag, HttpDate};
 
 /// A satisfiable byte range in the selected representation.
@@ -24,13 +24,12 @@ impl ByteRange {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent(pub u64);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Modified(pub u64);
-/// Metadata of one selected representation. Times are in Unix seconds.
+/// Metadata of one selected representation.
 #[derive(Clone, Copy)]
 pub struct Selected<'a> {
     pub tag: Option<&'a EntityTag<'a>>,
-    pub modified: Option<Modified>,
+    /// The second that `Last-Modified` shows.
+    pub modified: Option<UnixSecond>,
     pub extent: Option<Extent>,
 }
 
@@ -45,29 +44,25 @@ pub enum Plan {
 }
 
 /// Evaluate preconditions and, when a length is supplied, a single GET range.
-/// Modification times are Unix seconds. If-Range requires a strong entity tag.
+/// If-Range requires a strong entity tag.
 /// `now` is the wall time of the driver, from
 /// [`Clocks::time`](crate::Clocks::time) of [`ContextInfo::clocks`](super::ContextInfo::clocks):
 /// the oldest form of a date has a year of two digits, and it says which century. Without it
 /// that form is no date.
 /// A malformed tag list cannot authorize a change or validate a cached copy.
 /// Callers handle routing, representation selection, and response headers.
-pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<SystemTime>) -> Plan {
+pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<UnixTime>) -> Plan {
     let Selected {
         tag,
         modified,
         extent,
     } = selected;
-    let modified = modified.map(|t| t.0);
     let len = extent.map(|n| n.0);
-    let now = now
-        .and_then(|now| now.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|since| since.as_secs());
     let date = |name: &str| {
         unique(h, name)
             .ok()
             .flatten()
-            .and_then(|value| HttpDate::parse_unix_seconds(value, now))
+            .and_then(|value| HttpDate::parse(value, now.map(UnixTime::second)))
     };
     let precondition_failed = if h.header("if-match").is_some() {
         tags(h, Condition::Match, tag) != Some(true)
@@ -287,7 +282,7 @@ mod tests {
             let ServerEvent::Request(req) = conn.poll().unwrap() else {
                 panic!("expected a request");
             };
-            let now = Some(SystemTime::UNIX_EPOCH);
+            let now = Some(UnixSecond::EPOCH.into());
             assert_eq!(
                 plan(
                     &req,
@@ -319,13 +314,13 @@ mod tests {
             let ServerEvent::Request(req) = conn.poll().unwrap() else {
                 panic!("expected a request");
             };
-            let now = now.map(|now| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now));
+            let now = now.map(|now| UnixSecond::new(now).into());
             assert_eq!(
                 plan(
                     &req,
                     Selected {
                         tag: None,
-                        modified: Some(Modified(784_111_777)),
+                        modified: Some(UnixSecond::new(784_111_777)),
                         extent: None
                     },
                     now

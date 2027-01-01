@@ -146,11 +146,11 @@ impl straumr_host::stream::transport::Watch for Watching {
     fn pause(&self, _: Duration) {
         panic!("every wait took a second");
     }
-    fn wait(&self, _: Deadline) -> io::Result<bool> {
+    fn wait(&self, _: Deadline) -> io::Result<straumr_host::stream::transport::Woke> {
         self.watches.set(self.watches.get() + 1);
         assert!(self.watches.get() < 100, "it waits for ever");
         self.clock.slip(Duration::from_secs(1));
-        Ok(true)
+        Ok(straumr_host::stream::transport::Woke::MaybeReady)
     }
 }
 
@@ -763,13 +763,25 @@ fn parked<S: Read + Write>(pipe: S, conn: Connection) -> TlsStream<S> {
         match stream.shake(&mut port, &mut shaking) {
             Ok(Next::Again) => {}
             Ok(Next::Input(input)) => {
-                let result = input.feed(&mut stream.conn);
-                stream.fed(result).unwrap();
+                let result;
+                (shaking.storage, result) = input.complete(&mut stream.conn);
+                stream.told(&mut port, result).unwrap();
             }
             Ok(Next::Signer(_)) => return stream,
             Ok(Next::Done) | Err(_) => panic!("nobody has signed"),
         }
     }
+}
+
+/// Takes in all that the peer has said, in one step of the driver, and leaves it with the session.
+fn take_in(stream: &mut TlsStream<Pipe>) -> io::Result<()> {
+    let result = match stream.receive(&mut Blocking::default()) {
+        Ok(()) => Ok(()),
+        Err(super::drive::Stop::Failed(error)) => Err(error),
+        Err(super::drive::Stop::Later(_)) => panic!("there was input"),
+    };
+    assert!(stream.get_ref().inbox.is_empty(), "one step is not enough");
+    result
 }
 
 fn kind<T: fmt::Debug>(result: io::Result<T>) -> ErrorKind {
@@ -855,6 +867,7 @@ fn panics<T>(call: impl FnOnce() -> T) {
     );
 }
 
+mod apart;
 mod loss;
 mod room;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]

@@ -3,10 +3,9 @@ use std::{
     error::Error,
     fmt,
     io::{self, ErrorKind},
-    sync::Arc,
     task::{Context, Poll},
 };
-use straumr_base::Shown;
+use straumr_base::{Shown, ids::TransportId};
 
 /// Report a failure of an operation that cannot be repeated. Preserve
 /// TimedOut so callers can diagnose the timeout. Use [`over`] when even a
@@ -299,7 +298,7 @@ pub fn poll_stream<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io:
     poll_again(result, cx).map_err(conclude)
 }
 
-pub(crate) struct NoRoom(pub(crate) Arc<()>, pub(crate) Option<Mark>);
+pub(crate) struct NoRoom(pub(crate) TransportId, pub(crate) Option<Mark>);
 
 impl fmt::Display for NoRoom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -453,9 +452,9 @@ pub(crate) fn marked(error: &io::Error) -> Option<&Mark> {
     }
 }
 
-pub(crate) fn transport(error: &io::Error) -> Option<&Arc<()>> {
+pub(crate) fn transport(error: &io::Error) -> Option<TransportId> {
     let NoRoom(waits, _) = error.get_ref()?.downcast_ref()?;
-    Some(waits)
+    Some(*waits)
 }
 
 /// For a blocking stream that has [said](crate::stream::say_loss) a loss and would now wait for input: what to
@@ -576,6 +575,16 @@ mod tests {
                 same(after_write(&error), AfterWrite::Final, &error);
             }
         }
+    }
+
+    /// Nobody may take it for silence or for want of room, and it can be told from any other error.
+    #[test]
+    fn a_thread_without_scopes_ends_the_call() {
+        let error = io::Error::from(crate::stream::NoWaitScope);
+        same(after_read(&error), AfterRead::Final, &error);
+        same(after_write(&error), AfterWrite::Final, &error);
+        assert!(!timed_out(&error));
+        assert!(is::<crate::stream::NoWaitScope>(&conclude(error)));
     }
 
     /// The system says so once, and on Windows the same code can be a timeout.

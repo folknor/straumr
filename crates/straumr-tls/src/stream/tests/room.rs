@@ -1,6 +1,6 @@
 //! A blocking read while the output has no room.
 use super::*;
-use straumr_host::stream::{Bound, Exchanged, Operation, Step, exchange, without_waiting};
+use straumr_host::stream::{Bound, Exchanged, Look, Operation, Step, exchange, without_waiting};
 
 #[test]
 fn deferred_calls_leave_both_directions_open() {
@@ -355,7 +355,7 @@ fn an_exchange_waits_for_the_transport_below() {
         let mut operation = Operation::default();
         let ended = operation
             .within(Some(bound), || {
-                exchange(&no_room, |last| {
+                exchange(&no_room, |look| {
                     let pipe = stream.get_mut();
                     if pipe.watches.get() == 3 {
                         match comes {
@@ -364,7 +364,7 @@ fn an_exchange_waits_for_the_transport_below() {
                             Comes::Nothing(_) => {}
                         }
                     }
-                    if !last {
+                    if look == Look::BothWays {
                         match stream.write(b"y") {
                             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                             written => return Step::Done(written),

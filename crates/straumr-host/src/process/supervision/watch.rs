@@ -204,7 +204,9 @@ fn registered(
 
 #[cfg(all(feature = "tokio-process", target_os = "linux"))]
 fn registration<T>(register: impl FnOnce() -> io::Result<T>) -> Result<T, WatchFallback> {
-    crate::TokioClock::register(register).map_err(|_| WatchFallback::Registration)
+    crate::TokioClock::register(register)
+        .unwrap_or_else(|error| Err(error.into()))
+        .map_err(|_| WatchFallback::Registration)
 }
 
 /// Wait for something about the process by asking again and again.
@@ -219,6 +221,7 @@ pub async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
     let mut children = {
         use ::tokio::signal::unix::{SignalKind, signal};
         crate::TokioClock::register(|| signal(SignalKind::child()))
+            .unwrap_or_else(|error| Err(error.into()))
             .inspect_err(|_| WatchFallback::Signal.record())
             .ok()
     };

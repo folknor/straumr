@@ -3,7 +3,7 @@
 //! real I/O loop does.
 
 use straumr_ws::{
-    Connection, Event, WsError,
+    AcceptPolicy, Accepted, Connection, Event, Fed, RequestRefusal, ServerOpening, WsError,
     frame::{FrameHeader, Opcode, apply_mask},
 };
 
@@ -182,4 +182,25 @@ pub fn split<'a>(input: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
     }
     pieces.push(&input[last..]);
     pieces
+}
+
+/// What `policy` makes of a request that comes in one piece, if all of it is there.
+pub fn accept<'a>(
+    policy: &AcceptPolicy,
+    wire: &'a [u8],
+) -> Result<Option<Accepted<'a>>, RequestRefusal> {
+    ServerOpening::new()
+        .feed(wire)?
+        .done()
+        .map(|requested| requested.accept(policy))
+        .transpose()
+}
+
+/// The opening that goes on behind a piece of its head.
+#[track_caller]
+pub fn more<T, D>(fed: Fed<T, D>) -> T {
+    match fed {
+        Fed::More(opening) => opening,
+        Fed::Done(_) => panic!("the head is complete"),
+    }
 }

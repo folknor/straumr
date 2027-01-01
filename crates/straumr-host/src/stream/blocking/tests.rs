@@ -524,10 +524,13 @@ fn a_wake_between_a_look_and_the_wait_ends_that() {
         straumr_base::time::now(&*clock),
         straumr_test_wait::patience(),
     );
-    assert!(line.wait(end).unwrap());
+    assert_eq!(line.wait(end).unwrap(), Woke::MaybeReady);
     // And a read that looks meanwhile does not take it from the exchange.
     assert_eq!(line.attempt().unwrap(), Attempt::NotNow);
-    assert!(line.watch(Deadline::Never).wait(end).unwrap());
+    assert_eq!(
+        line.watch(Deadline::Never).wait(end).unwrap(),
+        Woke::MaybeReady
+    );
 }
 
 /// The time can run out during the attempt that is interrupted.

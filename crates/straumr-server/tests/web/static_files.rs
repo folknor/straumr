@@ -167,7 +167,8 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
 
 /// A driver clock behind the filesystem.
 #[cfg(all(feature = "files", any(unix, windows)))]
-const NOW: Option<std::time::SystemTime> = Some(std::time::SystemTime::UNIX_EPOCH);
+const NOW: Option<straumr_base::time::UnixTime> =
+    straumr_base::time::UnixTime::new(straumr_base::time::UnixSecond::EPOCH, 0);
 
 #[cfg(all(feature = "files", any(unix, windows)))]
 fn text() -> files::ContentType<'static> {
@@ -278,7 +279,8 @@ fn disk_variants_and_traversal() {
         std::fs::metadata(root.join("a"))
             .unwrap()
             .modified()
-            .unwrap(),
+            .unwrap()
+            .into(),
     );
     let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), text(), now);
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");

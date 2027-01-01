@@ -4,6 +4,7 @@ use super::*;
 use crate::OcspSigner;
 use crate::test_dates::validity;
 use crate::x509::extension::{basic_constraints, extended_key_usage, key_usage, name_constraints};
+use straumr_base::time::UnixSecond;
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
 fn key(seed: u8) -> EcdsaPrivateKey {
@@ -170,7 +171,7 @@ fn grants_check_authority_before_releasing_bytes() {
             .prepare()
             .is_err()
     );
-    let invalid = Validity::new(Time::from_unix(0), dates.not_after()).unwrap();
+    let invalid = Validity::new(Time::from_unix(UnixSecond::new(0)), dates.not_after()).unwrap();
     assert!(matches!(
         ca.prepare(Profile::new(&subject, &key, &invalid, 2, CA)),
         Err(IssueError::Validity)

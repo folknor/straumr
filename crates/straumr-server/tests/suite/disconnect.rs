@@ -196,7 +196,7 @@ impl Served {
                     info: connection,
                     phase: ended.phase,
                     cause: ended.cause,
-                    error: ended.error,
+                    error: ended.error.into(),
                 });
             }
             0
@@ -1097,7 +1097,7 @@ async fn leaves_tls_and_reads_no_answer() {
             Pin::new(&mut self.0).poll_shutdown(cx)
         }
     }
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
     let policy = ClientPolicy::public().versions(&[ProtocolVersion::TLSv1_2]);
     let client = support::trusting(policy, &identity).build().unwrap();
     let acceptor = Acceptor::new(identity).unwrap();
@@ -1154,7 +1154,7 @@ fn a_client_that_leaves_tls_ends_its_request() {
     }
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
         for body in [Body::No, Body::Held, Body::Read] {
-            let identity = Identity::self_signed(&["localhost"]).unwrap();
+            let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
             let policy = ClientPolicy::public().versions(&[version]);
             let client = support::trusting(policy, &identity).build().unwrap();
             let (tx, mut dropped) = mpsc::unbounded_channel();
@@ -1237,7 +1237,7 @@ fn a_client_that_leaves_tls_has_left() {
         tls::{ClientPolicy, Connection},
     };
     for (blocking, clean) in [(false, false), (false, true), (true, false), (true, true)] {
-        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
         let client = support::trusting(ClientPolicy::public(), &identity);
         let client = client.build().unwrap();
         let acceptor = Acceptor::new(identity).unwrap();

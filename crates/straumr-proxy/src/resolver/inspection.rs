@@ -1,77 +1,17 @@
 //! Inspect only the selected plan. Never format a route, callback or input value.
-use super::*;
-use crate::Origin;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigOption {
-    Settings,
-    Environment,
-    Refresh,
-    SettingsFailureTtl,
-    PacFailure,
-    PacAutoLogon,
-    LookupTimeout,
-    HelperEnvironment,
-    PacTls,
-    PacTuning,
-    DnsTimeout,
-    Timeout,
-}
-
-/// A startup finding. Names are fixed by the crate. Ignored options and skipped
-/// exceptions are advisory, and an invalid slot affects only targets selecting it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ConfigIssue {
-    InvalidVariable(crate::VariableProblem),
-    SkippedBypass {
-        source: ProxyBypassList,
-        count: usize,
-    },
-    SkippedSystemBypass {
-        origin: Origin,
-        count: usize,
-    },
-    Unreadable(crate::SystemProblem),
-    EmptyRoutes,
-    InvalidPacLocation,
-    InlineScriptTooLong,
-    MissingHelperPath,
-    UnsupportedDesktop,
-    Desktop(crate::DesktopIssue),
-    MissingPacEngine,
-    ZeroTimeout(ConfigOption),
-    Ignored(ConfigOption),
-    ShadowedLogins(usize),
-}
-
-impl fmt::Debug for Options {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut d = f.debug_struct("Options");
-        d.field("custom_clock", &self.clock.is_some())
-            .field("lookup_timeout", &self.lookup_timeout())
-            .field("refresh", &self.refresh())
-            .field("settings_failure_ttl", &self.failure_ttl())
-            .field("pac_failure", &self.failure.unwrap_or_default())
-            .field("pac_auto_logon", &self.auto_logon.unwrap_or_default())
-            .field("helper_environment", &self.helpers.is_pinned())
-            .field("logins", &self.logins.len())
-            .field("shadowed_logins", &self.logins.duplicates);
-        #[cfg(feature = "pac")]
-        d.field("pac_tuning", &self.pac_tuning.clone().unwrap_or_default());
-        d.finish()
-    }
-}
-
-impl fmt::Debug for ResolverBuilder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ResolverBuilder")
-            .field("custom_environment", &self.environment.is_some())
-            .field("source", &self.source.as_ref().map(SettingsSource::name))
-            .field("requested", &self.options)
-            .finish()
-    }
-}
+use super::{
+    Resolver,
+    issue::{ConfigIssue, ConfigOption},
+    plan::{Live, Plan},
+    snapshot::Snapshot,
+};
+use crate::error::LookupResult as Result;
+use crate::pac_source::Backend;
+use crate::routing::{ManualProxies, ProxySlot, RouteSlot};
+use crate::system::DesktopReader;
+use crate::work::Runner;
+use futures_lite::future::block_on;
+use std::fmt;
 
 impl fmt::Debug for Resolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -101,7 +41,7 @@ impl fmt::Debug for Resolver {
                 let source = match self.0.plan.live() {
                     None => "Fixed",
                     Some(Live::Reader(_)) => "Reader",
-                    Some(Live::Desktop { .. }) => "Desktop",
+                    Some(Live::Desktop(_)) => "Desktop",
                 };
                 d.field("source", &source).field("bypass", &s.bypass);
                 if let Some(snapshot) = s.given() {
@@ -147,9 +87,9 @@ fn settings(snapshot: &Snapshot, issues: &mut Vec<ConfigIssue>) {
     let origin = s.origin;
     for (field, slot) in fields(&s.proxies) {
         if let ProxySlot::Invalid(problem) = slot {
-            issues.push(ConfigIssue::Unreadable(crate::SystemProblem::slot(
-                origin, field, *problem,
-            )));
+            issues.push(ConfigIssue::Unreadable(
+                crate::routing::SystemProblem::slot(origin, field, *problem),
+            ));
         }
     }
     let count = s.bypass.skipped().len();
@@ -204,12 +144,11 @@ impl Resolver {
         }
         let live = plan.live().is_some();
         let lookup = live || plan.runs();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        if let Some(Live::Desktop { environment, .. }) = plan.live() {
-            issues.extend(environment.issues.iter().copied().map(Desktop));
-        }
-        if cfg!(not(any(unix, windows))) && matches!(plan.live(), Some(Live::Desktop { .. })) {
-            issues.push(UnsupportedDesktop);
+        if let Some(Live::Desktop(reader)) = plan.live() {
+            issues.extend(reader.issues().iter().copied().map(Desktop));
+            if !DesktopReader::SUPPORTED {
+                issues.push(UnsupportedDesktop);
+            }
         }
         let helpers = plan.helpers();
         if helpers && o.helpers.unavailable() {

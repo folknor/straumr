@@ -16,8 +16,8 @@ use straumr_crypto::rsa::RsaPrivateKey;
 fn window() -> (Time, Time) {
     let start = Time::utc(2026, 4, 1, 0, 0, 0);
     let end = Time::utc(2026, 6, 1, 0, 0, 0);
-    assert!(start.to_unix_checked().unwrap() < now().to_unix_checked().unwrap());
-    assert!(now().to_unix_checked().unwrap() < end.to_unix_checked().unwrap());
+    assert!(start.unix_second() < now().unix_second());
+    assert!(now().unix_second() < end.unix_second());
     (start, end)
 }
 

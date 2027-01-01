@@ -13,6 +13,7 @@ use crate::x509::{
     time::MissingNextUpdate,
 };
 use alloc::{borrow::Cow, vec::Vec};
+use straumr_base::time::UnixSecond;
 use straumr_crypto::keys::AnyPublicKey;
 
 /// The key that authenticated a response. An embedded certificate by
@@ -810,17 +811,19 @@ impl OcspResponse {
 /// RFC 6960 §3.2 requires a stated nextUpdate to be later than now. The
 /// caller's max_age supplies an inclusive ceiling only when the response omits
 /// nextUpdate. Dates are validated during decoding. Pre-epoch dates are refused
-/// here since the age policy uses unsigned seconds.
+/// here: no responder is that old.
 pub(crate) fn check_current(
     (this_update, next_update): (&Time, Option<&Time>),
     max_age: MissingNextUpdate,
     now: &Time,
 ) -> Result<(), OcspCheckError> {
-    let seconds = |time: &Time| time.to_unix_checked().ok_or(OcspCheckError::InvalidTime);
-    let now = seconds(now)?;
-    let start = seconds(this_update)?;
-    Window::ocsp(start, next_update.map(seconds).transpose()?, max_age)
-        .check(&now)
+    for time in [Some(now), Some(this_update), next_update] {
+        if time.is_some_and(|time| time.unix_second() < UnixSecond::EPOCH) {
+            return Err(OcspCheckError::InvalidTime);
+        }
+    }
+    Window::ocsp(this_update, next_update, max_age)
+        .check(now)
         .map_err(|bound| match bound {
             crate::x509::ValidityError::NotYetValid => OcspCheckError::FutureThisUpdate,
             crate::x509::ValidityError::Expired if next_update.is_some() => OcspCheckError::Stale,

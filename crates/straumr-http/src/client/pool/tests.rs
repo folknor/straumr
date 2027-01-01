@@ -73,7 +73,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                 let entered = self.pool.enter(
                     &self.key,
                     route,
-                    None,
+                    (Network::default(), None),
                     &home,
                     straumr_base::time::TimeBase::System.reading(Instant::now()),
                     &mut None,
@@ -156,6 +156,7 @@ impl Pool {
         self.checkout(
             preferred,
             Way::Recorded(Arc::clone(key), home.clone(), way),
+            Network::default(),
             after,
             deadline,
         )

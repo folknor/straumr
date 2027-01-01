@@ -83,19 +83,19 @@ of "generate an ML-KEM key" depends on the entry point. Keep one.
 
 *Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
 
-- `roots.rs::Certificates`: the family `is_certificate`, numbered among themselves.
+- `straumr-pki/src/roots/pem.rs::Certificates`: the family `is_certificate`, numbered among themselves.
 - `straumr-server/src/tls.rs::Identity::from_pem`: the same filter and numbering, written again.
-- `tls/pki/crls.rs::add_all_pem`: `label().is_some() && known() != X509Crl`, numbered among *all* blocks. Every
+- `straumr-pki/src/pki/crls.rs::add_all_pem`: `label().is_some() && known() != X509Crl`, numbered among *all* blocks. Every
   damaged boundary counts, also one of a private key.
 
 `SkippedPem.index` and the index in `PemCrls.skipped` therefore mean different things. `PemBlock` has the notion
 (`Family`), private, with two members. Add the CRL family and give `der::pem` one
 `blocks_of(text, family) -> impl Iterator<Item = (Index, Result<..>)>`.
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
 
-Three loops: `RootCertStore::add_all_pem` and `file::decode`, both over `Certificates`, and
-`CrlStore::add_all_pem` over `pem_blocks`. The numbers in the reports mean different things:
+The loops of `RootCertStore::add_all_pem`, over `Certificates`, and of
+`CrlStore::add_all_pem`, over `pem_blocks`, are apart. The numbers in the reports mean different things:
 
 - `SkippedPem::index` and `Skipped::index` count *certificate blocks*.
 - `PemCrls::skipped` counts *all blocks in the input*.
@@ -111,8 +111,8 @@ roots only the reason of a text with no certificate at all.
 
 *Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
 
-**"Same key" has two answers, and the one for distrust is the weaker.** `x509/cert/parse.rs::certifies`
-says that an RSA key as `rsaEncryption` and as `id-RSASSA-PSS` is one key. `DistrustList::check_parts`
+**"Same key" has two answers, and the one for distrust is the weaker.** `subject_public_key_matches`
+(`straumr-pki/src/x509/cert/owned.rs`) says that an RSA key as `rsaEncryption` and as `id-RSASSA-PSS` is one key. `DistrustList::check_parts`
 compares exact SPKI bytes for RSA, so distrusting a compromised RSA key by its `rsaEncryption` pin
 does not cover a certificate for the same modulus as `id-RSASSA-PSS`. For EC the code goes out of its
 way to cover both point encodings. This is documented behaviour, but it is the case where the caller means
@@ -120,7 +120,7 @@ the key.
 
 *Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `pki:` is `crates/straumr-pki/src/`.*
 
-**Whether two public keys are the same** is answered in `pki:x509/cert/parse.rs::certifies` and in
+**Whether two public keys are the same** is answered in `pki:x509/cert/owned.rs::subject_public_key_matches` and in
 tests by comparing DER encodings, because `RsaPublicKey`, `EcPublicKey` and `AnyPublicKey` have no
 `PartialEq`, while `X25519PublicKey`, `mldsa::PublicKey` and the ML-KEM keys do. Equality of values
 belongs on the types. The question whether a PSS restriction counts should stay where it is.
@@ -137,10 +137,11 @@ makes the CRL order right, and `verify_cert_against_issuer` hides it inside.
 
 ## CON-040 - "Is this signature too weak?"
 
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
+*Hunter `tls-x509`; paths relative to `crates/`.*
 
-`uses_broken_hash` in `sigalg.rs` is a list of arcs. `SignaturePolicy` has `Pkcs1Sha1` as an operation that a caller can
-permit. `Identity::checked` uses the first and does not ask the policy, so an endpoint whose policy permits SHA-1 cannot
+`uses_broken_hash` in `straumr-pki/src/x509/sigalg.rs` is a list of arcs. `SignaturePolicy` has `Pkcs1Sha1` as an operation
+that a caller can permit. `Identity::checked` (`straumr-tls/src/tls/identity.rs`, through `straumr-pki/src/local.rs`)
+uses the first and does not ask the policy, so an endpoint whose policy permits SHA-1 cannot
 present a chain that it would accept from a peer. The documentation of `Identity` says that it "is held to what the
 policy permits the *peer*". Possibly wanted, but then the exception should be stated there.
 
@@ -208,10 +209,10 @@ those read as self-signed.
 
 ## CON-048 - "How grave, whose fault, which alert, what name?" for a `CertificateReason`
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`, and `tests/` is that of that crate.*
 
 Five exhaustive tables over the same 33 or so variants: `severity`, `concerns_one_certificate`, `Display`,
-`diagnostic` (all `pki/error.rs`) and the alert (`tls/refusal.rs`), plus `source`. A sixth is in the limbo harness
+`diagnostic` (all `pki/error.rs`) and the alert (`straumr-tls/src/tls/refusal.rs`), plus `source`. A sixth is in the limbo harness
 (`is_no_answer`: is this a verdict on the certificate, or did the verifier give up?), and that one has a wildcard.
 
 The compiler forces an answer in the five, so this is not a hidden drift. But the class of a reason
@@ -227,11 +228,11 @@ built-in verification *refuses the server* for it. The more serious event says l
 
 ## CON-049 - "Is the pool of certificates within limits?"
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
 
 `Collection` is the shared meter, which is good. The loop around it is written in `check_chain_size`,
 `Presentation::supplied`, `check_path_size` (`system/path.rs`), `Path::certificates` (Windows), `evaluated`
-(macOS) and `CertificateList::decode`. Within one platform verification a path is metered when it is copied, again
+(macOS) and `CertificateList::decode` of `straumr-tls`. Within one platform verification a path is metered when it is copied, again
 in `MachinePath::new` or `supplied`, and for supplied roots again in `verify_chosen`.
 
 These are re-checks of one answer and not a defect. They are there because the result is a `Vec<Vec<u8>>` that
@@ -240,19 +241,20 @@ then return `BoundedPath`, and the later loops go.
 
 ## CON-050 - Where does the registry's part of a domain end, and who owns that?
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
 
 With the `public-suffix` feature, `registry_suffix` answers for both users. Without it there are two answers: the
-last label (`public_suffix.rs`), and "at least three labels" (`domains` in `crates/straumr-proxy/src/pac/wpad.rs`).
+last label (`pki/public_suffix.rs`), and "at least three labels" (`domains` in `crates/straumr-proxy/src/pac/wpad.rs`,
+whose doc comment still places the list in `straumr-tls`).
 
 The proxy decides by its *own* feature flag (`cfg!(feature = "public-suffix")`). If another crate enables
-`straumr-tls/public-suffix` and the proxy's flag is off, the list is compiled in and the proxy still uses the
+`straumr-pki/public-suffix` and the proxy's flag is off, the list is compiled in and the proxy still uses the
 heuristic. The two uses are security boundaries of the same kind.
 
 *Owner:* `registry_suffix` should say how it knows (`Listed(&str)` or `Implicit(&str)`), and callers decide what an
 implicit answer is worth. See also this entry.
 
-`registry_suffix` is public API of `tls::pki::identity`, included with `#[path]` twice, and used by
+`registry_suffix` is public API of `straumr-pki`, included with `#[path]` by `pki/identity.rs`, and used by
 `straumr-proxy` for WPAD. It takes a `DnsName` and knows nothing of TLS. It and `ident.rs` belong together, in a
 small crate or in a `names` module of `straumr-pki`. The MPL-licensed table would then also be isolated in one place.
 
@@ -310,7 +312,7 @@ beside Awaited. Consider returning both in one value.
 
 - Request, received: `scan_fields` + `interpret_request` (`upgrade_token && upgrade_offer && Http11`).
 - 101, received: `UpgradeOffer::switches_to_offered` lists `Connection` and `Upgrade` again itself.
-- WebSocket request: `Listed` in `straumr-ws/src/grammar.rs`, then also `request.is_upgrade()`.
+- WebSocket request: `Listed` in `straumr-ws/src/opening/grammar.rs`.
 - WebSocket response: `ClientHandshake::verify_http`, again by itself.
 
 **They disagree** on malformed lists. For `Connection: a b, upgrade` the core says that it is an upgrade and ws refuses it. On
@@ -322,8 +324,7 @@ RFC 6455 asks for "at least 1.1". `RawHead::wire_minor` exists only for that che
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
 http-core's `scan_fields` sets `upgrade_token` and `upgrade_offer`, and `RequestHead::is_upgrade` combines them. `ServerHandshake::numbered` re-reads `Upgrade`, `Connection` and `Expect` with
-`Listed` under a stricter rule (one malformed member spoils all), and then asks `is_upgrade()` too, answering `MalformedHead`. As far as I can tell that last branch cannot be reached: a list that passed `Listed` always
-satisfies the lenient one. The strictness is a deliberate choice, but it is about HTTP lists, not WebSocket.
+`Listed` under a stricter rule (one malformed member spoils all). A list that passes it always satisfies the lenient one, which a test holds. The strictness is a deliberate choice, but it is about HTTP lists, not WebSocket.
 
 `Expect: 100-continue` without a body is a real difference: http-core reports `expects_continue() == false`, as meaningless, and this crate refuses with 400 `UnexpectedBody`. The facts exist in http-core but are not
 exposed. Expose them there (`connection_options` well-formed, expectation present) and make this function one list of rules over accessors. The field loop with a dozen locals would go.
@@ -346,8 +347,8 @@ takes a `CloseReason` would keep it.
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-`UpgradeHeadScan::follow` starts over. `HeadReader` in `straumr-ws`, wrapped directly around it, keeps its own `last_len` and
-fails with `BufferShrank`. Two contracts for one buffer, and the inner one is unreachable through the outer.
+`UpgradeHeadScan::follow` starts over. The openings of `straumr-ws`, which drive it outside of tests, only ever append, so
+nobody needs that contract.
 
 `UpgradeHeadScan` also refuses a bare CR earlier than `LineScan` does, which its documentation admits changes the error by
 arrival. `sections.rs` needs `early_bare_cr` and a branch per case to model that. Either `LineScan` should do it for
@@ -423,7 +424,7 @@ A failed system poll leaves each driver with a different way to keep working.
 In straumr-server the listener in blocking/listener.rs retries EINTR immediately.
 Of the other errors, retryable_wait admits OutOfMemory and WouldBlock for a
 delayed retry. The rest are fatal. Beside::rest in blocking/rest.rs falls back
-to sampling after an error other than EINTR. The watcher in streaming/park.rs keeps
+to sampling after an error other than EINTR. The watcher in blocking/park.rs keeps
 retrying so it can still serve deadlines. In straumr-host, socket/waiting.rs::poll_failure
 wraps WouldBlock to distinguish a failed poll from a socket that needs a wait.
 
@@ -458,8 +459,6 @@ the only thread on the blocking server.
   out in `note` (`blocking/transport.rs`) and `await_signer` (`tls/stream.rs`). `straumr_host::stream::lasting` is its complement.
   Export `is_transient` beside it. These are raw non-blocking sockets and the contract of `blocking::Stream`, where a
   `TimedOut` is final, so `after_read` and `after_write` are not what they ask.
-- Rounding a duration up to milliseconds with a minimum of one: `TcpOptions::effective_user_timeout`
-  and `Keepalive::new`, with the same expression. See STR-195.
 - `method_name` in `stub.rs` lists the registered methods by hand. `straumr-http-core/src/method.rs`
   owns that list, in a macro that says it also determines `Allow`. Offer `Method`'s registered name
   from there. A new method would otherwise show as "extension" only in the stub.
@@ -525,8 +524,8 @@ specification of `QUERY`, which I did not have at hand. The method table is wher
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
-- 101: `Decision::write_fields` (raw) and `Decision::response` (`upgrade.rs`, as a `Response`).
-- Refusal: `write_refusal` (`server/acceptor.rs`) with `fields::refusal_fields`, and `RequestRefusal::response` (`upgrade.rs`).
+- 101: `Decision::write_fields` (raw) and `Decision::response` (`opening/server/upgrade.rs`, as a `Response`).
+- Refusal: `write_refusal` (`opening/server/error.rs`) with `fields::refusal_fields`, and `RequestRefusal::response` (`opening/server/upgrade.rs`).
 
 `raw_and_http_responses_agree` compares them for a handful of values. That is the pattern of two copies with a test between them. It takes `retry-after`,
 which only one side has, and any future field, on faith. `ResponseFields { next: 2 }` in `end_to_end` relies on the number of entries in `fields::SWITCH`.
@@ -546,7 +545,7 @@ be given an illegal header, and only the decoder decides. The 125 is applied in 
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
-Uniqueness and syntax are checked in `Offers::insert`, again in `Subprotocol::list` with a `HashSet`, and once more by http-core's `upgrade_tokens`, whose failure would come out as `InvalidExtraHeader`. `Subprotocol::offer` checks the count before
+Uniqueness and syntax are checked in `Offers::insert`, again in `Subprotocol::list` with a `HashSet`, and once more by http-core's `upgrade_tokens`, whose failure cannot happen then. `SubprotocolOffer::new` checks the count before
 `Offers::insert` does.
 
 The result of the negotiation has six shapes: `Selection { span, token }`, `Negotiated { selected: Option<Span> }`, `Decision::protocol() -> Option<&str>`, `Upgrade::selected_protocol()`, which *parses it back out of the rendered response*,
@@ -556,7 +555,7 @@ The result of the negotiation has six shapes: `Selection { span, token }`, `Nego
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
-`with_origin` and `with_header` in `client/request.rs` add `name.len() + 4 + value.len()` by hand. http-core owns that as `wire::field_line_len` (`pub(crate)`). `with_protocols` in the same file shows the better way: set the value, then call `minimum_size()`.
+`with_origin` and `with_header` in `opening/client/request.rs` add `name.len() + 4 + value.len()` by hand. http-core owns that as `wire::field_line_len` (`pub(crate)`). `with_protocols` in the same file shows the better way: set the value, then call `minimum_size()`.
 
 ## CON-146 - How long does a reader wait for the last answer, as the fuzz oracles see it?
 
@@ -603,30 +602,29 @@ macOS, is open.
 *Hunter `foundation`; paths relative to `crates/`.*
 
 `straumr_host::socket::{Stage, OptionName, SetupError}` and
-`straumr_diagnostics::SocketOperation` with `straumr-http`'s `Step` are two vocabularies for one
+`straumr_dial::SocketOperation` with the `Step` of `straumr-dial/src/socket/failure.rs` are two vocabularies for one
 question. They overlap in `Nonblocking`, `NoDelay`, `Keepalive`. Only the second reaches an
 operator or a caller: `DialError::socket_failure()` is typed. `SetupError` is read by nobody outside
 its own crate's tests, so an accepted connection whose option was refused is a bare `ErrorKind` in
 `ServerFailed`.
 
-There is a trap as well: `SetupError` hides `raw_os_error()`, and `tcp::exhausted` and
-`tcp::no_family` go by that. An `ENOBUFS` from a wrapped setter is not "exhausted". `straumr-http`
-classifies before it wraps, so this is latent. `straumr-http` had to write its own
+There is a trap as well: `SetupError` hides `raw_os_error()`, and `straumr_host::failure::exhausted` and
+`no_family` go by that. An `ENOBUFS` from a wrapped setter is not "exhausted". The client
+classifies before it wraps, so this is latent. `straumr-dial` had to write its own
 `raw_os_error` that looks through `Step`. One `SocketFailure { operation, cause }` in the socket
 crate, with `raw_os_error`, `is_exhausted` and `is_no_family` as methods that look through it.
 
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
+*Hunter `http-transport`; paths relative to `crates/`.*
 
-**Which socket setup step failed?** `straumr_host::socket::{Stage, OptionName, SetupError}` (server) and `socket/failure.rs::Step` with `SocketOperation` (client) are two vocabularies for one thing.
+**Which socket setup step failed?** `straumr_host::socket::{Stage, OptionName, SetupError}` (server) and `straumr-dial/src/socket/failure.rs::Step` with `SocketOperation` (client) are two vocabularies for one thing.
 
 ## CON-182 - Smaller decisions of the foundation with two owners
 
 *Hunter `foundation`; paths relative to `crates/`.*
 
-- **Unique numbers.** `diagnostics::allocate`, `Identity::number` in `lock.rs`, `BodyIdentities`
-  in `straumr-http-core/src/body.rs` and `Stamp` in `straumr-http/src/session/order.rs` each decide what happens when 64
-  bits run out: panic, abort, panic, panic. `straumr-host` depends on the diagnostics crate for
-  `allocate` in `Operation::within`, which is not a diagnostic. It belongs in `straumr-base`.
+- **Unique numbers.** `ids::allocate` and the numbering of locks in `lock.rs` (both `straumr-base`), `BodyIdentities`
+  in `straumr-http-core/src/h1/encoder.rs` and `Sequence::issue` in `straumr-http/src/scheduler/order.rs` each decide
+  what happens when 64 bits run out: panic, abort, panic, panic.
 - **How a poll cadence grows.** Settled: the process reaper and the waits for a child use `Backoff` of `straumr_base::time` too.
 
 ## CON-183 - Remaining settings inventories and guide generation
@@ -849,3 +847,10 @@ its resolution in the record.
 Eight scripts carry the same `preflight` that starts it with `-h` and only looks at `start_error`; `sftp/open.rs::sftp_server` uses `executable()` and has its own search path. The
 instrument's answer is the one that counts. If the early refusal is worth keeping, it belongs in `benches/lib/sftp.lua`, as the rest of what they
 share does, together with the `--clock tokio` and `--sftp_server` rules that six scripts repeat.
+
+## CON-220 - The layers of crates are explained once for each crate
+
+`docs/lints.md` has a section for each crate whose modules are layers (`straumr-sftp`, `straumr-pki`, `straumr-tls`,
+`straumr-http-core`), with nearly the same explanation each time: what the textlints find, that tests are left out, and
+what the files that are the root of a layer may not say. One section with a table of crates and rules, and each crate's
+own exceptions, would do.

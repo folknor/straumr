@@ -17,10 +17,12 @@ fn test_async_split_uses_one_injected_clock() {
     let clock = HandClock::at(origin);
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server().with_keepalive(
-        Keepalive::new()
-            .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(2)).unwrap()),
-    );
+    let conn =
+        straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_ping_interval(
+                straumr_ws::NonZeroDuration::new(Duration::from_secs(2)).unwrap(),
+            ))
+            .server();
     let (mut recv, mut send) =
         WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
     let reads = Arc::new(Count(AtomicUsize::new(0)));
@@ -66,13 +68,15 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
     let clock = HandClock::at(origin);
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server().with_keepalive(
-        Keepalive::new()
-            .with_ping_interval(
-                straumr_ws::NonZeroDuration::new(DAY * 2 + Duration::from_secs(60)).unwrap(),
-            )
-            .with_close_timeout(DAY * 3),
-    );
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(
+            Keepalive::new()
+                .with_ping_interval(
+                    straumr_ws::NonZeroDuration::new(DAY * 2 + Duration::from_secs(60)).unwrap(),
+                )
+                .with_close_timeout(DAY * 3),
+        )
+        .server();
     let (mut recv, mut send) =
         WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
     let count = Arc::new(Count(AtomicUsize::new(0)));
@@ -127,9 +131,12 @@ fn test_async_dropped_half_or_call_takes_its_timer_along() {
         let stream = Eager::default();
         stream.set(|s| s.stuck_write = true);
         let huge = Duration::MAX - Duration::from_nanos(1);
-        let conn = Connection::server().with_keepalive(
-            Keepalive::new().with_ping_interval(straumr_ws::NonZeroDuration::new(huge).unwrap()),
-        );
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(
+                Keepalive::new()
+                    .with_ping_interval(straumr_ws::NonZeroDuration::new(huge).unwrap()),
+            )
+            .server();
         let (mut recv, mut send) =
             WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
         let count = Arc::new(Count(AtomicUsize::new(0)));
@@ -194,7 +201,9 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
             s.stuck_write = true;
             s.read_interrupts = interrupts;
         });
-        let conn = Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(idle));
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(Keepalive::new().with_idle_timeout(idle))
+            .server();
         let (mut recv, mut send) =
             WebSocket::from_upgraded_with_clock(stream, &[], conn, Arc::new(clock)).split();
         let woken = Arc::new(Count(AtomicUsize::new(0)));
@@ -227,7 +236,9 @@ fn test_async_halves_on_two_runtimes_have_one_time() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let idle = Duration::from_secs(60);
-    let conn = Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(idle));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(idle))
+        .server();
     let (mut recv, mut send) =
         one.block_on(async { WebSocket::from_upgraded(stream, &[], conn).unwrap().split() });
     let mut receive = pin!(recv.recv());
@@ -280,8 +291,9 @@ fn a_finite_close_timeout_stops_at_the_end_of_the_clock() {
     let clock = HandClock::at(last - Duration::from_secs(1));
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(2)));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(2)))
+        .server();
     let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle());
     let mut close = pin!(ws.close(CloseCode::NORMAL));
     let mut cx = Context::from_waker(Waker::noop());
@@ -298,13 +310,15 @@ fn a_finite_close_timeout_stops_at_the_end_of_the_clock() {
 #[tokio::test]
 async fn test_async_huge_timers_neither_panic_nor_fire() {
     let huge = Duration::MAX - Duration::from_nanos(1);
-    let conn = Connection::server().with_keepalive(
-        Keepalive::new()
-            .with_ping_interval(straumr_ws::NonZeroDuration::new(huge).unwrap())
-            .with_idle_timeout(huge)
-            .with_close_timeout(huge)
-            .with_message_timeout(huge),
-    );
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(
+            Keepalive::new()
+                .with_ping_interval(straumr_ws::NonZeroDuration::new(huge).unwrap())
+                .with_idle_timeout(huge)
+                .with_close_timeout(huge)
+                .with_message_timeout(huge),
+        )
+        .server();
     let stream = Eager::default();
     stream.set(|s| s.quiet = true);
     let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
@@ -341,8 +355,9 @@ async fn test_async_endless_empty_continuations_time_out() {
 #[tokio::test(start_paused = true)]
 async fn test_async_a_spent_task_is_not_an_idle_peer() {
     let (stream, mut peer) = duplex(4096);
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(10)));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(10)))
+        .server();
     let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     paused::pass(Duration::from_secs(60)).await;
     peer.write_all(&client_frame(0x1, true, b"here"))
@@ -369,7 +384,9 @@ async fn test_async_abandoned_receive_does_not_spin_the_sender() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let keepalive = Keepalive::new().with_idle_timeout(Duration::from_secs(2));
-    let conn = Connection::server().with_keepalive(keepalive);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(keepalive)
+        .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).unwrap().split();
     assert!(once(pin!(recv.recv())).await.is_pending());
     let start = Instant::now();
@@ -389,7 +406,9 @@ async fn test_async_sender_keeps_the_receivers_timer() {
     let keepalive = Keepalive::new()
         .with_close_timeout(straumr_base::time::Timeout::Off)
         .with_idle_timeout(Duration::from_secs(10));
-    let conn = Connection::server().with_keepalive(keepalive);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(keepalive)
+        .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).unwrap().split();
     let mut close = pin!(send.close(CloseCode::NORMAL));
     assert!(once(close.as_mut()).await.is_pending());
@@ -409,7 +428,9 @@ async fn test_async_keepalive_pings_then_gives_up() {
     let keepalive = Keepalive::new()
         .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
         .with_idle_timeout(Duration::from_secs(75));
-    let conn = Connection::server().with_keepalive(keepalive);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(keepalive)
+        .server();
     let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     let start = Instant::now();
     let watch = async {
@@ -485,11 +506,13 @@ async fn test_async_trickled_frames_time_out() {
     let header = raw(0x82, true, &[0; 70_000]);
     for (wire, every) in [(&ping[..], 1), (&header[..14], 10)] {
         let (stream, mut peer) = duplex(4096);
-        let conn = Connection::server().with_keepalive(
-            Keepalive::new()
-                .with_idle_timeout(Duration::from_secs(20))
-                .with_message_timeout(Duration::from_secs(60)),
-        );
+        let conn = straumr_ws::ConnectionOptions::new()
+            .with_keepalive(
+                Keepalive::new()
+                    .with_idle_timeout(Duration::from_secs(20))
+                    .with_message_timeout(Duration::from_secs(60)),
+            )
+            .server();
         let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
         let start = Instant::now();
         let trickle = async {
@@ -560,7 +583,9 @@ const WRITE: Duration = Duration::from_secs(10);
 async fn test_async_write_timeout_ends_a_send() {
     use tokio::io::AsyncReadExt;
     let (near, mut far) = full().await;
-    let conn = Connection::server().with_write_timeout(WRITE);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_write_timeout(WRITE)
+        .server();
     let mut ws = WebSocket::from_upgraded(near, &[], conn).unwrap();
     let begun = tokio::time::Instant::now();
     let (sent, _far) = join_woken!(ws.send("0123456789"), async {
@@ -581,7 +606,11 @@ async fn test_async_write_timeout_ends_a_send() {
 #[tokio::test(start_paused = true)]
 async fn test_async_write_timeout_survives_cancellation() {
     use tokio::io::AsyncReadExt;
-    let conn = || Connection::server().with_write_timeout(WRITE);
+    let conn = || {
+        straumr_ws::ConnectionOptions::new()
+            .with_write_timeout(WRITE)
+            .server()
+    };
     let (near, _far) = full().await;
     let mut ws = WebSocket::from_upgraded(near, &[], conn()).unwrap();
     ws.feed("0123456789").await.unwrap();
@@ -612,7 +641,9 @@ async fn test_async_write_timeout_survives_cancellation() {
 async fn test_async_write_timeout_covers_what_a_receive_writes() {
     use tokio::io::AsyncWriteExt;
     let (near, mut far) = full().await;
-    let conn = Connection::server().with_write_timeout(WRITE);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_write_timeout(WRITE)
+        .server();
     let (mut recv, mut send) = WebSocket::from_upgraded(near, &[], conn).unwrap().split();
     far.write_all(&client_frame(9, true, b"")).await.unwrap();
     let begun = tokio::time::Instant::now();
@@ -697,7 +728,9 @@ fn test_async_sender_that_runs_out_of_time_wakes_the_receiver() {
     let mut cx = Context::from_waker(&waker);
     let mut idle = Context::from_waker(Waker::noop());
 
-    let conn = Connection::server().with_write_timeout(second);
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_write_timeout(second)
+        .server();
     let ((mut recv, mut send), clock) = split(|s| s.stuck_write = true, conn);
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
     {
@@ -715,7 +748,9 @@ fn test_async_sender_that_runs_out_of_time_wakes_the_receiver() {
 
     // The echo of the peer's Close is out, and the flush behind it finds no room. Nothing
     // is tried any more once the time to close is over, and the state was the last before.
-    let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(second));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_close_timeout(second))
+        .server();
     let stuck: fn(&mut EagerState) = |s| {
         (s.quiet, s.stuck_flush) = (true, true);
         s.write_at_most = 100;
@@ -746,8 +781,9 @@ fn test_async_reserved_close_starts_when_the_engine_accepts_it() {
     let origin = std::time::Instant::now();
     let clock = HandClock::at(origin);
     let stream = Eager::default();
-    let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(1)));
+    let conn = straumr_ws::ConnectionOptions::new()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(1)))
+        .server();
     let (mut recv, mut send) =
         WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
     let mut cx = Context::from_waker(Waker::noop());

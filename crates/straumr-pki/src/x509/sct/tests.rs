@@ -5,6 +5,7 @@ use crate::x509::extension;
 use crate::x509::fault::{ExtensionsField, ExtensionsRule};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, GeneralName};
 use alloc::vec;
+use straumr_base::time::UnixSecond;
 use straumr_crypto::ec::EcdsaPrivateKey;
 
 /// A test CT log: an ECDSA P-256 key we control plus the matching [`CtLog`]
@@ -43,8 +44,10 @@ fn unsigned(log: &TestLog, timestamp: u64) -> Sct {
 }
 
 /// When the logs of these tests sign, in seconds and in milliseconds.
-const SIGNED: u64 = 1_700_000_000;
-const SIGNED_MS: u64 = SIGNED * 1000;
+const SIGNED: UnixSecond = UnixSecond::new(1_700_000_000);
+const SIGNED_MS: u64 = SIGNED.get().unsigned_abs() * 1000;
+const LATER: UnixSecond = SIGNED.checked_add(1).unwrap();
+const EARLIER: UnixSecond = SIGNED.checked_sub(1).unwrap();
 
 /// The entries that this crate knows.
 fn v1(entries: &[ListedSct]) -> Vec<&Sct> {
@@ -190,7 +193,7 @@ fn an_entry_of_an_unknown_version_is_passed_over() {
             ListedSct::Unsupported { version: last, .. },
         ] if first.get()==0xff && last.get()==1
     ));
-    let now = Time::from_unix(1);
+    let now = Time::from_unix(UnixSecond::new(1));
     let checked = verify_standalone_scts(&parsed, leaf, core::slice::from_ref(&log.log), &now);
     let unsupported = SctVerification::UnsupportedVersion;
     let results = [unsupported.clone(), SctVerification::Valid, unsupported];
@@ -323,11 +326,11 @@ fn a_timestamp_is_compared_in_milliseconds() {
     assert_eq!(at(SIGNED_MS, now()), valid);
     assert_eq!(at(SIGNED_MS + 1, now()), future);
     assert_eq!(at(SIGNED_MS + 999, now()), future);
-    assert_eq!(at(SIGNED_MS + 999, Time::from_unix(SIGNED + 1)), valid);
-    assert_eq!(at(0, Time::from_unix(0)), valid);
+    assert_eq!(at(SIGNED_MS + 999, Time::from_unix(LATER)), valid);
+    assert_eq!(at(0, Time::from_unix(UnixSecond::new(0))), valid);
     assert_eq!(at(0, Time::utc(1969, 12, 31, 23, 59, 59)), future);
     assert_eq!(at(u64::MAX, now()), future);
-    assert_eq!(at(u64::MAX, Time::from_unix(u64::MAX)), valid);
+    assert_eq!(at(u64::MAX, Time::from_unix(UnixSecond::MAX)), valid);
 }
 
 #[test]
@@ -384,7 +387,12 @@ fn signed_entries_check_their_wire_lengths() {
         Err(Error::Malformed(Fault::SctExtensionsLength))
     );
     assert_eq!(
-        standalone(&sct, b"cert", &[log.log], &Time::from_unix(1)),
+        standalone(
+            &sct,
+            b"cert",
+            &[log.log],
+            &Time::from_unix(UnixSecond::new(1))
+        ),
         SctVerification::Malformed(Error::Malformed(Fault::SctExtensionsLength))
     );
 }
@@ -470,7 +478,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
     let leaf_der = leaf.to_der().to_vec();
     let log = make_test_log(b"x509");
     let ts = SIGNED_MS;
-    let now = &Time::from_unix(SIGNED + 1);
+    let now = &Time::from_unix(LATER);
 
     // Build a valid x509-entry SCT over the full leaf cert.
     let proto = unsigned(&log, ts);
@@ -521,7 +529,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
             &sct,
             &leaf_der,
             core::slice::from_ref(&log.log),
-            &Time::from_unix(SIGNED - 1)
+            &Time::from_unix(EARLIER)
         ),
         SctVerification::FutureTimestamp
     );
@@ -539,7 +547,7 @@ fn duplicate_log_id_counts_once() {
     let ca_key = rsa_test_key_a();
     let ca_b = ca_key.clone();
     let ts = SIGNED_MS;
-    let now = &Time::from_unix(SIGNED + 1);
+    let now = &Time::from_unix(LATER);
 
     // Build the precert TBS the log will sign: the SCT-bearing leaf's TBS
     // with the SCT extension stripped, which equals the SCT-free leaf's.
@@ -669,7 +677,8 @@ fn duplicate_log_id_counts_once() {
 #[test]
 fn embedded_precert_sct_accepts_and_rejects() {
     let (issuer, leaf) = issue_issuer_and_leaf();
-    let nothing = verify_embedded_scts(&leaf, &issuer, &[], &Time::from_unix(0)).unwrap();
+    let nothing =
+        verify_embedded_scts(&leaf, &issuer, &[], &Time::from_unix(UnixSecond::new(0))).unwrap();
     assert!(nothing.results.is_empty() && nothing.logs.is_empty());
     let issuer_spki = issuer.spki_der();
     // The reconstructed precert TBS is the leaf's TBS with poison + SCT
@@ -678,7 +687,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
 
     let log = make_test_log(b"embed");
     let ts = SIGNED_MS;
-    let now = &Time::from_unix(SIGNED + 1);
+    let now = &Time::from_unix(LATER);
 
     // Sign over the precert entry.
     let proto = unsigned(&log, ts);
@@ -742,7 +751,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
             SctVerification::UnknownLog,
         ),
         (
-            check(&issuer, &log, &Time::from_unix(SIGNED - 1)),
+            check(&issuer, &log, &Time::from_unix(EARLIER)),
             SctVerification::FutureTimestamp,
         ),
     ] {

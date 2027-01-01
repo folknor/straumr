@@ -6,7 +6,7 @@ use super::*;
 fn a_refused_handshake_is_a_failure_of_tls() {
     use straumr_server::tls::{Acceptor, Identity, straumr_tls::tls};
     use straumr_tls::model::TlsFailure;
-    let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
+    let acceptor = Acceptor::new(Identity::self_signed_loopback(&["localhost"]).unwrap()).unwrap();
     // No TLS at all, and a client that has left.
     let greetings: [(&[u8], FailureCause); 2] = [
         (
@@ -78,74 +78,5 @@ fn a_refused_handshake_is_a_failure_of_tls() {
                 assert!(tls::Error::of(&failed.2).is_some());
             }
         }
-    }
-}
-
-#[cfg(feature = "tls")]
-#[test]
-fn an_identity_says_which_part_is_wrong() {
-    use straumr_pki::x509::{Certificate, Time, Validity};
-    use straumr_server::tls::{Identity, IdentityError, IdentityField};
-    let (one, other) = (
-        Identity::self_signed(&["localhost"]).unwrap(),
-        Identity::self_signed(&["localhost"]).unwrap(),
-    );
-    let good = one.certificate_pem();
-    let cut = other
-        .certificate_pem()
-        .replace("-----END CERTIFICATE-----", "");
-    for (chain, field) in [
-        (
-            good.clone() + &cut,
-            IdentityField::Certificate(straumr_pki::IdentityIndex(1)),
-        ),
-        (good, IdentityField::PrivateKey),
-        (
-            cut,
-            IdentityField::Certificate(straumr_pki::IdentityIndex(0)),
-        ),
-    ] {
-        let error = Identity::from_pem(&chain, "secret").err().unwrap();
-        let found = IdentityError::of(&error).unwrap();
-        assert_eq!(found.field(), field);
-        assert!(std::error::Error::source(found).is_some());
-        assert!(!format!("{found} {found:?}").contains("secret"));
-    }
-
-    // Each of these is a key that can be read.
-    let pair = || {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let validity =
-            Validity::new(Time::from_unix(now - 60), Time::from_unix(now + 3600)).unwrap();
-        let (cert, key) = Certificate::loopback_server(
-            &validity,
-            &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
-        )
-        .unwrap();
-        (cert.to_der().to_vec(), key.to_pkcs8_der())
-    };
-    let ((leaf, key), (another, _)) = (pair(), pair());
-    assert!(Identity::from_der(vec![leaf.clone()], &key).is_ok());
-    for (chain, field) in [
-        (Vec::new(), IdentityField::MissingChain),
-        (
-            vec![leaf.clone(), leaf.clone(), Vec::new()],
-            IdentityField::Certificate(straumr_pki::IdentityIndex(2)),
-        ),
-        (
-            vec![leaf.clone(), b"secret".to_vec()],
-            IdentityField::Certificate(straumr_pki::IdentityIndex(1)),
-        ),
-        (
-            vec![b"secret".to_vec()],
-            IdentityField::Certificate(straumr_pki::IdentityIndex(0)),
-        ),
-        (vec![another], IdentityField::LeafAndKey),
-    ] {
-        let error = Identity::from_der(chain, &key).err().unwrap();
-        assert_eq!(IdentityError::of(&error).unwrap().field(), field);
     }
 }

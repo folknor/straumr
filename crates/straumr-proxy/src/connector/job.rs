@@ -5,10 +5,8 @@
 //! read. The turn cannot be taken from it, since the answer to the password may lie in the
 //! socket already. So whoever waits for the turn polls the attempt. What comes of the route is
 //! its own caller's all the same.
-use crate::{
-    locks::JobLock,
-    work::grant::{Helped, Turn},
-};
+use crate::locks::JobLock;
+use crate::logins::{Helped, PasswordTurn};
 use std::{
     any::Any,
     future::Future,
@@ -41,7 +39,7 @@ struct State<T> {
     /// `None` if the caller was woken and has not looked since.
     caller: Option<Waker>,
     /// The turn that it has with a login, for which others wait.
-    turn: Option<Turn>,
+    turn: Option<PasswordTurn>,
 }
 
 enum Stage<T> {
@@ -151,7 +149,7 @@ impl<T: Send + 'static> Job<T> {
 #[derive(Default)]
 struct Callers {
     own: Option<Waker>,
-    others: Option<Turn>,
+    others: Option<PasswordTurn>,
 }
 impl Callers {
     fn wake(self) {
@@ -175,12 +173,12 @@ impl<T> State<T> {
 }
 
 impl<T: Send + 'static> Helped for Job<T> {
-    fn serve(&self, turn: Option<Turn>) {
+    fn serve(&self, turn: Option<PasswordTurn>) {
         let before = std::mem::replace(&mut self.state.lock().turn, turn);
         drop(before);
     }
 
-    fn help(&self, turn: &Turn) -> bool {
+    fn help(&self, turn: &PasswordTurn) -> bool {
         let mut state = self.state.lock();
         // Its caller can have gone on without the turn, and what it does then is nobody
         // else's business.
@@ -276,8 +274,10 @@ mod tests {
         logins::{Logins, Permit},
         tuning::login::LOGIN_BACKOFF,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use straumr_base::Lock;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
     use straumr_test_support::HandClock;
 
     #[derive(Default)]
@@ -363,7 +363,7 @@ mod tests {
     fn work_that_is_given_up_during_a_poll_is_dropped_after_it() {
         let login = Login::new();
         let woken = Arc::<Woken>::default();
-        let owner = Arc::new(Lock::new(None::<Running<()>>));
+        let owner = Arc::new(Mutex::new(None::<Running<()>>));
         let (of, own_handle) = (login.clone(), Arc::clone(&owner));
         let mut other = login.admit(None);
         let job = Running::new(|own| async move {
@@ -371,7 +371,7 @@ mod tests {
             let sent = permit.poll_send(|| Poll::Ready(Ok(1)));
             assert!(matches!(sent, Poll::Ready(Ok(1))));
             std::future::poll_fn(|_| {
-                let owner = own_handle.lock().take();
+                let owner = own_handle.lock().unwrap().take();
                 if owner.is_some() {
                     drop(owner);
                     assert!(poll(&mut other, &Arc::default()).is_pending());
@@ -383,11 +383,11 @@ mod tests {
         let mut job = job;
         assert!(poll_job(&mut job).is_pending());
         job.ring();
-        *owner.lock() = Some(job);
+        *owner.lock().unwrap() = Some(job);
         let mut waiting = login.admit(None);
         // It polls the attempt, and then waits for the pause that this leaves.
         assert!(poll(&mut waiting, &woken).is_pending());
-        assert!(owner.lock().is_none());
+        assert!(owner.lock().unwrap().is_none());
         login.1.advance(crate::tuning::login::login_delay(
             1,
             straumr_base::time::Timeout::After(LOGIN_BACKOFF),
@@ -400,26 +400,26 @@ mod tests {
     #[test]
     fn nobody_helps_an_attempt_without_its_turn() {
         /// Between a login and its attempt.
-        struct Spy(Weak<dyn Helped>, Lock<Option<Turn>>);
+        struct Spy(Weak<dyn Helped>, Mutex<Option<PasswordTurn>>);
         impl Helped for Spy {
-            fn serve(&self, turn: Option<Turn>) {
+            fn serve(&self, turn: Option<PasswordTurn>) {
                 if let Some(turn) = &turn {
-                    *self.1.lock() = Some(turn.clone());
+                    *self.1.lock().unwrap() = Some(turn.clone());
                 }
                 self.0.upgrade().unwrap().serve(turn);
             }
-            fn help(&self, turn: &Turn) -> bool {
+            fn help(&self, turn: &PasswordTurn) -> bool {
                 self.0.upgrade().unwrap().help(turn)
             }
         }
         let login = Login::new();
         let (of, polls) = (login.clone(), Arc::new(AtomicUsize::new(0)));
         let count = Arc::clone(&polls);
-        let spy = Arc::new(Lock::new(None));
+        let spy = Arc::new(Mutex::new(None));
         let kept = Arc::clone(&spy);
         let mut job = Running::new(|own| async move {
-            let spy = Arc::new(Spy(own, Lock::default()));
-            *kept.lock() = Some(Arc::clone(&spy));
+            let spy = Arc::new(Spy(own, Mutex::default()));
+            *kept.lock().unwrap() = Some(Arc::clone(&spy));
             let spy = Arc::downgrade(&spy) as Weak<dyn Helped>;
             let mut permit = of.admit(Some(spy)).await.unwrap().unwrap();
             std::future::poll_fn(|_| {
@@ -431,8 +431,8 @@ mod tests {
             .await;
         });
         assert!(poll_job(&mut job).is_pending());
-        let spy = spy.lock().take().unwrap();
-        let turn = spy.1.lock().take().unwrap();
+        let spy = spy.lock().unwrap().take().unwrap();
+        let turn = spy.1.lock().unwrap().take().unwrap();
         assert!(!spy.help(&turn), "it cannot go on");
         for (helps, polled) in [(true, 2), (false, 2)] {
             job.ring();

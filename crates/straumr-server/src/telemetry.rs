@@ -95,9 +95,10 @@ straumr_diagnostics::events! {Event {
     ServerIdentityAges {
         generation: IdentityGeneration,
         stage: ServerIdentityStage,
-        /// Both endpoints are signed seconds from 1970-01-01 UTC.
-        not_before: i128,
-        not_after: i128,
+        /// The first second at which it is valid.
+        not_before: straumr_base::time::UnixSecond,
+        /// The last one.
+        not_after: straumr_base::time::UnixSecond,
     } => Meta::new(IDENTITY, Some(Subject::Identity(generation))),
     /// A server is ready to accept on this listener. There is one for each that it has.
     ServerListening {

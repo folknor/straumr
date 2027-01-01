@@ -4,7 +4,7 @@ use crate::model::ServerIdentityStage as Stage;
 use crate::telemetry::Event;
 use std::sync::atomic::{AtomicU8, Ordering};
 use straumr_base::panics::contain;
-use straumr_base::time::WallClock;
+use straumr_base::time::{UnixSecond, WallClock};
 use straumr_diagnostics::report;
 use straumr_pki::x509::Validity;
 
@@ -53,13 +53,13 @@ impl Aging {
         }
         let mut now = None;
         contain(|| now = straumr_base::time::unix(clock));
-        if let Some(event) = now.and_then(|now| self.news(now.as_secs())) {
+        if let Some(event) = now.and_then(|now| self.news(now.second())) {
             // diagnostics only: an acceptor can be that of several servers, or of none.
             report!(event);
         }
     }
 
-    fn news(&self, now: u64) -> Option<Event> {
+    fn news(&self, now: UnixSecond) -> Option<Event> {
         let validity = &self.validity;
         let (stage, not_before, not_after) = stage(validity, now)?;
         let (bit, stage) = stage.report();
@@ -74,18 +74,18 @@ impl Aging {
 }
 
 /// Both ends belong to it, as for whoever verifies it.
-fn stage(validity: &Validity, now: u64) -> Option<(Warning, i128, i128)> {
+fn stage(validity: &Validity, now: UnixSecond) -> Option<(Warning, UnixSecond, UnixSecond)> {
     use straumr_pki::x509::{Time, ValidityError};
-    let not_before = validity.not_before().unix_seconds();
-    let not_after = validity.not_after().unix_seconds();
+    let not_before = validity.not_before().unix_second();
+    let not_after = validity.not_after().unix_second();
     let stage = match validity.check(&Time::from_unix(now)) {
         Err(ValidityError::Expired) => Warning::Expired,
         Err(ValidityError::NotYetValid) => Warning::Early,
         Ok(()) => {
             // Only an ordered interval can contain now.
-            let left = not_after.abs_diff(i128::from(now));
-            if left * crate::tuning::certificate::WARNING_DIVISOR >= not_after.abs_diff(not_before)
-            {
+            let (left, whole) = (not_after.since(now)?, not_after.since(not_before)?);
+            let part = crate::tuning::certificate::WARNING_DIVISOR;
+            if u128::from(left.as_secs()) * part >= u128::from(whole.as_secs()) {
                 return None;
             }
             Warning::Ending
@@ -100,19 +100,8 @@ mod tests {
     use straumr_pki::x509::Time;
 
     #[test]
-    fn settings_certificate_dates() {
-        use crate::tuning::certificate::{BACKDATE, LIFETIME, WARNING_DIVISOR};
-        let now = 1_800_000_000;
-        let clock = straumr_test_support::HandClock::dated(std::time::Duration::from_secs(now));
-        let id = super::super::Identity::self_signed_with_sources(
-            &["localhost"],
-            clock.as_ref(),
-            &mut super::super::OsRng,
-        )
-        .unwrap();
-        let v = id.0.validity();
-        assert_eq!(v.not_before().to_unix_checked().unwrap(), now - BACKDATE);
-        assert_eq!(v.not_after().to_unix_checked().unwrap(), now + LIFETIME);
+    fn settings_certificate_warning() {
+        use crate::tuning::certificate::WARNING_DIVISOR;
         assert_eq!(WARNING_DIVISOR, 10);
         assert!(
             include_str!("../../../../docs/timeouts-and-errors.md")
@@ -121,15 +110,18 @@ mod tests {
         assert!(include_str!("../model.rs").contains("Less than a tenth of it is left"));
     }
 
-    fn aging(from: u64, to: u64) -> Aging {
-        Aging::of(Validity::new(Time::from_unix(from), Time::from_unix(to)).unwrap())
+    fn aging(from: i64, to: i64) -> Aging {
+        let [from, to] = [from, to].map(|at| Time::from_unix(UnixSecond::new(at)));
+        Aging::of(Validity::new(from, to).unwrap())
     }
 
-    fn stages(aging: &Aging, times: &[u64]) -> Vec<Option<Stage>> {
-        let news = times.iter().map(|&now| match aging.news(now)? {
-            Event::ServerIdentityAges { stage, .. } => Some(stage),
-            other => panic!("{other:?}"),
-        });
+    fn stages(aging: &Aging, times: &[i64]) -> Vec<Option<Stage>> {
+        let news = times
+            .iter()
+            .map(|&now| match aging.news(UnixSecond::new(now))? {
+                Event::ServerIdentityAges { stage, .. } => Some(stage),
+                other => panic!("{other:?}"),
+            });
         news.collect()
     }
 
@@ -159,15 +151,16 @@ mod tests {
         let end = Time::utc_checked(1969, 12, 31, 23, 59, 59).unwrap();
         let past = Aging::of(Validity::new(start, end).unwrap());
         assert!(matches!(
-            past.news(0),
+            past.news(UnixSecond::EPOCH),
             Some(Event::ServerIdentityAges {
                 stage: Stage::Expired,
-                not_before: -100,
-                not_after: -1,
+                not_before,
+                not_after,
                 ..
-            })
+            }) if (not_before.get(), not_after.get()) == (-100, -1)
         ));
-        let across = Aging::of(Validity::new(start, Time::from_unix(100)).unwrap());
+        let across =
+            Aging::of(Validity::new(start, Time::from_unix(UnixSecond::new(100))).unwrap());
         assert_eq!(stages(&across, &[80, 85]), [None, Some(Stage::Ending)]);
     }
 

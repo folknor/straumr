@@ -105,13 +105,29 @@ pub(super) enum News<T, S> {
 impl Shaking {
     /// A simultaneous signer result stays in the iterator across the verifier job.
     /// If peer input ends the handshake, dropping the iterator discards that result.
-    pub(super) fn news<T, S>(
-        peer: Option<T>,
-        signed: Option<S>,
-    ) -> impl Iterator<Item = News<T, S>> {
-        peer.map(News::Peer)
-            .into_iter()
-            .chain(signed.map(News::Signer))
+    pub(super) fn news<T, S>(peer: Option<T>, signed: Option<S>) -> AllNews<T, S> {
+        AllNews { peer, signed }
+    }
+}
+
+/// What came of the peer, and then what came of the signer.
+pub(super) struct AllNews<T, S> {
+    pub(super) peer: Option<T>,
+    pub(super) signed: Option<S>,
+}
+impl<T, S> Iterator for AllNews<T, S> {
+    type Item = News<T, S>;
+    fn next(&mut self) -> Option<News<T, S>> {
+        let peer = self.peer.take().map(News::Peer);
+        peer.or_else(|| self.signed.take().map(News::Signer))
+    }
+}
+impl<T, S> Drop for AllNews<T, S> {
+    fn drop(&mut self) {
+        // It can be an error of the application's making, and there is nobody to tell.
+        if let Some(unheard) = self.signed.take() {
+            straumr_base::panics::discard(unheard);
+        }
     }
 }
 

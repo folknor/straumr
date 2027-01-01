@@ -25,8 +25,8 @@ fn a_stop_from_before_the_channel_is_told_in_order() {
     let stop_and_abort: [(&[bool], &[End]); 3] = [
         (&[false], &[End::Stopping, End::Drained]),
         (&[true], &[End::Forced, End::Drained]),
-        // Nobody was there to be cut off.
-        (&[false, true], &[End::Stopping, End::Drained]),
+        // The server finds both, and tells the one that it goes by.
+        (&[false, true], &[End::Forced, End::Drained]),
     ];
     for (calls, expected) in stop_and_abort {
         let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();

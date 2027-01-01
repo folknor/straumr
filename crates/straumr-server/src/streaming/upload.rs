@@ -1,10 +1,10 @@
 //! Delivery and closure have one linearization point. Reports and reply
 //! workers can outlive the upload without retaining either waiting task.
-use super::reports::Reports;
 use crate::{
     BodyError, ServerConn, UploadLimit,
     exchange::{UploadPump, UploadTime, declared_length},
     failure::{Failed, Loss},
+    reports::{Reports, UploadFailure},
     time::Deadline,
 };
 #[cfg(test)]
@@ -39,19 +39,6 @@ pub(crate) struct UploadState {
     pub(super) reports: Arc<Reports>,
 }
 
-/// Record who reports the first failure together with the error. Losing the
-/// connection later cannot change whose failure the reader saw.
-pub(super) enum UploadFailure {
-    Body(BodyError),
-    Connection(BodyError),
-}
-impl UploadFailure {
-    fn error(&self) -> &BodyError {
-        match self {
-            Self::Body(error) | Self::Connection(error) => error,
-        }
-    }
-}
 /// Who waits for an upload, and has to hear that nobody wants the rest.
 #[derive(Clone, Copy)]
 pub(super) enum Waiting {
@@ -150,7 +137,7 @@ impl UploadState {
         self.first_failure().map(UploadFailure::error)
     }
     pub(super) fn first_failure(&self) -> Option<&UploadFailure> {
-        self.reports.failure.get()
+        self.reports.failure()
     }
     /// Record the first failure, unless the exchange no longer waits for one,
     /// and return what a reader is told from here on.
@@ -165,7 +152,7 @@ impl UploadState {
         if flow.closed || whole {
             return self.gone();
         }
-        let late = self.reports.failure.set(failure);
+        let late = self.reports.record(failure);
         let first = self.gone();
         Self::unwanted(flow);
         // With its cause, which can be code of others.
@@ -236,7 +223,7 @@ impl UploadState {
         }
         if expired {
             let failure = || UploadFailure::Body(BodyError::Timeout(UploadLimit::Total));
-            let failure = self.reports.failure.get_or_init(failure).error().clone();
+            let failure = self.reports.first(failure).error().clone();
             Self::unwanted(flow);
             return Err(failure);
         }
@@ -356,7 +343,7 @@ impl UploadState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::streaming::reports::{Reading, Writing};
+    use crate::reports::{Reading, Writing};
     use std::{
         sync::{
             Arc,
@@ -680,4 +667,27 @@ mod tests {
         assert_eq!(seen.counts(), (1, 1));
         assert_eq!(driver.0.load(Ordering::Relaxed), 1);
     }
+}
+
+#[test]
+fn keeping_the_reports_and_a_worker_does_not_keep_the_upload() {
+    let upload = Arc::new(UploadState::wire(
+        crate::BodyFraming::Chunked,
+        crate::Deadline::Never,
+        &crate::clock::system(),
+    ));
+    let weak = Arc::downgrade(&upload);
+    let reports = Arc::clone(&upload.reports);
+    let (reader, writer) = crate::reports::Reading::new(Some(Arc::clone(&reports)));
+    drop(upload.fail(BodyError::TooLarge));
+    let loss = crate::Cancelled::DrainExpired;
+    upload.lose(&Halt::Over(loss));
+    drop(upload);
+    assert!(weak.upgrade().is_none());
+    assert!(reports.claim_refusal());
+    assert!(matches!(reports.untold(), Some(BodyError::TooLarge)));
+    assert!(!reports.claim_refusal());
+    assert!(reports.untold().is_none());
+    drop(reader);
+    assert_eq!(crate::time::cancelled(&writer.error()), Some(loss));
 }

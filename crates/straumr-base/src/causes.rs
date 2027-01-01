@@ -3,11 +3,13 @@ use std::{error::Error, fmt};
 /// An error with everything behind it: its text and that of each `source()`, separated by `: `.
 ///
 /// The errors of straumr say in their `Display` what happened in their own layer, and have what
-/// caused it in `source()`. So `{error}` alone leaves the reason out. Log it through this instead.
+/// caused it in `source()`. So `{error}` alone leaves the reason out. This is for whoever is entitled
+/// to all of it, such as the person at the terminal whose own request failed. For a log there is
+/// [`OperatorError`](crate::OperatorError), which prints nothing that somebody else wrote.
 /// It takes any [`Error`], and writes into the formatter without a string of its own.
 /// `to_string()` gives the text as a `String`.
 ///
-/// Every straumr crate with errors has this type at its root.
+/// Every straumr crate with errors has both types at its root.
 ///
 /// Hand it a reference, since it takes what it gets by value. Neither a `Box<dyn Error>` nor a
 /// reference to one is an `Error`: give it what is in the box, as `WithCauses(&*boxed)`.

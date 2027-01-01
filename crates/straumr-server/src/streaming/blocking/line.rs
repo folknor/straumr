@@ -110,7 +110,7 @@ impl<'d> h2::Link for Line<'d> {
     /// The slot has the descriptor for as long as there is a connection, so it is shut here.
     fn release(self) -> Ashore<'d> {
         let Direct { link, cell } = self.wire;
-        link.slot().socket().end();
+        link.stream.endpoint().end();
         Ashore {
             io: link.io,
             cell,

@@ -284,7 +284,7 @@ fn handshakes() -> Vec<Path> {
 
 /// A time that is always the same, so that both runs send the same.
 fn same_time() -> Arc<straumr_test_support::HandClock> {
-    straumr_test_support::HandClock::dated(std::time::Duration::ZERO)
+    straumr_test_support::HandClock::dated(straumr_base::time::UnixSecond::EPOCH)
 }
 
 type Discovery = (&'static str, Box<dyn Fn()>);

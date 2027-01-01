@@ -2,34 +2,59 @@
 //! 1970-01-01. The arithmetic is Howard Hinnant's: a year begins in March, so that a leap day is
 //! the last day of one, and 400 years are always as long.
 
+use crate::time::{UnixSecond, UnixTime};
+
 /// Unix seconds in one calendar day.
-pub const SECONDS_PER_DAY: u64 = 86_400;
+const SECONDS_PER_DAY: i64 = 86_400;
 /// Last Unix second with a four-digit Gregorian year.
-pub const LAST_FOUR_DIGIT_SECOND: u64 = 253_402_300_799;
+pub const LAST_FOUR_DIGIT_SECOND: UnixSecond = UnixSecond::new(253_402_300_799);
 
-/// Windows FILETIME ticks since 1601, truncating fractions of 100 ns.
-/// The caller chooses how to handle readings beyond the unsigned range.
-pub const fn filetime(unix: core::time::Duration) -> Option<u64> {
-    let Some(seconds) = unix.as_secs().checked_add(11_644_473_600) else {
-        return None;
-    };
-    let Some(ticks) = seconds.checked_mul(10_000_000) else {
-        return None;
-    };
-    ticks.checked_add((unix.subsec_nanos() / 100) as u64)
-}
+/// A `FILETIME` of Windows: steps of 100 ns since 1601 began in UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileTime(u64);
 
-#[test]
-fn filetime_bounds_and_precision() {
-    use core::time::Duration;
-    let epoch = 116_444_736_000_000_000;
-    assert_eq!(filetime(Duration::ZERO), Some(epoch));
-    assert_eq!(filetime(Duration::new(1, 199)), Some(epoch + 10_000_001));
-    let delta = u64::MAX - epoch;
-    let last = Duration::new(delta / 10_000_000, ((delta % 10_000_000) as u32) * 100);
-    assert_eq!(filetime(last), Some(u64::MAX));
-    assert_eq!(filetime(last + Duration::from_nanos(100)), None);
-    assert_eq!(filetime(Duration::MAX), None);
+impl FileTime {
+    /// The last one that there is.
+    pub const MAX: Self = Self(u64::MAX);
+
+    /// The step that `time` is in. `None` before 1601 and after [`MAX`](Self::MAX).
+    #[must_use]
+    pub const fn at(time: UnixTime) -> Option<Self> {
+        let Some(seconds) = time.second().checked_add(11_644_473_600) else {
+            return None;
+        };
+        if seconds.get() < 0 {
+            return None;
+        }
+        let Some(ticks) = seconds.get().unsigned_abs().checked_mul(10_000_000) else {
+            return None;
+        };
+        match ticks.checked_add((time.subsec_nanos() / 100) as u64) {
+            Some(ticks) => Some(Self(ticks)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn ticks(self) -> u64 {
+        self.0
+    }
+
+    /// The word that is called `dwLowDateTime`.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the other word has the rest"
+    )]
+    pub const fn low(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// The word that is called `dwHighDateTime`.
+    #[must_use]
+    pub const fn high(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
 }
 
 /// Days in 400 years.
@@ -41,37 +66,84 @@ const EPOCH: i64 = 719_468;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EpochDay(pub i64);
 
+/// A month of the year, January the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Month(u8);
+
+impl Month {
+    /// By its number from 1 to 12.
+    #[must_use]
+    pub const fn new(number: u8) -> Option<Self> {
+        if number >= 1 && number <= 12 {
+            Some(Self(number))
+        } else {
+            None
+        }
+    }
+
+    /// From 1 to 12.
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidDate {
-    Month,
+    /// The month has no such day.
     Day,
+    /// It is too far away to be counted.
     Range,
 }
 
-/// A Gregorian date representable as an epoch day.
+/// A Gregorian date whose day can be counted from 1970.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CivilDate(EpochDay);
+pub struct CivilDate {
+    epoch: EpochDay,
+    year: i64,
+    month: Month,
+    day: u8,
+}
 
 impl CivilDate {
-    pub const fn new(year: i64, month: u8, day: u8) -> Result<Self, InvalidDate> {
-        if month == 0 || month > 12 {
-            return Err(InvalidDate::Month);
-        }
-        if day == 0 || day > days_in_month(year, month) {
+    pub const fn new(year: i64, month: Month, day: u8) -> Result<Self, InvalidDate> {
+        if day == 0 || day > days_in_month(year, month.0) {
             return Err(InvalidDate::Day);
         }
-        match days(year, month, day) {
-            Some(value) => Ok(Self(EpochDay(value))),
+        match days(year, month.0, day) {
+            Some(value) => Ok(Self {
+                epoch: EpochDay(value),
+                year,
+                month,
+                day,
+            }),
             None => Err(InvalidDate::Range),
         }
     }
 
     pub const fn epoch(self) -> EpochDay {
-        self.0
+        self.epoch
+    }
+    pub const fn year(self) -> i64 {
+        self.year
+    }
+    pub const fn month(self) -> Month {
+        self.month
+    }
+    /// Of the month, from 1.
+    pub const fn day(self) -> u8 {
+        self.day
     }
 
-    pub const fn fields(self) -> (i64, u8, u8) {
-        date(self.0.0)
+    /// The second at this time of the day. `None` if it is beyond what a [`UnixSecond`] counts.
+    pub const fn at(self, time: TimeOfDay) -> Option<UnixSecond> {
+        // The midnight of the first day is out of range though a later second of it is not.
+        let second = self.epoch.0 as i128 * SECONDS_PER_DAY as i128 + time.0 as i128;
+        if second < i64::MIN as i128 || second > i64::MAX as i128 {
+            return None;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "it was compared just now")]
+        Some(UnixSecond::new(second as i64))
     }
 }
 
@@ -93,40 +165,39 @@ impl TimeOfDay {
         self.0
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "ordinary clock fields are below 60"
-    )]
-    pub const fn fields(self) -> (u8, u8, u8) {
-        (
-            (self.0 / 3600) as u8,
-            (self.0 / 60 % 60) as u8,
-            (self.0 % 60) as u8,
-        )
+    #[expect(clippy::cast_possible_truncation, reason = "it is below 24")]
+    pub const fn hour(self) -> u8 {
+        (self.0 / 3600) as u8
+    }
+    pub const fn minute(self) -> u8 {
+        (self.0 / 60 % 60) as u8
+    }
+    pub const fn second(self) -> u8 {
+        (self.0 % 60) as u8
     }
 }
 
 impl EpochDay {
     pub const fn civil(self) -> CivilDate {
-        CivilDate(self)
-    }
-    pub const fn at(self, time: TimeOfDay) -> i128 {
-        self.0 as i128 * SECONDS_PER_DAY as i128 + time.0 as i128
+        let (year, month, day) = date(self.0);
+        CivilDate {
+            epoch: self,
+            year,
+            month: Month(month),
+            day,
+        }
     }
 
+    /// The day that `second` is in, and the time of that day.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "checked day and Euclidean remainder below 86400"
+        reason = "the remainder is from 0 to 86399"
     )]
-    pub const fn split(seconds: i128) -> Option<(Self, TimeOfDay)> {
-        let day = seconds.div_euclid(SECONDS_PER_DAY as i128);
-        if day < i64::MIN as i128 || day > i64::MAX as i128 {
-            return None;
-        }
-        Some((
-            Self(day as i64),
-            TimeOfDay(seconds.rem_euclid(SECONDS_PER_DAY as i128) as u32),
-        ))
+    pub const fn split(second: UnixSecond) -> (Self, TimeOfDay) {
+        (
+            Self(second.get().div_euclid(SECONDS_PER_DAY)),
+            TimeOfDay(second.get().rem_euclid(SECONDS_PER_DAY) as u32),
+        )
     }
 }
 
@@ -197,16 +268,53 @@ mod tests {
     #[test]
     fn signed_days_and_ordinary_clock_fields() {
         for day in [EpochDay(i64::MIN), EpochDay(-1), EpochDay(i64::MAX)] {
-            let (y, m, d) = day.civil().fields();
-            assert_eq!(CivilDate::new(y, m, d).unwrap().epoch(), day);
-            let time = TimeOfDay::new(23, 59, 59).unwrap();
-            assert_eq!(EpochDay::split(day.at(time)), Some((day, time)));
+            let date = day.civil();
+            assert_eq!(
+                CivilDate::new(date.year(), date.month(), date.day()),
+                Ok(date)
+            );
+            assert_eq!(date.epoch(), day);
         }
-        assert_eq!(EpochDay::split(-1).unwrap().1.fields(), (23, 59, 59));
+        // The first and the last day are not there whole.
+        for second in [i64::MIN, i64::MIN + 86_399, -1, 0, i64::MAX].map(UnixSecond::new) {
+            let (day, time) = EpochDay::split(second);
+            assert_eq!(day.civil().at(time), Some(second));
+        }
+        let midnight = TimeOfDay::new(0, 0, 0).unwrap();
+        let late = TimeOfDay::new(23, 59, 59).unwrap();
+        for (end, beyond) in [(UnixSecond::MIN, midnight), (UnixSecond::MAX, late)] {
+            assert_eq!(EpochDay::split(end).0.civil().at(beyond), None);
+        }
+        assert_eq!(EpochDay(i64::MAX).civil().at(midnight), None);
+        let (day, time) = EpochDay::split(UnixSecond::new(-1));
+        assert_eq!((day, time), (EpochDay(-1), late));
+        assert_eq!((time.hour(), time.minute(), time.second()), (23, 59, 59));
         assert_eq!(TimeOfDay::new(23, 59, 60), None);
-        assert_eq!(CivilDate::new(1, 13, 1), Err(InvalidDate::Month));
-        assert_eq!(CivilDate::new(1, 2, 29), Err(InvalidDate::Day));
-        assert_eq!(CivilDate::new(i64::MAX, 1, 1), Err(InvalidDate::Range));
+        assert_eq!([0, 13].map(Month::new), [None; 2]);
+        let [first, second] = [1, 2].map(|month| Month::new(month).unwrap());
+        assert_eq!(CivilDate::new(1, second, 29), Err(InvalidDate::Day));
+        assert_eq!(CivilDate::new(i64::MAX, first, 1), Err(InvalidDate::Range));
+    }
+
+    #[test]
+    fn filetime_bounds_and_precision() {
+        let at = |second, nanos| {
+            let time = UnixTime::new(UnixSecond::new(second), nanos).unwrap();
+            FileTime::at(time).map(FileTime::ticks)
+        };
+        let epoch = 116_444_736_000_000_000;
+        assert_eq!(at(0, 0), Some(epoch));
+        assert_eq!(at(1, 199), Some(epoch + 10_000_001));
+        assert_eq!(at(-11_644_473_600, 0), Some(0));
+        assert_eq!(at(-11_644_473_601, 999_999_999), None);
+        let delta = u64::MAX - epoch;
+        let (last, step) = (delta / 10_000_000, (delta % 10_000_000) as u32);
+        let last = i64::try_from(last).unwrap();
+        assert_eq!(at(last, step * 100), Some(FileTime::MAX.ticks()));
+        assert_eq!(at(last, step * 100 + 100), None);
+        assert_eq!([i64::MIN, i64::MAX].map(|second| at(second, 0)), [None; 2]);
+        let words = FileTime(0x1234_5678_9ABC_DEF0);
+        assert_eq!((words.high(), words.low()), (0x1234_5678, 0x9ABC_DEF0));
     }
 
     /// Day by day through more than 400 years on both sides of the epoch and of the year 0, and to

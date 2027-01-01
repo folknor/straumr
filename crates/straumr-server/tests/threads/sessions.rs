@@ -76,7 +76,11 @@ fn websocket_sessions_drain() {
     assert_eq!(&frame, b"\x81\x01X");
     drop(peer);
 
-    let mut ws = straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
+    let mut ws = straumr_ws::blocking::connect(
+        server.connect().into_timed(),
+        straumr_ws::Destination::new("a", "/ws").unwrap(),
+    )
+    .unwrap();
     ws.send_text("hello").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("hello"));
     server.stop.shutdown();
@@ -101,7 +105,11 @@ fn foreign_upgrades_and_abort() {
     let server = Running::start(Server::new(sockets()));
     let refused = server.ask(request("/tokio").as_bytes());
     assert!(refused.starts_with("HTTP/1.1 500"), "{refused}");
-    let mut ws = straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
+    let mut ws = straumr_ws::blocking::connect(
+        server.connect().into_timed(),
+        straumr_ws::Destination::new("a", "/ws").unwrap(),
+    )
+    .unwrap();
     server.stop.abort();
     assert!(ws.read().is_err());
     let stop = server.stop.clone();
@@ -177,7 +185,13 @@ fn parked_sessions_echo_hear_news_and_drain() {
     drop(peer);
 
     let mut clients: Vec<_> = (0..20)
-        .map(|_| straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap())
+        .map(|_| {
+            straumr_ws::blocking::connect(
+                server.connect().into_timed(),
+                straumr_ws::Destination::new("a", "/ws").unwrap(),
+            )
+            .unwrap()
+        })
         .collect();
     for (i, ws) in clients.iter_mut().enumerate() {
         ws.send_text(&format!("hello {i}")).unwrap();
@@ -642,7 +656,11 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
 fn a_parked_websocket_answers_a_peer_that_sends_first() {
     let server = small_buffers(Server::new(parked(std::sync::Arc::default())));
     let socket = Client::connect_with_buffer(server.addr, 1 << 16, patience());
-    let mut peer = straumr_ws::blocking::connect(socket.into_timed(), "a", "/ws").unwrap();
+    let mut peer = straumr_ws::blocking::connect(
+        socket.into_timed(),
+        straumr_ws::Destination::new("a", "/ws").unwrap(),
+    )
+    .unwrap();
     let big = vec![7; FLOOD / 2];
     for round in 0..3 {
         peer.send_binary(&big).unwrap();
@@ -745,8 +763,11 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     server.admission.admission_timeout =
         straumr_base::time::Timeout::After(Duration::from_secs(3600));
     let server = Running::start(server);
-    let mut session =
-        straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
+    let mut session = straumr_ws::blocking::connect(
+        server.connect().into_timed(),
+        straumr_ws::Destination::new("a", "/ws").unwrap(),
+    )
+    .unwrap();
     // The peer can hear of the switch before the session is there.
     eventually("the session", || !opened.lock().unwrap().is_empty());
     // It never uses its stream again.
@@ -765,7 +786,13 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
     assert_eq!((phase, cause), (Phase::Connection, over), "{error:?}");
     // Its slot is free again.
-    drop(straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap());
+    drop(
+        straumr_ws::blocking::connect(
+            server.connect().into_timed(),
+            straumr_ws::Destination::new("a", "/ws").unwrap(),
+        )
+        .unwrap(),
+    );
     server.finish();
 }
 
@@ -826,8 +853,11 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     server.config.transport.connection_timeout = straumr_base::time::Timeout::After(BEYOND);
     server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
-    let _session =
-        straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
+    let _session = straumr_ws::blocking::connect(
+        server.connect().into_timed(),
+        straumr_ws::Destination::new("a", "/ws").unwrap(),
+    )
+    .unwrap();
     eventually("a read that ran out of time", || {
         clock.advance(SHORT / 8);
         tried.try_recv().is_ok()

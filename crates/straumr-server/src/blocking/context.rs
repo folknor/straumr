@@ -29,7 +29,7 @@ pub struct Context<'a> {
 }
 
 /// What a look has found at a wait that is not over.
-struct Quiet {
+struct PendingWait {
     /// When it is, on the clock of the server.
     until: Deadline,
     /// The client may have sent more than the look has taken.
@@ -242,7 +242,7 @@ impl<'a> Context<'a> {
         &self,
         replied: &ReplyReceiver<T>,
         deadline: Deadline,
-    ) -> Result<Result<Wait<T>, Quiet>, Cancelled> {
+    ) -> Result<Result<Wait<T>, PendingWait>, Cancelled> {
         self.live()?;
         if let Some(over) = self.answer(replied)? {
             return Ok(Ok(over));
@@ -254,7 +254,7 @@ impl<'a> Context<'a> {
             return Ok(Ok(self.answer(replied)?.unwrap_or(Wait::Expired)));
         }
         let until = deadline.earlier(end).expect("one connection clock");
-        Ok(Err(Quiet { until, more }))
+        Ok(Err(PendingWait { until, more }))
     }
 }
 

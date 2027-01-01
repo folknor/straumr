@@ -146,7 +146,7 @@ fn server(chain: Vec<Vec<u8>>, key: &SigningKey, mut staples: Vec<Option<Vec<u8>
 /// What `client` makes of it, and what it has afterwards.
 fn shown_to(client: ClientTargetBuilder, server: &Posed) -> (Result<(), Error>, Connection) {
     let SigningKey::Ecdsa(key) = &server.key else {
-        unreachable!()
+        panic!("the server has an ECDSA key")
     };
     let leaf = self_signed(&CertSigner::Ecdsa(key), &validity());
     let honest = server_builder(V13, V13, vec![leaf], server.key.clone());
@@ -575,7 +575,7 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     let mut unrelated = pin.clone();
     unrelated.add_der(Ca::root("unrelated root").der()).unwrap();
     let SigningKey::Ecdsa(own) = &key else {
-        unreachable!()
+        panic!("the leaf has an ECDSA key")
     };
     let by_itself = ResponseData::good(&leaf, &leaf, now(), None)
         .unwrap()

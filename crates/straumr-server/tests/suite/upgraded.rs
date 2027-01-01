@@ -20,8 +20,8 @@ use straumr_server::{
 };
 use straumr_test_support::{HandClock, eventually, patience};
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, Connection, Endpoint, Error, Keepalive, Message,
-    NonZeroDuration, Transport, WsError,
+    AcceptPolicy, ClientHandshake, Connection, ConnectionOptions, Endpoint, Error, Keepalive,
+    Message, NonZeroDuration, Transport, WsError,
     blocking::{self, TimedSocket, WebSocket},
 };
 
@@ -114,8 +114,7 @@ impl Sessions {
         );
         blocking::connect_until(
             blocking::Untimed(stream),
-            "localhost",
-            "/ws",
+            straumr_ws::Destination::new("localhost", "/ws").unwrap(),
             &handshake,
             &end,
         )
@@ -141,7 +140,7 @@ fn with_security(server: Server, listener: TcpListener, tls: bool) -> (Server, O
     if !tls {
         return (server.tcp(listener), None);
     }
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
     let client = trusting(&identity);
     let acceptor = Acceptor::new(identity).unwrap();
     (server.tls(listener, acceptor), Some(client))
@@ -260,9 +259,9 @@ fn a_session_goes_on_with_output_that_was_cut() {
 fn a_write_timeout_of_the_connection_ends_a_send() {
     for tls in kinds() {
         let (ended, end) = mpsc::channel();
-        let server = Sessions::start(tls, move |ws, conn| {
-            let mut ws =
-                WebSocket::from_upgraded(ws.into_inner(), &[], conn.with_write_timeout(SHORT));
+        let server = Sessions::start(tls, move |ws, _| {
+            let conn = ConnectionOptions::new().with_write_timeout(SHORT).server();
+            let mut ws = WebSocket::from_upgraded(ws.into_inner(), &[], conn);
             ws.get_mut()
                 .try_set_write_timeout(straumr_base::time::Timeout::Off)
                 .unwrap();
@@ -424,7 +423,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
     use crate::bind::Loopback;
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{TlsStream, tls::Connection as Tls};
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
     let config = trusting(&identity);
     let acceptor = Acceptor::new(identity).unwrap();
     for case in ["silence", "write"] {
@@ -446,7 +445,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
                     ws.read().map(drop)
                 }
                 _ => {
-                    let conn = conn.with_write_timeout(SHORT);
+                    let conn = ConnectionOptions::new().with_write_timeout(SHORT).server();
                     let mut ws = WebSocket::from_upgraded(stream, &[], conn);
                     Err(flood(&mut ws).1)
                 }
@@ -512,11 +511,11 @@ fn a_stream_with_no_time_takes_what_is_there() {
 fn a_stop_is_told_through_a_tls_of_the_session() {
     use straumr_tls::{
         TlsStream,
-        tls::{Connection, Identity, ServerConfig, ServerPolicy},
+        tls::{Connection, ServerConfig, ServerPolicy},
     };
-    let own = straumr_server::tls::Identity::self_signed(&["localhost"]).unwrap();
+    let own = straumr_server::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
     let client = trusting(&own);
-    let config = ServerConfig::builder(ServerPolicy::public(), Identity::from(own))
+    let config = ServerConfig::builder(ServerPolicy::public(), own)
         .build()
         .unwrap();
     let (tell, told) = mpsc::channel();

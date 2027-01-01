@@ -1,6 +1,7 @@
 //! What a driver controls and observes on a live connection, the
 //! per-line field budget, and the 0.4 reserved field names.
 
+use straumr_base::time::UnixSecond;
 use straumr_http_core::{
     DateCache, HandOff, HttpDate, HttpRule, LimitKind, Limits, OutgoingBody, Response, UsageError,
     h1::{
@@ -378,8 +379,9 @@ fn test_client_is_reusable_rules() {
 #[test]
 fn test_server_respond_with_date_and_caller_date_wins() {
     let mut cache = DateCache::new();
-    let date = *cache.update(1_000_000_000);
-    assert_eq!(date, HttpDate::from_unix_seconds(1_000_000_000));
+    let now = UnixSecond::new(1_000_000_000);
+    let date = *cache.update(now);
+    assert_eq!(date, HttpDate::at(now));
     let mut conn = ServerConn::new();
     let _feed_result =
         conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n");

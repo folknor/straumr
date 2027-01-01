@@ -301,6 +301,7 @@ mod tests {
     use super::*;
     use crate::system::tests::stand_in;
     use alloc::vec;
+    use straumr_base::time::UnixSecond;
 
     #[test]
     fn all_domains_must_report_absence() {
@@ -339,7 +340,7 @@ mod tests {
             let given = anchors(
                 &extras,
                 &[4],
-                &Time::from_unix(10),
+                &Time::from_unix(UnixSecond::new(10)),
                 |der| Ok(der[0]),
                 |cert, _| if *cert == 1 { 0 } else { -1 },
                 Judgement::begin(),
@@ -376,7 +377,7 @@ mod tests {
         let result = anchors(
             &extras,
             &[2],
-            &Time::from_unix(10),
+            &Time::from_unix(UnixSecond::new(10)),
             |_| {
                 Err::<(), _>(VerifierError::from(PlatformError::Input(
                     crate::PlatformInput::Length,
@@ -392,14 +393,18 @@ mod tests {
     fn pins_apply_only_to_the_exact_leaf_within_its_validity() {
         use crate::x509::Validity;
         let extras = [true, false].map(|issues| Extra {
-            validity: Validity::new(Time::from_unix(10), Time::from_unix(20)).unwrap(),
+            validity: Validity::new(
+                Time::from_unix(UnixSecond::new(10)),
+                Time::from_unix(UnixSecond::new(20)),
+            )
+            .unwrap(),
             ..stand_in(u8::from(issues), issues)
         });
         let select = |leaf, now, status| {
             let given = anchors(
                 &extras,
                 &[leaf],
-                &Time::from_unix(now),
+                &Time::from_unix(UnixSecond::new(now)),
                 |der| Ok(der[0]),
                 |_, _| status,
                 Judgement::begin(),

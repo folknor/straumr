@@ -271,8 +271,11 @@ fn family_blocking_websocket_tls() {
     let (address, roots, server) = blocking_origin();
     let socket = Peer::connect(address, patience()).into_timed();
     let stream = TlsStream::new(socket, Connection::client(&client_tls(roots)).unwrap()).unwrap();
-    let mut ws =
-        ws::blocking::connect(stream, &format!("localhost:{}", address.port()), "/ws").unwrap();
+    let mut ws = ws::blocking::connect(
+        stream,
+        straumr_ws::Destination::new(&format!("localhost:{}", address.port()), "/ws").unwrap(),
+    )
+    .unwrap();
     ws.send_text("family").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("family"));
     straumr_test_support::joined("server", patience(), server);
@@ -395,10 +398,13 @@ mod asynchronous {
                 TlsStream::new_async(socket, Connection::client(&client_tls(roots)).unwrap())
                     .await
                     .unwrap();
-            let mut ws =
-                ws::tokio::connect(stream, &format!("localhost:{}", address.port()), "/ws")
-                    .await
-                    .unwrap();
+            let mut ws = ws::tokio::connect(
+                stream,
+                straumr_ws::Destination::new(&format!("localhost:{}", address.port()), "/ws")
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
             ws.send("family").await.unwrap();
             assert_eq!(ws.recv().await.unwrap().unwrap().as_text(), Some("family"));
         })
@@ -455,10 +461,13 @@ mod asynchronous {
             let socket = TcpStream::connect(address).await.unwrap();
             let connection = Connection::client(&client_tls(roots)).unwrap();
             let stream = TlsStream::new_async(socket, connection).await.unwrap();
-            let mut socket =
-                ws::tokio::connect(stream, &format!("localhost:{}", address.port()), "/echo")
-                    .await
-                    .unwrap();
+            let mut socket = ws::tokio::connect(
+                stream,
+                straumr_ws::Destination::new(&format!("localhost:{}", address.port()), "/echo")
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
             socket.send("secure echo").await.unwrap();
             assert_eq!(
                 socket.recv().await.unwrap().unwrap().as_text(),

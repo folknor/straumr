@@ -1,4 +1,5 @@
 use super::*;
+use crate::Route;
 use straumr_base::time::{Remaining, Timeout};
 use straumr_test_support::HandClock;
 
@@ -359,7 +360,7 @@ fn the_memory_is_bounded() {
     let f = fixture();
     let all: Vec<_> = (0..DOWN_CAPACITY).map(name).collect();
     f.opens("o", "q", &all.join(" "));
-    let count = || f.list.known.lock().rivals[&place(&target("o"))].len();
+    let count = || f.list.known.lock().rivals[&origin_key(&target("o"))].len();
     assert_eq!(count(), DOWN_CAPACITY);
     f.opens("o", "q", &all[3]);
     assert_eq!(count(), DOWN_CAPACITY);
@@ -512,8 +513,14 @@ fn order_of(
     reader: Reader,
     through: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
-    let mut candidates =
-        Candidate::list(routes, crate::forward::Mode::Tunnel, |i, _, _| through(i));
-    list.order(to, &mut candidates, reader);
-    candidates.iter().map(Candidate::index).collect()
+    let routes = routes.iter().enumerate();
+    let contenders = routes.map(|(position, route)| Contender {
+        position,
+        proxy: match route {
+            Route::Direct => None,
+            Route::Proxy(proxy) => Some(proxy.address()),
+        },
+        compares_tunnels: through(position),
+    });
+    list.order(to, contenders.collect(), reader)
 }

@@ -5,9 +5,11 @@
 //! A proxy whose TLS broke off after its first byte is held to be down, and no other route may be
 //! tried. One that this host has no route to is passed over, and nothing is held against it.
 #[cfg(test)]
-use crate::{HandshakeError as H, socket::DialError};
-use crate::{RouteError as Error, error::Retry};
+use crate::error::HandshakeError as H;
+use crate::error::{Retry, RouteError as Error};
 use std::time::Duration;
+#[cfg(test)]
+use straumr_dial::socket::DialError;
 
 /// How far the proxy had come. It only ever goes forward: across cancellation, reconnects and
 /// retries of SOCKS addresses.
@@ -27,13 +29,20 @@ pub(super) enum Reach {
     Answered,
 }
 
+/// What a proxy is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asked {
+    Tunnel,
+    Forward,
+}
+
 /// What an attempt was waiting on when its time ran out. Unlike `Reach`, this
 /// goes back and forth: a reconnect prepares its TLS session again after an
 /// answer. A deadline that ends a wait on this side (a login permit, a login
 /// provider, loading the TLS roots) says nothing about whether the proxy
 /// can be reached, so it never lets the next route be tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
+pub(super) enum WaitPhase {
     Local,
     /// Addresses of the peer, of which some were never tried. The next route
     /// can be tried, but one of the others might have answered.
@@ -60,12 +69,12 @@ pub(super) enum Evidence {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Standing {
     pub reach: Reach,
-    pub asked: Option<super::attempt::Asked>,
+    pub asked: Option<Asked>,
     /// The proxy has refused another address of the origin.
-    pub refusal: Option<crate::SocksReply>,
+    pub refusal: Option<crate::socks::SocksReply>,
     /// What was waited on. It counts only for a timeout, as `waited` does: every other error
     /// names its own cause.
-    pub phase: Phase,
+    pub phase: WaitPhase,
     /// For how long.
     pub waited: Duration,
 }
@@ -85,7 +94,7 @@ impl Standing {
         }
         match error.assess().retry {
             Retry::CannotCarry => self.reach == Reach::NotStarted,
-            Retry::Timeout => self.phase != Phase::Local,
+            Retry::Timeout => self.phase != WaitPhase::Local,
             Retry::Unreachable | Retry::Inconclusive => true,
             Retry::Final => false,
         }
@@ -108,7 +117,7 @@ impl Standing {
         };
         match self.reach {
             Reach::Dialing | Reach::TlsAnswered if !timeout => Evidence::Failed,
-            _ if !timeout || self.phase != Phase::Network => Evidence::Nothing,
+            _ if !timeout || self.phase != WaitPhase::Network => Evidence::Nothing,
             Reach::Dialing | Reach::TlsAnswered => Evidence::Silent(self.waited),
             Reach::ProxyReady => Evidence::Unanswered(self.waited),
             Reach::NotStarted | Reach::Answered => Evidence::Nothing,
@@ -154,7 +163,7 @@ pub(super) mod cases {
             crate::Socks5Reply::decode(code).unwrap_err(),
         )))
     }
-    pub fn at(reach: Reach, phase: Phase) -> Standing {
+    pub fn at(reach: Reach, phase: WaitPhase) -> Standing {
         Standing {
             reach,
             asked: None,
@@ -189,7 +198,7 @@ mod tests {
             (ProxyReady, true, Unanswered(WAITED), Nothing),
             (Answered, false, Nothing, Nothing),
         ] {
-            let standing = at(reach, Phase::Network);
+            let standing = at(reach, WaitPhase::Network);
             for error in [timed_out(), Error::Handshake(H::Closed)] {
                 assert_eq!(standing.leaves_next(&error), next, "{reach:?}");
             }
@@ -206,7 +215,7 @@ mod tests {
         use crate::Incompatibility::{Ipv6ThroughSocks4, ProviderScheme};
         let mismatch = Error::Handshake(H::Unsupported(Ipv6ThroughSocks4));
         for reach in REACHES {
-            let mut standing = at(reach, Phase::Local);
+            let mut standing = at(reach, WaitPhase::Local);
             assert_eq!(standing.leaves_next(&mismatch), reach == Reach::NotStarted);
             assert_eq!(standing.evidence(&mismatch), Evidence::Nothing);
             assert!(!standing.leaves_next(&Error::Handshake(H::Unsupported(ProviderScheme))));
@@ -223,10 +232,10 @@ mod tests {
     #[test]
     fn a_local_wait_that_times_out_is_final() {
         for reach in REACHES {
-            let standing = at(reach, Phase::Local);
+            let standing = at(reach, WaitPhase::Local);
             assert!(!standing.leaves_next(&timed_out()));
             assert_eq!(standing.evidence(&timed_out()), Evidence::Nothing);
-            let network = at(reach, Phase::Network);
+            let network = at(reach, WaitPhase::Network);
             let closed = |standing: Standing| {
                 let error = Error::Handshake(H::Closed);
                 (standing.leaves_next(&error), standing.evidence(&error))
@@ -241,10 +250,10 @@ mod tests {
     fn a_refusal_outlasts_the_silence_after_it() {
         for reach in REACHES {
             for phase in [
-                Phase::Local,
-                Phase::Resolver,
-                Phase::PartialDial,
-                Phase::Network,
+                WaitPhase::Local,
+                WaitPhase::Resolver,
+                WaitPhase::PartialDial,
+                WaitPhase::Network,
             ] {
                 let standing = Standing {
                     refusal: Some(crate::SocksReply::V5(
@@ -282,8 +291,8 @@ mod tests {
             (DialError::Unreachable, true, Evidence::Failed),
             (DialError::Silent, true, Evidence::Failed),
         ] {
-            let dialing = at(Reach::Dialing, Phase::Network);
-            let answered = at(Reach::Answered, Phase::Network);
+            let dialing = at(Reach::Dialing, WaitPhase::Network);
+            let answered = at(Reach::Answered, WaitPhase::Network);
             let error = proxy_dial(dialled(io()));
             assert_eq!(dialing.evidence(&error), evidence);
             assert_eq!(dialing.leaves_next(&error), next);
@@ -291,11 +300,11 @@ mod tests {
             assert_eq!(dialing.leaves_next(&origin_dial(dialled(io()))), next);
         }
         // An address that was dropped to make room for later ones might have answered.
-        let dialing = at(Reach::Dialing, Phase::Network);
+        let dialing = at(Reach::Dialing, WaitPhase::Network);
         let retired = proxy_dial(DialError::Retired);
         assert_eq!(dialing.evidence(&retired), Evidence::Nothing);
         assert!(dialing.leaves_next(&retired));
-        assert!(!at(Reach::Answered, Phase::Network).leaves_next(&retired));
+        assert!(!at(Reach::Answered, WaitPhase::Network).leaves_next(&retired));
     }
 
     /// Only the transport's failures lets the next route be tried: a setting
@@ -318,7 +327,7 @@ mod tests {
                 false,
             ),
         ] {
-            let standing = at(Reach::Dialing, Phase::Network);
+            let standing = at(Reach::Dialing, WaitPhase::Network);
             let expected = if next {
                 Evidence::Failed
             } else {

@@ -8,9 +8,13 @@ use straumr_test_support::observed;
 use straumr_ws::model::WsFailure;
 use straumr_ws::telemetry::Event;
 use straumr_ws::{
-    AcceptPolicy, CloseCode, Connection, Keepalive, Limits, Millis, PolicyRefusal, RequestRefusal,
-    Role, ServerHandshake, WsError, accept,
+    AcceptPolicy, CloseCode, Connection, ConnectionOptions, Keepalive, Limits, Millis,
+    PolicyRefusal, RequestRefusal, Role, ServerHandshake, WsError,
 };
+
+fn accept(wire: &[u8]) -> Result<Option<straumr_ws::Accepted<'_>>, RequestRefusal> {
+    common::accept(&AcceptPolicy::new(), wire)
+}
 
 /// Runs `work`, and compares what it told with what `expected` makes of its outcome.
 #[track_caller]
@@ -31,11 +35,7 @@ fn each_refusal_of_a_policy_is_told_once() {
         Origin: http://b\r\n\r\n";
     let (request, _) = ServerHandshake::from_head(wire).unwrap().unwrap();
     for (bytes, reports) in [(wire.as_slice(), 1), (b"BAD\r\n\r\n".as_slice(), 0)] {
-        let mut acceptor = straumr_ws::Acceptor::new();
-        let ((), events) = observed(|| {
-            let error = acceptor.accept(bytes).unwrap_err();
-            assert_eq!(acceptor.accept(bytes).unwrap_err(), error);
-        });
+        let ((), events) = observed(|| assert!(accept(bytes).is_err()));
         assert_eq!(events.len(), reports);
     }
     let strict = AcceptPolicy::new()
@@ -83,13 +83,8 @@ fn each_refusal_of_a_policy_is_told_once() {
     let local = String::from_utf8(wire.to_vec())
         .unwrap()
         .replace("http://b", "http://a");
-    let mut acceptor = straumr_ws::Acceptor::new();
-    let mut accepted = acceptor.accept(local.as_bytes()).unwrap().unwrap();
+    let mut accepted = accept(local.as_bytes()).unwrap().unwrap();
     assert_eq!(accepted.connection.id(), accepted.handshake.connection());
-    assert_eq!(
-        acceptor.accept(local.as_bytes()).unwrap_err(),
-        straumr_ws::HeadReadError::Accepted
-    );
     accepted.connection.feed_all(&[0x81, 0]);
     tells(
         || accepted.connection.poll().unwrap_err(),
@@ -177,7 +172,10 @@ fn a_connection_that_fails_tells_why_and_once() {
     ] {
         tells(
             || {
-                let mut client = Connection::try_client().unwrap().with_limits(limits);
+                let mut client = ConnectionOptions::new()
+                    .with_limits(limits)
+                    .client()
+                    .unwrap();
                 client.feed_all(wire);
                 client.feed_eof();
                 assert_eq!(client.poll().unwrap_err(), error);
@@ -192,8 +190,9 @@ fn a_connection_that_fails_tells_why_and_once() {
 fn a_time_that_runs_out_is_told_by_its_name() {
     let mut conn = tells(
         || {
-            let mut conn = Connection::server()
-                .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+            let mut conn = ConnectionOptions::new()
+                .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)))
+                .server();
             conn.on_time(Millis(0)).unwrap();
             assert_eq!(conn.on_time(Millis(1000)), Err(WsError::IdleTimeout));
             conn
@@ -217,4 +216,106 @@ fn a_time_that_runs_out_is_told_by_its_name() {
         },
         |conn| failed(conn, Role::Server, WsFailure::MessageTimeout),
     );
+}
+
+/// A policy that goes by the target. However the request is cut, its refusal is told once, under the
+/// number that the opening had from the start.
+#[test]
+fn an_opening_by_the_target_tells_its_refusal_once() {
+    use straumr_ws::{Fed, ServerOpening};
+    let request = |target: &str| {
+        let pad = "x".repeat(20_000);
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX: {pad}\r\n\r\n"
+        )
+    };
+    for (target, step) in [("/chat", 700), ("/chat", 1), ("/open", 700), ("/open", 1)] {
+        let connection = straumr_ws::ConnectionId::next();
+        let wire = request(target);
+        let (accepted, events) = observed(|| {
+            // More than the default.
+            let mut opening = ServerOpening::try_new(connection, wire.len()).unwrap();
+            let mut pieces = wire.as_bytes().chunks(step);
+            let requested = loop {
+                match opening.feed(pieces.next().unwrap()).unwrap() {
+                    Fed::More(more) => opening = more,
+                    Fed::Done(requested) => break requested,
+                }
+            };
+            let policy = match requested.handshake().target() {
+                "/chat" => AcceptPolicy::new()
+                    .with_required_protocols(&["chat"])
+                    .unwrap(),
+                _ => AcceptPolicy::new(),
+            };
+            requested
+                .accept(&policy)
+                .map(|accepted| accepted.connection)
+        });
+        if target == "/open" {
+            assert_eq!(accepted.unwrap().id(), connection);
+            assert!(events.is_empty());
+            continue;
+        }
+        let cause = PolicyRefusal::ProtocolRequired;
+        assert_eq!(accepted.unwrap_err(), RequestRefusal::Policy(cause));
+        assert_eq!(events, [Event::WsRefused { connection, cause }]);
+    }
+}
+
+/// Before there is a connection a failure of the source has no number. Later it has, and is told of each
+/// attempt.
+#[test]
+fn a_dry_source_is_told_with_the_connection_once_there_is_one() {
+    use straumr_base::entropy::{EntropyError, entropy_source};
+    use straumr_diagnostics::EntropyEvent;
+    let failing_behind = |draws: usize| {
+        let left = std::sync::atomic::AtomicUsize::new(draws);
+        entropy_source(move |bytes| {
+            use std::sync::atomic::Ordering::Relaxed;
+            if left
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_err()
+            {
+                return Err(EntropyError::Unavailable);
+            }
+            bytes.fill(1);
+            Ok(())
+        })
+    };
+    let connection = straumr_ws::ConnectionId::next();
+    let client =
+        |draws| ConnectionOptions::new().client_numbered(connection, failing_behind(draws));
+    let (made, events) = straumr_diagnostics::gather(|| client(0));
+    assert_eq!(made.unwrap_err(), EntropyError::Unavailable);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0], EntropyEvent::EntropyUnavailable);
+
+    let mut idle = client(1).unwrap();
+    idle.release_memory();
+    let (sent, events) = straumr_diagnostics::gather(|| idle.send_text("a"));
+    assert_eq!(
+        sent,
+        Err(straumr_ws::SendRefusal::RandomUnavailable(
+            EntropyError::Unavailable
+        ))
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0], Event::WsEntropyUnavailable { connection });
+    assert!(idle.is_open());
+
+    idle.feed_all(&[0x89, 0]);
+    let (failed, events) = straumr_diagnostics::gather(|| idle.poll().unwrap_err());
+    assert_eq!(failed.close_code(), None);
+    let cause = WsFailure::ReplyMaskUnavailable;
+    let role = Role::Client;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0], Event::WsEntropyUnavailable { connection });
+    let failed = Event::WsFailed {
+        connection,
+        role,
+        cause,
+    };
+    assert_eq!(events[1], failed);
 }

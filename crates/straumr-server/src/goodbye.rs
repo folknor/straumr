@@ -47,7 +47,7 @@ impl Goodbye {
 /// Whose the place of a connection is as it begins to close. From there on nobody but a stop
 /// makes it do so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Place {
+pub(crate) enum Disposition {
     /// Its own. It has the time for a goodbye.
     Kept,
     /// Another peer waits for it. A goodbye that has to wait for this one would hold it.
@@ -92,7 +92,7 @@ pub(crate) async fn close(
 
 async fn complete(
     life: &Life,
-    leave: impl FnOnce() -> Place,
+    leave: impl FnOnce() -> Disposition,
     wire: &mut impl Closes,
     goodbye: Goodbye,
     cfg: &TransportConfig,
@@ -112,12 +112,12 @@ async fn complete(
         life.time()
     } else {
         match place {
-            Place::Shut => return Ok(()),
-            Place::Wanted => {
+            Disposition::Shut => return Ok(()),
+            Disposition::Wanted => {
                 wire.finish_now(time).await;
                 return Ok(());
             }
-            Place::Kept => {}
+            Disposition::Kept => {}
         }
         // The time for what is unread starts together with that of the output.
         match wire.finish(time).await {
@@ -187,7 +187,7 @@ mod tests {
 
     /// A connection of which each call says what it is told to, and that keeps what it was at.
     struct Script {
-        place: Place,
+        place: Disposition,
         /// What an end of the output says, and what a read of the rest does.
         finish: fn() -> Transfer<()>,
         skip: fn() -> Transfer<usize>,
@@ -242,7 +242,7 @@ mod tests {
             (self.skip)()
         }
     }
-    fn script(place: Place) -> Script {
+    fn script(place: Disposition) -> Script {
         Script {
             place,
             finish: || Ok(()),
@@ -288,7 +288,7 @@ mod tests {
             };
             ended
         };
-        if wire.place == Place::Shut && goodbye.purpose != Purpose::CompleteReply {
+        if wire.place == Disposition::Shut && goodbye.purpose != Purpose::CompleteReply {
             assert_eq!(life.current(), Phase::Linger);
         }
         (ended, events.try_iter().collect())
@@ -309,7 +309,7 @@ mod tests {
             Purpose::ExcusedCleanup,
             Purpose::CompleteReply,
         ] {
-            let mut wire = script(Place::Kept);
+            let mut wire = script(Disposition::Kept);
             wire.finish = || {
                 let mut calls =
                     [io::ErrorKind::Interrupted, io::ErrorKind::NotConnected].into_iter();
@@ -330,9 +330,9 @@ mod tests {
     #[test]
     fn nobody_waits_for_a_client_whose_place_is_gone() {
         for (place, expected) in [
-            (Place::Shut, &[][..]),
-            (Place::Wanted, &["linger", "finish now"]),
-            (Place::Kept, &["linger", "finish", "linger", "skip"]),
+            (Disposition::Shut, &[][..]),
+            (Disposition::Wanted, &["linger", "finish now"]),
+            (Disposition::Kept, &["linger", "finish", "linger", "skip"]),
         ] {
             let mut wire = script(place);
             let (ended, told) = run(&mut wire, UNREAD);
@@ -340,7 +340,7 @@ mod tests {
             assert_eq!(wire.calls, expected);
         }
         // A reply that is not over yet is another matter.
-        let mut wire = script(Place::Shut);
+        let mut wire = script(Disposition::Shut);
         wire.finish = || Err(Cancelled::Forced.into());
         wire.stop = Some(0);
         let failed = run(&mut wire, LAST).0.unwrap_err();
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn the_rest_has_its_own_time_only_behind_a_reply() {
         for (goodbye, time, start) in [(UNREAD, 5, 0), (LAST, 9, 1)] {
-            let mut wire = script(Place::Kept);
+            let mut wire = script(Disposition::Kept);
             let begun = wire.clock.time();
             assert!(run(&mut wire, goodbye).0.is_ok());
             assert_eq!(wire.time, straumr_base::time::Timeout::After(SECOND * time));
@@ -387,7 +387,7 @@ mod tests {
                     stop,
                     finish,
                     skip,
-                    ..script(Place::Kept)
+                    ..script(Disposition::Kept)
                 };
                 let (ended, told) = run(&mut wire, goodbye);
                 (ended.map_err(|failed| failed.cause), told)

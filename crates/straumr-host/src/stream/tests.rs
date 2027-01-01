@@ -1,6 +1,6 @@
 use super::{
     bounds::Own,
-    transport::{Opportunity, Pacing, TransportWaits, Until, Vain, Watch, Way},
+    transport::{Pacing, TransportWaits, Until, Vain, Watch, Way, Woke},
     *,
 };
 use std::{
@@ -125,9 +125,9 @@ impl Watch for FakeWatch {
     fn pause(&self, _: Duration) {
         panic!("every wait took a second");
     }
-    fn wait(&self, _: Deadline) -> io::Result<bool> {
+    fn wait(&self, _: Deadline) -> io::Result<Woke> {
         self.1.set(self.1.get() + 1);
-        self.2.map_or(Ok(true), |kind| Err(kind.into()))
+        self.2.map_or(Ok(Woke::MaybeReady), |kind| Err(kind.into()))
     }
 }
 impl Fake {
@@ -144,7 +144,8 @@ impl Fake {
 fn an_exchange_ends_with_the_first_read_and_a_last_look() {
     let (waits, fake, start) = (TransportWaits::default(), Fake::default(), start_time());
     let mut looks = Vec::new();
-    let ended = exchange(&waits.no_room(), |last| {
+    let ended = exchange(&waits.no_room(), |look| {
+        let last = look == Look::ReadOnly;
         assert!(waits.suspended());
         looks.push(last);
         fake.silent(&waits, start, fake.seconds.get() + 3);
@@ -164,7 +165,8 @@ fn an_exchange_ends_with_the_first_read_and_a_last_look() {
 fn progress_does_not_hide_the_end() {
     let (waits, fake, start) = (TransportWaits::default(), Fake::default(), start_time());
     let mut steps = 0;
-    let ended = exchange(&waits.no_room(), |last| {
+    let ended = exchange(&waits.no_room(), |look| {
+        let last = look == Look::ReadOnly;
         fake.silent(&waits, start, 2);
         if last {
             return Step::Blocked;
@@ -183,7 +185,8 @@ fn nobody_waits_inside_of_a_scope_that_forbids_it() {
     let error = waits.no_room();
     let once = || {
         let mut steps = 0;
-        let ended = exchange(&error, |last| {
+        let ended = exchange(&error, |look| {
+            let last = look == Look::ReadOnly;
             assert!(!last);
             steps += 1;
             fake.silent(&waits, start, 9);
@@ -207,7 +210,8 @@ fn nobody_waits_inside_of_a_scope_that_forbids_it() {
     assert_eq!(fake.seconds.get(), 1);
     // A stream in between that suspends the waits, as TLS does, is no such scope.
     fake.seconds.set(0);
-    let ended = exchange(&error, |last| {
+    let ended = exchange(&error, |look| {
+        let last = look == Look::ReadOnly;
         without_waiting(&error, || fake.silent(&waits, start, 2)).unwrap();
         if last { Step::Done(()) } else { Step::Blocked }
     });
@@ -253,7 +257,8 @@ fn interrupted_exchange_waits_go_on_until_the_end() {
         ..Fake::default()
     };
     let mut calls = 0;
-    let ended = exchange(&waits.no_room(), |last| {
+    let ended = exchange(&waits.no_room(), |look| {
+        let last = look == Look::ReadOnly;
         calls += 1;
         fake.silent(&waits, start, 1000);
         if last || calls % 2 == 1 {
@@ -271,27 +276,30 @@ fn only_readiness_that_leads_nowhere_twice_costs_a_pause() {
     let (soon, late) = (PACE / 2, PACE);
     let mut vain = Vain::new(PACE);
     assert!(!vain.failed());
-    vain.waited(true, soon);
+    vain.waited(Woke::MaybeReady, soon);
     assert!(!vain.failed());
     // One wait counts once, however many attempts follow.
     assert!(!vain.failed());
     for _ in 0..300 {
-        vain.waited(true, soon);
+        vain.waited(Woke::MaybeReady, soon);
         assert!(vain.failed());
         assert!(!vain.failed(), "the next attempt gets to wait");
     }
     // A short step that ran out is no lie, and what waited is none either.
-    for (ready, took) in [(false, Duration::ZERO), (true, late)] {
+    for (woke, took) in [
+        (Woke::NothingSeen, Duration::ZERO),
+        (Woke::MaybeReady, late),
+    ] {
         for _ in 0..3 {
-            vain.waited(ready, took);
+            vain.waited(woke, took);
             assert!(!vain.failed());
         }
-        vain.waited(true, soon);
+        vain.waited(Woke::MaybeReady, soon);
         assert!(!vain.failed());
-        vain.waited(true, soon);
+        vain.waited(Woke::MaybeReady, soon);
         assert!(vain.failed());
     }
-    vain.waited(true, soon);
+    vain.waited(Woke::MaybeReady, soon);
     vain.moved();
     assert!(!vain.failed());
 }
@@ -300,9 +308,8 @@ fn only_readiness_that_leads_nowhere_twice_costs_a_pause() {
 /// the next wait. Nor is one that has waited while its own clock stood still.
 #[test]
 fn an_exchange_pauses_for_a_lie_alone_and_looks_again_after_it() {
-    #[derive(Default)]
     struct Seen {
-        ready: Cell<bool>,
+        woke: Woke,
         log: RefCell<String>,
     }
     struct Steps(Reading, Rc<Seen>);
@@ -313,24 +320,27 @@ fn an_exchange_pauses_for_a_lie_alone_and_looks_again_after_it() {
         fn pause(&self, _: Duration) {
             self.1.log.borrow_mut().push('p');
         }
-        fn wait(&self, _: Deadline) -> io::Result<bool> {
+        fn wait(&self, _: Deadline) -> io::Result<Woke> {
             self.1.log.borrow_mut().push('w');
-            Ok(self.1.ready.get())
+            Ok(self.1.woke)
         }
     }
     let start = start_time();
-    for (ready, took, log) in [
-        (false, Duration::ZERO, "swswswsw"),
-        (true, Duration::ZERO, "swswspsw"),
-        (true, PACE, "swswswsw"),
+    for (woke, took, log) in [
+        (Woke::NothingSeen, Duration::ZERO, "swswswsw"),
+        (Woke::MaybeReady, Duration::ZERO, "swswspsw"),
+        (Woke::MaybeReady, PACE, "swswswsw"),
     ] {
         let real = Cell::new(start);
         let measure = || {
             real.set(real.get() + took);
             real.get()
         };
-        let (waits, seen) = (TransportWaits::default(), Rc::new(Seen::default()));
-        seen.ready.set(ready);
+        let waits = TransportWaits::default();
+        let seen = Rc::new(Seen {
+            woke,
+            log: RefCell::default(),
+        });
         let ended = exchange::exchange_measured(&waits.no_room(), measure, |_| {
             if seen.log.borrow().len() == log.len() {
                 return Step::Done(());
@@ -357,8 +367,8 @@ fn waits_that_lead_nowhere_are_spaced_out() {
         fn pause(&self, length: Duration) {
             self.0.set(self.now() + length);
         }
-        fn wait(&self, _: Deadline) -> io::Result<bool> {
-            Ok(true)
+        fn wait(&self, _: Deadline) -> io::Result<Woke> {
+            Ok(Woke::MaybeReady)
         }
     }
     let now = Rc::new(Cell::new(start));
@@ -378,7 +388,8 @@ fn waits_that_lead_nowhere_are_spaced_out() {
 fn a_step_that_was_cut_short_is_held_to_the_end() {
     let (waits, fake, start) = (TransportWaits::default(), Fake::default(), start_time());
     let mut steps = 0;
-    let ended = exchange(&waits.no_room(), |last| {
+    let ended = exchange(&waits.no_room(), |look| {
+        let last = look == Look::ReadOnly;
         steps += 1;
         if last {
             return Step::Done(steps);
@@ -830,7 +841,8 @@ fn an_exchange_tells_which_end_it_was() {
         let bound = bound(Duration::from_secs(2));
         let ended = read
             .within(Some(bound), || {
-                exchange(&waits.no_room(), |last| {
+                exchange(&waits.no_room(), |look| {
+                    let last = look == Look::ReadOnly;
                     if !last {
                         let now = start + Duration::from_secs(1) * seconds.get();
                         let until =
@@ -858,7 +870,8 @@ fn an_exchange_keeps_the_first_mark_across_equal_observations() {
         let clock = asked(start, move || start);
         let mut operations = [Operation::default(), Operation::default()];
         let mut steps = 0;
-        let result = exchange(&waits.no_room(), |last| {
+        let result = exchange(&waits.no_room(), |look| {
+            let last = look == Look::ReadOnly;
             steps += 1;
             assert!(steps <= 4);
             if last {
@@ -923,7 +936,8 @@ fn an_exchange_cannot_defer_an_expired_bound_forever() {
         let mut looks = Vec::new();
         let result = operation
             .within(Some(bound(Duration::ZERO)), || {
-                exchange(&waits.no_room(), |last| {
+                exchange(&waits.no_room(), |look| {
+                    let last = look == Look::ReadOnly;
                     looks.push(last);
                     assert!(looks.len() <= 3);
                     if interrupted {
@@ -985,20 +999,23 @@ fn a_wait_cannot_report_for_another_socket_or_direction() {
     assert!(std::panic::catch_unwind(|| a.no_room_by(&until)).is_err());
 }
 
+/// A refusal also leaves the call before it as it was.
 #[test]
 fn a_teardown_call_is_bounded_or_refused_before_work() {
-    struct Last(std::sync::mpsc::Sender<bool>);
+    struct Last(std::sync::mpsc::Sender<bool>, Operation, io::Error);
     impl Drop for Last {
         fn drop(&mut self) {
             let ran = Cell::new(false);
-            let result = Operation::default().within(Some(bound(Duration::ZERO)), || {
+            let result = self.1.within(Some(bound(Duration::ZERO)), || {
                 ran.set(true);
                 exchange::expired_bound().is_some()
             });
             self.0
                 .send(match result {
                     Ok(bounded) => bounded,
-                    Err(_) => !ran.get(),
+                    Err(NoWaitScope) => {
+                        !ran.get() && self.1.cut(&self.2) == Some(Cut::BoundElapsed)
+                    }
                 })
                 .unwrap();
         }
@@ -1008,8 +1025,16 @@ fn a_teardown_call_is_bounded_or_refused_before_work() {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        LAST.set(Some(Last(tx)));
-        Operation::default().within(None, || ()).unwrap();
+        // It is registered before the scopes, which are gone by the time it is dropped.
+        LAST.set(None);
+        let (waits, mut operation) = (TransportWaits::default(), Operation::default());
+        let error = operation
+            .within(Some(bound(Duration::ZERO)), || {
+                let clock: Arc<dyn Clock> = Arc::new(crate::SystemClock);
+                waits.nothing_by(&waits.until(Way::Read, Deadline::Never, &clock))
+            })
+            .unwrap();
+        LAST.set(Some(Last(tx, operation, error)));
     })
     .join()
     .unwrap();
@@ -1038,18 +1063,6 @@ fn early_bounds_pause_once_on_the_drivers_clock() {
             assert!(!operation.resume_with(&error, |_| panic!("already resumed")));
         }
     }
-}
-
-#[test]
-fn opportunity_rejects_a_deadline_from_another_timeline() {
-    let now = Reading::system();
-    let other = TimeSource::new(())
-        .base()
-        .reading(std::time::Instant::now());
-    assert_eq!(
-        Opportunity::at(now, Deadline::At(other), Deadline::Never, false),
-        None
-    );
 }
 
 /// A logger with a socket of its own waits as long as that says, and leaves what was kept for the
@@ -1185,7 +1198,8 @@ fn a_bound_that_is_over_does_not_end_an_exchange_apart() {
     let ended = Operation::default()
         .within(Some(bound(Duration::ZERO)), || {
             apart(|| {
-                exchange(&waits.no_room(), |last| {
+                exchange(&waits.no_room(), |look| {
+                    let last = look == Look::ReadOnly;
                     assert!(!last);
                     looks += 1;
                     if looks == 3 {
@@ -1212,7 +1226,7 @@ fn a_watch_that_goes_wrong_as_it_is_dropped_harms_no_exchange() {
         fn pause(&self, length: Duration) {
             self.0.pause(length);
         }
-        fn wait(&self, end: Deadline) -> io::Result<bool> {
+        fn wait(&self, end: Deadline) -> io::Result<Woke> {
             self.0.wait(end)
         }
     }

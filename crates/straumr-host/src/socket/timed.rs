@@ -9,7 +9,7 @@ use crate::{
     SystemClock,
     stream::{
         over,
-        transport::{Attempt, Attempts, Pacing, TransportWaits, Watch},
+        transport::{Attempt, Attempts, Pacing, TransportWaits, Watch, Woke},
     },
     tuning::WAIT_STEP as STEP,
 };
@@ -69,12 +69,56 @@ impl<S: Socket> Prepared<S> {
     pub fn release(self) -> S {
         self.0
     }
-    pub fn into_inner(self) -> io::Result<S> {
-        Stage::Blocking.check(self.0.set_nonblocking(false))?;
-        Ok(self.0)
+    /// The socket, blocking again. If the system refuses that, this comes back as it was.
+    pub fn into_inner(self) -> Result<S, NotRestored<Self>> {
+        match Stage::Blocking.check(self.0.set_nonblocking(false)) {
+            Ok(()) => Ok(self.0),
+            Err(error) => Err(NotRestored { kept: self, error }),
+        }
     }
     pub fn end_writing(&self) -> io::Result<()> {
         self.0.shutdown(Shutdown::Write)
+    }
+}
+
+/// The system refused to make a socket block again. `kept` still has the socket, which is as
+/// non-blocking and as usable as before, so the same can be asked again, or the connection be ended
+/// as its protocol wants it.
+pub struct NotRestored<T> {
+    pub kept: T,
+    pub error: io::Error,
+}
+
+impl<T> NotRestored<T> {
+    /// For a wrapper around what is kept.
+    pub fn map<U>(self, wrap: impl FnOnce(T) -> U) -> NotRestored<U> {
+        NotRestored {
+            kept: wrap(self.kept),
+            error: self.error,
+        }
+    }
+}
+
+impl<T> fmt::Debug for NotRestored<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotRestored")
+            .field("error", &straumr_base::Shown::new(&self.error))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> fmt::Display for NotRestored<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("could not restore blocking mode")
+    }
+}
+
+impl<T: 'static> straumr_base::QuotesNobody for NotRestored<T> {}
+// bounds proved: what is kept decides them, and nobody has to make an I/O error of it.
+impl<T: 'static> std::error::Error for NotRestored<T> {
+    straumr_base::quotes_nobody!();
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
     }
 }
 
@@ -191,18 +235,15 @@ impl<S> fmt::Debug for TimedSocket<S> {
 pub enum HandoffError<S> {
     /// Another thread is waiting on the socket. Retry when its exchange ends.
     Busy(TimedSocket<S>),
-    /// The operating system refused to restore blocking mode.
-    Restore(io::Error),
+    /// The operating system refused to restore blocking mode. The wrapper is as usable as before.
+    Restore(NotRestored<TimedSocket<S>>),
 }
 
 impl<S> fmt::Debug for HandoffError<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Busy(socket) => f.debug_tuple("Busy").field(socket).finish(),
-            Self::Restore(error) => f
-                .debug_tuple("Restore")
-                .field(&straumr_base::Shown::new(error))
-                .finish(),
+            Self::Restore(refusal) => f.debug_tuple("Restore").field(refusal).finish(),
         }
     }
 }
@@ -211,7 +252,7 @@ impl<S> fmt::Display for HandoffError<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Busy(_) => f.write_str("another thread waits for the socket"),
-            Self::Restore(_) => f.write_str("could not restore blocking mode"),
+            Self::Restore(refusal) => refusal.fmt(f),
         }
     }
 }
@@ -223,7 +264,8 @@ impl<S: 'static> std::error::Error for HandoffError<S> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Busy(_) => None,
-            Self::Restore(error) => Some(error),
+            // Its text is that of this already.
+            Self::Restore(refusal) => refusal.source(),
         }
     }
 }
@@ -245,13 +287,18 @@ impl<S: Socket> TimedSocket<S> {
     /// The socket, blocking, also if it was not before. Its own timeouts are what they
     /// were. It fails if an [`exchange`](crate::stream::exchange) in another thread waits for the
     /// socket, which takes one whose step has given the socket away.
-    /// [`HandoffError::Busy`] returns the usable wrapper for another attempt.
+    /// Either error returns the usable wrapper for another attempt.
     pub fn into_inner(self) -> Result<S, HandoffError<S>> {
         let socket = match Arc::try_unwrap(self.socket) {
             Ok(socket) => socket,
             Err(socket) => return Err(HandoffError::Busy(Self { socket, ..self })),
         };
-        Prepared(socket).into_inner().map_err(HandoffError::Restore)
+        Prepared(socket).into_inner().map_err(|refusal| {
+            HandoffError::Restore(refusal.map(|Prepared(socket)| Self {
+                socket: Arc::new(socket),
+                ..self
+            }))
+        })
     }
 
     /// The socket, to ask for its addresses, say. Reading from it or writing to it
@@ -333,10 +380,10 @@ impl<S: Socket> TimedSocket<S> {
 struct BothWays<S>(Weak<S>);
 
 impl<S: Socket> Watch for BothWays<S> {
-    fn wait(&self, end: Deadline) -> io::Result<bool> {
+    fn wait(&self, end: Deadline) -> io::Result<Woke> {
         // Without the socket the next step says what there is to say.
         let Some(socket) = self.0.upgrade() else {
-            return Ok(true);
+            return Ok(Woke::MaybeReady);
         };
         // What no wait for room is told of, the next attempt finds out.
         wait(
@@ -406,7 +453,7 @@ impl<S: Socket, F: FnMut(&S) -> io::Result<usize>> Attempts for OnSocket<'_, S, 
     fn attempt(&mut self) -> io::Result<Attempt<usize>> {
         said((self.op)(self.socket))
     }
-    fn wait(&mut self, end: Deadline) -> io::Result<bool> {
+    fn wait(&mut self, end: Deadline) -> io::Result<Woke> {
         let left = end.left(Reading::system()).expect("the system's clock");
         wait(&**self.socket, self.flags, left.capped(MAX_WAIT))
     }
@@ -593,10 +640,10 @@ mod tests {
     /// One write and one read, as a driver above makes them.
     fn both_ways(
         near: &mut TimedSocket,
-        last: bool,
+        look: crate::stream::Look,
         for_room: bool,
     ) -> crate::stream::Step<&'static str> {
-        let moved = !last
+        let moved = look == crate::stream::Look::BothWays
             && match near.write(b"rest") {
                 Ok(n) => {
                     assert!(n > 0);
@@ -663,7 +710,7 @@ mod tests {
 
         near.set_read_timeout(Timeout::After(MS * 60));
         let start = Instant::now();
-        let ended = crate::stream::exchange(&full, |last| both_ways(&mut near, last, false));
+        let ended = crate::stream::exchange(&full, |look| both_ways(&mut near, look, false));
         assert!(
             matches!(ended, crate::stream::Exchanged::NotNow(_)),
             "{ended:?}"
@@ -677,7 +724,7 @@ mod tests {
             far.write_all(b"x").unwrap();
             far
         });
-        let ended = crate::stream::exchange(&full, |last| both_ways(&mut near, last, false));
+        let ended = crate::stream::exchange(&full, |look| both_ways(&mut near, look, false));
         assert!(matches!(ended, Done("input")), "{ended:?}");
         let mut far = joined("exchange peer", patience(), peer);
 
@@ -687,7 +734,7 @@ mod tests {
             waiting();
             io::copy(&mut far, &mut io::sink()).unwrap()
         });
-        let ended = crate::stream::exchange(&full, |last| both_ways(&mut near, last, true));
+        let ended = crate::stream::exchange(&full, |look| both_ways(&mut near, look, true));
         assert!(matches!(ended, Done("room")), "{ended:?}");
         // Nobody holds on to the socket.
         drop(near.into_inner().unwrap());
@@ -713,6 +760,59 @@ mod tests {
         };
         assert_eq!(near.read_timeout(), Timeout::After(MS));
         drop(waiting);
+        assert!(near.into_inner().is_ok());
+    }
+
+    /// A socket that the system refuses to make blocking while this is set.
+    struct Stubborn(TcpStream, Arc<std::sync::atomic::AtomicBool>);
+    impl rustix::fd::AsFd for Stubborn {
+        fn as_fd(&self) -> rustix::fd::BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+    impl Socket for Stubborn {}
+    impl Family for Stubborn {
+        const WRITE_STEP: Duration = STEP;
+        fn prepare(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+            if !on && self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            self.0.set_nonblocking(on)
+        }
+        fn timeouts(&self) -> io::Result<[Option<Duration>; 2]> {
+            Ok([None; 2])
+        }
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            Read::read(&mut &self.0, buf)
+        }
+        fn write(&self, data: &[u8]) -> io::Result<usize> {
+            Write::write(&mut &self.0, data)
+        }
+        fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            self.0.shutdown(how)
+        }
+    }
+
+    #[test]
+    fn a_socket_that_stays_nonblocking_is_handed_back() {
+        let (near, mut far) = pair();
+        let refuses = Arc::new(true.into());
+        let near = Stubborn(near.into_inner().unwrap(), Arc::clone(&refuses));
+        let mut near = TimedSocket::new(near).unwrap();
+        near.set_read_timeout(Timeout::After(patience()));
+        let Err(HandoffError::Restore(refusal)) = near.into_inner() else {
+            panic!("the system did it")
+        };
+        assert_eq!(refusal.error.kind(), ErrorKind::PermissionDenied);
+        // Its setting is there, and the next read of it waits.
+        let mut near = refusal.kept;
+        assert_eq!(near.read_timeout(), Timeout::After(patience()));
+        far.write_all(b"x").unwrap();
+        assert_eq!(near.read(&mut [0]).unwrap(), 1);
+        refuses.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(near.into_inner().is_ok());
     }
 
@@ -805,8 +905,8 @@ mod tests {
             far.shutdown(std::net::Shutdown::Read).unwrap();
             far
         });
-        let ended = crate::stream::exchange(&full, |last| {
-            assert!(!last, "nobody noticed");
+        let ended = crate::stream::exchange(&full, |look| {
+            assert_eq!(look, crate::stream::Look::BothWays, "nobody noticed");
             match near.write(b"x") {
                 Err(error) if error.kind() == WouldBlock => {}
                 written => return crate::stream::Step::Done(written),

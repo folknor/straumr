@@ -12,9 +12,14 @@ mod hall;
 #[cfg(all(feature = "tokio", feature = "web"))]
 pub(crate) use door::Position;
 pub(crate) use door::{AcceptedSocket, Admitted, Arrival, Door, ListenerNumbers, Origin, Step};
+pub use hall::DrainReport;
 #[cfg(test)]
 pub(crate) use hall::Stop;
-pub(crate) use hall::{Change, Drain, Driver, Hall, Registry, Seat, Term, Why};
+pub(crate) use hall::{Before, Change, Drain, Hall, Pending, Reaches, Registry, Seat, Term, Why};
+#[cfg(all(feature = "tokio", feature = "web"))]
+mod tokio;
+#[cfg(all(feature = "tokio", feature = "web"))]
+pub(crate) use self::tokio::Tokio;
 
 impl Admission {
     #[cfg(feature = "web")]
@@ -170,7 +175,8 @@ pub(crate) enum Stage {
 
 use crate::ConnectionKey;
 
-struct Place<W> {
+/// Who has a place on the server.
+struct Occupant<W> {
     /// The number of its listener.
     listener: crate::ListenerId,
     stage: Stage,
@@ -179,7 +185,7 @@ struct Place<W> {
     evicted: Option<Eviction>,
     holder: W,
 }
-impl<W> Place<W> {
+impl<W> Occupant<W> {
     /// What [`Connections::idle`](crate::Connections::idle) counts.
     fn is_idle(&self) -> bool {
         matches!(self.stage, Stage::Idle(_)) && self.evicted.is_none()
@@ -190,13 +196,13 @@ impl<W> Place<W> {
 /// is decided here, under one lock, for every driver.
 struct Places<W> {
     /// Whoever adds or takes away one says so to [`recount`](Self::recount).
-    held: HashMap<crate::ConnectionId, Place<W>>,
-    /// How many of them are [idle](Place::is_idle).
+    held: HashMap<crate::ConnectionId, Occupant<W>>,
+    /// How many of them are [idle](Occupant::is_idle).
     idle: usize,
     /// Where the application reads how many there are.
     counts: Arc<Counts>,
     /// How long a peer may take for a head before another one is preferred.
-    pub grace: straumr_base::time::Timeout,
+    grace: straumr_base::time::Timeout,
     /// Somebody waits whom nobody makes room for yet.
     uncovered: bool,
 }
@@ -225,12 +231,12 @@ enum Priority {
 }
 
 impl<W> Places<W> {
-    pub fn new(counts: Arc<Counts>) -> Self {
+    pub fn new(counts: Arc<Counts>, grace: straumr_base::time::Timeout) -> Self {
         Self {
             held: HashMap::new(),
             idle: 0,
             counts,
-            grace: straumr_base::time::Timeout::Off,
+            grace,
             uncovered: false,
         }
     }
@@ -238,7 +244,7 @@ impl<W> Places<W> {
     fn change<T>(
         &mut self,
         id: crate::ConnectionId,
-        change: impl FnOnce(&mut Place<W>) -> T,
+        change: impl FnOnce(&mut Occupant<W>) -> T,
     ) -> Option<T> {
         let place = self.held.get_mut(&id)?;
         let was_idle = place.is_idle();
@@ -283,7 +289,7 @@ impl<W> Places<W> {
         now: straumr_base::time::Reading,
         holder: W,
     ) {
-        let place = Place {
+        let place = Occupant {
             listener,
             stage: self.head(now),
             evicted: None,
@@ -561,10 +567,8 @@ mod tests {
 
     /// Two seconds of grace, and connections 1 to `n` admitted at `now`.
     fn places(now: straumr_base::time::Reading, n: u64) -> Places<()> {
-        let mut places = Places {
-            grace: straumr_base::time::Timeout::After(STEP * 2),
-            ..Places::new(Arc::default())
-        };
+        let grace = straumr_base::time::Timeout::After(STEP * 2);
+        let mut places = Places::new(Arc::default(), grace);
         for id in 1..=n {
             places.admit(crate::test_key(id, 0), now, ());
         }

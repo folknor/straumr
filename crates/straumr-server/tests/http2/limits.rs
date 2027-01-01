@@ -207,7 +207,7 @@ fn both_versions_hold_a_request_to_the_same_limits() {
 /// puts on every answer, and the connection goes on in HTTP/2.
 #[test]
 fn both_versions_refuse_a_head_with_the_same_answer() {
-    const WALL: u64 = 784_111_777;
+    const WALL: straumr_base::time::UnixSecond = straumr_base::time::UnixSecond::new(784_111_777);
     const LIST: &str = "field section exceeds the configured limit";
     let big = |n| vec![("x-big", "y".repeat(n))];
     let heads = [
@@ -240,8 +240,7 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                     let exchange = &mut setup.config.exchange;
                     exchange.head_errors = errors;
                     exchange.limits = exchange.limits.with_max_body(BodyLimit(1000));
-                    setup.config.transport.clocks.wall =
-                        HandClock::dated(Duration::from_secs(WALL));
+                    setup.config.transport.clocks.wall = HandClock::dated(WALL);
                 });
                 let mut client = server.client();
                 let mut refused = 0;

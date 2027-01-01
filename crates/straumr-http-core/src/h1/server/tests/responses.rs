@@ -1,6 +1,7 @@
 //! What the connection writes for a response, and what it refuses to write.
 use super::*;
 use crate::{OutgoingBody, h1::ResponseHeadRef};
+use straumr_base::time::UnixSecond;
 
 fn conn_after(request: &[u8]) -> ServerConn {
     let mut conn = ServerConn::new();
@@ -310,7 +311,7 @@ fn test_a_426_names_its_protocols_and_stays_in_http() {
 
 #[test]
 fn test_write_head_date_unless_set() {
-    let date = HttpDate::from_unix_seconds(0);
+    let date = HttpDate::at(UnixSecond::new(0));
     let mut conn = conn_after(GET);
     let mut out = Vec::new();
     let head = ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, &[], OutgoingBody::Empty);

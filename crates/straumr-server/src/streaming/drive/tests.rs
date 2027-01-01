@@ -13,9 +13,9 @@ fn parser_failure_reaches_the_body_and_stays_internal() {
             &crate::clock::system(),
         );
         let state = Arc::new(state);
-        let (reading, writing) =
-            crate::streaming::reports::Reading::new(Some(Arc::clone(&state.reports)));
-        let (mut upload, mut body) = Upload::new(&Config::default(), Arc::clone(&state)).unwrap();
+        let (reading, writing) = crate::reports::Reading::new(Some(Arc::clone(&state.reports)));
+        let (mut upload, mut body) =
+            UploadRelay::new(&Config::default(), Arc::clone(&state)).unwrap();
         let mut wire = Memory(&[], Vec::new(), Life::default());
         let mut conn = ServerConn::new();
         let failed = if phase == Phase::Continue {
@@ -39,8 +39,7 @@ fn parser_failure_reaches_the_body_and_stays_internal() {
             Err(BodyError::Invariant)
         ));
         // The workers of the reply hear what the listener does, also one that comes late.
-        let (late, another) =
-            crate::streaming::reports::Reading::new(Some(Arc::clone(&state.reports)));
+        let (late, another) = crate::reports::Reading::new(Some(Arc::clone(&state.reports)));
         drop((reading, late));
         for writing in [writing, another] {
             assert!(BodyError::of(&writing.error()).is_none());

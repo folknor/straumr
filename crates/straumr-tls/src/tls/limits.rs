@@ -55,6 +55,13 @@ pub use sizes::{
     RecordSizeLimit,
 };
 pub(crate) use sizes::{PeerLimit, RecordLimits};
+pub(crate) mod loopback {
+    //! The dates of a certificate that is made on the spot.
+    const DAY: u64 = 86400;
+    /// For a peer whose clock is behind.
+    pub(crate) const BACKDATE: u64 = DAY;
+    pub(crate) const LIFETIME: u64 = 365 * DAY;
+}
 pub(crate) mod scheduling {
     //! Driver budgets, polling and worker lifetimes.
     use crate::tls::limits::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};

@@ -4,15 +4,16 @@ use crate::tuning::{FALLBACK_POLL as STEP, THREAD_RETRY as RETRY};
 use std::{
     cell::Cell,
     collections::BTreeMap,
+    fmt,
     future::Future,
     io,
     pin::Pin,
     sync::{Arc, LazyLock},
     task::{Context, Poll, Waker},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Instant, SystemTime},
 };
-use straumr_base::time::{Clock, Sleep, TimeBase, WallClock, wait_step};
+use straumr_base::time::{Clock, Sleep, TimeBase, UnixTime, WallClock, wait_step};
 use straumr_base::{
     Signal,
     wakers::{wake_all, waker_of},
@@ -38,13 +39,13 @@ impl SystemClock {
     /// A cancellable, one-shot callback for a queue with no polling task.
     /// Also wakes on keeper failure. The caller checks the time again.
     #[doc(hidden)]
-    pub fn register(at: Instant, waker: Waker) -> io::Result<Box<dyn Send>> {
+    pub fn register(at: Instant, waker: Waker) -> Result<Box<dyn Send>, TimerUnavailable> {
         // real-time: Register directly with the system timer service.
         let mut sleep = SystemSleep::until(at);
         // real-time: system timer admission and refusal cooldown.
-        let _started = TIMERS.start(Instant::now());
-        if !TIMERS.enter(&mut sleep.key, at, waker) {
-            return Err(io::Error::other("timer thread unavailable"));
+        let _started = sleep.timers.start(Instant::now());
+        if !sleep.timers.enter(&mut sleep.key, at, waker) {
+            return Err(TimerUnavailable);
         }
         Ok(Box::new(sleep))
     }
@@ -54,6 +55,32 @@ impl SystemClock {
     pub fn shared() -> &'static Arc<dyn Clock> {
         static SHARED: LazyLock<Arc<dyn Clock>> = LazyLock::new(|| Arc::new(SystemClock));
         &SHARED
+    }
+}
+
+/// The timer thread of the process took no registration. That is so for this one: the system may
+/// have a thread to give a little later, and the next one is taken then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TimerUnavailable;
+
+impl fmt::Display for TimerUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the system timer takes no registration now")
+    }
+}
+
+impl std::error::Error for TimerUnavailable
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for TimerUnavailable {}
+
+impl From<TimerUnavailable> for io::Error {
+    fn from(error: TimerUnavailable) -> Self {
+        Self::other(error)
     }
 }
 
@@ -67,26 +94,53 @@ impl Clock for SystemClock {
 
     fn sleep_until(&self, at: Instant) -> Sleep {
         // real-time: this is the clock.
-        Box::pin(SystemSleep::on(&TIMERS, at))
+        Box::pin(SystemSleep::until(at))
     }
-}
-
-fn unix_time(time: SystemTime) -> Option<Duration> {
-    time.duration_since(SystemTime::UNIX_EPOCH).ok()
 }
 
 impl WallClock for SystemClock {
-    fn unix(&self) -> Option<Duration> {
+    fn unix(&self) -> Option<UnixTime> {
         // real-time: this is the clock.
-        unix_time(SystemTime::now())
+        Some(SystemTime::now().into())
     }
 }
 
-static TIMERS: Timers = Timers::new(|run| {
-    crate::NamedThread::new(crate::ThreadRole::Timer)
-        .spawn(run)
-        .map(drop)
+/// That of the process, which ends with it: a static is never dropped.
+static SERVICE: LazyLock<Service> = LazyLock::new(|| {
+    Service::new(|_, run| {
+        crate::NamedThread::new(crate::ThreadRole::Timer)
+            .spawn(run)
+            .map(drop)
+    })
 });
+
+/// Whoever has the timers running. Its end is theirs: the thread stops, everybody who waits by
+/// them is woken, and a sleep that is polled later steps by itself. The thread itself and the
+/// sleeps have the timers and not this, so none of them keeps it.
+struct Service(Arc<Timers>);
+
+impl Service {
+    fn new(
+        spawn: impl Fn(&Arc<Timers>, Box<dyn FnOnce() + Send>) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(Timers {
+            state: TimersLock::new(State {
+                due: BTreeMap::new(),
+                ids: 0,
+                keeper: Keeper::None,
+                fallback: None,
+            }),
+            changed: Signal::new(),
+            spawn: Box::new(spawn),
+        }))
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
 
 thread_local! {
     /// This thread is the one that keeps the time, and cannot wait for itself.
@@ -96,8 +150,6 @@ thread_local! {
 /// The sleeps that are waited for. No waker is cloned, woken or dropped under the lock: it is
 /// the code of an executor.
 struct Timers {
-    #[cfg(test)]
-    thread: std::sync::Mutex<Option<thread::JoinHandle<()>>>,
     state: TimersLock<State>,
     changed: Signal,
     spawn: Spawn,
@@ -108,15 +160,14 @@ fn transition(event: crate::telemetry::Event) {
     straumr_base::panics::contain(|| straumr_diagnostics::report!(event));
 }
 
-type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+/// Given the timers, which it must not hold itself: they hold it.
+type Spawn = Box<dyn Fn(&Arc<Timers>, Box<dyn FnOnce() + Send>) -> io::Result<()> + Send + Sync>;
 
 struct State {
     due: BTreeMap<(Instant, u64), Waker>,
     ids: u64,
     keeper: Keeper,
     fallback: Option<Instant>,
-    #[cfg(test)]
-    stop: bool,
 }
 
 /// Only with a running thread may a sleep leave its wake to that alone.
@@ -131,26 +182,11 @@ enum Keeper {
     Running,
     /// It was refused, and nobody tries again before that.
     Refused(Instant),
+    /// The service is over, and nothing takes this back.
+    Stopped,
 }
 
 impl Timers {
-    const fn new(spawn: Spawn) -> Self {
-        Self {
-            #[cfg(test)]
-            thread: std::sync::Mutex::new(None),
-            state: TimersLock::new(State {
-                due: BTreeMap::new(),
-                ids: 0,
-                keeper: Keeper::None,
-                fallback: None,
-                #[cfg(test)]
-                stop: false,
-            }),
-            changed: Signal::new(),
-            spawn,
-        }
-    }
-
     /// Whether the thread sees to it.
     fn enter(&self, sleep: &mut Option<(Instant, u64)>, at: Instant, waker: Waker) -> bool {
         let mut state = self.state.lock();
@@ -178,16 +214,30 @@ impl Timers {
         straumr_base::panics::discard(waker);
     }
 
+    /// From here on there is no thread, and there will be none.
+    fn stop(&self) {
+        let mut state = self.state.lock();
+        state.keeper = Keeper::Stopped;
+        let due = std::mem::take(&mut state.due);
+        drop(state);
+        self.changed.notify_one();
+        wake_all(due.into_values());
+    }
+
     /// Start the thread, unless somebody else is at it or it was refused just now. Whether it
     /// runs.
-    fn start(&'static self, now: Instant) -> bool {
+    fn start(self: &Arc<Self>, now: Instant) -> bool {
         /// Also if the start panics, in whoever is told of a refusal.
-        struct Claim(&'static Timers);
-        impl Drop for Claim {
+        struct Claim<'a>(&'a Timers);
+        impl Drop for Claim<'_> {
             fn drop(&mut self) {
                 // real-time: cooldown starts after the refusal and its report.
                 let until = Instant::now() + RETRY;
                 let mut state = self.0.state.lock();
+                if state.keeper == Keeper::Stopped {
+                    // Whoever stopped them woke everybody, and nobody came after that.
+                    return;
+                }
                 state.keeper = Keeper::Refused(until);
                 // Queue callbacks may have registered while startup was in flight.
                 let due = std::mem::take(&mut state.due);
@@ -204,17 +254,18 @@ impl Timers {
             let mut state = self.state.lock();
             match state.keeper {
                 Keeper::Running => return true,
-                Keeper::Starting | Keeper::Exited => return false,
+                Keeper::Starting | Keeper::Exited | Keeper::Stopped => return false,
                 Keeper::Refused(until) if now < until => return false,
                 Keeper::None | Keeper::Refused(_) => state.keeper = Keeper::Starting,
             }
         }
         let claim = Claim(self);
-        if (self.spawn)(Box::new(|| self.keep())).is_err() {
+        let timers = Arc::clone(self);
+        if (self.spawn)(self, Box::new(move || timers.keep())).is_err() {
             return false;
         }
         let mut state = self.state.lock();
-        if state.keeper == Keeper::Exited {
+        if matches!(state.keeper, Keeper::Exited | Keeper::Stopped) {
             drop(state);
             return false;
         }
@@ -234,10 +285,11 @@ impl Timers {
     /// No successor can start until this thread relinquishes its claim.
     fn exited(&self) {
         let mut state = self.state.lock();
-        state.keeper = if state.keeper == Keeper::Starting {
-            Keeper::Exited
-        } else {
-            Keeper::None
+        state.keeper = match state.keeper {
+            // It was told to, and there is nothing to report.
+            Keeper::Stopped => return,
+            Keeper::Starting => Keeper::Exited,
+            _ => Keeper::None,
         };
         let due = std::mem::take(&mut state.due);
         drop(state);
@@ -257,8 +309,7 @@ impl Timers {
         KEEPER.set(true);
         let mut state = self.state.lock();
         loop {
-            #[cfg(test)]
-            if state.stop {
+            if state.keeper == Keeper::Stopped {
                 return;
             }
             // real-time: this keeps the system's.
@@ -289,23 +340,23 @@ impl Timers {
 }
 
 pub(crate) struct SystemSleep {
-    timers: &'static Timers,
+    timers: Arc<Timers>,
     at: Instant,
     /// Its entry, once it has been waited for.
     key: Option<(Instant, u64)>,
 }
 
 impl SystemSleep {
-    fn on(timers: &'static Timers, at: Instant) -> Self {
+    fn on(timers: &Arc<Timers>, at: Instant) -> Self {
         Self {
-            timers,
+            timers: Arc::clone(timers),
             at,
             key: None,
         }
     }
     /// What [`SystemClock`] gives, but by its own type, which is `Sync`.
     pub(crate) fn until(at: Instant) -> Self {
-        Self::on(&TIMERS, at)
+        Self::on(&SERVICE.0, at)
     }
 }
 
@@ -351,10 +402,12 @@ mod tests {
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         sync::{
+            Mutex,
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },
         task::Wake,
+        time::Duration,
     };
     use straumr_base::time::{Cutoff, MAX_WAIT};
     use straumr_test_wait::{patience, watched};
@@ -363,41 +416,74 @@ mod tests {
     /// For a sleep that is not to end in a test, however patient that is.
     const BEYOND: Duration = Duration::from_secs(3600);
 
-    fn threads(service: &'static Timers, run: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-        let handle = thread::Builder::new().spawn(run)?;
-        assert!(
-            service
-                .thread
-                .lock()
-                .map_err(|_| io::Error::other("timer thread lock poisoned"))?
-                .replace(handle)
-                .is_none()
-        );
-        Ok(())
-    }
+    type Thread = Arc<Mutex<Option<thread::JoinHandle<()>>>>;
 
-    // SystemSleep needs a static registration table. Each test owns one
-    // table and asks its keeper to exit before returning.
-    struct Stop(&'static Timers);
-    impl Drop for Stop {
+    /// Timers of one test, whose thread has ended when this is gone.
+    struct Private {
+        service: Service,
+        thread: Thread,
+    }
+    impl std::ops::Deref for Private {
+        type Target = Arc<Timers>;
+        fn deref(&self) -> &Arc<Timers> {
+            &self.service.0
+        }
+    }
+    impl Private {
+        fn new() -> Self {
+            Self::started(|_, spawn| spawn())
+        }
+        /// `start` gets the timers and what makes the thread.
+        fn started(
+            start: impl Fn(&Arc<Timers>, &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            let thread = Thread::default();
+            let keeper = Arc::clone(&thread);
+            let service = Service::new(move |timers, run| {
+                let mut run = Some(run);
+                start(timers, &mut || {
+                    let handle = thread::Builder::new().spawn(run.take().expect("one thread"))?;
+                    *keeper.lock().unwrap() = Some(handle);
+                    Ok(())
+                })
+            });
+            Self { service, thread }
+        }
+    }
+    impl Drop for Private {
         fn drop(&mut self) {
-            let mut state = self.0.state.lock();
-            state.stop = true;
-            drop(state);
-            self.0.changed.notify_one();
-            let keeper = self.0.thread.lock().unwrap().take();
+            self.stop();
+            let keeper = self.thread.lock().unwrap().take();
             if let Some(keeper) = keeper {
                 straumr_test_wait::joined("private timer keeper", patience(), keeper);
             }
         }
     }
 
-    fn register(timers: &'static Timers, waker: &Waker) {
+    /// Counts how often it was woken, and says so at each time.
+    struct Bell(AtomicUsize, mpsc::Sender<()>);
+    impl Wake for Bell {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let _sent = self.1.send(());
+        }
+    }
+    impl Bell {
+        fn new() -> (Arc<Self>, mpsc::Receiver<()>) {
+            let (send, heard) = mpsc::channel();
+            (Arc::new(Self(AtomicUsize::new(0), send)), heard)
+        }
+    }
+
+    fn register(timers: &Arc<Timers>, waker: &Waker) {
         let mut sleep = std::pin::pin!(SystemSleep::on(timers, Instant::now() + BEYOND));
         trigger(timers, sleep.as_mut(), waker);
     }
 
-    fn trigger(timers: &'static Timers, mut sleep: Pin<&mut SystemSleep>, waker: &Waker) {
+    fn trigger(timers: &Arc<Timers>, mut sleep: Pin<&mut SystemSleep>, waker: &Waker) {
         // Register far ahead, then advance just this registration to due.
         assert!(
             sleep
@@ -414,17 +500,65 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_service_wakes_who_waits_and_takes_nobody() {
+        let timers = Private::new();
+        let (bell, heard) = Bell::new();
+        let waker = Waker::from(Arc::clone(&bell));
+        let mut cx = Context::from_waker(&waker);
+        let mut sleep = Box::pin(SystemSleep::on(&timers, Instant::now() + BEYOND));
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        assert!(timers.enter(&mut None, Instant::now() + BEYOND, waker.clone()));
+        assert_eq!(timers.state.lock().due.len(), 2);
+        let after = Arc::clone(&timers);
+        // The thread has ended behind this.
+        drop(timers);
+        assert_eq!(bell.0.load(Ordering::Relaxed), 2);
+        assert_eq!(heard.try_iter().count(), 2);
+
+        assert!(!after.start(Instant::now() + RETRY * 2));
+        assert!(!after.enter(&mut None, Instant::now() + BEYOND, waker.clone()));
+        // It steps by itself now, and wakes whoever polls it each time.
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(bell.0.load(Ordering::Relaxed), 3);
+        assert!(sleep.key.is_none());
+        sleep.at = Instant::now();
+        assert!(sleep.as_mut().poll(&mut cx).is_ready());
+        let state = after.state.lock();
+        assert!(state.due.is_empty() && state.fallback.is_none());
+        assert_eq!(state.keeper, Keeper::Stopped);
+    }
+
+    /// While the thread is there and not known to be, and while there is none yet or never.
+    #[test]
+    fn a_stop_during_the_start_is_the_last_word() {
+        for (spawns, refuses) in [(true, false), (false, false), (false, true)] {
+            let timers = Private::started(move |timers, spawn| {
+                if spawns {
+                    spawn()?;
+                }
+                timers.stop();
+                if refuses {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok(())
+            });
+            assert!(!timers.start(Instant::now()));
+            let state = timers.state.lock();
+            assert_eq!(state.keeper, Keeper::Stopped);
+            assert!(state.fallback.is_none());
+        }
+    }
+
+    #[test]
     fn sleeps_end_each_at_its_time_and_not_too_early() {
-        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
-        let timers = &SERVICE;
-        let _stop = Stop(timers);
+        let timers = &Private::new();
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();
         for n in [3, 1, 2] {
-            let tx = tx.clone();
+            let (tx, timers) = (tx.clone(), Arc::clone(timers));
             thread::spawn(move || {
                 let at = start + SHORT * 10 * n;
-                block_on(SystemSleep::on(timers, at));
+                block_on(SystemSleep::on(&timers, at));
                 assert!(Instant::now() >= at);
                 tx.send(n).unwrap();
             });
@@ -439,9 +573,7 @@ mod tests {
 
     #[test]
     fn a_sleep_that_is_dropped_leaves_nothing() {
-        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
-        let timers = &SERVICE;
-        let _stop = Stop(timers);
+        let timers = &Private::new();
         let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
         for _ in 0..3 {
             assert!(block_on(poll_once(&mut sleep)).is_none());
@@ -460,15 +592,14 @@ mod tests {
                 panic!("a waker of a test");
             }
         }
-        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
-        let timers = &SERVICE;
-        let _stop = Stop(timers);
+        let timers = &Private::new();
         let (tx, rx) = mpsc::channel();
         let waker = Waker::from(Arc::new(Panics(tx)));
         register(timers, &waker);
         rx.recv_timeout(patience()).unwrap();
+        let timers = Arc::clone(timers);
         watched(patience(), move || {
-            block_on(SystemSleep::on(timers, Instant::now() + SHORT));
+            block_on(SystemSleep::on(&timers, Instant::now() + SHORT));
         });
     }
 
@@ -488,7 +619,7 @@ mod tests {
                 panic!("old registration");
             }
         }
-        let timers = Timers::new(|_| unreachable!());
+        let timers = Private::started(|_, _| unreachable!());
         timers.state.lock().keeper = Keeper::Running;
         let mut key = None;
         let at = Instant::now() + BEYOND;
@@ -505,8 +636,7 @@ mod tests {
 
     #[test]
     fn fallback_and_completion_release_registrations() {
-        static SERVICE: Timers = Timers::new(|_| Err(io::ErrorKind::WouldBlock.into()));
-        let timers = &SERVICE;
+        let timers = &Private::started(|_, _| Err(io::ErrorKind::WouldBlock.into()));
         let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
         assert!(block_on(poll_once(&mut sleep)).is_none());
         assert!(timers.state.lock().due.is_empty());
@@ -520,32 +650,24 @@ mod tests {
 
     #[test]
     fn early_exit_and_slow_refusal_get_a_full_pause() {
-        static TIMERS: Timers = Timers::new(|_| {
-            TIMERS.exited();
+        let timers = Private::started(|timers, _| {
+            timers.exited();
             Ok(())
         });
         let before = Instant::now();
-        assert!(!TIMERS.start(before - RETRY));
-        assert!(matches!(TIMERS.state.lock().keeper, Keeper::Refused(at) if at >= before + RETRY));
+        assert!(!timers.start(before - RETRY));
+        assert!(matches!(timers.state.lock().keeper, Keeper::Refused(at) if at >= before + RETRY));
     }
 
     #[test]
     fn an_exit_releases_waiters_to_try_again() {
-        struct Count(AtomicUsize);
-        impl Wake for Count {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
-        let timers = &SERVICE;
-        let _stop = Stop(timers);
+        let timers = &Private::new();
         timers.state.lock().keeper = Keeper::Running;
-        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let (count, _heard) = Bell::new();
         assert!(timers.enter(
             &mut None,
             Instant::now() + BEYOND,
-            std::sync::Arc::clone(&count).into()
+            Arc::clone(&count).into()
         ));
         timers.exited();
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
@@ -556,61 +678,55 @@ mod tests {
     /// Without a thread, and with one that comes later.
     #[test]
     fn whoever_waits_keeps_the_time_if_nobody_else_can() {
-        static ASKED: AtomicUsize = AtomicUsize::new(0);
-        fn late(run: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-            if ASKED.fetch_add(1, Ordering::Relaxed) == 0 {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let timers = &Private::started(move |_, spawn| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            threads(&SERVICE, run)
-        }
-        static SERVICE: Timers = Timers::new(late);
-        let timers = &SERVICE;
-        let _stop = Stop(timers);
+            spawn()
+        });
         let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
         assert!(block_on(poll_once(&mut sleep)).is_none());
         let Keeper::Refused(retry) = timers.state.lock().keeper else {
             panic!("missing refusal")
         };
         assert!(!timers.start(retry - Duration::from_nanos(1)));
-        assert_eq!(ASKED.load(Ordering::Relaxed), 1, "not again at once");
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "not again at once");
         assert!(timers.state.lock().fallback.is_some());
         assert!(matches!(timers.state.lock().keeper, Keeper::Refused(_)));
         assert!(timers.start(retry));
         assert!(block_on(poll_once(&mut sleep)).is_none());
         assert_eq!(timers.state.lock().keeper, Keeper::Running);
-        assert_eq!(ASKED.load(Ordering::Relaxed), 2);
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
         assert!(timers.state.lock().fallback.is_none());
     }
 
     /// It is told of the refusal before anybody else is, and may panic over it.
     #[test]
     fn a_logger_can_sleep_while_the_thread_is_refused() {
-        static TIMERS: Timers = Timers::new(|_| {
-            block_on(SystemSleep::on(&TIMERS, Instant::now() + SHORT));
+        let timers = Private::started(|timers, _| {
+            block_on(SystemSleep::on(timers, Instant::now() + SHORT));
             panic!("a logger of a test");
         });
-        let sleep = || TIMERS.start(Instant::now());
+        let sleep = || timers.start(Instant::now());
         assert!(catch_unwind(AssertUnwindSafe(sleep)).is_err());
-        assert!(matches!(TIMERS.state.lock().keeper, Keeper::Refused(_)));
-        assert!(TIMERS.state.lock().due.is_empty());
+        assert!(matches!(timers.state.lock().keeper, Keeper::Refused(_)));
+        assert!(timers.state.lock().due.is_empty());
     }
 
     /// A second poll during spawn must arrange its own wake. Once the
     /// keeper is published the next poll must actually register with it.
     #[test]
     fn a_sleep_that_comes_while_the_thread_starts_is_not_forgotten() {
-        static SERVICE: Timers = Timers::new(|run| {
-            threads(&SERVICE, run)?;
-            assert_eq!(SERVICE.state.lock().keeper, Keeper::Starting);
-            let mut sleep = Box::pin(SystemSleep::on(&SERVICE, Instant::now() + BEYOND));
-            struct Told(mpsc::Sender<()>);
-            impl Wake for Told {
-                fn wake(self: Arc<Self>) {
-                    self.0.send(()).unwrap();
-                }
-            }
-            let (send, heard) = mpsc::channel();
-            let waker = Waker::from(Arc::new(Told(send)));
+        let early = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&early);
+        let timers = Private::started(move |timers, spawn| {
+            spawn()?;
+            assert_eq!(timers.state.lock().keeper, Keeper::Starting);
+            let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
+            let (bell, heard) = Bell::new();
+            let waker = Waker::from(bell);
             assert!(
                 sleep
                     .as_mut()
@@ -619,26 +735,14 @@ mod tests {
             );
             heard.recv_timeout(patience()).unwrap();
             assert!(sleep.key.is_none());
-            *EARLY.lock().unwrap() = Some(sleep);
+            *kept.lock().unwrap() = Some(sleep);
             Ok(())
         });
-        static EARLY: std::sync::Mutex<Option<Pin<Box<SystemSleep>>>> = std::sync::Mutex::new(None);
-        let _stop = Stop(&SERVICE);
-        let mut late = Box::pin(SystemSleep::on(&SERVICE, Instant::now() + BEYOND));
+        let mut late = Box::pin(SystemSleep::on(&timers, Instant::now() + BEYOND));
         assert!(block_on(poll_once(&mut late)).is_none());
-        let mut early = EARLY.lock().unwrap().take().unwrap();
-        struct Ready(mpsc::Sender<()>);
-        impl Wake for Ready {
-            fn wake(self: Arc<Self>) {
-                self.0.send(()).unwrap();
-            }
-        }
-        let (send, heard) = mpsc::channel();
-        trigger(
-            &SERVICE,
-            early.as_mut(),
-            &Waker::from(Arc::new(Ready(send))),
-        );
+        let mut early = early.lock().unwrap().take().unwrap();
+        let (bell, heard) = Bell::new();
+        trigger(&timers, early.as_mut(), &Waker::from(bell));
         heard.recv_timeout(patience()).unwrap();
         early.at = Instant::now();
         assert!(block_on(poll_once(&mut early)).is_some());
@@ -647,18 +751,16 @@ mod tests {
     /// A task may run inside its wake.
     #[test]
     fn the_thread_does_not_wait_for_itself() {
-        struct Sleeps(&'static Timers, mpsc::Sender<()>);
+        struct Sleeps(Arc<Timers>, mpsc::Sender<()>);
         impl Wake for Sleeps {
             fn wake(self: Arc<Self>) {
-                block_on(SystemSleep::on(self.0, Instant::now() + SHORT));
+                block_on(SystemSleep::on(&self.0, Instant::now() + SHORT));
                 self.1.send(()).unwrap();
             }
         }
-        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
-        let timers = &SERVICE;
-        let _stop = Stop(timers);
+        let timers = &Private::new();
         let (tx, rx) = mpsc::channel();
-        let waker = Waker::from(Arc::new(Sleeps(timers, tx)));
+        let waker = Waker::from(Arc::new(Sleeps(Arc::clone(timers), tx)));
         register(timers, &waker);
         rx.recv_timeout(patience()).unwrap();
     }
@@ -674,17 +776,12 @@ mod tests {
 
     #[test]
     fn the_system_clock_knows_the_date() {
-        let epoch = SystemTime::UNIX_EPOCH;
-        let tick = Duration::from_secs(1);
-        assert_eq!(unix_time(epoch - tick), None);
-        assert_eq!(unix_time(epoch), Some(Duration::ZERO));
-        assert_eq!(unix_time(epoch + tick), Some(tick));
         // real-time: compare with the host at the time of the observation.
         let before = SystemTime::now();
-        let observed = SystemClock.unix();
+        let observed = SystemClock.unix().unwrap();
         let after = SystemTime::now();
         if before <= after {
-            assert!((unix_time(before)..=unix_time(after)).contains(&observed));
+            assert!((before.into()..=after.into()).contains(&observed));
         }
     }
 }

@@ -5,6 +5,7 @@ use crate::system::machine::CheckedTime;
 use crate::system::{Extra, PlatformError};
 use crate::{CertificateError, CertificateReason, Classification};
 use alloc::vec::Vec;
+use straumr_base::{calendar::FileTime, time::UnixTime};
 
 /// Values from winerror.h. the Windows binding compares them with the real ones.
 pub(in crate::system) mod code {
@@ -194,19 +195,14 @@ pub(in crate::system) fn malformed(code: u32) -> bool {
         && code != code::ASN1_MEMORY
 }
 
-/// The instant of the configured clock as the words of a Windows FILETIME, low
-/// first: 100 ns ticks since 1601-01-01 UTC. Those of the last second of 9999 fit the
-/// signed number that Windows reads them as.
-pub(in crate::system) fn filetime(time: CheckedTime<'_>) -> (u32, u32) {
-    use core::time::Duration;
-    use straumr_base::calendar::filetime as checked_ticks;
-    const _: () = assert!(
-        checked_ticks(Duration::from_secs(crate::x509::Time::LAST_UTC_SECOND)).unwrap()
-            <= i64::MAX.cast_unsigned()
-    );
-    let ticks = checked_ticks(Duration::from_secs(time.unix())).expect("checked platform time");
-    let [a, b, c, d, high @ ..] = ticks.to_le_bytes();
-    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(high))
+/// The instant of the configured clock. The last second of 9999 fits the signed number that
+/// Windows reads a `FILETIME` as.
+pub(in crate::system) fn filetime(time: CheckedTime<'_>) -> FileTime {
+    const _: () = {
+        let last = UnixTime::new(crate::x509::Time::LAST_UTC_SECOND, 0).unwrap();
+        assert!(FileTime::at(last).unwrap().ticks() <= i64::MAX.cast_unsigned());
+    };
+    FileTime::at(time.unix_second().into()).expect("checked platform time")
 }
 
 #[derive(Debug)]

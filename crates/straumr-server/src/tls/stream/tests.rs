@@ -35,7 +35,7 @@ fn accepted_over(
 ) -> (Stream, TlsStream<Tap>) {
     use straumr_pki::RootCertStore;
     use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
-    let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+    let identity = crate::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let policy = ClientPolicy::public().versions(&[version]);
@@ -175,14 +175,14 @@ fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> 
     let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
     let socket = Arc::new(socket.release());
     // Woken as a TLS connection is.
-    let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
-    let security = Security::Tls(crate::tls::Acceptor::new(identity).unwrap());
-    let endpoint = Endpoint::Tcp(Arc::clone(&socket), security);
+    let identity = crate::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
+    let acceptor = crate::tls::Acceptor::new(identity).unwrap();
+    let inbound = blocking::source::Inbound::Tls(Arc::clone(&socket), acceptor);
     let wire = Wire {
         opening: None,
         clock: system(),
         socket,
-        slot: Some(Arc::new(Slot::register(endpoint, reading_head, system()))),
+        slot: Some(Arc::new(Slot::register(&inbound, reading_head, system()))),
         read_end: Deadline::Never,
         write_end: Deadline::Never,
         pace: None,
@@ -190,8 +190,7 @@ fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> 
         probe: None,
         restless: false,
         closing: false,
-        #[cfg(feature = "web")]
-        outbox: None,
+        outlet: Outlet::Socket,
     };
     (peer, wire)
 }
@@ -392,7 +391,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
     for (version, Ends { near, far, room }) in cases.into_iter().flatten() {
         let held = room == straumr_test_support::Room::UntilRead;
         let at = format!("{version:?} held={held}");
-        let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+        let identity = crate::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
         let client = ClientConfig::builder(
@@ -476,7 +475,7 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
     const HOUR: Duration = Duration::from_secs(3600);
     const SHORT: Duration = Duration::from_millis(20);
     watched(patience(), || {
-        let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+        let identity = crate::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
         let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
@@ -587,7 +586,10 @@ fn a_connection_cut_off_did_not_lose_its_peer() {
 #[cfg(feature = "web")]
 #[test]
 fn a_record_not_sent_in_time_fails_the_outbox() {
-    use crate::streaming::{Threads, outbox::Outbox, park::Poller};
+    use crate::{
+        blocking::{outbox::Outbox, park::Poller},
+        threads::Threads,
+    };
     let (_peer, mut wire) = wire(false);
     let (poller, watcher) = Poller::start(
         system(),
@@ -597,18 +599,18 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
     .unwrap();
     let outbox = Outbox::new(
         (
-            Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain),
+            Endpoint::Tcp(Arc::clone(&wire.socket)),
             crate::test_key(1, 0),
         ),
         &poller,
         crate::life::Limits::listener(
-            blocking::ShutdownHandle::detached(),
+            crate::admission::Hall::detached(),
             Deadline::Never,
             system(),
         ),
         (1, Timeout::After(DRAIN)),
     );
-    wire.outbox = Some(Arc::clone(&outbox));
+    wire.outlet = Outlet::Queue(Arc::clone(&outbox));
     // No call of a session goes on, so it waits for the socket itself. Each write has its own
     // time, or that of one could be over before it gets there.
     let error = loop {
@@ -627,7 +629,10 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
 #[cfg(feature = "web")]
 #[test]
 fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
-    use crate::streaming::{Threads, outbox::Outbox, park::Poller};
+    use crate::{
+        blocking::{outbox::Outbox, park::Poller},
+        threads::Threads,
+    };
     let (_peer, mut wire) = wire(false);
     let (poller, watcher) = Poller::start(
         system(),
@@ -635,21 +640,20 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
     .unwrap();
-    let security = Security::Plain;
     let outbox = Outbox::new(
         (
-            Endpoint::Tcp(Arc::clone(&wire.socket), security),
+            Endpoint::Tcp(Arc::clone(&wire.socket)),
             crate::test_key(1, 0),
         ),
         &poller,
         crate::life::Limits::listener(
-            blocking::ShutdownHandle::detached(),
+            crate::admission::Hall::detached(),
             Deadline::Never,
             system(),
         ),
         (1, Timeout::After(DRAIN)),
     );
-    wire.outbox = Some(Arc::clone(&outbox));
+    wire.outlet = Outlet::Queue(Arc::clone(&outbox));
     drop(outbox.fail(Halt::Budget(Budget::Write)));
     for probe in [None, Some(1)] {
         wire.probe = probe;

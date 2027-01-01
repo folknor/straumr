@@ -462,7 +462,7 @@ fn pki_openssl_differential() {
                 "verify",
                 "-x509_strict",
                 "-attime",
-                &row.time.to_unix_checked().unwrap().to_string(),
+                &row.time.unix_second().get().to_string(),
                 "-purpose",
                 "sslserver",
                 "-verify_hostname",

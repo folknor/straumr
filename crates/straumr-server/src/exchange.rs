@@ -223,8 +223,7 @@ pub(crate) fn head_out(
         }
         Err(error) => {
             report(error);
-            instead(conn, crate::invalid_response(), date, out)
-                .map(|(plan, r)| (plan, r.into_wire()))
+            instead(conn, invalid_response(), date, out).map(|(plan, r)| (plan, r.into_wire()))
         }
     }
 }
@@ -677,4 +676,13 @@ fn a_claimed_head_checks_time_before_dispatch_and_reports_parse_errors_first() {
             assert_eq!(result.is_err(), kept);
         }
     }
+}
+
+/// What is sent in place of a response that cannot be.
+pub(crate) fn invalid_response() -> Response {
+    Response::text(
+        crate::FinalStatus::INTERNAL_SERVER_ERROR,
+        "Invalid response",
+    )
+    .close()
 }

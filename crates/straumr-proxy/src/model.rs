@@ -1,5 +1,5 @@
 //! Types shared by proxy operations and their reports.
-use crate::{Socks4Reply, Socks5Reply};
+use crate::socks::{Socks4Reply, Socks5Reply};
 use straumr_base::ids::*;
 use straumr_dial::model::SocketFailure;
 use straumr_tls::model::TlsCause;

@@ -321,7 +321,6 @@ mod tests {
         },
         task::Wake,
     };
-    use straumr_base::Lock;
     use straumr_test_support::{eventually, patience, watched};
 
     #[test]
@@ -381,10 +380,10 @@ mod tests {
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     /// An executor that polls the task inside of the wake.
-    struct Inside(Lock<Option<Task>>);
+    struct Inside(std::sync::Mutex<Option<Task>>);
     impl Wake for Inside {
         fn wake(self: Arc<Self>) {
-            let Some(mut task) = self.0.lock().take() else {
+            let Some(mut task) = self.0.lock().unwrap().take() else {
                 return;
             };
             let waker = Arc::clone(&self).into();
@@ -393,12 +392,12 @@ mod tests {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
             {
-                *self.0.lock() = Some(task);
+                *self.0.lock().unwrap() = Some(task);
             }
         }
     }
     fn inside(task: impl Future<Output = ()> + Send + 'static) {
-        Arc::new(Inside(Lock::new(Some(Box::pin(task))))).wake();
+        Arc::new(Inside(std::sync::Mutex::new(Some(Box::pin(task))))).wake();
     }
 
     /// Whatever comes of the work, the task has that and can have the place by the time that

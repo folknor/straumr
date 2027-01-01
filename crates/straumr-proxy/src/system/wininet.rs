@@ -1,30 +1,9 @@
 //! Windows Internet Options, as text.
 use super::{Origin, PacSource, SystemSettings};
-use crate::{Bypass, Proxy, ProxySlot, RouteSlot, Scheme, SecretText, proxy::Vocabulary};
-
-/// Reject unpaired surrogates. A replacement character could change a
-/// destination or a password. Wipe even the prefix on a decoding failure.
-pub(super) fn decoded(units: &[u16]) -> crate::LookupResult<SecretText> {
-    let mut text = straumr_base::wipe::Zeroizing::new(String::with_capacity(units.len() * 3));
-    for c in char::decode_utf16(units.iter().copied()) {
-        text.push(c.map_err(|_| {
-            crate::LookupError::InvalidSystemSettings(crate::SystemProblem {
-                origin: Origin::Windows,
-                field: crate::SettingField::Source,
-                cause: crate::SettingCause::Encoding,
-                index: None,
-            })
-        })?);
-    }
-    Ok(std::mem::take(&mut *text).into())
-}
-
-#[test]
-fn native_strings_require_complete_surrogate_pairs() {
-    assert!(decoded(&[65, 0xd800]).is_err());
-    assert!(decoded(&[0xdc00]).is_err());
-    assert_eq!(&*decoded(&[0xd83d, 0xde00]).unwrap(), "\u{1f600}");
-}
+use crate::bypass::Bypass;
+use crate::proxy::{Proxy, Scheme};
+use crate::routing::{ProxySlot, RouteSlot};
+use crate::secret::SecretText;
 
 // No Debug: any of these can hold a login.
 #[derive(Default)]
@@ -64,11 +43,11 @@ fn entries(list: &str) -> impl Iterator<Item = (&'static str, &str)> {
 /// server of `ftp=` for an HTTP proxy too, unless `ftp://` before it says that
 /// it is a gateway that speaks FTP. Such a gateway cannot be used.
 pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
-    let mut s = crate::SystemRules::new(Origin::Windows);
+    let mut s = crate::system::SystemRules::new(Origin::Windows);
     s.discovery = if options.auto_detect {
-        crate::Discovery::Search
+        crate::system::Discovery::Search
     } else {
-        crate::Discovery::Off
+        crate::system::Discovery::Off
     };
     s.pac = options.pac_url.as_deref().and_then(PacSource::location);
     s.bypass = Bypass::parse(
@@ -102,12 +81,12 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
                 ProxySlot::Set(list) => list.as_slice().len(),
                 ProxySlot::Invalid(_) => break,
             };
-            match Proxy::parse_endpoint(entry, default, Vocabulary::System(s.origin), None) {
+            match Proxy::parse_endpoint(entry, default, s.origin.vocabulary(), None) {
                 Ok(proxy) => slot.push(proxy),
                 Err(e) => {
-                    *slot = ProxySlot::Invalid(crate::SlotFailure::Endpoint {
+                    *slot = ProxySlot::Invalid(crate::routing::SlotFailure::Endpoint {
                         cause: e.into(),
-                        index: Some(crate::EndpointIndex(index)),
+                        index: Some(crate::routing::EndpointIndex(index)),
                     });
                 }
             }

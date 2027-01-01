@@ -127,7 +127,11 @@ fn every_blocking_handshake_gets_its_timeout() {
 
     let (socket, _listener) = silent();
     let error = under_signals(move || {
-        blocking::connect(TimedSocket::new(socket).unwrap(), "localhost", "/").unwrap_err()
+        blocking::connect(
+            TimedSocket::new(socket).unwrap(),
+            straumr_ws::Destination::new("localhost", "/").unwrap(),
+        )
+        .unwrap_err()
     });
     assert!(error.is_timeout(), "{error:?}");
     // One deadline for all of it, however long the timeouts are.
@@ -138,8 +142,7 @@ fn every_blocking_handshake_gets_its_timeout() {
         let handshake = ClientHandshake::template();
         blocking::connect_until(
             socket,
-            "localhost",
-            "/",
+            straumr_ws::Destination::new("localhost", "/").unwrap(),
             &handshake,
             &straumr_base::time::Cutoff::from_engine(
                 std::sync::Arc::clone(straumr_host::SystemClock::shared()),
@@ -480,8 +483,7 @@ fn an_opening_over_tls_gets_its_deadline() {
             let handshake = ClientHandshake::template();
             let opened = blocking::connect_until(
                 tls,
-                "localhost",
-                "/",
+                straumr_ws::Destination::new("localhost", "/").unwrap(),
                 &handshake,
                 &straumr_base::time::Cutoff::from_engine(
                     std::sync::Arc::clone(straumr_host::SystemClock::shared()),

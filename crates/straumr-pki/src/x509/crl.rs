@@ -243,7 +243,7 @@ pub(crate) use to_sign::{crl_number_extension, encode_tbs_cert_list};
 /// anything nor say that something is not revoked.
 pub(crate) fn check_window(this_update: &Time, next_update: Option<&Time>) -> Result<(), Error> {
     if super::time::Window::crl(this_update, next_update)
-        .check(&this_update.unix_seconds())
+        .check(this_update)
         .is_ok()
     {
         Ok(())

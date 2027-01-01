@@ -98,11 +98,17 @@ pub trait Connector: Send + Sync {
         true
     }
 
-    /// Select routing once per request from its origin alone. None permits reuse
-    /// across paths. The router sees a path only when the pool cannot reuse a
-    /// remembered connection. Wrappers can preserve identity with [Routed::wrap], and what makes
-    /// the answers void with [`RouteSource::with_router`].
-    fn router(&self, _origin: RouteOrigin<'_>) -> Option<RouteSource<'_>> {
+    /// What the connector says of the ways to an origin, asked once for each connection that a
+    /// request needs and from the origin alone. It has the count of the changes of network, by which a
+    /// client knows the work that is from before one, and a [`Router`] if the way depends on the
+    /// path. Without that a connection is good for all paths, and a router sees a path only when the
+    /// pool cannot reuse a remembered connection.
+    ///
+    /// None, the default, is for a connector that hears of no changes and has one way. One around
+    /// another gives what that one gives, with [`RouteSource::around`] and [`Routed::wrap`] if it has
+    /// something to add. Otherwise requests from after a change can share the failure of a dial from
+    /// before it.
+    fn routes(&self, _origin: RouteOrigin<'_>) -> Option<RouteSource<'_>> {
         None
     }
 

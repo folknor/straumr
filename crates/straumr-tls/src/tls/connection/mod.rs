@@ -11,13 +11,14 @@ use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
 use alloc::vec::Vec;
 
+use straumr_base::ambient::foreign;
 use straumr_base::entropy::EntropySource;
 use straumr_crypto::rng::{CryptoRng, RngCore};
 
 #[cfg(test)]
 use super::config::ClientConfig;
 use super::config::ServerConfig;
-use super::error::{AlertDescription, Error, InternalFault};
+use super::error::{AlertDescription, Error};
 use super::groups::NamedGroup;
 use crate::version::ProtocolVersion;
 use alloc::sync::Arc;
@@ -202,8 +203,6 @@ pub struct Connection {
     /// The engine, until the connection fails. Handshaking and established are
     /// facts of the engine, and completion stays true across a later failure.
     session: Session,
-    broker: super::identity::Broker,
-    signer_entropy: ConfigRng,
     /// Wire bytes received, including the last failing input.
     received: usize,
     /// A verifier may wait on disk or network inside `feed`.
@@ -219,14 +218,16 @@ impl Connection {
     /// Randomness for the first hello can fail with [`Error::Entropy`].
     pub fn client(config: &super::ClientTarget) -> Result<Self, Error> {
         let engines = &config.engines;
-        let start = super::conn::Start::client(config)?;
-        Ok(Connection {
-            session: Session::new(start),
-            broker: engines.broker(),
-            signer_entropy: ConfigRng::new(&engines.common.rng),
-            received: 0,
-            blocks: engines.common.trust.auth().blocks(),
-            signed: false,
+        // The source of randomness and the verifier are the application's: see `Session`.
+        foreign(|| {
+            let start = super::conn::Start::client(config)?;
+            let entropy = ConfigRng::new(&engines.common.rng);
+            Ok(Connection {
+                session: Session::new(start, engines.broker(), entropy),
+                received: 0,
+                blocks: engines.common.trust.auth().blocks(),
+                signed: false,
+            })
         })
     }
 
@@ -252,11 +253,14 @@ impl Connection {
         let engines = &config.engines;
         let judge = engines.common.client_auth.as_ref();
         Connection {
-            session: Session::new(start),
-            broker: engines.broker.clone(),
-            signer_entropy: ConfigRng::new(&engines.common.rng),
+            session: Session::new(
+                start,
+                engines.broker.clone(),
+                ConfigRng::new(&engines.common.rng),
+            ),
             received,
-            blocks: judge.is_some_and(|auth| auth.anchored.blocks()),
+            // As in `client`.
+            blocks: foreign(|| judge.is_some_and(|auth| auth.anchored.blocks())),
             signed: false,
         }
     }
@@ -348,7 +352,7 @@ impl Connection {
             && !self.session.seen().wants_write()
             && !self.is_handshake_complete()
             && !self.signed
-            && self.broker.automatic().is_err()
+            && self.session.signs_by_hand()
         {
             return Err(StreamStop::abandon(Error::ManualSignatureRequired));
         }
@@ -393,50 +397,15 @@ impl Connection {
     }
 
     fn drive_signer(&mut self) -> Result<Option<Step>, StreamStop> {
-        let start = if !self.session.signing_active() {
-            if self
-                .session
-                .live()
-                .map_err(StreamStop::abandon)?
-                .pending_signature()
-                .is_none()
-            {
-                return Ok(None);
-            };
-            use super::identity::Broker;
-            let signer = match &self.broker {
-                Broker::Device(signer) => signer,
-                Broker::Manual => return Err(StreamStop::abandon(Error::ManualSignatureRequired)),
-                Broker::Inline => {
-                    let error = Error::Internal(InternalFault::SigningMode);
-                    self.abort(error.alert());
-                    return Err(StreamStop::send(error));
-                }
-            };
-            Some(signer)
-        } else {
-            None
-        };
-        self.session
-            .signing(|engine, op| {
-                if let Some(signer) = start {
-                    let (scheme, message) = engine
-                        .pending_signature()
-                        .ok_or(InternalFault::HandshakeState)?;
-                    *op = Some(signer.start_sign(scheme, message, &self.signer_entropy)?);
-                }
-                let device = op.as_mut().ok_or(InternalFault::HandshakeState)?;
-                match device.resume()? {
-                    super::signer::SignProgress::Pending => {
-                        Ok(Some(Step::WantSigner(device.readiness())))
-                    }
-                    super::signer::SignProgress::Done(sig) => {
-                        engine.provide_signature(&sig)?;
-                        Ok(None)
-                    }
-                }
-            })
-            .map_err(StreamStop::send)
+        let engine = self.session.live().map_err(StreamStop::abandon)?;
+        if engine.pending_signature().is_none() {
+            return Ok(None);
+        }
+        // This leaves the session as it is, so it is none of its steps.
+        if self.session.signs_by_hand() {
+            return Err(StreamStop::abandon(Error::ManualSignatureRequired));
+        }
+        self.session.sign().map_err(StreamStop::send)
     }
 
     /// Returns the [`SignatureRequest`] while the handshake is suspended for
@@ -482,10 +451,7 @@ impl Connection {
         {
             return Err(Error::InappropriateState);
         }
-        // A brokered signing operation for this flight has nothing left to
-        // deliver.
-        self.session
-            .signing(|engine, _| engine.provide_signature(&signature))?;
+        self.session.provide_signature(&signature)?;
         self.signed = true;
         Ok(())
     }
@@ -518,7 +484,7 @@ impl Connection {
         }
         self.received = self.received.saturating_add(wire_in.len());
         self.session
-            .advance(|engine, _| feed_engine(engine, wire_in))?;
+            .advance(|engine| feed_engine(engine, wire_in))?;
         Ok(wire_in.len())
     }
 
@@ -631,10 +597,8 @@ impl Connection {
         if !self.session.is_live() {
             return Ok(());
         }
-        self.session.advance(|mut engine, _| {
-            let result = engine.get_mut().close_notify();
-            (engine, result)
-        })
+        self.session
+            .advance(|engine| engine.get_mut().close_notify())
     }
 
     pub(crate) fn reply_required(&self) -> bool {
@@ -865,16 +829,11 @@ impl Connection {
 
 /// Wire bytes into the engine, by the chunk: a large slice of the caller stays out of the
 /// buffers for records and version selection. An empty one still drives what is pending.
-fn feed_engine(
-    mut engine: engine::Running,
-    wire_in: &[u8],
-) -> (engine::Running, Result<(), Error>) {
+fn feed_engine(engine: &mut engine::Running, wire_in: &[u8]) -> Result<(), Error> {
     let mut rest = wire_in;
     loop {
         let (chunk, tail) = rest.split_at(rest.len().min(super::limits::FEED_CHUNK));
-        let (successor, r) = engine.feed(chunk);
-        engine = successor;
-        if let Err(e) = r {
+        if let Err(e) = engine.feed(chunk) {
             // An alert that ends the connection is not answered, nor
             // followed by what was meant for a peer that goes on, such as
             // the flight for a hello in the same chunk. That leaves a gap
@@ -882,11 +841,11 @@ fn feed_engine(
             if matches!(e.disposition(), super::Disposition::Peer(_)) {
                 engine.get_mut().write_into(&mut Vec::new());
             }
-            return (engine, Err(e));
+            return Err(e);
         }
         rest = tail;
         if rest.is_empty() {
-            return (engine, Ok(()));
+            return Ok(());
         }
     }
 }

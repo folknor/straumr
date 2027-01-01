@@ -70,6 +70,18 @@ pub(crate) const READS: usize = 16;
 /// Apply the Linux ceiling on all platforms.
 #[cfg(feature = "tcp")]
 pub(crate) const KEEPALIVE_MAX: Duration = Duration::from_secs(32_767);
+/// What the system counts the idle time in.
+#[cfg(feature = "tcp")]
+pub(crate) const KEEPALIVE_TICK: Duration = if cfg!(windows) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
+/// The kernel has a signed number of milliseconds for `TCP_USER_TIMEOUT`.
+#[cfg(feature = "tcp")]
+pub(crate) const USER_TIMEOUT_MAX: Duration = Duration::from_millis(i32::MAX as u64);
+#[cfg(feature = "tcp")]
+pub(crate) const USER_TIMEOUT_TICK: Duration = Duration::from_millis(1);
 #[cfg(all(windows, feature = "tcp"))]
 pub(crate) const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -111,12 +123,32 @@ pub(crate) mod process {
     const _: () = assert!(PRODUCTION.capacity > 0);
 }
 
+/// The one paragraph, or item of a list, of a document that has `text`. So what is asked of it is not
+/// answered by another that happens to have the same words.
+///
+/// These checks are unit tests since an integration test cannot see the settings. That the package has no
+/// such document takes nothing away: its tests need the unpublished test crates as well.
+#[cfg(test)]
+pub(crate) fn paragraph_with<'a>(document: &'a str, text: &str) -> &'a str {
+    let (before, _) = document.split_once(text).expect("the document has it");
+    let start = ["\n\n", "\n- "].iter().filter_map(|end| before.rfind(end));
+    let rest = &document[start.max().map_or(0, |at| at + 1)..];
+    let end = ["\n\n", "\n- "]
+        .iter()
+        .filter_map(|end| rest[1..].find(end));
+    &rest[..end.min().map_or(rest.len(), |at| at + 1)]
+}
+
 #[test]
 fn settings_sampling() {
     assert_eq!(SAMPLE, Duration::from_millis(100));
+    let paragraph = paragraph_with(
+        include_str!("../../../docs/timeouts-and-errors.md"),
+        "every tenth of a second, and the write fails with `BrokenPipe`",
+    );
     assert!(
-        include_str!("../../../docs/timeouts-and-errors.md")
-            .contains("try again every tenth of a second")
+        paragraph.contains("Put the socket into one of these"),
+        "{paragraph}"
     );
     #[cfg(feature = "socket")]
     assert_eq!(

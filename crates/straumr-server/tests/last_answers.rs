@@ -27,7 +27,7 @@ const OVER: Duration = Duration::from_secs(4);
 fn pair(
     client: impl FnOnce(&mut TlsStream<TcpStream>) + Send + 'static,
 ) -> (Stream, thread::JoinHandle<TlsStream<TcpStream>>) {
-    let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
+    let acceptor = Acceptor::new(Identity::self_signed_loopback(&["localhost"]).unwrap()).unwrap();
     let trust = Trust::dangerously_accept_invalid_certificates();
     let config = ClientConfig::builder(ClientPolicy::public(), trust)
         .server_name("localhost")
