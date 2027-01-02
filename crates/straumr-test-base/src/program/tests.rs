@@ -97,3 +97,27 @@ fn successful_exit_after_output_closes() {
     result.success().unwrap();
     assert_eq!(result.stdout(), b"done");
 }
+
+#[test]
+fn only_the_child_loses_fuzz_coverage() {
+    let flags = [
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=3",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Ccodegen-units=1",
+        "--cfg=straumr_probe",
+        "-C",
+        "passes=sancov-module",
+        "-C",
+        "link-arg=path with spaces",
+    ];
+    assert_eq!(
+        super::flags::child_flags(&flags.join("\x1f")),
+        [
+            "-Ccodegen-units=1",
+            "--cfg=straumr_probe",
+            "-C",
+            "link-arg=path with spaces"
+        ]
+    );
+}

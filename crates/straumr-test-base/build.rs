@@ -1,5 +1,9 @@
 //! Unit tests of downstream crates also need the program. Cargo's
 //! CARGO_BIN_EXE is confined to integration tests of the owning package.
+// path: Share the child compiler options with the program fixture tests.
+#[path = "src/program/flags.rs"]
+mod flags;
+
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
@@ -32,7 +36,7 @@ fn main() {
     }
     let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap();
     let status = command
-        .args(flags.split('\x1f').filter(|s| !s.is_empty()))
+        .args(flags::child_flags(&flags))
         .args([
             "--crate-name",
             "straumr_child",

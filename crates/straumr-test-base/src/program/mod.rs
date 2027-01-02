@@ -73,4 +73,6 @@ pub fn fifo(path: impl AsRef<Path>) {
 }
 
 #[cfg(test)]
+mod flags;
+#[cfg(test)]
 mod tests;
