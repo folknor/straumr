@@ -234,6 +234,15 @@ macro_rules! each {
 }
 
 impl Endpoint {
+    #[cfg(all(test, feature = "web"))]
+    pub(crate) fn test_tcp(&self) -> &TcpStream {
+        match self {
+            Self::Tcp(socket) => socket,
+            #[cfg(unix)]
+            Self::Unix(_) => panic!("expected a test connection in a TCP socket"),
+        }
+    }
+
     /// End what the connection waits for. Whether both sides are shut now. If
     /// not, there is still a goodbye to say.
     pub fn wake(&self, by: WakeBy) -> io::Result<Shut> {
@@ -459,16 +468,10 @@ mod tests {
     /// Whoever keeps the socket full has left something, also right behind a write that went well.
     #[test]
     fn a_socket_tells_when_all_of_it_has_left() {
-        let (mut peer, mut socket) = pair();
+        let (writer, mut peer) = straumr_test_host::Peer::backpressure();
+        let socket = Socket::new(writer).unwrap();
         assert!(socket.has_left());
-        let block = vec![7; 1 << 16];
-        let mut sent = 0;
-        while let Ok(n) = socket.write_within(
-            &block,
-            straumr_base::time::Remaining::For(Duration::from_millis(30)).into(),
-        ) {
-            sent += n;
-        }
+        let sent = straumr_test_base::fill(socket.get_ref());
         assert!(!socket.has_left());
         peer.read_exact(&mut vec![0; sent]).unwrap();
         straumr_test_wait::eventually("all of it", || socket.has_left());

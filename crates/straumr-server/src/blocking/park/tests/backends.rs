@@ -45,7 +45,7 @@ macro_rules! backend {
                 // A full socket is not reported for its unread input, nor for
                 // the end of it.
                 client.shutdown(std::net::Shutdown::Write).unwrap();
-                fill(tcp(&socket));
+                fill(socket.test_tcp());
                 let end = Instant::now() + patience();
                 sys.add(&socket, WatchToken::new(10).unwrap(), Interest::Room)
                     .unwrap();

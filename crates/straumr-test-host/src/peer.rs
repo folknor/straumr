@@ -185,6 +185,33 @@ impl Peer {
         Self::connect(address, patience())
     }
 
+    /// A writer and a peer for tests that need backpressure across calls.
+    /// On Unix a held socket stays full until the peer reads. Where only TCP
+    /// is available, bound the receive window before connecting.
+    pub fn backpressure() -> (TcpStream, Self) {
+        #[cfg(unix)]
+        let (writer, peer) = {
+            let ends = straumr_test_base::Connection::held();
+            (ends.near, Self::new(ends.far, patience()))
+        };
+        #[cfg(not(unix))]
+        let (writer, peer) = Self::tcp_backpressure();
+        #[expect(clippy::disallowed_methods, reason = "both ends are still here")]
+        socket2::SockRef::from(&writer)
+            .set_send_buffer_size(1 << 16)
+            .unwrap();
+        (writer, peer)
+    }
+
+    /// For tests of TCP itself. Keep the receive window small so a full
+    /// send buffer cannot drain into the other kernel buffer without a read.
+    /// TCP can still make room for another write.
+    pub fn tcp_backpressure() -> (TcpStream, Self) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = Self::connect_with_buffer(listener.local_addr().unwrap(), 1 << 14, patience());
+        (listener.accept().unwrap().0, peer)
+    }
+
     /// Tries every address, all of them within one [`patience`]. How long it takes to look up a
     /// name is up to the system.
     #[track_caller]

@@ -77,14 +77,14 @@ async fn a_tokio_takeover_counts_until_everything_has_left() {
 #[tokio::test]
 async fn a_client_that_is_behind_gets_no_new_time_for_each_small_write() {
     use std::{task::Waker, time::Duration};
-    use straumr_test_base::Connection;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let clock = straumr_test_support::HandClock::new();
     let second = Duration::from_secs(1);
     let mut cfg = crate::TransportConfig::default();
     cfg.clocks.monotonic = Some(clock.handle());
     cfg.write_timeout = straumr_base::time::Timeout::After(10 * second);
-    let Connection { near, far, .. } = Connection::tcp();
+    let (near, far) = straumr_test_host::Peer::tcp_backpressure();
+    let far = far.into_timed().into_inner().unwrap();
     let [near, mut far] = [near, far].map(|socket| {
         socket.set_nonblocking(true).unwrap();
         TcpStream::from_std(socket).unwrap()
@@ -134,7 +134,6 @@ async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     use crate::tls::{Acceptor, AsyncStream, Identity};
     use std::{task::Waker, time::Duration};
     use straumr_pki::RootCertStore;
-    use straumr_test_base::Connection;
     use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let clock = straumr_test_support::HandClock::new();
@@ -149,7 +148,8 @@ async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
         .server_name("localhost")
         .build()
         .unwrap();
-    let Connection { near, far, .. } = Connection::tcp();
+    let (near, far) = straumr_test_host::Peer::tcp_backpressure();
+    let far = far.into_timed().into_inner().unwrap();
     let [near, far] = [near, far].map(|socket| {
         socket.set_nonblocking(true).unwrap();
         TcpStream::from_std(socket).unwrap()

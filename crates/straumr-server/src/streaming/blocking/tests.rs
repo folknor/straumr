@@ -174,7 +174,7 @@ fn takeover_waits_over_tls_accumulate_until_all_is_taken() {
 }
 /// `open` makes the link of a session of an accepted socket, its client and a clock.
 fn waits_accumulate(
-    open: impl FnOnce(
+    open: impl Fn(
         std::net::TcpStream,
         straumr_test_host::Peer,
         &Arc<HandClock>,
@@ -187,27 +187,39 @@ fn waits_accumulate(
     cfg.transport.clocks.monotonic = Some(clock.handle());
     let second = Duration::from_secs(1);
     cfg.transport.write_timeout = Timeout::After(10 * second);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = straumr_test_host::Peer::connect(
-        listener.local_addr().unwrap(),
-        straumr_test_wait::patience(),
-    );
-    let accepted = listener.accept().unwrap().0;
-    accepted.set_nonblocking(true).unwrap();
-    let (link, socket, mut peer) = open(accepted, peer, &clock, &cfg);
-    let mut stream = Stream::new(
-        link,
-        crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
-    );
-    // It is behind by all that the system holds. The calls below find room all the same.
-    let fill = || {
-        let mut sent = 0;
-        while let Some(n) = socket.try_write(&[1; 1 << 16]).unwrap() {
-            sent += n;
-        }
-        sent
+    let takeover = |(accepted, peer): (std::net::TcpStream, _)| {
+        accepted.set_nonblocking(true).unwrap();
+        let (link, socket, peer) = open(accepted, peer, &clock, &cfg);
+        let stream = Stream::new(
+            link,
+            crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
+        );
+        (stream, socket, peer)
     };
-    let sent = fill();
+    // TCP can take everything without a read by the application. Once it
+    // has, even a partial block gets its whole allowance again.
+    {
+        let (mut stream, socket, _peer) = takeover(straumr_test_host::Peer::tcp_backpressure());
+        stream.write_all(b"x").unwrap();
+        stream.flush().unwrap();
+        stream
+            .paced(|_, _| {
+                clock.advance(5 * second);
+                Ok(())
+            })
+            .unwrap();
+        straumr_test_wait::eventually("the byte has left", || socket.has_left());
+        stream
+            .paced(|_, timeout| {
+                assert_eq!(timeout, Timeout::After(10 * second));
+                Ok(())
+            })
+            .unwrap();
+    }
+    let (mut stream, socket, mut peer) = takeover(straumr_test_host::Peer::backpressure());
+    // It is behind by all that the system holds. The calls below find room all the same.
+    let sent = straumr_test_base::fill(socket.test_tcp());
+    assert!(!socket.has_left());
     for left in [10, 5] {
         stream
             .paced(|_, timeout| {

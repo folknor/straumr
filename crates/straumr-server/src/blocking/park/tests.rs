@@ -1,19 +1,12 @@
 use super::*;
 use crate::clock::system;
-use std::{io::Write, net::TcpStream, thread};
+use std::{io::Write, thread};
 use straumr_base::time::Timeout;
 use straumr_test_base::{Connection, fill};
 use straumr_test_host::{AskedClock, Peer};
 use straumr_test_support::HandClock;
 use straumr_test_wait::{eventually, patience};
 
-fn tcp(socket: &Endpoint) -> &TcpStream {
-    match socket {
-        Endpoint::Tcp(socket) => socket,
-        #[cfg(unix)]
-        Endpoint::Unix(_) => panic!("there are only TCP sockets here"),
-    }
-}
 fn until(end: straumr_base::time::Reading) -> Times {
     Times {
         wake: Deadline::Never,
@@ -44,7 +37,7 @@ fn a_change_takes_no_event_along() {
         .unwrap();
     client.write_all(b"x").unwrap();
     // Peeking leaves it there.
-    let socket = tcp(&ready);
+    let socket = ready.test_tcp();
     let end = Instant::now() + patience();
     while socket.peek(&mut [0]).is_err() {
         assert!(Instant::now() < end, "it never arrives");
@@ -82,7 +75,7 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
     {
         let (_peer, socket) = ends(connection);
         if interest == Interest::Room {
-            fill(tcp(&socket));
+            fill(socket.test_tcp());
         }
         let tx = tx.clone();
         let task = Box::new(move |_| tx.send(thread::current().id()).unwrap());
@@ -728,7 +721,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
         PANICS.store(panics, SeqCst);
         client.write_all(b"x").unwrap();
         assert_eq!(rx.recv_timeout(patience()), Ok(WakeReason::Ready));
-        std::io::Read::read_exact(&mut tcp(&socket), &mut [0]).unwrap();
+        std::io::Read::read_exact(&mut socket.test_tcp(), &mut [0]).unwrap();
         assert_eq!(PANICS.load(SeqCst), 0, "poller missed injected panics");
         assert!(matches!(
             heard.recv_timeout(patience()).unwrap(),

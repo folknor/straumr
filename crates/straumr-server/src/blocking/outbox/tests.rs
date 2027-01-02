@@ -8,7 +8,6 @@ use crate::{admission::Hall, threads::Threads, time::expired};
 use std::time::Duration;
 use std::{io::Read, sync::mpsc};
 use straumr_base::time::Timeout;
-use straumr_test_base::Connection;
 use straumr_test_host::{AskedClock, Peer};
 use straumr_test_support::HandClock;
 use straumr_test_wait::{eventually, patience};
@@ -47,27 +46,7 @@ impl Rig {
         timeout: impl Into<Timeout>,
         retry: Duration,
     ) -> Self {
-        // On Unix a full socket stays full until the peer reads. Where
-        // only TCP is available, bound both buffers before the first write.
-        #[cfg(unix)]
-        let ends = Connection::held();
-        #[cfg(not(unix))]
-        let ends = Connection::tcp();
-        let Connection {
-            near: socket, far, ..
-        } = ends;
-        #[cfg(not(unix))]
-        {
-            #[expect(clippy::disallowed_methods, reason = "both ends are still here")]
-            socket2::SockRef::from(&far)
-                .set_recv_buffer_size(1 << 16)
-                .unwrap();
-        }
-        #[expect(clippy::disallowed_methods, reason = "both ends are still here")]
-        socket2::SockRef::from(&socket)
-            .set_send_buffer_size(1 << 16)
-            .unwrap();
-        let peer = Peer::new(far, patience());
+        let (socket, peer) = Peer::backpressure();
         socket.set_nonblocking(true).unwrap();
         let socket = Endpoint::Tcp(Arc::new(socket));
         let threads = Threads::default();
@@ -512,7 +491,7 @@ fn a_queue_that_was_sent_leaves_the_next_one_all_of_its_time() {
 fn a_peer_that_is_behind_gets_no_new_time_for_each_message() {
     let clock = HandClock::new();
     let rig = Rig::timed(clock.handle(), BLOCK, SHORT);
-    while rig.socket.try_write(&[1; BLOCK]).unwrap().is_some() {}
+    straumr_test_base::fill(rig.socket.test_tcp());
     rig.push(100);
     let end = rig.queue_end();
     clock.slip(SHORT * 3 / 4);

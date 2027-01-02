@@ -77,9 +77,11 @@ impl Connection {
 /// Set non-blocking mode and fill a socket whose peer reads nothing, until its system refuses even
 /// one byte: macOS refuses a large write while there is still room for a small one.
 ///
+/// Returns the number of bytes to drain.
 /// Only on a [held](Connection::held) connection does that say anything about the next write.
 #[track_caller]
-pub fn fill(mut socket: &TcpStream) {
+pub fn fill(mut socket: &TcpStream) -> usize {
+    let mut sent = 0;
     socket.set_nonblocking(true).unwrap();
     let start = Instant::now();
     loop {
@@ -89,8 +91,12 @@ pub fn fill(mut socket: &TcpStream) {
             result => result,
         };
         match written {
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
-            result => assert!(result.unwrap() > 0),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return sent,
+            result => {
+                let n = result.unwrap();
+                assert!(n > 0);
+                sent += n;
+            }
         }
     }
 }
