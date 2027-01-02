@@ -256,7 +256,9 @@ fn a_close_batch_straddles_the_last_byte_sent() {
             let (write, mut requests) = tokio::io::duplex(4 * 14 - 1);
             let (read, mut replies) = tokio::io::duplex(256);
             replies.write_all(&common::version(&[])).await.unwrap();
-            let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+            let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+                .await
+                .unwrap();
             common::take_opening_async(&mut requests).await.unwrap();
             let mut files = Vec::new();
             for (id, path) in (0..).zip(["/lost", "/ok", "/no", "/short"]) {

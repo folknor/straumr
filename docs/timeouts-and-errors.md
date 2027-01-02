@@ -37,7 +37,7 @@ There are two exceptions to keep in mind:
 
 - **`straumr-sftp` session timeouts.** `SessionOptions` takes `SessionTimeout`
   values, which must be positive and at most one day; `Duration::MAX` is
-  rejected. What an SSH process does cannot be told from a hang without them, and so none can
+  rejected. What a silent server does cannot be told from a hang without them, and so none can
   be turned off. (`Sftp::set_deadline(Timeout::Off)` does remove a session's overall
   deadline, which is an addition to them.)
 - **Retry pauses in `straumr-server`.** Each listener that fails to accept and each
@@ -464,10 +464,10 @@ are unavailable. This includes `WebSocket::from_upgraded`.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `connect_timeout` | 30 s | From `connect` until the SFTP session is usable (network connect, key exchange, login; also sets `ssh`'s own `ConnectTimeout`). |
+| `connect_timeout` | 30 s | From connected handoff through SFTP negotiation. |
 | `idle_timeout` | 60 s | Wait without progress once connected (a complete reply or output accepted by the transport; local file I/O and idle time between calls do not count). |
-| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer or process to finish after settling outstanding requests in `close`. The session deadline can shorten this wait. On expiry the driver asks any remaining process to stop. That alone is no failure of `close`, since every request had its answer before. |
-| `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. A successful shutdown gives the collector at most this long within the remaining shutdown budget. |
+| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer to finish after settling outstanding requests in `close`. The session deadline can shorten this wait. On expiry the driver drops the transport. That alone is no failure of `close`, since every request had its answer before. |
+| `last_words_timeout` | 2 s | Waiting for subsystem exit and stderr after channel EOF. The remaining shutdown budget also applies. |
 
 With `over_ssh`, the socket is already connected. The connect budget covers
 SSH setup through SFTP version and limits negotiation. Output progress counts
@@ -575,8 +575,7 @@ the HTTP client's or WebSocket dialer's clock), `straumr-ws` via
 `accept_until` and `connect_until` in both drivers, with a `Moment` supplied to the sans-IO
 `Connection::at` and `Connection::on_time` (the blocking upgrade constructor takes a
 `straumr_host::BlockingClock`),
-`straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
-blocking local readers/writers still keep to real time), and `straumr-server`
+`straumr-sftp` via `SessionOptions::clock` (blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
 supplies the HTTP `Date` header) and `Acceptor::accept_with_clock`. Certificates are judged by
 the `WallClock` of the TLS configuration (`clock` of its builders, and
@@ -586,7 +585,7 @@ acceptor, so give both the same one.
 Some waits go by the system's clock whatever is configured, since they are about the
 system: a pause before another try for a thread, a descriptor or a socket, or for the lock of a socket
 path that another process has, the pauses between questions to a signer and between looks at a
-process where nothing tells of its end (those of `straumr-sftp` on Tokio go by the runtime), the end of an idle worker thread, and the looks at a Unix socket that
+process where nothing tells of its end, the end of an idle worker thread, and the looks at a Unix socket that
 has no room, since Linux does not tell a writer that there will never be any. A `web::Concurrency` limit can be
 shared by several servers, so its timeout does as well. A thread that reads from a socket or writes to one
 cannot be woken by a clock, so on one that does not keep the system's time the blocking
@@ -700,18 +699,17 @@ those whose type promises that this quotes nobody, and the kinds and codes of I/
 `WithCauses(&*boxed)` and `OperatorError::new(&*boxed)`. Every crate with errors exports both at its root,
 from `straumr_base`. What is not a cause is not in the text: the origin of an
 HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
-`others()`). SFTP has no structured host field in the error, but SSH messages
-can name the account, host and key files. Use `error.metadata()` for a log without this text.
+`others()`). SFTP errors can include paths and server text. Use `error.metadata()` for a log without this text.
 
 - **A chain can hold text that is not straumr's.** Messages of straumr omit URLs, header
   values, credentials, and bodies. Those of `straumr-sftp` have operation paths and escaped
-  messages of the server or `ssh`. But any error in the chain, the first one included, can be
+  messages of the server. But any error in the chain, the first one included, can be
   one of your application or of a library: of a request handler, a body reader, a TLS
   factory, a login provider, or a certificate verifier that could not do its check. Such an
   error prints whatever its author wrote, line breaks included, and an `io::Error` around it
   prints the same. So use `WithCauses` only where all of that may go. The outer straumr
-  error alone, as `{error}`, can include escaped SSH and SFTP messages.
-- **Review the destination before logging errors.** SFTP Debug can include SSH text. The shared formatter shows a foreign
+  error alone, as `{error}`, can include escaped SFTP messages.
+- **Review the destination before logging errors.** SFTP Debug can include server text. The shared formatter shows a foreign
   payload inside an `io::Error` (up to sixteen levels), as its `io::ErrorKind` only, unless its type is a
   `straumr_base::QuotesNobody`. For an error of your own whose `Debug` quotes nobody, implement that and put
   `straumr_base::quotes_nobody!()` into its `impl Error`. Then it is shown where straumr holds it as a cause. `source()` keeps the original error. The
@@ -1256,29 +1254,17 @@ known. An observer gets the complete event.
 An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
 when it ends. Every event of a session has its number, `session`, which is unique in the process.
 `Sftp::session()` gives it, and `straumr_sftp::Error::session()` for an error that ended a session or
-kept one from opening once the driver began transport setup. `SshConfig` checks host names, user names, options and explicit environment entries
-as they are supplied. Both drivers resolve the remaining settings before transport setup,
-within the connect timeout. A wrong setting has no session and no
-`SftpEnded`, and neither has a connect timeout that ends the wait for this on Tokio. A failure to start a worker, spawn the child or register its pipes
+kept one from opening once the driver began transport setup. An attempted connection that fails
 ends the numbered attempt even before the first handshake byte. An opening that fails
 during the handshake has only the end, with the same SSH verdict or connect timeout as the
 error. If you drop the future of a connect on Tokio during the handshake, the end is `Dropped`,
 or what had ended the opening by then. A session that opened can end while a call still has a successful answer to return.
 The first end counts, even if somebody closes or drops the client later. A close that runs
-out of time also has `SftpShutdownTimedOut`. An unsuccessful process exit after
+out of time also has `SftpShutdownTimedOut`. An unsuccessful subsystem exit after
 confirmed replies produces `SftpUnsuccessfulExit`. Use `close_with_report` to
-inspect exit and stderr collection separately. A lost interrupt callback
-produces `SftpWorkerLost`. A failed copy of the retained tail to a caller's
-sink produces `SftpPipeFailed` with `PipeOp::WriteDiagnostics`.
+inspect exit and stderr collection separately. A failed copy of the retained tail to a caller's
+sink produces `SftpDiagnosticsFailed`.
 
-`SftpPipeFailed` gives the operation, I/O error kind and optional system code for each read, write, flush or shutdown
-of a pipe, and for each failed look at whether the process has ended while the session lives. It is a
-warning if it is about the process or its standard error, and otherwise at debug, since a server that
-goes away shows like that. The operation is a
-`straumr_sftp::PipeOp`, and the timeout in `SessionEnd::TimedOut` a `straumr_sftp::TimeoutKind`. `ProcessStopFailed` is a kill or a reap that failed,
-of the process of a session or of a settings helper, with the `owner` and the `pid`, always a warning. The
-`owner` is the session, or a `Helper` with its number and the `name` of the program, `gsettings` or `nmcli`. Its `op` has the
-type of `straumr_sftp::StopOp`.
 
 To follow a certificate check, observe both `straumr_pki::telemetry::Event` for the search
 and `straumr_tls::telemetry::Event` for the handshake. The `judgement` number links them.
@@ -1421,20 +1407,15 @@ Some events say what no error does:
   the allowance is spent, and `Unwound` when the writer or an observer panicked. Lines that fail
   alike are told once, until the error changes or a line succeeds. The end is told once.
 - `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
-- `SftpKeyExchangeWarned`, at `Warn`: `ssh` has warned that the connection has no post-quantum key exchange, so
-  that what is recorded of it now may be read one day. It comes at most once for a session, for its first key
-  exchange, also if the login fails after it. It says only that `ssh` warned. An older `ssh` never does, nor one for which
-  `KexAlgorithms` is set, by option or in a configuration file, or `WarnWeakCrypto` turned off. So no event proves nothing. If you
-  have to have such a key exchange, set `KexAlgorithms`.
 - `SftpShutdownTimedOut`: the final wait in `close` ran out of time. The event gives the
   effective `timeout`, the shorter of `shutdown_timeout` and the time left under the session
   deadline when that wait began. It logs at Debug since every request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
   each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures.
   The `owner` says whose process it is, and names a helper program.
-- `ProcessCapacity`, at `Warn`: no `ssh` and no settings helper was started, since as many processes as the
+- `ProcessCapacity`, at `Warn`: no settings helper was started, since as many processes as the
   `limit` are there or are still waited for after a kill. It comes for each refusal. The error of whoever
-  wanted one is `Error::WorkerCapacity` in straumr-sftp and `WorkerFailure::Capacity` in straumr-proxy.
+  wanted one is `WorkerFailure::Capacity` in straumr-proxy.
 - `ReportsOmitted` from `process` counts the reports for which there was no room, and refusals of the system to
   start the thread that tells them. The latest of those comes as `ThreadStartFailed` and takes no room.
 - `ServerPathLockUnavailable` means a Unix socket bind or cleanup could not lock the path.

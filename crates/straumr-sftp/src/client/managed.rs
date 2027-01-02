@@ -99,10 +99,6 @@ impl Managed {
         self.0.id()
     }
 
-    pub(super) fn has_version(&self) -> bool {
-        self.0.has_version()
-    }
-
     pub(super) fn limit_negotiation(&self) -> Option<&LimitNegotiation> {
         self.0.limit_negotiation()
     }

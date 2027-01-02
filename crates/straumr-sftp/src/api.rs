@@ -3,9 +3,7 @@
 /// What a driver gives to this: `run` waits for an operation in its way, between
 /// `Client::begin` and `Client::deliver`, and a public method runs exactly one. `adapter` makes
 /// a local stream of a reader or a writer, and `file` of a path. `async` and `await` are those
-/// words, or nothing. The documentation in braces is what holds for this driver only. It has
-/// the functions `begin`, `Self::resolve`, `Self::from_process` and `Self::open_upload` beside
-/// these methods.
+/// words, or nothing. The documentation in braces is what holds for this driver only.
 // The supplied dispatch macro is the boundary between awaiting in Tokio and polling once in the
 // blocking API.
 macro_rules! shared_methods {
@@ -17,75 +15,9 @@ macro_rules! shared_methods {
         write: [$($write:tt)+],
         async: [$($async:tt)?],
         await: [$($await:tt)*],
-        from_command: { $(#[$from_command:meta])* },
         download_file: { $(#[$download_file:meta])* },
     ) => {
-        /// Connect with `ssh` and the default options.
-        pub $($async)? fn connect(config: &$crate::SshConfig) -> Result<Self> {
-            Self::connect_with(config, SessionOptions::default()) $($await)*
-        }
-
-        /// Connect with `ssh`.
-        pub $($async)? fn connect_with(
-            config: &$crate::SshConfig,
-            options: SessionOptions,
-        ) -> Result<Self> {
-            let (mut clock, deadline) = begin(&options)?;
-            let timeout = options.connect_timeout;
-            let launch = Self::resolve(config, timeout, &mut clock, deadline) $($await)*?;
-            Self::from_process(launch, options, clock, deadline) $($await)*
-        }
-
-        /// Connect using settings resolved by [`SshConfig::validate`]($crate::SshConfig::validate).
-        pub $($async)? fn connect_validated(
-            config: &$crate::ValidatedSshConfig,
-            options: SessionOptions,
-        ) -> Result<Self> {
-            let (clock, deadline) = begin(&options)?;
-            let launch = Launch::Ssh(config.command(options.connect_timeout).launch());
-            Self::from_process(launch, options, clock, deadline) $($await)*
-        }
-
-        /// Run `command` and speak SFTP over its standard input and output, as
-        /// with a local `sftp-server`.
-        ///
-        /// When the session ends or does not come about, the process is killed, but not
-        /// what it has started.
-        $(#[$from_command])*
-        pub $($async)? fn from_command(
-            command: std::process::Command,
-            options: SessionOptions,
-        ) -> Result<Self> {
-            let (clock, deadline) = begin(&options)?;
-            Self::from_process(Launch::Custom(command, None), options, clock, deadline) $($await)*
-        }
-
-        /// As [`Sftp::from_command`], with the standard error of the process going to
-        /// `stderr`, such as a log of your own, and not to this session.
-        ///
-        /// For bounded collection, use [`Sftp::from_command`] and copy the retained
-        /// tail with [`Failure::write_diagnostics`]($crate::Failure::write_diagnostics) after a
-        /// failure or [`Sftp::close_with_report`]. Redirection instead transfers the handle
-        /// directly to the child. The process writes to the file itself. Nothing of that is held
-        /// back, cut off or kept here, so [`Failure::message`]($crate::Failure::message) is empty,
-        /// and nobody reports a write that fails. What the process has started can go on writing
-        /// after the session has ended. To read the file afterwards, open it again, or keep a
-        /// handle of your own, which shares its position with that of the process.
-        ///
-        /// If `stderr` is really a pipe, somebody has to read from it: a process that
-        /// blocks on it answers no more.
-        pub $($async)? fn from_command_with_stderr(
-            command: std::process::Command,
-            stderr: std::fs::File,
-            options: SessionOptions,
-        ) -> Result<Self> {
-            let (clock, deadline) = begin(&options)?;
-            let launch = Launch::Custom(command, Some(stderr));
-            Self::from_process(launch, options, clock, deadline) $($await)*
-        }
-
-        /// Snapshot the bounded tail of subsystem or process stderr collected so far. It may
-        /// contain server-controlled text. An external stderr file yields empty text.
+        /// Bounded tail of the remote subsystem diagnostics.
         pub fn messages(&self) -> $crate::ForeignText {
             self.client.messages()
         }
@@ -510,8 +442,7 @@ self.client.transfer
         }
 
         /// Wait until the server has answered everything, then close the
-        /// connection and let the process end. If it does not within
-        /// `SessionOptions::shutdown_timeout` it is killed. Expiry alone counts as success
+        /// SSH channel within the shutdown timeout. Expiry alone counts as success
         /// because all requests have already been answered. The event
         /// [`SftpShutdownTimedOut`](crate::telemetry::Event::SftpShutdownTimedOut) tells of it.
         ///
@@ -527,8 +458,8 @@ self.client.transfer
         }
 
         /// Close with the same settlement rules as [`Sftp::close`], retaining
-        /// the final subsystem or process observations even on success. Returns None for a
-        /// custom transport or an already ended session. An unsuccessful child
+        /// the final subsystem observations even on success. Returns None for a
+        /// session that has already ended. An unsuccessful subsystem
         /// exit does not invalidate confirmed replies. Stderr collection waits
         /// at most the last words timeout within the remaining shutdown budget.
         pub $($async)? fn close_with_report(mut self) -> Result<Option<$crate::Failure>> {

@@ -72,8 +72,6 @@ impl Client {
 /// A wait of the driver. However it ends, dropped futures included, no timer
 /// outlives it, and with `since` the time spent counts as idle.
 ///
-/// If the session has ended and its process is still being waited for, dropping
-/// the future ends that: what is known by then is kept, and the process stopped.
 struct Waiting<'a> {
     client: &'a mut Connection,
     since: Option<straumr_base::time::Reading>,
@@ -146,10 +144,6 @@ impl Watch for Delivery {
 impl Connection {
     pub(super) fn messages(&self) -> ForeignText {
         self.transport.messages()
-    }
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn transport(&self) -> &dyn std::any::Any {
-        &*self.transport
     }
     #[cfg(test)]
     pub(super) fn transport_mut(&mut self) -> &mut dyn std::any::Any {
@@ -312,9 +306,7 @@ impl Connection {
                         }
                         return Poll::Ready(Ok(Entered::Ready(local)));
                     }
-                    // Last, so that what is ready at once needs no timer. The process
-                    // of a session that has ended is not left to itself, however long
-                    // this takes. The wait for it ends no later.
+                    // Last, so that what is ready at once needs no timer.
                     if client.poll_words(cx).is_ready()
                         && limited
                         && client.transport.poll_deadline(cx, hard).is_ready()
@@ -407,17 +399,14 @@ impl Connection {
 
     fn poll_words(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if let Some(until) = self.life.waiting() {
-            self.life.words(
-                std::task::ready!(self.transport.poll_failure(cx, until)),
-                self.session.has_version(),
-            );
+            self.life
+                .words(std::task::ready!(self.transport.poll_failure(cx, until)));
         }
         Poll::Ready(())
     }
     pub(super) fn cut_words_short(&mut self) {
         if self.life.waiting().is_some() {
-            self.life
-                .words(self.transport.known_failure(), self.session.has_version());
+            self.life.words(self.transport.known_failure());
         }
     }
     pub(super) async fn ended(&mut self) -> Fault {
@@ -465,20 +454,24 @@ impl Connection {
         if let Err(error) = closed {
             return Err(self.fail(changes, Reason::Transport(error)).await);
         } else {
-            // Exit and EOF are independent. A descendant can hold stderr open
-            // past both deadlines. Never extend the shutdown budget for it.
             let words = Deadline::after(transport.now(), self.patience)
                 .earlier(until)
                 .expect("one transport clock");
             let snapshot = poll_fn(|cx| transport.poll_failure(cx, words)).await;
-            if snapshot.exit().is_some_and(|status| !status.success()) {
-                report!(Event::SftpUnsuccessfulExit {
-                    session: session.id(),
-                    code: snapshot.exit_code().map(crate::model::ExitCode::get),
-                    signal: snapshot.signal().map(crate::model::SignalNumber::get)
-                });
+            if let Some(exit) = snapshot.subsystem.as_ref().and_then(|s| s.exit.as_ref()) {
+                use straumr_ssh::channel::Exit;
+                let code = match exit {
+                    Exit::Status(n) => Some(*n),
+                    Exit::Signal { .. } => None,
+                };
+                if code != Some(0) {
+                    report!(Event::SftpUnsuccessfulExit {
+                        session: session.id(),
+                        code
+                    });
+                }
             }
-            if snapshot.process.is_some() || snapshot.subsystem.is_some() {
+            if snapshot.subsystem.is_some() {
                 report = Some(snapshot);
             }
         }
@@ -486,7 +479,6 @@ impl Connection {
         self.transport.abort();
         let session = self.session.id();
         self.life.close();
-        // The observer is somebody else's code, and the process is stopped by now.
         if late {
             straumr_diagnostics::report!(crate::telemetry::Event::SftpShutdownTimedOut {
                 session,

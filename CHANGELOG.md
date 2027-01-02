@@ -115,12 +115,8 @@ compiler comes first. After that each crate has what replaces what, and what els
   IPv4-mapped IPv6 network is refused in certificates and roots. CRLs beside `Trust::dangerously_accept_invalid_certificates` are a `ConfigError`.
 - **straumr-crypto**: An RSA private key of which two factors have a common divisor, or whose CRT values do not belong together, is refused. So is
   any private key beside a public key that is not its own.
-- **straumr-sftp**: **A key recorded for the bare host is accepted on a port other than 22 that has no key of its own, as `ssh` does it.** Without a
-  configuration file, 0.0.2 refused it and wanted an entry for `[host]:port`. A plain key that differs from the one recorded for the port is still refused.
-  Host certificates for the ordinary name verify on every port now, and from OpenSSH 10.7 on a key revoked for the bare host is refused on every
-  port. To go on insisting on an entry for each port, set `.option("HostKeyAlias", "[host]:port")?`, which 0.0.2 did by itself.
-- **straumr-sftp**: A password is refused before anything runs where the question of `ssh` cannot be foreseen, as with `CanonicalizeHostname`
-  (`RequiredBy::UnforeseenPrompt`). `AnswerSource::Helper` is for these.
+- **straumr-sftp** now authenticates the endpoint with `straumr-ssh`. A bare known_hosts entry covers port 22.
+  Supply pins and revocations for each intended endpoint. Host certificates are unsupported.
 - **straumr-http**: For an `https` origin a connector has to give a stream that is authenticated for the origin, or say `Hop::Opaque`. A plain one
   had the request sent over it. `SchemePolicy::HttpsOrLoopback` cannot be combined with the `Unix` connector.
 - **straumr-proxy**: The location of a PAC script with a login, white space or control characters is refused on every platform. Write a space as `%20`.
@@ -279,8 +275,8 @@ compiler comes first. After that each crate has what replaces what, and what els
 - `TransportWaits::read` and `TransportWaits::write` make a whole call of a blocking transport from its steps, an `Attempts`: the last look, interruptions, pauses and
   the error. `Opportunity` is no longer public.
 - `ReportsOmitted` says how many debug reports, warnings and errors a full queue has dropped. A full queue keeps the most severe ones and the last failure.
-- New events: `ProcessCapacity` for a child process that was not started for want of a place, `SftpKeyExchangeWarned` if `ssh` has warned of a key exchange that is not
-  post-quantum, `DialRootJoinRefused`, `TlsSignerWaitLimitReached`, and `PollPanicked` and `PollRemovalFailed` of a server's poller. The owner of a helper process
+- New events include `ProcessCapacity` for a child process that was refused for lack of a place,
+  `DialRootJoinRefused`, `TlsSignerWaitLimitReached`, and `PollPanicked` and `PollRemovalFailed` of a server's poller. The owner of a helper process
   has the name of the program.
 - A process that has to be ended is killed also if the system does not say whether it still runs. It could stay for ever, with its place.
 
@@ -292,7 +288,7 @@ compiler comes first. After that each crate has what replaces what, and what els
   `EntropyError` directly. Generators wrap it in `straumr_crypto::rng::RngError::Entropy`.
   Observe shared failures as `straumr_diagnostics::EntropyEvent::EntropyUnavailable`.
   **straumr-http**, **straumr-sftp** and **straumr-ws** export `entropy` in place of `straumr_crypto`, and
-  **straumr-tls** and **straumr-proxy** export it beside that. **straumr-sftp** no longer builds the cryptography crate.
+  **straumr-tls** and **straumr-proxy** export it beside that. **straumr-sftp** uses cryptography through **straumr-ssh**.
 - `OperatorError` is what to log an error with: one escaped line of bounded length, which quotes nobody. Every crate with errors has it at its root, beside
   `WithCauses`, which prints all that the errors say and is for whoever may read that. Both are in **straumr-pki**, **straumr-host** and **straumr-diagnostics** too.
 - `time::UnixSecond` and `time::UnixTime` are points in time by the calendar. All that took or gave seconds since 1970 as a number or a `Duration` has them now:
@@ -848,35 +844,28 @@ These have changed as well:
 
 | Before | Now |
 |---|---|
-| `SshConfig::new(host)`, `user`, `option`, `inherit_env`, `environment` | They check what they get and return a `Result` |
-| `.user("partner").auth(Auth::Password("secret".into()))` | `.auth(Auth::Password(User::new("partner")?, Secret::password("secret")?.into()))` |
-| `SshConfig::askpass(program)` | `AnswerSource::Helper(program)` in `Auth` |
-| `SshConfig::port(22)` | `Port::new(22)` |
+| `SshConfig` and the command and stream constructors | `Sftp::over_ssh` takes a connected stream, `straumr_ssh::settings::Settings` and `SessionOptions` on both drivers |
 | `u64` for sizes and positions | `ByteCount` and `Offset`, `UnixSeconds` for times |
 | `UploadOptions::exclusive`, `fsync` | `overwrite: Overwrite::Exclusive`, `durability: Durability::Fsync` |
 | `DownloadOptions::allow_changes` | `changes: ChangePolicy::Allow` |
 | `UploadCheckpoint::resume(path, offset, created)` | `Provenance::MadeByThisUpload` or `Unknown` in place of the flag |
 | `Attrs` to set attributes | `AttrPatch`. One made from `Attrs` leaves out the size, so that a copy cannot cut another file |
 | `Handle` | `session::FileHandle` and `session::DirHandle` |
-| Fields of `Failure` for the process | `failure.process`, a `ProcessReport` |
+| Process evidence | `Failure::subsystem` records the SSH error, exit status or signal and bounded stderr tail |
 | `Error::TimedOut` with a text | `limit`, an `Expired`, and the `failure` |
 | `download_file(remote, "file", ..)`, `upload_file("file", ..)` | `&LocalPath::resolve("file")?`, or `LocalPath::under(base, "file")?` |
 | `tokio::local_file_at_rest(path)` as an `io::Result` | It takes a `&LocalPath` and cannot fail |
 | Uploads and downloads returning the number of bytes | A `Transferred`. `end` is the size of the file, and `evidence` what the server said of it |
 | `Error::InvalidPath` from `RemotePath::new`, `RemoteName::new`, `SymlinkTarget::new` | A `PathFault`. `?` makes an `Error` of it |
-| `Error::InvalidConfig` from `SshConfig` and the settings | An `InvalidConfig`, with which `?` does the same |
+| Settings errors | `InvalidConfig` converts to `Error` with `?` |
 | `model::` in front of a type | The type is at the root, and the module is gone. The codes of a status are `StatusCode`, also at the root and not in `proto` |
 | `Session` failing with an `Error` | With a `SessionError`. A `Decoder` gives a `DecodeError`, `Message::decode` a `Violation`, and `Request::encode` a `RequestTooLong` |
 | `Session` taking requests behind the version of the server | Behind the answer to the limits too, which it asks for by itself as request 0: `is_ready()` |
 
-- A local path means the same in a transfer and in the SSH settings. One that cannot name a file, such as `file/.`, is `Error::InvalidLocalPath` before anything is sent, or
-  `SettingFault::NotAFile`. `HostKeyPolicy::AcceptNew` took `known_hosts("new/")`, which `ssh` cannot write. On Windows a transfer no longer takes a drive-relative path,
+- A transfer refuses a local path that cannot name a file, such as `file/.`, and on Windows a drive-relative path,
   a name with a dot or a space at its end, or a device. `Error::LocalFile` has the absolute path.
-- `SshConfig::working_directory` is the directory of `ssh` and of relative `PATH` entries.
-- `Error::metadata` gives what a log may have without paths and the words of `ssh`. `close_with_report` has the exit of the process. Every failure is reported before its caller has the error.
-- All places for child processes in use is `Error::WorkerCapacity`. A wrong setting has no session and no `SftpEnded` on Tokio either.
-- The built-in askpass answers for the host that `ssh` asks about, also with `HostKeyAlias`, `HostName` or an IPv6 address in another form. What OpenSSH 10.7 says is understood.
-- On Linux a closing session waits for a descriptor of its process. It asked again every 50 ms, or was woken by the end of any process.
+- `Error::metadata` gives the session, category and status without paths or server text.
+  `close_with_report` includes the remote subsystem report.
 - `download_file` cuts a local file only if it is longer than the checkpoint, so ext4 no longer writes each new file as it is closed.
 - The Tokio driver looks for the end of the connection before each call, so a change to a server that has hung up is no longer `Error::Unconfirmed`.
 - `LocalPath::create_new` and `create_new_in` make a file for a download without following links.

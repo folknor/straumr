@@ -43,6 +43,7 @@ straumr-http-core = { workspace = true, features = ["h2"] }
 straumr-server = { workspace = true, features = ["h2", "stub", "web", "tokio", "compression", "tls", "multipart", "files"] }
 straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }
 straumr-sftp = { workspace = true, features = ["tokio"] }
+straumr-test-sftp.workspace = true
 straumr-ws = { workspace = true, features = ["tokio", "dial"] }
 # The traits of straumr-tls's third driver, and a timer with a descriptor as a signing device.
 futures-io.workspace = true

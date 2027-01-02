@@ -284,6 +284,12 @@ pub(super) fn get(name: &str) -> Option<Needs> {
             runtime: Policy::Driver,
             built: cfg!(straumr_sftp_peer),
         },
+        "sftp-ssh" => Needs {
+            linux: false,
+            isolation: Isolation::None,
+            runtime: Policy::Driver,
+            built: cfg!(straumr_sftp_peer),
+        },
         "sftp-transfer" => Needs {
             linux: false,
             isolation: Isolation::None,

@@ -81,7 +81,9 @@ impl Served {
         match driver {
             Driver::Blocking => {
                 let (server, read, write) = play(server);
-                let client = Client::Blocking(Sftp::from_io(read, write, None, options)?);
+                let client = Client::Blocking(straumr_sftp::test_peer::blocking(
+                    read, write, None, options,
+                )?);
                 Ok(Self { client, server })
             }
             #[cfg(feature = "tokio")]
@@ -104,7 +106,9 @@ impl Served {
         match driver {
             Driver::Blocking => {
                 let (server, read, _) = play(server);
-                let client = Client::Blocking(Sftp::from_io(read, write, None, options)?);
+                let client = Client::Blocking(straumr_sftp::test_peer::blocking(
+                    read, write, None, options,
+                )?);
                 Ok(Self { client, server })
             }
             #[cfg(feature = "tokio")]
@@ -375,7 +379,7 @@ pub(super) mod on_tokio {
         options: SessionOptions,
     ) -> Result<Client> {
         let runtime = runtime();
-        let sftp = runtime.block_on(straumr_sftp::tokio::Sftp::from_io(read, write, options))?;
+        let sftp = runtime.block_on(straumr_sftp::test_peer::tokio(read, write, options))?;
         Ok(Client::Tokio(sftp, runtime))
     }
 

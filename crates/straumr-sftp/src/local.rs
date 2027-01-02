@@ -273,7 +273,6 @@ pub(crate) use stream::retry;
 pub(crate) use stream::{Blocking, Collection, Sink, Source, checked_read, checked_write, reserve};
 
 pub use path::LocalPath;
-pub(crate) use path::{Anchor, bind};
 
 pub(crate) use blocking::{BlockingFile, open_upload as open_blocking_upload};
 #[cfg(feature = "tokio")]

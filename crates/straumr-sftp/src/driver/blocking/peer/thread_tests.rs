@@ -1,7 +1,7 @@
 use super::*;
 use crate::driver::opened;
+use crate::failure::PipeFailure;
 use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
-use crate::process::PipeFailure;
 
 fn log() -> OutputLog {
     opened().1
@@ -149,7 +149,7 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
             faults::refuse(refused);
             let ends = ends();
             let (result, events) = straumr_test_events::observed(|| {
-                Sftp::from_io(
+                Sftp::peer(
                     ends.read,
                     ends.write,
                     Some(ends.interrupt),
@@ -181,7 +181,7 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
     watch_driver(|| {
         let ends = ends();
         let options = SessionOptions::default();
-        let sftp = Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), options).unwrap();
+        let sftp = Sftp::peer(ends.read, ends.write, Some(ends.interrupt), options).unwrap();
         assert_eq!(
             faults::asked(),
             [INTERRUPT_THREAD, READ_THREAD, WRITE_THREAD]
@@ -202,7 +202,7 @@ fn nothing_is_used_if_the_interrupt_has_no_thread() {
         faults::refuse(INTERRUPT_THREAD);
         let (sender, called) = mpsc::channel::<()>();
         let interrupt = Box::new(move || sender.send(()).unwrap());
-        let result = Sftp::from_io(
+        let result = Sftp::peer(
             io::empty(),
             io::sink(),
             Some(interrupt),
@@ -237,7 +237,7 @@ fn nobody_waits_for_the_interrupt() {
             straumr_test_support::Wait::One(options.connect_timeout.get()),
             || true,
         );
-        let result = Sftp::from_io(read, io::sink(), Some(interrupt), options);
+        let result = Sftp::peer(read, io::sink(), Some(interrupt), options);
         assert!(matches!(result, Err(Error::TimedOut { .. })), "{result:?}");
         called.recv().unwrap();
     });
@@ -303,7 +303,7 @@ fn a_failed_write_is_known_before_its_observer_runs() {
             let state = pipes.state.try_lock().expect("observer runs unlocked");
             observed.set(state.is_broken() && state.failure().is_some());
         },
-        || shared.write_loop(Broken, None),
+        || shared.write_loop(Broken),
     );
     assert!(seen.get());
 }
@@ -424,7 +424,7 @@ fn a_batch_under_way_leaves_room_for_the_next() {
         assert!(!session.output().is_empty(), "the queue is full");
         assert!(!shared.lock().hand_over(&mut session.link()));
         let held = Held(&shared, std::cell::RefCell::new(&mut session), 0);
-        shared.write_loop(held, None);
+        shared.write_loop(held);
         assert!(session.output().is_empty());
     });
 }
@@ -459,7 +459,7 @@ fn a_writer_that_claims_too_much_may_have_taken_all() {
             .request(crate::session::calls::remove(&path))
             .unwrap();
         pipes.shared.lock().hand_over(&mut session.link());
-        pipes.shared.write_loop(Writer(surplus), None);
+        pipes.shared.write_loop(Writer(surplus));
         assert!(pipes.shared.lock().has_ended(&mut session.link()));
         assert_eq!(session.delivery(ticket), Some(expected));
     }
@@ -506,7 +506,7 @@ fn shutdown_observations_at_the_deadline() {
             state.writer_has_failed();
         }
         if gone {
-            state.writer_has_gone(false);
+            state.writer_has_gone();
         }
         if read_ended {
             state.end_input();

@@ -133,7 +133,7 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     use std::sync::Arc;
     use straumr_http::{BlockingClient, ContextError};
     use straumr_proxy::{Resolver, Target, UnsupportedFeature};
-    use straumr_sftp::{SessionOptions, SettingFault, Sftp};
+
     use straumr_ws::{ClientHandshake, DialError, Dialer, blocking};
 
     let clock: Arc<dyn straumr_base::time::Clock> =
@@ -177,12 +177,17 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     .unwrap_err();
     assert!(matches!(failure.reason, DialError::BlockingClock));
 
-    let options = SessionOptions {
-        clock: Some(straumr_base::Shared::new(clock)),
-        ..Default::default()
-    };
-    let result = Sftp::from_io(std::io::empty(), std::io::sink(), None, options);
-    assert!(
-        matches!(result, Err(straumr_sftp::Error::InvalidConfig(error)) if error.fault()==SettingFault::BlockingClock)
-    );
+    #[cfg(straumr_sftp_peer)]
+    {
+        use straumr_sftp::{SessionOptions, SettingFault};
+        let options = SessionOptions {
+            clock: Some(straumr_base::Shared::new(clock)),
+            ..Default::default()
+        };
+        let result =
+            straumr_sftp::test_peer::blocking(std::io::empty(), std::io::sink(), None, options);
+        assert!(
+            matches!(result, Err(straumr_sftp::Error::InvalidConfig(error)) if error.fault()==SettingFault::BlockingClock)
+        );
+    }
 }

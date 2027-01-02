@@ -136,6 +136,7 @@ impl Arrival {
     }
 
     /// Whether nothing about the writer has changed between the two.
+    #[cfg(any(test, straumr_sftp_peer))]
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         self.session == other.session
             && self.confirmed == other.confirmed
@@ -177,6 +178,7 @@ pub struct OutputLog {
 }
 
 impl OutputLog {
+    #[cfg(any(test, straumr_sftp_peer))]
     pub(crate) fn session(&self) -> SessionId {
         self.session
     }

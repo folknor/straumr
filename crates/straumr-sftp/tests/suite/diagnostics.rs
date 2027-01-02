@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use straumr_sftp::SessionEnd;
 use straumr_sftp::telemetry::Event;
-use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, Sftp, TimeoutKind};
+use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, TimeoutKind};
 use straumr_test_events::process_events;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -72,9 +72,9 @@ impl AsyncWrite for FailedInput {
 }
 
 async fn session_events() {
-    use straumr_sftp::tokio::Sftp;
     const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
-    let open = |read| Sftp::from_io(read, tokio::io::sink(), SessionOptions::default());
+    let open =
+        |read| straumr_sftp::test_peer::tokio(read, tokio::io::sink(), SessionOptions::default());
     let (read, _peer) = tokio::io::duplex(64);
     assert!(matches!(
         open(read).await,
@@ -144,7 +144,9 @@ async fn session_events() {
         PipeOp::FlushInput,
         PipeOp::ShutdownInput,
     ] {
-        let result = Sftp::from_io(VERSION, FailedInput(op), SessionOptions::default()).await;
+        let result =
+            straumr_sftp::test_peer::tokio(VERSION, FailedInput(op), SessionOptions::default())
+                .await;
         let (known, error) = if op == PipeOp::ShutdownInput {
             let sftp = result.unwrap();
             (Some(sftp.session()), sftp.close().await.unwrap_err())
@@ -229,51 +231,22 @@ fn run_both_drivers_report_session_and_pipe_events() {
             ] if one == two && error.session() == Some(*one)
         ));
     };
-    check(Sftp::from_io(Broken(true), io::sink(), None, SessionOptions::default()).unwrap_err());
+    check(
+        straumr_sftp::test_peer::blocking(
+            Broken(true),
+            io::sink(),
+            None,
+            SessionOptions::default(),
+        )
+        .unwrap_err(),
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let invalid = straumr_sftp::SshConfig::new("h").unwrap().program("");
-    let options = SessionOptions::default();
-    for error in [
-        Sftp::connect_with(&invalid, options.clone()).unwrap_err(),
-        runtime
-            .block_on(straumr_sftp::tokio::Sftp::connect_with(
-                &invalid,
-                options.clone(),
-            ))
-            .unwrap_err(),
-    ] {
-        assert!(matches!(error, Error::InvalidConfig(_)));
-        assert_eq!(error.session(), None);
-    }
-    assert!(process_events::drain().is_empty());
-
-    // A resolved command whose spawn fails is already a transport attempt.
-    let scratch = straumr_test_base::Scratch::new("sftp-missing");
-    let missing = || std::process::Command::new(scratch.path().join("missing"));
-    let check_spawn = |error: Error| {
-        assert!(matches!(error, Error::Spawn { .. }));
-        let id = error.session().unwrap();
-        assert_eq!(
-            events(),
-            [Event::SftpEnded {
-                session: id,
-                reason: SessionEnd::Local,
-            }]
-        );
-    };
-    check_spawn(Sftp::from_command(missing(), options.clone()).unwrap_err());
-    check_spawn(
-        runtime
-            .block_on(straumr_sftp::tokio::Sftp::from_command(missing(), options))
-            .unwrap_err(),
-    );
-
     runtime.block_on(async {
         for interrupted in [false, true] {
-            let result = straumr_sftp::tokio::Sftp::from_io(
+            let result = straumr_sftp::test_peer::tokio(
                 Broken(interrupted),
                 tokio::io::sink(),
                 SessionOptions::default(),
@@ -282,10 +255,13 @@ fn run_both_drivers_report_session_and_pipe_events() {
             check(result.unwrap_err());
         }
         let dead =
-            straumr_sftp::tokio::Sftp::from_io(Dead, tokio::io::sink(), SessionOptions::default());
+            straumr_sftp::test_peer::tokio(Dead, tokio::io::sink(), SessionOptions::default());
         check_dead(dead.await.unwrap_err());
     });
-    check_dead(Sftp::from_io(Dead, io::sink(), None, SessionOptions::default()).unwrap_err());
+    check_dead(
+        straumr_sftp::test_peer::blocking(Dead, io::sink(), None, SessionOptions::default())
+            .unwrap_err(),
+    );
 
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -293,60 +269,4 @@ fn run_both_drivers_report_session_and_pipe_events() {
         .build()
         .unwrap()
         .block_on(session_events());
-
-    #[cfg(unix)]
-    {
-        let timeout = std::time::Duration::from_millis(100);
-        let options = SessionOptions {
-            shutdown_timeout: straumr_sftp::SessionTimeout::new(timeout).unwrap(),
-            ..SessionOptions::default()
-        };
-        // Takes the opening message, answers it, and outlives its input.
-        let stays = || crate::common::process("exec sleep 20", std::path::Path::new("."));
-        // The process was killed for it, and all that is told has the number of the session.
-        let check = |session| {
-            let events = events();
-            let late = Event::SftpShutdownTimedOut { session, timeout };
-            assert_eq!(events.iter().filter(|event| **event == late).count(), 1);
-            let killed = |event: &&Event| matches!(event, Event::SftpProcessStopRequested { session: whose, pid: straumr_host::process::ProcessId(1..) } if *whose == session);
-            assert_eq!(events.iter().filter(killed).count(), 1, "{events:?}");
-        };
-        let sftp = Sftp::from_command(stays(), options.clone()).unwrap();
-        let session = sftp.session();
-        sftp.close().unwrap();
-        check(session);
-        let session = runtime.block_on(async {
-            let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), options);
-            let sftp = sftp.await.unwrap();
-            let session = sftp.session();
-            sftp.close().await.unwrap();
-            session
-        });
-        check(session);
-
-        // Given up while the process is waited for. That its input was closed is no end
-        // of the connection by itself.
-        runtime.block_on(async {
-            let clock = straumr_test_support::HandClock::new();
-            let options = SessionOptions {clock: Some(clock.handle()), ..SessionOptions::default()};
-            let limit = options.shutdown_timeout.get();
-            let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), options).await.unwrap();
-            tokio::select! {
-                result = straumr_test_wait::when_woken(sftp.close()) => panic!("{result:?}"),
-                () = straumr_test_wait::eventually_async("shutdown wait", async || clock.waiting(straumr_test_support::Wait::One(limit))) => {}
-            }
-        });
-        let mut ends = events();
-        ends.retain(|event| matches!(event, Event::SftpEnded { .. }));
-        assert!(
-            matches!(
-                ends.as_slice(),
-                [Event::SftpEnded {
-                    reason: SessionEnd::Dropped,
-                    ..
-                }]
-            ),
-            "{ends:?}"
-        );
-    }
 }

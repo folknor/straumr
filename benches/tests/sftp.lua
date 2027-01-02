@@ -267,3 +267,14 @@ for bench, seconds in pairs({ ["sftp-idle"] = "60", ["sftp-close"] = "5" }) do
         end
     end)
 end
+
+test("native SSH accounts for every encrypted upload", function()
+    local r = run {
+        bench = "sftp-ssh",
+        params = {"--driver", "tokio-current", "--arm", "upload", "--sessions", "2"},
+        calls = {{stderr = "setup_ms=1\nwindow_ms=250\nteardown_ms=1\narm=upload\ndriver=tokio-current\nsessions=2\nsessions_done=2\nbytes=2097152\n"}},
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(flag(r.calls[1].argv, "--arm") == "upload")
+    assert(r.record.child.sessions_done == 2)
+end)

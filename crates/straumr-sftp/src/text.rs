@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::limits::QUOTED_TEXT;
 
-/// Text from the server or from `ssh`.
+/// Text from the server.
 ///
 /// `Display` puts it on one line: control characters, line breaks and the
 /// characters that turn the direction of writing are escaped, and what is not
@@ -62,7 +62,7 @@ impl PartialEq<&str> for ForeignText {
     }
 }
 
-/// Bounded display for bytes supplied by the peer or ssh.
+/// Bounded display for bytes supplied by the peer.
 pub(crate) struct Line<'a>(pub(crate) &'a [u8]);
 
 impl Line<'_> {

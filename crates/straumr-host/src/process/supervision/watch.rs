@@ -1,14 +1,6 @@
 //! Readiness is advisory. Always probe again after registration.
-#[cfg(any(target_os = "linux", feature = "tokio-process"))]
+#[cfg(target_os = "linux")]
 use crate::process::ProcessId;
-#[cfg(all(feature = "tokio-process", unix))]
-use std::task::Poll;
-use std::time::Duration;
-#[cfg(feature = "tokio-process")]
-use std::{
-    future::{Future, poll_fn},
-    pin::pin,
-};
 #[cfg(target_os = "linux")]
 use std::{io, sync::Arc};
 use straumr_base::time::Backoff;
@@ -25,29 +17,21 @@ pub enum WatchFallback {
     Exhausted,
     /// Another error opening a descriptor.
     Open,
-    /// The descriptor could not be made nonblocking.
-    Flags,
-    /// The runtime could not register the descriptor.
-    Registration,
     /// Polling the descriptor failed.
     Readiness,
-    /// The descriptor became readable before exit could be observed.
-    Early,
-    /// No Unix child signal subscription could be maintained.
-    Signal,
 }
 impl WatchFallback {
     fn counter(self) -> &'static std::sync::atomic::AtomicUsize {
         use std::sync::atomic::AtomicUsize;
-        static COUNTS: [AtomicUsize; WatchFallback::Signal as usize + 1] =
-            [const { AtomicUsize::new(0) }; WatchFallback::Signal as usize + 1];
+        static COUNTS: [AtomicUsize; WatchFallback::Readiness as usize + 1] =
+            [const { AtomicUsize::new(0) }; WatchFallback::Readiness as usize + 1];
         &COUNTS[self as usize]
     }
     /// Process-wide count since startup, wrapping at the machine word size.
     pub fn count(self) -> usize {
         self.counter().load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(any(target_os = "linux", all(feature = "tokio-process", unix)))]
+    #[cfg(target_os = "linux")]
     fn record(self) {
         self.counter()
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -73,7 +57,7 @@ fn end_of(pid: ProcessId) -> Result<std::os::fd::OwnedFd, WatchFallback> {
     descriptor(|| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
 }
 
-pub use crate::tuning::process::LIVE_POLL_MAX;
+use crate::tuning::process::LIVE_POLL_MAX;
 
 /// Polling fallback shared by live callers. A detached reaper can wait longer.
 pub(super) fn live_pauses() -> Backoff {
@@ -130,140 +114,8 @@ pub enum ProcessEnd {}
 
 #[cfg(not(target_os = "linux"))]
 impl ProcessEnd {
-    pub fn open(self) -> Option<Self> {
-        match self {}
-    }
-
     pub fn wait(self) -> std::ops::ControlFlow<()> {
         match self {}
-    }
-}
-/// Wait for something about the process, which `ask` finds out.
-///
-/// On Linux a descriptor of the process says when to ask, to this task and no other,
-/// however many sessions end at once. Where that is not to be had, or it says so too early, as
-/// for a process that is being traced, this [asks again and again](asked).
-#[cfg(feature = "tokio-process")]
-pub async fn settled<T>(process: ProcessId, ask: impl FnMut() -> Option<T>) -> T {
-    #[cfg(all(feature = "tokio-process", target_os = "linux"))]
-    let mut ask = ask;
-    #[cfg(all(feature = "tokio-process", target_os = "linux"))]
-    if let Ok(end) = registered(process).inspect_err(|why| why.record()) {
-        // Behind the opening, so it was the right process if it still runs.
-        if let Some(answer) = ask() {
-            return answer;
-        }
-        match end.readable().await {
-            Ok(_) => {
-                if let Some(answer) = ask() {
-                    return answer;
-                } else {
-                    WatchFallback::Early.record();
-                }
-            }
-            Err(_) => WatchFallback::Readiness.record(),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = process;
-    asked(ask).await
-}
-
-/// See [`end_of`]. To be polled by the current runtime.
-#[cfg(all(feature = "tokio-process", target_os = "linux"))]
-#[expect(unsafe_code, reason = "Tokio asks for a promise about the descriptor")]
-fn registered(
-    process: ProcessId,
-) -> Result<::tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, WatchFallback> {
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    let end = end_of(process)?;
-    // Tokio asks for this too, though nobody reads here. Asked for at the opening it would take
-    // Linux 5.10.
-    let flags = fcntl_getfl(&end).map_err(|_| WatchFallback::Flags)?;
-    fcntl_setfl(&end, flags | OFlags::NONBLOCK).map_err(|_| WatchFallback::Flags)?;
-    // SAFETY: the descriptor was opened just now and nobody else has it. An `OwnedFd` stays the
-    // same open descriptor until it is dropped, and the `AsyncFd` holds it until it has
-    // deregistered it.
-    registration(|| unsafe {
-        ::tokio::io::unix::AsyncFd::register_with_interest(end, ::tokio::io::Interest::READABLE)
-            .map_err(io::Error::from)
-    })
-}
-
-#[cfg(all(feature = "tokio-process", target_os = "linux"))]
-fn registration<T>(register: impl FnOnce() -> io::Result<T>) -> Result<T, WatchFallback> {
-    crate::TokioClock::register(register)
-        .unwrap_or_else(|error| Err(error.into()))
-        .map_err(|_| WatchFallback::Registration)
-}
-
-/// Wait for something about the process by asking again and again.
-///
-/// On Unix the signal that a child has ended says when to ask, at once and even while
-/// the time of the runtime is paused. The pauses are for when it does not come: it
-/// cannot be registered, or somebody else has replaced its handler.
-#[cfg(feature = "tokio-process")]
-pub async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
-    // Before the first look, so that no end falls between the two.
-    #[cfg(unix)]
-    let mut children = {
-        use ::tokio::signal::unix::{SignalKind, signal};
-        crate::TokioClock::register(|| signal(SignalKind::child()))
-            .unwrap_or_else(|error| Err(error.into()))
-            .inspect_err(|_| WatchFallback::Signal.record())
-            .ok()
-    };
-    let mut backoff = live_pauses();
-    loop {
-        if let Some(answer) = ask() {
-            return answer;
-        }
-
-        // real-time: how often to ask goes by the runtime, and no clock of a session tells of the end.
-        let mut pause = pin!(::tokio::time::sleep(backoff.pause()));
-        poll_fn(|cx| {
-            #[cfg(unix)]
-            if let Some(signal) = &mut children {
-                match signal.poll_recv(cx) {
-                    Poll::Ready(Some(())) => return Poll::Ready(()),
-                    Poll::Ready(None) => {
-                        WatchFallback::Signal.record();
-                        children = None;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            pause.as_mut().poll(cx)
-        })
-        .await;
-    }
-}
-
-/// Whether a blocking driver has a result, a reliable wake (including a
-/// pending output drain), or must probe again on a timer.
-pub enum Next<T> {
-    Done(T),
-    Notified,
-    Poll,
-}
-
-/// Inspect before sleeping, including on a deadline wake. Drivers retain
-/// their own clock and arrange for the wake before the inspection.
-pub fn blocking<D, T>(
-    driver: &mut D,
-    mut inspect: impl FnMut(&mut D) -> Next<T>,
-    mut sleep: impl FnMut(&mut D, Option<Duration>) -> std::ops::ControlFlow<T>,
-) -> T {
-    let mut backoff = live_pauses();
-    loop {
-        let delay = match inspect(driver) {
-            Next::Done(result) => return result,
-            Next::Notified => None,
-            Next::Poll => Some(backoff.pause()),
-        };
-        if let std::ops::ControlFlow::Break(result) = sleep(driver, delay) {
-            return result;
-        }
     }
 }
 

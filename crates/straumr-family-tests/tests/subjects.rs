@@ -239,7 +239,10 @@ mod tests {
             })
         };
         let session_id = straumr_base::ids::SessionId::next();
-        let session = late(ProcessOwner::SftpSession(session_id));
+        let session = Event::new(straumr_sftp::telemetry::Event::SftpEnded {
+            session: session_id,
+            reason: straumr_sftp::SessionEnd::HostKey,
+        });
         assert_eq!(session.subject(), Some(EventSubject::Session(session_id)));
         let first = straumr_proxy::model::HelperInvocation::new(
             straumr_proxy::model::ProxyHelperQuery::GnomeSettings,

@@ -8,7 +8,6 @@ use std::{
 
 struct Tool {
     name: &'static str,
-    hints: &'static [&'static str],
     check: fn(&Path),
     selected: OnceLock<Result<Option<PathBuf>, String>>,
 }
@@ -17,7 +16,6 @@ impl Tool {
     const fn new(name: &'static str) -> Self {
         Self {
             name,
-            hints: &[],
             check: |_| {},
             selected: OnceLock::new(),
         }
@@ -33,8 +31,7 @@ impl Tool {
                 let paths = search
                     .into_iter()
                     .flat_map(std::env::split_paths)
-                    .filter(|p| p.is_absolute())
-                    .chain(self.hints.iter().map(PathBuf::from));
+                    .filter(|p| p.is_absolute());
                 let mut refused = None;
                 for dir in paths {
                     let path = dir.join(&file);
@@ -98,44 +95,17 @@ host_tools! {
     OpenSsl => (true, Tool {
             check: check_openssl,
             name: "openssl",
-            hints: &[],
             selected: OnceLock::new(),
         }),
-    Sshd => (true, Tool {
-            hints: &["/usr/sbin"],
-            name: "sshd",
-            check: |_| {},
-            selected: OnceLock::new(),
-        }),
-    SftpServer => (true, Tool {
-            hints: &[
-                "/usr/lib/openssh",
-                "/usr/lib/ssh",
-                "/usr/libexec/openssh",
-                "/usr/libexec",
-            ],
-            name: "sftp-server",
-            check: |_| {},
-            selected: OnceLock::new(),
-        }),
-    Cat => (false, Tool::new("cat")),
     Cp => (false, Tool::new("cp")),
     Curl => (true, Tool::new("curl")),
     Gzip => (true, Tool::new("gzip")),
     Icacls => (false, Tool::new("icacls")),
-    Id => (false, Tool::new("id")),
     Ip => (false, Tool::new("ip")),
     Kill => (false, Tool::new("kill")),
     Mkdir => (false, Tool::new("mkdir")),
-    Mkfifo => (false, Tool::new("mkfifo")),
     Mount => (false, Tool::new("mount")),
-    Nc => (false, Tool::new("nc")),
     Node => (true, Tool::new("node")),
-    Sh => (false, Tool::new("sh")),
-    Sleep => (false, Tool::new("sleep")),
-    Ssh => (true, Tool::new("ssh")),
-    SshKeygen => (true, Tool::new("ssh-keygen")),
-    True => (false, Tool::new("true")),
     Unshare => (false, Tool::new("unshare")),
     Valgrind => (false, Tool::new("valgrind")),
     Xcrun => (false, Tool::new("xcrun")),

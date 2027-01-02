@@ -6,13 +6,8 @@
 straumr_base::lock_classes! {
     /// What the threads of a blocking session share with its caller.
     Pipes: PipesLock under [];
-    /// What is known of the process of a session.
-    Known: KnownLock under [];
-    /// That process, which is asked while nobody else may.
-    #[cfg(feature = "tokio")]
-    Child: ChildLock under [Known];
     /// Which failures the observer is being told of.
-    Reports: ReportsLock under [Pipes, Known];
+    Reports: ReportsLock under [Pipes];
     /// The files that were dropped open.
     Dropped: DroppedLock under [];
     /// The gates of the local files.

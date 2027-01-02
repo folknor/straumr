@@ -1,30 +1,21 @@
 # Test environment
 
 The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
-gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. The curl has to speak
+gzip and zstd. The curl has to speak
 HTTP/2, which its `Features:` line says. OpenSSL 3.6 is
 the first whose `s_server` staples for a whole chain (`-status_all`). `straumr-test-base`
 refuses an older one, or another project's `openssl`. Node.js has to
 be 22.15 or later for the HTTP zstd cases and live WebSocket clients. The CI workflows use the Node.js
-of the runner image and print its version with those of the other peers. The OpenSSH
-tests also use the usual Unix utilities, /bin/sh and a UTF-8 scratch path on a
-filesystem that allows executable scripts. On Linux the SFTP notification tests
-require Linux 5.3 or later and permission to open process descriptors with
-`pidfd_open`. The host gate checks these prerequisites. The OpenSSH suite
-checks the peer selected by `straumr-test-base` and the default SSH executable, which
-prefers an executable `/usr/bin/ssh` on Unix. The checks of `straumr-crypto` for
+of the runner image and print its version with those of the other peers. The checks of `straumr-crypto` for
 secret-dependent work, which are started by hand, require Valgrind.
 Resolve host tools with `straumr_test_base` in unit tests, integration tests and benchmarks.
 The `test-peer-resolution` lint checks bare program literals in these trees. On Unix
 `host_peers_are_installed` in `straumr-test-base` looks for every peer in the full
-sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH and the customary OpenSSH
-server directories. The host inventory still requires `sftp-server`. The
+sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH.
 SFTP transfer tests use a Rust peer over pipes and in-memory streams. The
 `sftp-peer` sweep sets `--cfg straumr_sftp_peer` for the repository entry
 `straumr_sftp::test_peer`. The ordinary doctest build checks that it is absent.
-The OpenSSH process tests need an ssh that marks messages with its
-process ID for login failure classification. See the version requirements in
-[straumr-sftp](../crates/straumr-sftp/README.md). Use `straumr_test_base::test_peer` for cross-platform
+Use `straumr_test_base::test_peer` for cross-platform
 interop tests. A missing program fails even an individual test on Unix. On Windows
 the helper prints `SKIPPED` and returns `None`. A curl without HTTP/2, like the one that
 comes with Windows, is treated in the same way, by `straumr_test_base::lacking`: it fails
@@ -32,9 +23,6 @@ the test on Unix, and on Windows the HTTP/2 part is skipped. A program that is t
 not work fails the test everywhere. A test that goes without a program keeps the checks that
 do not need it. Nextest can hide the output of
 passing tests. Windows CI checks the programs separately before testing.
-The Windows SFTP suite requires native OpenSSH `ssh`, `ssh-keygen` and `sshd`
-ahead of Git for Windows in PATH. The refusal test runs a separate `sshd -i`
-on pipes with a temporary host key. It needs no running service.
 The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 

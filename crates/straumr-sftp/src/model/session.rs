@@ -1,6 +1,7 @@
 //! What a session, its pipes and its server are said to have done.
 
-/// An operation on the local transport or subprocess.
+#[cfg(any(test, straumr_sftp_peer))]
+/// An operation on the local transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PipeOp {
@@ -12,24 +13,9 @@ pub enum PipeOp {
     FlushInput,
     /// Shutting down SFTP input.
     ShutdownInput,
-    /// Reading process stderr.
-    ReadStderr,
-    /// Copying the collected diagnostic tail to a caller-owned sink.
-    WriteDiagnostics,
-    /// Looking whether the SFTP process has ended, while the session lives.
-    Wait,
 }
 
-impl PipeOp {
-    /// Whether failure ends the SFTP byte stream.
-    pub const fn is_transport(self) -> bool {
-        match self {
-            Self::ReadOutput | Self::WriteInput | Self::FlushInput | Self::ShutdownInput => true,
-            Self::ReadStderr | Self::WriteDiagnostics | Self::Wait => false,
-        }
-    }
-}
-
+#[cfg(any(test, straumr_sftp_peer))]
 impl std::fmt::Display for PipeOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -37,9 +23,6 @@ impl std::fmt::Display for PipeOp {
             Self::WriteInput => "writing SFTP input",
             Self::FlushInput => "flushing SFTP input",
             Self::ShutdownInput => "shutting down SFTP input",
-            Self::WriteDiagnostics => "writing collected process diagnostics",
-            Self::ReadStderr => "reading process stderr",
-            Self::Wait => "waiting for the SFTP process",
         })
     }
 }

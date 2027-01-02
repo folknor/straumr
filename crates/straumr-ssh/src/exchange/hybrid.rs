@@ -125,3 +125,33 @@ mod tests {
         }
     }
 }
+
+#[cfg(straumr_sftp_peer)]
+pub(super) fn respond(mut transcript: Sha256, host: &[u8], init: &[u8]) -> (Agreement, Vec<u8>) {
+    use straumr_crypto::mlkem::MlKem768EncapsKey;
+    let (public, point) = init.split_first_chunk::<1184>().unwrap();
+    let (ct, shared) = MlKem768EncapsKey::from_bytes_validated(*public)
+        .unwrap()
+        .try_encapsulate(&mut straumr_base::entropy::OsRng)
+        .unwrap();
+    let curve = X25519PrivateKey::from_bytes(&[7; 32]);
+    let x = curve
+        .diffie_hellman(&X25519PublicKey::from_bytes(point.try_into().unwrap()))
+        .unwrap();
+    let mut reply = ct.to_bytes().to_vec();
+    reply.extend(curve.public_key().to_bytes());
+    let mut hash = Sha256::new();
+    hash.update(&shared);
+    hash.update(&x);
+    let secret = hash.finalize_secret();
+    for field in [host, init, &reply, &secret[..]] {
+        string(&mut transcript, field).unwrap();
+    }
+    (
+        Agreement {
+            secret,
+            h: transcript.finalize(),
+        },
+        reply,
+    )
+}

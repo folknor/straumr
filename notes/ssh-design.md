@@ -387,18 +387,6 @@ The default unit ledger ignores counts and uses unit marks.
 The case that decides it: a read races a write that returns short, and a later write finishes the request before the read is looked at. That read still
 counts as early. So the mark is taken at the read and never again. New keys, error output and other control traffic do not keep an idle SFTP operation alive.
 
-`Sftp::from_command` and `Sftp::from_io` both go. Tests and benches put a peer behind straumr-sftp through an internal entry. Integration
-tests, family tests and benches are crates of their own, so `pub(crate)` does not reach them, and a hidden public function would still be
-published. So it stands behind a build setting of this repository, as `straumr_probe` does, and a test shows that an ordinary build lacks it.
-It bypasses SSH as a whole, and never the trust inside of it. Brief 10 owns `test_peer::{blocking, tokio}` under `straumr_sftp_peer`. It must let a
-controlled peer drive both drivers with SessionOptions, fragment and defer replies, stall, short-write,
-lose output and close independently. The SSH adapter needs the same Link and ledger semantics under
-test, with no alternate verification switch or test constructor in SSH.
-
-**What goes from straumr-sftp**: `ssh.rs`, `ssh/`, `process.rs`, `process/`, `driver/blocking/pipes.rs`, `driver/tokio/{child,stderr}.rs`, and the
-parts of the drivers, settings, errors and events that describe a process. The protocol, the session, transfers, the ledger and local files
-stay. The channels report has the list file by file.
-
 ## Limits
 
 | | Limit |
@@ -422,7 +410,6 @@ Coalesce window adjustments and keep close and credit state separate from the re
 Paths below start at `crates/straumr-ssh/src`. The two public clients use the same `pump::Session`
 and `exchange::Exchange`. The driver tests in `exchange/tests/drivers.rs` run the same script through
 blocking and Tokio. The OpenSSH recordings in `devtools/live/src/ssh_exchange` exercise both and the core.
-Step 7 owns the SFTP side of the ledger, VERSION, idle accounting and the process removal.
 
 | Connection and limits | Code | Tests |
 |---|---|---|
@@ -464,7 +451,7 @@ A replay stream alone has no blocking wait contract. Require finish even for exp
 
 For SSH capture and replay use `straumr_live::ssh::{capture, replay}`. Call `Fixture::completed`
 once at the end of each identification or packet in either direction. Fragments never advance
-the clock. Use the fixture's entropy and P-384 signer. The five targets for the unpublished
+the clock. Use the fixture's entropy and P-384 signer. The five targets for the
 wire and trust readers are `ssh_wire`, `ssh_clear`, `ssh_identification`, `ssh_key` and `ssh_hosts`.
 Register their readers in the published inventory when changing the package status.
 
@@ -507,28 +494,10 @@ plus the Go and OpenSSH 10.7 cases.
 
 ## Order of work
 
-Step 1 is the contract in crates/straumr-ssh and above. Keep the crate unpublished through
-construction and in all four workspace sweeps. Switch to the published library lanes with the
-family integration. Remaining steps keep their numbers. Each is done when its tests pass.
-
-7. The SSH clients own their resolved public keys. Blocking has a zero-wait
-   `probe` and Tokio has `poll_maintain` with a caller-owned Alarm from the same
-   clock. SFTP OutputLog implements the SSH Ledger. The tests in driver/packet.rs
-   cover the two boundary cases above through Outgoing and PacketMark.
-   Both SFTP drivers now have over_ssh, a shared Link adapter and read-only
-   lookahead. Manual clock tests cover late VERSION, partial VERSION at EOF
-   and idle expiry under extended data. All 34 manual SFTP cases ran on OpenSSH 10.6p2. Still needed
-   are deterministic encrypted driver tests combining the packet cases with
-   SFTP, including VERSION, idle and EOF, the 10.7 checks, SSH workloads,
-   the family and library lanes, then removal of the process and direct
-   constructors and their callers together.
-8. Live runs, README, `docs/security.md`, CHANGELOG.
+8. Live runs, README, `docs/security.md`, CHANGELOG. Repeat the 34 SFTP cases on OpenSSH 10.7 (#245).
 
 On its own, whenever a server has such a key: a context for ML-DSA in straumr-crypto (`representative` takes one already, the public
 functions do not) and the composite with P-384. `ssh-mldsa87-p384` is not offered before that.
-
-This meets the hygiene briefs from step 1 on. `hygiene.md` has the one order for both plans, at the start of part D. Step 7 has one owner for all that it touches:
-straumr-sftp, host, the family tests, the fuzzers, benches, manifests, the gate and CI.
 
 ## Decided by the owner
 

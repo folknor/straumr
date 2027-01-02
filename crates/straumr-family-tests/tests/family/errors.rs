@@ -333,10 +333,9 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
         (
             "sftp",
-            Box::new(straumr_sftp::Error::Spawn {
-                session: None,
-                program_choice: straumr_sftp::ProgramChoice::DefaultSsh,
-                source: make().into(),
+            Box::new(straumr_sftp::Error::Local {
+                operation: straumr_sftp::LocalOp::ReadSource,
+                source: straumr_sftp::LocalFault::Io(make().into()),
             }),
         ),
     ];
@@ -424,15 +423,15 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
 #[test]
 fn an_error_with_paths_is_foreign_to_every_debug() {
     let quotes = || {
-        io::Error::other(straumr_sftp::Error::Spawn {
-            session: None,
-            program_choice: straumr_sftp::ProgramChoice::DefaultSsh,
-            source: io::Error::other(TlsError::BadRecordMac).into(),
+        io::Error::other(straumr_sftp::Error::LocalFile {
+            path: "private".into(),
+            operation: straumr_sftp::LocalOp::OpenSource,
+            source: straumr_sftp::LocalFault::Io(io::Error::other(TlsError::BadRecordMac).into()),
         })
     };
     for (name, shown) in debugs(&quotes) {
         assert!(
-            !shown.contains("DefaultSsh") || name == "sftp",
+            !shown.contains("private") || name == "sftp",
             "{name}: {shown}"
         );
         assert!(!shown.contains("BadRecordMac"), "{name}: {shown}");
@@ -569,17 +568,8 @@ fn errors_of_installed_roots_read_well() {
 }
 
 #[test]
-fn process_and_identity_errors_read_well() {
-    for program_choice in [
-        straumr_sftp::ProgramChoice::Configured,
-        straumr_sftp::ProgramChoice::DefaultSsh,
-    ] {
-        reads_well(&straumr_sftp::Error::Spawn {
-            session: None,
-            program_choice,
-            source: io::ErrorKind::PermissionDenied.into(),
-        });
-    }
+fn subsystem_and_identity_errors_read_well() {
+    reads_well(&straumr_sftp::Error::HostKey(Default::default()));
     let input = format!("-----BEGIN CERTIFICATE-----{SECRET}");
     let error = Identity::from_pem(&input, "").err().unwrap();
     reads_well(&error);

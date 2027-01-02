@@ -1,14 +1,11 @@
-//! Transfers over an in-memory stream and waits for a child process.
+//! Transfers over an in-memory stream.
 
 use std::time::{Duration, Instant};
 
-use super::deadlines::is_woken;
-use super::run;
-use crate::common::{self, HandClock, Peer, Scratch, filesystem, on, pattern, quick, with_peers};
+use super::{deadlines::is_woken, run};
+use crate::common::{self, Peer, Scratch, filesystem, pattern, quick, with_peers};
 use straumr_sftp::tokio::Sftp;
-use straumr_sftp::{
-    DownloadCheckpoint, DownloadOptions, Error, SessionOptions, SshConfig, UploadOptions,
-};
+use straumr_sftp::{DownloadCheckpoint, DownloadOptions, Error, SessionOptions, UploadOptions};
 use tokio::io::AsyncWriteExt;
 
 pub(super) async fn connect() -> (Peer, Sftp) {
@@ -20,8 +17,6 @@ fn futures_can_move_between_threads() {
     fn check<T: Send>(value: T) -> T {
         value
     }
-    let config = SshConfig::new("h").unwrap();
-    drop(check(Sftp::connect(&config)));
     run(async {
         let (_peer, mut sftp) = check(connect().await);
         drop(check(
@@ -57,7 +52,9 @@ fn any_stream_will_do() {
             let copied = tokio::io::copy_bidirectional(&mut server, &mut pipes).await;
             copied.map(drop)
         });
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+            .await
+            .unwrap();
         let dir = Scratch::new();
         let content = pattern(300_000);
         sftp.upload(dir.remote("f"), &content[..]).await.unwrap();
@@ -112,7 +109,9 @@ fn time_limits_hold() {
         let started = Instant::now();
         let (client, _silent) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
-        let error = Sftp::from_io(read, write, options).await.unwrap_err();
+        let error = straumr_sftp::test_peer::tokio(read, write, options)
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::TimedOut { .. }), "{error}");
 
         let (client, mut server) = tokio::io::duplex(65536);
@@ -134,7 +133,9 @@ fn time_limits_hold() {
             }
             Ok(())
         });
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+            .await
+            .unwrap();
         sftp.set_deadline(Duration::from_millis(200));
         let error = sftp
             .download_with(
@@ -187,68 +188,5 @@ fn the_last_instant_of_the_clock_is_a_usable_deadline() {
         )
         .await;
         sftp.close().await.unwrap();
-    });
-}
-
-#[test]
-fn a_moved_clock_wakes_every_wait_for_a_process() {
-    run(async {
-        let dir = Scratch::new();
-        let marker = dir.path("marker");
-        let clock = HandClock::new();
-        let command = common::process(common::STAYS, &marker);
-        let sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
-        let begun = clock.time();
-        let input_ended = marker.clone();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().shutdown_timeout.get()),
-            move || input_ended.exists(),
-        );
-        is_woken(sftp.close()).await.unwrap();
-        assert!(marker.exists());
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().shutdown_timeout.get()
-        );
-
-        let clock = HandClock::new();
-        let command = common::process(common::HANGS_UP, &marker);
-        let mut sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
-        let begun = clock.time();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
-            || true,
-        );
-        let error = is_woken(async move { sftp.stat(common::remote("/a")).await })
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::Closed(_)), "{error}");
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().last_words_timeout.get()
-        );
-        assert_eq!(clock.pending().len(), 0);
-
-        // The same while connecting.
-        let clock = HandClock::new();
-        let begun = clock.time();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
-            || true,
-        );
-        let command = common::shell(common::NEVER_SPEAKS, &marker);
-        let options = on(&clock);
-        let error = is_woken(async move { Sftp::from_command(command, options).await })
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
-            "{error}"
-        );
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().last_words_timeout.get()
-        );
-        assert_eq!(clock.pending().len(), 0);
     });
 }

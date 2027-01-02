@@ -1,12 +1,43 @@
-//! What is known of a transport and a process that failed.
-
+//! Transport and authenticated subsystem evidence.
 use std::{fmt, io};
+#[cfg(any(test, straumr_sftp_peer))]
+pub(crate) mod reports;
+/// How a wait with a deadline ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Done,
+    Expired,
+}
 
-use straumr_host::process::ProcessStopOp;
-
-use super::{Capture, Collection, ProcessReport, Termination};
-use crate::cause::IoCause;
+#[derive(Debug)]
+#[cfg(any(test, straumr_sftp_peer))]
+pub(crate) enum LaunchError {
+    Capacity {
+        role: straumr_host::ThreadRole,
+        limit: crate::model::WorkerLimit,
+    },
+    Thread {
+        role: straumr_host::ThreadRole,
+        source: crate::cause::IoCause,
+    },
+}
+#[cfg(any(test, straumr_sftp_peer))]
+impl LaunchError {
+    pub(crate) fn capacity(role: straumr_host::ThreadRole, full: straumr_base::Full) -> Self {
+        Self::Capacity {
+            role,
+            limit: crate::model::WorkerLimit::new(full.limit),
+        }
+    }
+    pub(crate) fn handoff(role: straumr_host::ThreadRole, error: io::Error) -> Self {
+        Self::Thread {
+            role,
+            source: error.into(),
+        }
+    }
+}
 use crate::local::LocalFault;
+#[cfg(any(test, straumr_sftp_peer))]
 use crate::model::PipeOp;
 use crate::text::ForeignText;
 
@@ -15,9 +46,8 @@ use crate::text::ForeignText;
 #[non_exhaustive]
 pub struct Failure {
     pub(crate) session: Option<straumr_base::ids::SessionId>,
+    #[cfg(any(test, straumr_sftp_peer))]
     pub(crate) transport: Option<Box<PipeFailure>>,
-    /// Evidence from a child, absent for a caller-supplied transport.
-    pub process: Option<Box<ProcessReport>>,
     /// Observations of a native SSH connection.
     pub subsystem: Option<Box<Subsystem>>,
 }
@@ -46,23 +76,15 @@ impl fmt::Debug for Subsystem {
     }
 }
 
-/// A step in ending the process that failed.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct StopFailure {
-    /// The step.
-    pub operation: ProcessStopOp,
-    /// What the system said.
-    pub source: IoCause,
-}
-
-/// An operation on a pipe or the process that failed.
+#[cfg(any(test, straumr_sftp_peer))]
+/// A failed stream operation.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct PipeFailure {
-    // The pipes and the process record errors independently. Order them before
+    // The reader and writer record errors independently. Order them before
     // reporting to an observer, which can delay either side indefinitely. Other sessions can report
     // arbitrarily many failures in between, so a wrapping comparison is unsound.
+    #[cfg(any(test, straumr_sftp_peer))]
     order: std::num::NonZeroU64,
     /// The operation.
     pub operation: PipeOp,
@@ -72,6 +94,7 @@ pub struct PipeFailure {
     pub source: LocalFault,
 }
 
+#[cfg(any(test, straumr_sftp_peer))]
 impl fmt::Debug for PipeFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipeFailure")
@@ -81,6 +104,7 @@ impl fmt::Debug for PipeFailure {
     }
 }
 
+#[cfg(any(test, straumr_sftp_peer))]
 impl PipeFailure {
     fn precedes(&self, other: &Self) -> bool {
         self.order <= other.order
@@ -104,20 +128,13 @@ impl PipeFailure {
         error: io::Error,
     ) -> Self {
         let failure = Self::untold(operation, error);
-        crate::process::reports::Report::begin(&failure, session).tell();
+        crate::failure::reports::Report::begin(&failure, session).tell();
         failure
     }
 
-    /// For whoever makes it known under a lock, with a [`Report`](crate::reports::Report).
+    /// For whoever makes it known under a lock, with a [`Report`](crate::failure::reports::Report).
     pub(crate) fn untold(operation: PipeOp, error: io::Error) -> Self {
-        Self::from_fault(
-            operation,
-            if operation.is_transport() {
-                LocalFault::transport(error)
-            } else {
-                error.into()
-            },
-        )
+        Self::from_fault(operation, LocalFault::transport(error))
     }
     pub(crate) fn from_fault(operation: PipeOp, source: LocalFault) -> Self {
         static NEXT: straumr_base::ids::Numbers = straumr_base::ids::Numbers::new();
@@ -132,47 +149,20 @@ impl PipeFailure {
 }
 
 impl Failure {
-    /// Stderr when collected by this session.
-    pub fn capture(&self) -> Option<&Capture> {
-        self.process.as_ref()?.capture.as_ref()
-    }
-
-    /// The retained stderr text, empty if no stream was collected.
+    /// Bounded remote stderr.
     pub fn message(&self) -> &ForeignText {
-        if let Some(report) = &self.subsystem {
-            return &report.stderr;
-        }
-        self.capture()
-            .map_or(&crate::text::EMPTY, |capture| &capture.message)
+        self.subsystem
+            .as_ref()
+            .map_or(&crate::text::EMPTY, |s| &s.stderr)
     }
-
-    /// The earliest I/O failure across the transport, stderr reader and child wait.
+    #[cfg(any(test, straumr_sftp_peer))]
+    /// First stream failure.
     pub fn io(&self) -> Option<&PipeFailure> {
-        let mut first = self.transport.as_deref();
-        if let Some(process) = &self.process {
-            if let Termination::Failed(error) = &process.termination
-                && first.is_none_or(|old| error.precedes(old))
-            {
-                first = Some(error);
-            }
-            if let Some(Collection::Failed(error)) =
-                process.capture.as_ref().map(|capture| &capture.state)
-                && first.is_none_or(|old| error.precedes(old))
-            {
-                first = Some(error);
-            }
-        }
-        first
+        self.transport.as_deref()
     }
-
-    fn cleanup(&self) -> Option<&StopFailure> {
-        self.process.as_ref()?.cleanup.as_ref()
-    }
-
     /// Write the retained stderr tail once, synchronously, without flushing.
     /// Use a trusted sink. This text may contain server-controlled bytes.
-    /// An error may follow a partial write. The sink controls blocking and has
-    /// no connection to the child or its descendants.
+    /// An error may follow a partial write. The sink controls blocking.
     pub fn write_diagnostics(
         &self,
         mut sink: impl io::Write,
@@ -188,60 +178,21 @@ impl Failure {
                 Ok(count) => rest = &rest[count..],
                 Err(error) => {
                     if let Some(session) = self.session() {
-                        straumr_diagnostics::report!(crate::telemetry::Event::SftpPipeFailed {
-                            session,
-                            op: PipeOp::WriteDiagnostics,
-                            kind: error.as_io().map_or_else(
-                                || error.kind().into(),
-                                straumr_host::failure::io_code
-                            )
-                        });
+                        straumr_diagnostics::report!(
+                            crate::telemetry::Event::SftpDiagnosticsFailed {
+                                session,
+                                kind: error.as_io().map_or_else(
+                                    || error.kind().into(),
+                                    straumr_host::failure::io_code
+                                )
+                            }
+                        );
                     }
                     return Err(error);
                 }
             }
         }
         Ok(())
-    }
-
-    /// Attribution of SSH diagnostics. Absent for custom transports.
-    pub fn login_marks(&self) -> Option<crate::ssh::LoginMarks> {
-        Some(self.capture()?.login.as_ref()?.marks)
-    }
-
-    /// Lines that could not establish a verdict. Absent without SSH parsing.
-    pub fn login_evidence(&self) -> Option<crate::ssh::LoginEvidence> {
-        Some(self.capture()?.login.as_ref()?.evidence)
-    }
-
-    /// An option refusal on shared stderr. This hint never determines the error category.
-    pub fn rejected_option(&self) -> Option<crate::ssh::RejectedOption> {
-        self.capture()?.login.as_ref()?.hint
-    }
-
-    /// Exit status when observed.
-    pub fn exit(&self) -> Option<std::process::ExitStatus> {
-        match self.process.as_ref()?.termination {
-            Termination::Exited(status) => Some(status),
-            _ => None,
-        }
-    }
-
-    /// Exit code when the child exited normally.
-    pub fn exit_code(&self) -> Option<crate::model::ExitCode> {
-        self.exit()?.code().map(crate::model::ExitCode::new)
-    }
-    /// Terminating signal on Unix.
-    pub fn signal(&self) -> Option<crate::model::SignalNumber> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            self.exit()?.signal().map(crate::model::SignalNumber::new)
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
     }
 
     /// Nothing is known yet but whose failure it is.
@@ -258,21 +209,14 @@ impl Failure {
     }
 
     pub(crate) fn is_silent(&self) -> bool {
+        #[cfg(any(test, straumr_sftp_peer))]
+        if self.io().is_some() {
+            return false;
+        }
         self.subsystem.is_none()
-            && self.exit_code().is_none()
-            && self.signal().is_none()
-            && self.message().is_empty()
-            && self.io().is_none()
-            && self.cleanup().is_none()
     }
-
-    /// The cleanup cause omitted from the primary error chain when I/O failed first.
-    pub fn secondary_cause(&self) -> Option<&io::Error> {
-        self.io()?;
-        Some(&self.cleanup()?.source)
-    }
-
     pub(crate) fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        #[cfg(any(test, straumr_sftp_peer))]
         if let Some(failure) = self.io() {
             return Some(failure.source.cause());
         }
@@ -281,7 +225,7 @@ impl Failure {
         {
             return Some(&**e);
         }
-        Some(&*self.cleanup()?.source)
+        None
     }
 }
 
@@ -301,33 +245,10 @@ impl fmt::Display for Failure {
                 None => f.write_str("subsystem ended without exit status"),
             };
         }
-        let mut detail = false;
+        #[cfg(any(test, straumr_sftp_peer))]
         if let Some(error) = self.io() {
-            write!(f, "{} failed", error.operation)?;
-            detail = true;
+            return write!(f, "{} failed", error.operation);
         }
-        if let Some(error) = self.cleanup() {
-            if detail {
-                f.write_str(", ")?;
-            }
-            write!(f, "{} failed", error.operation)?;
-            detail = true;
-        }
-        if detail {
-            if self.exit_code().is_none() && self.signal().is_none() && self.message().is_empty() {
-                return Ok(());
-            }
-            f.write_str(": ")?;
-        }
-        let exit = self
-            .exit_code()
-            .map(|code| ("exit status", code.get()))
-            .or_else(|| self.signal().map(|signal| ("signal", signal.get())));
-        match (exit, self.message().is_empty()) {
-            (Some((kind, value)), true) => write!(f, "{kind}: {value}, with no message"),
-            (Some((kind, value)), false) => write!(f, "{} ({kind}: {value})", self.message()),
-            (None, true) => f.write_str("no further detail"),
-            (None, false) => write!(f, "{}", self.message()),
-        }
+        f.write_str("no further detail")
     }
 }

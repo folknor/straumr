@@ -2,12 +2,6 @@
 //! scratch directory and a filesystem peer.
 
 mod peer;
-#[cfg(unix)]
-mod process;
-#[cfg(unix)]
-mod shell;
-#[cfg(unix)]
-pub use shell::{TAKE, process, shell};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +11,6 @@ use straumr_sftp::proto::kinds as kind;
 pub use straumr_test_support::HandClock;
 
 pub use peer::*;
-#[cfg(unix)]
-pub use process::*;
 
 /// A field list being built.
 #[derive(Debug, Default, Clone)]

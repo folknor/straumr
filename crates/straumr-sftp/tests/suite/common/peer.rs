@@ -1,4 +1,3 @@
-//! This peer speaks the SFTP crate's own test protocol. Family process tests instead need an executable and inherited descriptors.
 //! The server's end of a session, played by a test.
 //!
 //! Such a server belongs to its test, which cannot pass if it panics or returns an error,
@@ -317,7 +316,9 @@ mod on_tokio {
         let (client, server) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
         peers.start(answers(server, extensions, answer));
-        Sftp::from_io(read, write, options).await.unwrap()
+        straumr_sftp::test_peer::tokio(read, write, options)
+            .await
+            .unwrap()
     }
 
     pub(super) async fn answers<F: Future<Output = Option<Vec<u8>>> + Send>(

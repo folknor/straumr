@@ -8,8 +8,6 @@ mod deadlines;
 #[cfg(unix)]
 mod local_files;
 #[cfg(unix)]
-mod process;
-#[cfg(unix)]
 mod server;
 
 use straumr_sftp::Extension;

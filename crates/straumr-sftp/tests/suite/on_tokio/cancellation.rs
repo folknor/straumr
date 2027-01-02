@@ -64,7 +64,7 @@ impl Wire {
         let (read, mut replies) = tokio::io::duplex(1000);
         replies.write_all(&version(&[])).await.unwrap();
         let (sftp, opening) = straumr_test_wait::join_woken!(
-            Sftp::from_io(read, write, quick()),
+            straumr_sftp::test_peer::tokio(read, write, quick()),
             common::take_opening_async(&mut requests)
         );
         opening.unwrap();

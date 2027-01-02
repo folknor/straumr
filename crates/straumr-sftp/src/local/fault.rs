@@ -44,8 +44,6 @@ impl fmt::Display for LocalOp {
 pub enum LocalFault {
     /// The original OS or adapter error.
     Io(IoCause),
-    /// A terminal pipe event was followed by WouldBlock.
-    TerminalReadiness,
     /// The opened object is not a regular file.
     NotRegular,
     /// A checkpoint requires a longer prefix.
@@ -71,6 +69,7 @@ impl LocalFault {
             _ => None,
         }
     }
+    #[cfg(any(test, straumr_sftp_peer))]
     pub(crate) fn transport(error: io::Error) -> Self {
         straumr_host::stream::over(error).into()
     }
@@ -81,7 +80,7 @@ impl LocalFault {
             Self::Io(e) => e.kind(),
             Self::NotRegular => io::ErrorKind::InvalidInput,
             Self::ShortPrefix { .. } => io::ErrorKind::InvalidData,
-            Self::Count { .. } | Self::TerminalReadiness => io::ErrorKind::Other,
+            Self::Count { .. } => io::ErrorKind::Other,
         }
     }
     pub(crate) fn cause(&self) -> &(dyn std::error::Error + 'static) {
@@ -105,7 +104,6 @@ impl fmt::Display for LocalFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => fmt::Display::fmt(&**e, f),
-            Self::TerminalReadiness => f.write_str("the pipe failed without saying why"),
             Self::NotRegular => f.write_str("expected a regular local file"),
             Self::ShortPrefix { required, actual } => write!(
                 f,

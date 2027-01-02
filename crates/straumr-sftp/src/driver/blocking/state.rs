@@ -6,9 +6,9 @@
 //! it is under one lock: that a request is told to be unsent and that its bytes are not offered
 //! any more has to be one step.
 
+use crate::failure::PipeFailure;
 use crate::limits::{IO_BUFFER, RECEIVE_BUFFER, SEND_BUFFER};
 use crate::model::OutputBytes;
-use crate::process::PipeFailure;
 use crate::session::{Arrival, Link, OutputLog, OutputPosition};
 use crate::transport::TransportEnd;
 
@@ -35,12 +35,7 @@ enum Writer {
     /// it can take a while.
     Failed,
     /// Its pipe is closed.
-    Gone {
-        failed: bool,
-        /// It waits for the end of the process, and takes this back when it does not any more,
-        /// for whatever reason. Meanwhile nobody else need ask.
-        watching: bool,
-    },
+    Gone { failed: bool },
 }
 
 /// What the writer does next.
@@ -292,16 +287,10 @@ impl State {
         }
     }
 
-    pub(super) fn writer_has_gone(&mut self, watching: bool) {
+    pub(super) fn writer_has_gone(&mut self) {
         self.writer = Writer::Gone {
             failed: self.writer_failed(),
-            watching,
         };
-    }
-
-    /// Whether somebody will tell of the end of the process.
-    pub(super) fn end_is_told(&self) -> bool {
-        matches!(self.writer, Writer::Gone { watching: true, .. })
     }
 }
 

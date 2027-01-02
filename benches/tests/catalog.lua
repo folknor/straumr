@@ -47,6 +47,7 @@ local names = {
     "sftp-ops",
     "sftp-release",
     "sftp-session",
+    "sftp-ssh",
     "sftp-transfer",
     "signature",
     "tls-bulk",

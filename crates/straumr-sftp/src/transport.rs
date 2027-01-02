@@ -8,10 +8,11 @@ use std::task::{Context, Poll};
 
 use straumr_base::time::Deadline;
 
-use crate::process::{Failure, Wait};
+use crate::failure::{Failure, Wait};
 use crate::session::{Link, OutputPosition, ReceiveError};
 use crate::text::ForeignText;
 
+#[cfg(any(test, straumr_sftp_peer))]
 pub(crate) fn deadline_poll(deadline: Deadline, now: straumr_base::time::Reading) -> Poll<()> {
     if deadline.passed(now).expect("one transport clock") {
         Poll::Ready(())
@@ -21,12 +22,14 @@ pub(crate) fn deadline_poll(deadline: Deadline, now: straumr_base::time::Reading
 }
 
 /// An observed failure wins even on the deadline wake. A finished writer
-/// still gets a last process observation. No new output starts once late.
+/// still gets a final observation. No new output starts once late.
+#[cfg(any(test, straumr_sftp_peer))]
 pub(crate) enum Output {
     Failed,
     Finished,
     Pending,
 }
+#[cfg(any(test, straumr_sftp_peer))]
 impl Output {
     pub(crate) fn check(
         self,
@@ -120,7 +123,7 @@ pub(crate) trait Transport: Send + std::any::Any {
     /// Bytes the server's side has accepted. Any change is progress.
     fn bytes_written(&self) -> OutputPosition;
 
-    /// What is known about the end so far. The process is stopped, and nothing
+    /// What is known about the end so far. The transport is stopped, and nothing
     /// is waited for, except that a driver that blocks lets the observer hear of it first.
     /// With any other, [`Transport::poll_told`] has to be waited for before the caller gets it.
     fn known_failure(&mut self) -> Failure;
@@ -129,7 +132,7 @@ pub(crate) trait Transport: Send + std::any::Any {
     /// the observer does, and no deadline ends it.
     fn poll_told(&mut self, cx: &mut Context<'_>) -> Poll<()>;
 
-    /// Wait for what the process says before it ends, until `deadline`, and then until the
+    /// Wait for transport evidence before it ends, until `deadline`, and then until the
     /// observer has heard of it. The rest is as [`Transport::known_failure`], which has the
     /// same to give if this is not waited for to its end.
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure>;

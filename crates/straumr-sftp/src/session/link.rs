@@ -1,7 +1,7 @@
 //! What a transport may do with a session.
 
 use super::{Arrival, OutputLog, Session, SessionError};
-use crate::model::{OutputBytes, ReplyCount};
+use crate::model::OutputBytes;
 
 /// The bytes of a session and their accounting, without its requests. So no driver can ask for
 /// something, or give up on a request, behind the back of the client that accounts for it.
@@ -53,15 +53,18 @@ impl Link<'_> {
         self.0.receive_at(bytes, arrival).map_err(ReceiveError)
     }
 
+    #[cfg(any(test, straumr_sftp_peer))]
     pub(crate) fn is_deferred(&self) -> bool {
         self.0.is_deferred()
     }
 
+    #[cfg(any(test, straumr_sftp_peer))]
     pub(crate) fn awaits_reply(&self) -> bool {
         self.0.awaits_reply()
     }
 
-    pub(crate) fn completed(&self) -> ReplyCount {
+    #[cfg(any(test, straumr_sftp_peer))]
+    pub(crate) fn completed(&self) -> crate::model::ReplyCount {
         self.0.completed()
     }
 }

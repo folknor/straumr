@@ -4,13 +4,13 @@
 name = "library-defaults"
 resolve = "alone"
 when = "off"
-packages = ["straumr-base", "straumr-crypto", "straumr-diagnostics", "straumr-dial", "straumr-host", "straumr-http", "straumr-http-core", "straumr-pki", "straumr-proxy", "straumr-server", "straumr-sftp", "straumr-tls", "straumr-ws"]
+packages = ["straumr-base", "straumr-crypto", "straumr-diagnostics", "straumr-dial", "straumr-host", "straumr-http", "straumr-http-core", "straumr-pki", "straumr-proxy", "straumr-server", "straumr-sftp", "straumr-ssh", "straumr-tls", "straumr-ws"]
 
 [[lint_sweep]]
 name = "library-bare"
 resolve = "alone"
 when = "off"
-packages = ["straumr-base", "straumr-crypto", "straumr-diagnostics", "straumr-dial", "straumr-host", "straumr-http", "straumr-http-core", "straumr-pki", "straumr-proxy", "straumr-server", "straumr-sftp", "straumr-tls", "straumr-ws"]
+packages = ["straumr-base", "straumr-crypto", "straumr-diagnostics", "straumr-dial", "straumr-host", "straumr-http", "straumr-http-core", "straumr-pki", "straumr-proxy", "straumr-server", "straumr-sftp", "straumr-ssh", "straumr-tls", "straumr-ws"]
 no_default_features = true
 
 [[lint_sweep]]
@@ -89,7 +89,7 @@ features = ["system-trust"]
 name = "library-feature-tokio"
 resolve = "alone"
 when = "off"
-packages = ["straumr-dial", "straumr-host", "straumr-http", "straumr-proxy", "straumr-server", "straumr-sftp", "straumr-tls", "straumr-ws"]
+packages = ["straumr-dial", "straumr-host", "straumr-http", "straumr-proxy", "straumr-server", "straumr-sftp", "straumr-ssh", "straumr-tls", "straumr-ws"]
 no_default_features = true
 features = ["tokio"]
 
@@ -164,14 +164,6 @@ when = "off"
 packages = ["straumr-host"]
 no_default_features = true
 features = ["tcp"]
-
-[[lint_sweep]]
-name = "library-feature-tokio-process"
-resolve = "alone"
-when = "off"
-packages = ["straumr-host"]
-no_default_features = true
-features = ["tokio-process"]
 
 [[lint_sweep]]
 name = "library-feature-tokio-socket"

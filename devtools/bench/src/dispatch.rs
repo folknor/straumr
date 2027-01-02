@@ -33,7 +33,7 @@ pub(crate) fn run(
         #[cfg(target_os = "linux")]
         "server-idle" => crate::server::idle::commands::run(name, args, report, setup),
         "sftp-close" | "sftp-decode" | "sftp-files" | "sftp-idle" | "sftp-list" | "sftp-ops"
-        | "sftp-release" | "sftp-session" | "sftp-transfer" => {
+        | "sftp-release" | "sftp-session" | "sftp-ssh" | "sftp-transfer" => {
             crate::sftp::commands::run(name, args, report, setup)
         }
         "tls-connect" | "tls-idle" | "tls-stream" => {

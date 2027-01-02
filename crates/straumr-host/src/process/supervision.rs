@@ -5,10 +5,8 @@
 //!
 //! A kill is a request. Mostly the process is gone moments later, but one that hangs in a file
 //! system whose server is away can stay for good. Somebody has to wait for its end, or a zombie
-//! is left of it, and whoever started it has better things to do: the runtime of a session can be
-//! gone or driven by nobody, and a lookup has an answer to give. So one thread waits for all of
-//! them. It is started before the first process is, since the likely moment for the system to have
-//! no thread to give is the one at which a session ends. It never ends, and costs no wake-ups
+//! is left of it, and a proxy lookup still has an answer to give. One thread waits for all of them. It is started before the first process is, since the likely moment for the system to have
+//! no thread to give is the one at which a helper times out. It never ends, and costs no wake-ups
 //! while there is nobody to wait for and nothing left to tell.
 //!
 //! That thread never runs an observer or a logger, which could hold up everybody else's end.
@@ -27,8 +25,6 @@ use std::{
 };
 use straumr_base::{Signal, panics::contain, time::Backoff};
 
-/// Role reported on failure to start the process reaper.
-pub const REAPER_ROLE: &str = crate::ThreadRole::Reaper.name();
 const REAPER: NamedThread = NamedThread::new(crate::ThreadRole::Reaper);
 const REPORTER: NamedThread = NamedThread::new(crate::ThreadRole::Report);
 
@@ -54,15 +50,15 @@ type Kept = (Lease, Option<Lease>);
 
 /// What happened to ownership after the request.
 #[derive(Debug)]
-pub enum Disposition {
+enum Disposition {
     Reaped,
     Gone(io::Error),
     HandedOff(Option<io::Error>),
 }
 
-/// How [`Supervised::stop`] went, independent of event delivery.
+/// The reaper records each failed operation before reporting it.
 #[derive(Debug)]
-pub enum Stopped {
+enum Stopped {
     AlreadyExited,
     OwnershipLost(io::Error),
     /// The worker must retry the initial probe before it may signal the child.
@@ -74,7 +70,8 @@ pub enum Stopped {
     },
 }
 impl Stopped {
-    pub fn attempted(&self) -> bool {
+    #[cfg(all(test, feature = "observer"))]
+    fn attempted(&self) -> bool {
         matches!(self, Self::Attempted { .. })
     }
     fn failures(&mut self) -> impl Iterator<Item = (ProcessStopOp, &mut io::Error)> {
@@ -99,7 +96,8 @@ impl Stopped {
             .filter_map(|(op, error)| error.map(|e| (op, e)))
     }
 
-    pub fn first_failure(mut self) -> Option<(ProcessStopOp, io::Error)> {
+    #[cfg(all(test, unix, feature = "observer"))]
+    fn first_failure(mut self) -> Option<(ProcessStopOp, io::Error)> {
         self.failures()
             .next()
             .map(|(op, e)| (op, std::mem::replace(e, io::ErrorKind::Other.into())))
@@ -127,18 +125,12 @@ fn reserve_reaper(
     Ok(Reaper(place))
 }
 
-#[cfg(windows)]
-mod windows_pipe;
-#[cfg(windows)]
-pub use windows_pipe::ProcessStderr;
-
 pub mod output;
 mod supervised;
 pub use supervised::{Cancellation, End, Streams, Supervised, cancellation};
 mod watch;
-pub use watch::{LIVE_POLL_MAX, Next, ProcessEnd, WatchFallback, blocking};
-#[cfg(feature = "tokio-process")]
-pub use watch::{asked, settled};
+use watch::ProcessEnd;
+pub use watch::WatchFallback;
 
 /// Whether a failed wait says that there is no such child any more: somebody else has reaped it,
 /// or the application ignores `SIGCHLD`. Its number can belong to another process by now, which
@@ -330,10 +322,13 @@ mod tests {
             name: "helper",
         }
     }
-    fn session() -> ProcessOwner {
-        static ID: std::sync::LazyLock<straumr_base::ids::SessionId> =
-            std::sync::LazyLock::new(straumr_base::ids::SessionId::next);
-        ProcessOwner::SftpSession(*ID)
+    fn another_helper() -> ProcessOwner {
+        static ID: std::sync::LazyLock<straumr_base::ids::HelperId> =
+            std::sync::LazyLock::new(straumr_base::ids::HelperId::next);
+        ProcessOwner::Helper {
+            number: *ID,
+            name: "other",
+        }
     }
     const PID: crate::process::ProcessId = crate::process::ProcessId(7);
 
@@ -428,7 +423,7 @@ mod tests {
         let script = Script::new(&[GONE]);
         let kills = std::sync::Arc::clone(&script.kills);
         assert!(matches!(
-            desk.stop(script, None, session()),
+            desk.stop(script, None, another_helper()),
             Stopped::OwnershipLost(_)
         ));
         assert_eq!(kills.load(SeqCst), 0);
@@ -530,7 +525,7 @@ mod tests {
                 panic!("the observer");
             }
         });
-        contain(|| drop(DESK.stop(script, None, session())));
+        contain(|| drop(DESK.stop(script, None, another_helper())));
         assert_eq!(HANDED.load(SeqCst), 1);
         assert_eq!(DESK.arrivals.lock().new.len(), 1);
     }
@@ -568,7 +563,7 @@ mod tests {
         let script = Script::new(&[INTERRUPTED, INTERRUPTED, UNKNOWN, UNKNOWN, RUNS, ENDED]);
         let kills = Arc::clone(&script.kills);
         assert!(matches!(
-            desk.stop(script, None, session()),
+            desk.stop(script, None, another_helper()),
             Stopped::Deferred
         ));
         let mut all = std::mem::take(&mut desk.arrivals.lock().new);
@@ -601,7 +596,7 @@ mod tests {
         let script = Script::new(&[INTERRUPTED, INTERRUPTED, INTERRUPTED, GONE]);
         let kills = Arc::clone(&script.kills);
         assert!(matches!(
-            desk.stop(script, None, session()),
+            desk.stop(script, None, another_helper()),
             Stopped::Deferred
         ));
         let mut all = std::mem::take(&mut desk.arrivals.lock().new);
@@ -640,8 +635,8 @@ mod tests {
         };
         let mut all = vec![
             waiting(&[RUNS], helper(), start),
-            waiting(&[RUNS, RUNS, ENDED], session(), start),
-            waiting(&[RUNS], session(), start),
+            waiting(&[RUNS, RUNS, ENDED], another_helper(), start),
+            waiting(&[RUNS], another_helper(), start),
         ];
         assert_eq!(look_at_all(PRODUCTION, &mut all, || start), []);
         // Not before the next look is due.
@@ -654,7 +649,11 @@ mod tests {
         all.push(waiting(&[ENDED], helper(), start));
         assert_eq!(
             look_at_all(PRODUCTION, &mut all, || start + PRODUCTION.warn),
-            [late(helper(), 3), late(session(), 3), late(session(), 3)]
+            [
+                late(helper(), 3),
+                late(another_helper(), 3),
+                late(another_helper(), 3)
+            ]
         );
         let later = start + PRODUCTION.warn + PRODUCTION.ceiling;
         assert_eq!(look_at_all(PRODUCTION, &mut all, || later), []);
@@ -683,9 +682,9 @@ mod tests {
         );
         assert!(all.is_empty());
 
-        all.push(waiting(&[UNKNOWN, ENDED], session(), start));
+        all.push(waiting(&[UNKNOWN, ENDED], another_helper(), start));
         let lost = Event::ProcessStopFailed {
-            owner: session(),
+            owner: another_helper(),
             pid: PID,
             op: ProcessStopOp::Reap,
             kind: io::ErrorKind::PermissionDenied.into(),
@@ -862,7 +861,7 @@ mod tests {
         };
         assert_eq!(DESK.post(Vec::new(), start, |_| unreachable!()), None);
         // The failed probe is retried before the reporter is due.
-        let mut all = vec![waiting(&[UNKNOWN, ENDED], session(), start)];
+        let mut all = vec![waiting(&[UNKNOWN, ENDED], another_helper(), start)];
         let again = start + DESK.policy.reporter_retry;
         let turn = DESK.turn(&mut all, || start, |_| Err(refused()));
         let retry = start + PRODUCTION.first;

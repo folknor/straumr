@@ -1,10 +1,10 @@
 //! The same input delivered whole, at a selected cut and in small pieces.
 //! The first two bytes choose the cut. The rest is interpreted independently
-//! as SFTP packets, an extension payload and lines of ssh diagnostics.
+//! as SFTP packets and an extension payload.
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_sftp::{
-    AttrPatch, ErrorKind, Extension, Extensions, HostKeyPolicy, LimitNegotiation, Limits,
-    LoginMarks, Offset, ReadLength, RemotePath, StatVfs, Status, Violation,
+    AttrPatch, Extension, Extensions, LimitNegotiation, Limits, Offset, ReadLength, RemotePath,
+    StatVfs, Status, Violation,
     proto::{DecodeError, Decoder, Message},
     session::{Answer, Session, SessionError, SessionLimit, calls},
 };
@@ -150,25 +150,6 @@ fn receive<'a>(opening: bool, mut pieces: impl Iterator<Item = &'a [u8]>) -> Rec
     }
 }
 
-// Look for the first numeric ID after the source location. An ID in the
-// message of a different process cannot establish who wrote the line.
-fn carries_pid(line: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return false;
-    };
-    let Some((_, rest)) = text
-        .strip_suffix('\n')
-        .and_then(|s| s.split_once("():"))
-        .and_then(|(_, s)| s.split_once(" ("))
-    else {
-        return false;
-    };
-    rest.split("pid=").skip(1).find_map(|field| {
-        let (digits, _) = field.split_once("): ")?;
-        digits.bytes().all(|b| b.is_ascii_digit()).then_some(digits)
-    }) == Some("73")
-}
-
 fn payload(data: &[u8], marks: &mut Marks) {
     let limits = Limits::decode(data);
     let stat = StatVfs::decode(data);
@@ -245,39 +226,7 @@ fn sftp(input: &[u8], marks: &mut Marks) {
         marks.reached("refusal");
     }
     payload(data, marks);
-
-    // A complete line must contain the bound PID. In particular an unmarked
-    // disconnect alone cannot establish the two-line authentication verdict.
-    let marked = data.split_inclusive(|&byte| byte == b'\n').any(carries_pid);
-    for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
-        let result = straumr_sftp::read_login(straumr_sftp::ProcessId(73), policy, whole.clone());
-        assert_eq!(
-            result,
-            straumr_sftp::read_login(straumr_sftp::ProcessId(73), policy, split.clone())
-        );
-        assert_eq!(
-            result,
-            straumr_sftp::read_login(straumr_sftp::ProcessId(73), policy, small.clone())
-        );
-        let (seen, verdict) = result;
-        if !marked {
-            assert_ne!(seen, LoginMarks::Seen);
-            assert_eq!(verdict, None);
-        }
-        if let Some(kind) = verdict {
-            assert_eq!(seen, LoginMarks::Seen);
-            match kind {
-                ErrorKind::HostKey => marks.reached("host key"),
-                ErrorKind::Authentication => marks.reached("authentication"),
-                _ => panic!("unexpected login verdict"),
-            }
-        }
-    }
 }
-
-const TOO_MANY: &str =
-    "Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures\r\n";
-const END: &str = "packet.c:sshpkt_vfatal():1 (pid=73): Disconnected from 10.0.0.1 port 22\r\n";
 
 fn seeds() -> Vec<Seed> {
     let seed =
@@ -295,35 +244,12 @@ fn seeds() -> Vec<Seed> {
         reply(101, straumr_sftp::RequestId::new(6), &4_u32.to_be_bytes()),
     ]
     .concat();
-    let host =
-        b"sshconnect2.c:verify_host_key_callback():1 (pid=73): Host key verification failed.\r\n";
-    let denied =
-        b"sshconnect2.c:userauth():8 (bin=/bin/ssh, pid=73): u@h: Permission denied (publickey).\n";
     vec![
         seed("advertisement", &version(), &["packet", "version"]),
         seed("out of order", &replies, &["packet", "reply"]),
         seed("partial", &replies[..8], &[]),
         seed("limits", &[0; 32], &["payload", "refusal"]),
         seed("filesystem", &[0; 88], &["payload", "refusal"]),
-        seed("host key", host, &["host key", "refusal"]),
-        seed("denied", denied, &["authentication", "refusal"]),
-        seed(
-            "disconnect",
-            format!("{TOO_MANY}{END}").as_bytes(),
-            &["authentication", "refusal"],
-        ),
-        seed(
-            "other process",
-            format!("{TOO_MANY}{}", END.replace("73", "74")).as_bytes(),
-            &["refusal"],
-        ),
-        seed("unfinished", &denied[..denied.len() - 1], &["refusal"]),
-        seed("first line only", TOO_MANY.as_bytes(), &["refusal"]),
-        seed(
-            "different peer",
-            format!("{TOO_MANY}{}", END.replace("0.1", "0.2")).as_bytes(),
-            &["refusal"],
-        ),
     ]
 }
 
@@ -332,11 +258,6 @@ pub const TARGETS: &[Target] = &[Target {
     run: sftp,
     seeds,
     words: &[
-        b"pid=73): ",
-        b"\r\n",
-        b"debug1: ",
-        TOO_MANY.as_bytes(),
-        END.as_bytes(),
         b"\0\0\0\x05",
         b"\0\0\0\x01",
         b"limits@openssh.com",

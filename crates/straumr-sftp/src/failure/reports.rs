@@ -14,8 +14,8 @@ use straumr_base::ids::SessionId;
 #[cfg(feature = "tokio")]
 use straumr_base::wakers::{CallerWaker, wake_all};
 
+use crate::failure::PipeFailure;
 use crate::locks::ReportsLock;
-use crate::process::PipeFailure;
 
 struct UnderWay {
     /// The session of each report. There are few at any time, in all sessions.
@@ -105,12 +105,6 @@ pub(crate) fn told(session: SessionId) {
     while under_way.reports.contains(&session) {
         under_way = OVER.wait(under_way);
     }
-}
-
-/// Whether a task waits for this session in [`poll_told`].
-#[cfg(all(test, unix, feature = "tokio"))]
-pub(crate) fn awaited(session: SessionId) -> bool {
-    UNDER_WAY.lock().tasks.iter().any(|(of, _)| *of == session)
 }
 
 /// As [`told`], for a task. Only the last one that asked for a session is woken.

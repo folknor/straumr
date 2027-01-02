@@ -7,6 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+straumr-ssh.workspace = true
+straumr-host = { workspace = true, features = ["stream"] }
+straumr-base.workspace = true
+straumr-test-support.workspace = true
 straumr-sftp = { workspace = true, features = ["tokio"] }
 straumr-test-base.workspace = true
 straumr-test-wait = { workspace = true, features = ["tokio"] }

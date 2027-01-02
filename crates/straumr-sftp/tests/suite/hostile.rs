@@ -51,7 +51,7 @@ fn pipe_read_error_keeps_its_subject() {
         }
     }
 
-    let result = straumr_sftp::Sftp::from_io(BrokenReader, io::sink(), None, quick());
+    let result = straumr_sftp::test_peer::blocking(BrokenReader, io::sink(), None, quick());
     let Err(Error::Connect(failure)) = result else {
         panic!("the read failure should stop SFTP startup");
     };
@@ -73,7 +73,7 @@ fn a_reader_that_claims_more_than_the_buffer_holds_is_not_believed() {
         }
     }
 
-    let result = straumr_sftp::Sftp::from_io(Boastful, io::sink(), None, quick());
+    let result = straumr_sftp::test_peer::blocking(Boastful, io::sink(), None, quick());
     let Err(Error::Connect(failure)) = result else {
         panic!("{result:?}");
     };
@@ -437,7 +437,7 @@ fn the_interrupt_is_called_when_the_session_ends() {
         );
         let interrupt = Box::new(move || sender.send(()).unwrap());
         let result =
-            straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
+            straumr_sftp::test_peer::blocking(client_read, client_write, Some(interrupt), options);
         assert!(matches!(result, Err(Error::TimedOut { .. })));
         called.recv_timeout(straumr_test_wait::patience()).unwrap();
         drop(server_read);
@@ -492,7 +492,8 @@ fn a_blocking_session_respects_the_last_byte_offered_to_the_writer() {
             writing.recv().map_err(io::Error::other)
         });
         let interrupt = Box::new(move || drop(release));
-        let mut sftp = straumr_sftp::Sftp::from_io(read, writer, Some(interrupt), quick()).unwrap();
+        let mut sftp =
+            straumr_sftp::test_peer::blocking(read, writer, Some(interrupt), quick()).unwrap();
         let result = sftp.remove_file(RemotePath::new(vec![b'a'; length]).unwrap());
         drop(peer);
         if length == 1 {

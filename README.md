@@ -102,16 +102,7 @@ See the [straumr-ws README](crates/straumr-ws/README.md),
 [ws_client.rs](crates/straumr-ws/examples/ws_client.rs), and
 [async_server.rs](crates/straumr-server/examples/async_server.rs).
 
-**SFTP** - use `straumr-sftp` (runs over the system `ssh` binary; requires
-OpenSSH 8.5+, or 8.7+ for SSH config files and classified errors):
-
-```toml
-# Blocking (default)
-straumr-sftp = "0.0.2"
-
-# Tokio
-straumr-sftp = { version = "0.0.2", features = ["tokio"] }
-```
+**SFTP** uses a connected stream and explicit SSH trust and credentials in this checkout. The published 0.0.2 client still launches ssh.
 
 See the [straumr-sftp README](crates/straumr-sftp/README.md) and
 [sftp_upload.rs](crates/straumr-sftp/examples/sftp_upload.rs).
@@ -153,7 +144,8 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 | [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well with the feature `h2` |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
-| [straumr-sftp](crates/straumr-sftp) | SFTP client over the system `ssh` binary |
+| [straumr-ssh](crates/straumr-ssh) | SSH transport and authenticated SFTP channel |
+| [straumr-sftp](crates/straumr-sftp) | SFTP client over straumr-ssh |
 | [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines shared by the client and server |
 | [straumr-diagnostics](crates/straumr-diagnostics) | Structured events from the networking crates, for an observer or the `log` crate |
 | [straumr-host](crates/straumr-host) | Timers, waits, sockets, DNS, named threads and child supervision |
@@ -217,7 +209,7 @@ Omit `--features FEATURES` when the example has no required features.
 | `pooled_client` | `straumr-http` | `tokio,webpki-roots` | Fetches an optional URL twice with one client pool. |
 | `tls_server` | `straumr-server` | `tls` | Binds to `127.0.0.1:8443` and prints its self-signed certificate to stdout. Redirect stdout to `localhost.pem` and run `curl --cacert localhost.pem --resolve localhost:8443:127.0.0.1 https://localhost:8443/`. |
 | `ws_client` | `straumr-ws` | `dial` | Connects to the running `async_server` and reads an echo. |
-| `sftp_upload` | `straumr-sftp` | None | Takes `HOST USER KNOWN_HOSTS LOCAL REMOTE`, checks the host key, and uploads a local file. |
+| `sftp_upload` | `straumr-sftp` | None | Takes `HOST USER KNOWN_HOSTS KEY LOCAL REMOTE`, checks the host key, and uploads a local file. |
 
 ## License
 

@@ -1,6 +1,6 @@
 //! One caller-driven SFTP channel. Only the wait differs between drivers.
 use crate::client::{Error, Expired};
-use crate::process::{Failure, Subsystem, Wait};
+use crate::failure::{Failure, Subsystem, Wait};
 use crate::session::{Arrival, Link, OutputLog, OutputPosition};
 use crate::settings::SessionTimeout;
 use crate::text::ForeignText;

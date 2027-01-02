@@ -75,7 +75,7 @@ fn a_lost_write_may_have_arrived_and_answers_nothing() {
     let arrival = state.arrival();
     state.lose_write();
     state.writer_has_failed();
-    state.writer_has_gone(false);
+    state.writer_has_gone();
     // The answer to the first is still to come, and counts.
     assert!(!state.has_ended(&mut session.link()));
     assert_eq!(session.delivery(second), Some(Delivery::MaybeSent));
@@ -110,11 +110,7 @@ fn a_failed_writer_ends_the_session_once_the_last_answer_is_here() {
     assert_eq!(session.take_reply(ticket).unwrap(), Some(Ok(())));
     assert!(state.has_ended(&mut session.link()));
     // Nothing that is asked now goes anywhere.
-    state.writer_has_gone(true);
-    assert!(state.end_is_told());
-    assert_eq!(state.flushed(&session.link()), Flushed::Failed);
-    state.writer_has_gone(false);
-    assert!(!state.end_is_told());
+    state.writer_has_gone();
     assert_eq!(state.flushed(&session.link()), Flushed::Failed);
 }
 
@@ -125,7 +121,7 @@ fn what_is_read_after_the_loss_of_the_writer_does_not_revive_it() {
     state.offer(length);
     state.lose_write();
     state.writer_has_failed();
-    state.writer_has_gone(false);
+    state.writer_has_gone();
     assert!(state.has_ended(&mut session.link()));
     let arrival = state.arrival();
     state.append(&[0], arrival);
@@ -144,7 +140,7 @@ fn the_last_output_is_written_before_the_writer_finishes() {
     assert_eq!(state.next_output(&mut batch), Order::Write);
     assert_eq!(state.next_output(&mut batch), Order::Finish);
     assert_eq!(state.flushed(&session.link()), Flushed::Pending);
-    state.writer_has_gone(false);
+    state.writer_has_gone();
     assert_eq!(state.flushed(&session.link()), Flushed::Done);
 }
 

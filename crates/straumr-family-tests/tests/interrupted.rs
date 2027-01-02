@@ -284,15 +284,17 @@ async fn answers(
     }
 }
 
+#[cfg(straumr_sftp_peer)]
 /// One SFTP message with its length in front.
 fn sftp_message(heard: &[u8]) -> Option<usize> {
     let n = 4 + straumr_family_tests::sftp_contract::request_length(*heard.first_chunk()?).unwrap();
     (heard.len() >= n).then_some(n)
 }
 
+#[cfg(straumr_sftp_peer)]
 #[tokio::test]
 async fn sftp_goes_on() {
-    use straumr_sftp::{RemotePath, SessionOptions, proto::kinds, tokio::Sftp};
+    use straumr_sftp::{RemotePath, SessionOptions, proto::kinds};
     let options = |clock: &Arc<HandClock>| SessionOptions {
         clock: Some(clock.handle()),
         ..SessionOptions::default()
@@ -301,7 +303,7 @@ async fn sftp_goes_on() {
     let (near, _far) = tokio::io::duplex(1024);
     let (near, calls) = Cut::all(near);
     let (read, write) = tokio::io::split(near);
-    let opening = Sftp::from_io(read, write, options(&clock));
+    let opening = straumr_sftp::test_peer::tokio(read, write, options(&clock));
     goes_on_until_its_time_is_up("connect", &calls, opening);
 
     let (near, far) = tokio::io::duplex(1024);
@@ -318,7 +320,9 @@ async fn sftp_goes_on() {
         }));
         let (near, calls) = Cut::new(near);
         let (read, write) = tokio::io::split(near);
-        let mut sftp = Sftp::from_io(read, write, options(&clock)).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, options(&clock))
+            .await
+            .unwrap();
         let place = || RemotePath::new("/a").unwrap();
         assert_eq!(
             sftp.stat(place())

@@ -5,7 +5,6 @@ use straumr_host::process::{ProcessOwner, ProcessStopOp};
 use straumr_proxy::model::{ProxyHelperQuery as Query, ProxyPacShortage as Shortage};
 use straumr_server::FailureCause;
 use straumr_server::model::{ServerConnection, ServerPhase, ServerStreak};
-use straumr_sftp::PipeOp;
 use straumr_tls::model::{TlsFailure, TlsVerifierLimit};
 
 // Keep the process-wide logger separate from tests that install an observer.
@@ -53,13 +52,7 @@ fn each_event_level_can_enable_diagnostics() {
         })
     };
     let session = straumr_base::ids::SessionId::next();
-    let pipe = |op| {
-        Event::new(straumr_sftp::telemetry::Event::SftpPipeFailed {
-            session,
-            op,
-            kind: std::io::ErrorKind::BrokenPipe.into(),
-        })
-    };
+    let started = Event::new(straumr_sftp::telemetry::Event::SftpStarted { session });
     let server = Some(straumr_base::ids::ServerId::next());
     let connection = ServerConnection {
         server,
@@ -102,11 +95,14 @@ fn each_event_level_can_enable_diagnostics() {
         })
     };
     for (level, event) in [
-        (log::Level::Debug, pipe(PipeOp::ReadOutput)),
-        (log::Level::Debug, pipe(PipeOp::WriteInput)),
-        (log::Level::Warn, pipe(PipeOp::ReadStderr)),
-        (log::Level::Warn, pipe(PipeOp::WriteDiagnostics)),
-        (log::Level::Warn, pipe(PipeOp::Wait)),
+        (log::Level::Debug, started),
+        (
+            log::Level::Warn,
+            Event::new(straumr_sftp::telemetry::Event::SftpDiagnosticsFailed {
+                session,
+                kind: std::io::ErrorKind::BrokenPipe.into(),
+            }),
+        ),
         (
             log::Level::Warn,
             Event::new(straumr_host::telemetry::Event::ProcessOutlivesKill {
@@ -122,7 +118,10 @@ fn each_event_level_can_enable_diagnostics() {
         (
             log::Level::Warn,
             Event::new(straumr_host::telemetry::Event::ProcessStopFailed {
-                owner: ProcessOwner::SftpSession(session),
+                owner: ProcessOwner::Helper {
+                    number: straumr_base::ids::HelperId::next(),
+                    name: "gsettings",
+                },
                 pid: straumr_host::process::ProcessId(7),
                 op: ProcessStopOp::Kill,
                 kind: std::io::ErrorKind::PermissionDenied.into(),
@@ -140,14 +139,13 @@ fn each_event_level_can_enable_diagnostics() {
             Event::new(straumr_sftp::telemetry::Event::SftpUnsuccessfulExit {
                 session,
                 code: Some(7),
-                signal: None,
             }),
         ),
         (
             log::Level::Warn,
-            Event::new(straumr_sftp::telemetry::Event::SftpWorkerLost {
+            Event::new(straumr_sftp::telemetry::Event::SftpUnsuccessfulExit {
                 session,
-                role: straumr_host::ThreadRole::Intr,
+                code: None,
             }),
         ),
         (log::Level::Warn, failed(Query::GnomeSettings, 8)),
@@ -265,6 +263,8 @@ fn each_event_level_can_enable_diagnostics() {
     let before = ASKED.load(std::sync::atomic::Ordering::SeqCst);
     assert!(enabled_for(Level::Warn));
     assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), before);
-    straumr_diagnostics::dispatch(&pipe(PipeOp::ReadOutput));
+    straumr_diagnostics::dispatch(&Event::new(straumr_sftp::telemetry::Event::SftpStarted {
+        session,
+    }));
     assert_eq!(LOGGER.0.lock().unwrap().take(), Some(log::Level::Debug));
 }

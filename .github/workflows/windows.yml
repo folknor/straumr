@@ -70,20 +70,7 @@ jobs:
             Get-Item "$gitTools\$tool.exe" -ErrorAction Stop | Out-Null
           }
           $gitTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          # Keep Git's MSYS ssh out of the native client tests. The server
-          # runs on pipes for one handshake and needs no listening service.
-          $sshTools = Join-Path $env:SystemRoot 'System32\OpenSSH'
-          if (!(Test-Path "$sshTools\sshd.exe")) {
-            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop
-          }
-          foreach ($tool in 'ssh', 'ssh-keygen', 'sshd') {
-            Get-Item "$sshTools\$tool.exe" -ErrorAction Stop |
-              Tee-Object windows-logs/peers.txt -Append
-          }
-          $sshTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $env:Path = "$sshTools;$gitTools;$env:Path"
-          & "$sshTools\ssh.exe" -V 2>&1 | Tee-Object windows-logs/peers.txt -Append
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:Path = "$gitTools;$env:Path"
           foreach ($peer in 'openssl', 'gzip', 'zstd', 'curl', 'node') {
             (Get-Command "$peer.exe" -ErrorAction Stop).Source |
               Tee-Object windows-logs/peers.txt -Append

@@ -15,7 +15,7 @@ struct Script {
     log: Option<OutputLog>,
     input: VecDeque<&'static [u8]>,
     broken: bool,
-    /// The process takes its time to end.
+    /// The transport takes its time to end.
     lingers: bool,
     failure: Failure,
 }
@@ -124,18 +124,7 @@ impl Transport for Script {
 }
 
 /// Poll an opening once, and drop it if that was not enough.
-fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client>> {
-    if let Some(said) = ssh {
-        let login = crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
-            .bind(crate::process::ProcessId(7));
-
-        let state = crate::locks::KnownLock::new(crate::process::ProcessRecord::new(
-            crate::session::next_id(),
-            crate::process::Stderr::Collect(Some(login)),
-        ));
-        crate::process::record(&state, said, Ok(said.len()));
-        script.failure = state.lock().last_words();
-    }
+fn open(mut script: Script) -> Option<Result<Client>> {
     let options = SessionOptions::default();
     let (attempt, log) = Opening::new(Deadline::Never, options.connect_timeout);
     script.log = Some(log);
@@ -172,7 +161,7 @@ fn a_drop_after_a_known_end_does_not_replace_it() {
             ..Script::default()
         };
         let told = told(|| {
-            let mut client = open(script, None).unwrap().unwrap();
+            let mut client = open(script).unwrap().unwrap();
             client
                 .connection
                 .transport_mut()
@@ -195,25 +184,20 @@ fn a_session_that_is_over_as_it_opens_does_not_begin() {
             broken: true,
             ..Script::default()
         };
-        let told = told(|| assert!(open(script, None).unwrap().is_err()));
+        let told = told(|| assert!(open(script).unwrap().is_err()));
         assert_eq!(told, (false, vec![end]));
     }
 }
 
 #[test]
 fn an_opening_that_is_given_up_has_an_end() {
-    const REFUSAL: &[u8] = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
-    for (broken, ssh, end) in [
-        (false, None, SessionEnd::Dropped),
-        (true, None, SessionEnd::Connect),
-        (true, Some(REFUSAL), SessionEnd::HostKey),
-    ] {
+    for (broken, end) in [(false, SessionEnd::Dropped), (true, SessionEnd::Connect)] {
         let script = Script {
             broken,
             lingers: true,
             ..Script::default()
         };
-        let told = told(|| assert!(open(script, ssh).is_none()));
+        let told = told(|| assert!(open(script).is_none()));
         assert_eq!(told, (false, vec![end]));
     }
 }
@@ -229,7 +213,7 @@ fn invalid_path_ends_the_session_once_as_a_protocol_error() {
         ..Script::default()
     };
     let told = told(|| {
-        let mut client = open(script, None).unwrap().unwrap();
+        let mut client = open(script).unwrap().unwrap();
         let path = RemotePath::new(".").unwrap();
         let operation = client.begin();
         let result =

@@ -168,20 +168,9 @@ impl Attempt {
         }
     }
 
-    /// `greeted` if the server had said its version, which it does only once the login is over.
-    pub(super) fn words(&mut self, failure: Failure, greeted: bool) {
+    pub(super) fn words(&mut self, failure: Failure) {
         match self.state {
-            Life::Login { .. } => {
-                let verdict = failure
-                    .capture()
-                    .and_then(|capture| capture.login.as_ref())
-                    .and_then(|login| login.verdict);
-                self.fail(match (greeted, verdict) {
-                    (false, Some(Verdict::HostKey)) => Error::HostKey(failure),
-                    (false, Some(Verdict::Denied)) => Error::Authentication(failure),
-                    _ => Error::Connect(failure),
-                });
-            }
+            Life::Login { .. } => self.fail(Error::Connect(failure)),
             Life::Expired { limit, .. } => self.fail(limit.error(failure)),
             Life::Over(End::Waiting(_)) => {
                 self.state = Life::Over(End::Pending(Error::Closed(failure)));
@@ -247,25 +236,6 @@ fn end_reason(error: &Error) -> SessionEnd {
     }
 }
 
-/// Replay marked stderr through the same reader as an isolated connection.
-/// Used by the workspace conformance tests.
-#[doc(hidden)]
-pub fn read_login<'a>(
-    pid: straumr_host::process::ProcessId,
-    keys: crate::ssh::HostKeyPolicy,
-    parts: impl IntoIterator<Item = &'a [u8]>,
-) -> (crate::ssh::LoginMarks, Option<ErrorKind>) {
-    let mut login = crate::ssh::login::Plan::marked(keys).bind(pid);
-    for part in parts {
-        drop(login.read(part));
-    }
-    let kind = login.verdict().map(|verdict| match verdict {
-        Verdict::HostKey => ErrorKind::HostKey,
-        Verdict::Denied => ErrorKind::Authentication,
-    });
-    (login.marks(), kind)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,7 +257,7 @@ mod tests {
             let mut life = Attempt::new(Deadline::Never, options.connect_timeout);
             life.start(options.idle_timeout, Progress::default());
             life.wait(Deadline::Never);
-            life.words(Failure::of(life.id()), true);
+            life.words(Failure::of(life.id()));
             drop(
                 life.fault()
                     .within(Frame::Unsettled(DroppedChanges::default())),

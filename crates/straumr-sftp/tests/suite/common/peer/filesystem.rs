@@ -26,7 +26,7 @@ pub fn blocking(options: SessionOptions) -> (Peer, Sftp) {
 
 pub fn interruptible(options: SessionOptions, stop: Arc<AtomicBool>) -> (Peer, Sftp) {
     let (peer, read, write) = served::play(move |r, w| serve(r, w, &stop));
-    let client = Sftp::from_io(read, write, None, options).unwrap();
+    let client = straumr_sftp::test_peer::blocking(read, write, None, options).unwrap();
     (peer, client)
 }
 
@@ -38,7 +38,7 @@ pub fn pipes() -> (Peer, tokio::io::DuplexStream, tokio::io::DuplexStream) {
 #[cfg(feature = "tokio")]
 pub async fn asynchronous(options: SessionOptions) -> (Peer, straumr_sftp::tokio::Sftp) {
     let (peer, read, write) = pipes();
-    let client = straumr_sftp::tokio::Sftp::from_io(read, write, options)
+    let client = straumr_sftp::test_peer::tokio(read, write, options)
         .await
         .unwrap();
     (peer, client)

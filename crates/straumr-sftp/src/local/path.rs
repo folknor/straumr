@@ -1,4 +1,4 @@
-//! What a local path means, for the files of transfers and of the SSH settings alike.
+//! What a local path means for transfers.
 //!
 //! [`bind`] is the only place that makes a [`LocalPath`], and every use of a local file asks
 //! for one, so there is no second reading of a name.
@@ -61,7 +61,7 @@ impl Anchor {
         Ok(Self(path.to_owned()))
     }
 
-    // A reusable SSH template can have been prepared in an entirely different directory than
+    // A base path can have been prepared in an entirely different directory than
     // the one in which a transfer names its file, so each asks for itself.
     #[expect(
         clippy::disallowed_methods,

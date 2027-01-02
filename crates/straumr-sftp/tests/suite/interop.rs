@@ -5,9 +5,6 @@ use crate::common;
 use std::fs;
 use std::io::{self, Read};
 
-use std::process::Command;
-use std::time::{Duration, Instant};
-
 use common::{Peer, Scratch, filesystem, pattern, quick};
 use std::sync::{
     Arc,
@@ -267,75 +264,6 @@ fn a_download_does_not_resume_onto_another_version() {
 fn a_refused_download_leaves_the_local_file_alone() {
     let (_peer, mut sftp) = connect();
     straumr_test_sftp::blocking::a_refused_download_leaves_the_local_file_alone(&mut sftp);
-}
-
-#[test]
-fn a_killed_server_reports_its_signal() {
-    let command = common::process("take 1 >/dev/null; kill -9 $$", std::path::Path::new("."));
-    let mut sftp = Sftp::from_command(command, quick()).unwrap();
-    let error = sftp.stat(common::remote("/a")).unwrap_err();
-    assert!(
-        matches!(&error, Error::Closed(f) if f.signal() == Some(straumr_sftp::SignalNumber::new(9))),
-        "{error}"
-    );
-}
-
-#[test]
-fn processes_that_hang_fail_or_talk_are_handled() {
-    let scratch = Scratch::new();
-    let start = |script: &str, connect: u64| {
-        let mut command = straumr_test_base::HostTool::Sh.command();
-        command.args(["-c", script, "sh"]).arg(scratch.path(""));
-        let options = SessionOptions {
-            connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(connect))
-                .unwrap(),
-            ..quick()
-        };
-        let started = Instant::now();
-        let error = Sftp::from_command(command, options).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(3), "{script}");
-        error
-    };
-    assert!(matches!(
-        start("exec sleep 30", 200),
-        Error::TimedOut { .. }
-    ));
-    // A child that outlives the killed process and holds its pipes, for as long as this test
-    // has its directory.
-    assert!(matches!(
-        start(
-            "(n=0; while [ -e \"$1\" ] && [ $n -lt 400 ]; do sleep 0.02; n=$((n+1)); done) & wait",
-            200
-        ),
-        Error::TimedOut { .. }
-    ));
-    // Far more than is kept, and more than a pipe holds.
-    match start(
-        "head -c 500000 /dev/zero | tr '\\0' x >&2; echo >&2; echo end >&2",
-        5000,
-    ) {
-        Error::Connect(failure) => assert_eq!(failure.message(), "end"),
-        error => panic!("{error}"),
-    }
-    let scratch = Scratch::new();
-    let missing = Sftp::from_command(Command::new(scratch.path("missing-ssh")), quick());
-    assert!(matches!(missing, Err(Error::Spawn { .. })));
-}
-
-/// The thread that reads it must not stay for as long as the descendant does.
-#[test]
-fn inherited_stdout_is_let_go_when_the_session_ends() {
-    let scratch = Scratch::new();
-    let marker = scratch.path("stdout-probe");
-    let command = common::inherited_pipe_command(&marker, 1);
-    let options = SessionOptions {
-        connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(100)).unwrap(),
-        ..quick()
-    };
-    // The process is gone at once. Whether the opening message still went out
-    // decides which error this is.
-    drop(Sftp::from_command(command, options).unwrap_err());
-    common::probe(&marker);
 }
 
 #[test]

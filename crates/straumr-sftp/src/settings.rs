@@ -1,7 +1,7 @@
 //! The settings of a session.
 
 mod invalid;
-pub use invalid::{InvalidConfig, RequiredBy, Setting, SettingFault};
+pub use invalid::{InvalidConfig, Setting, SettingFault};
 
 use std::time::Duration;
 
@@ -18,10 +18,6 @@ use crate::session::LimitNegotiation;
 /// It cannot be turned off, unlike the deadline that `set_deadline` gives a whole session,
 /// which [`Timeout::Off`](straumr_base::time::Timeout::Off) removes. Each of these is the
 /// budget of one wait for the other side of the protocol, and such a wait has to end by itself:
-/// a server that says nothing is not told apart from one that is gone. `ssh` is given
-/// [`SessionOptions::connect_timeout`] in seconds, too. The deadline is a cap over those that
-/// it can shorten. Neither ends a wait for something else: for a local reader or writer that
-/// blocks, for the observer of the diagnostics, or on a clock that stands still.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionTimeout(Duration);
 
@@ -45,21 +41,6 @@ impl SessionTimeout {
     }
 }
 
-/// A nonzero SSH port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Port(std::num::NonZeroU16);
-impl Port {
-    /// Reject port zero at construction.
-    pub fn new(value: u16) -> Result<Self, InvalidConfig> {
-        std::num::NonZeroU16::new(value)
-            .map(Self)
-            .ok_or_else(|| InvalidConfig::new(Setting::Port, SettingFault::OutOfRange))
-    }
-    /// The port number.
-    pub fn get(self) -> u16 {
-        self.0.get()
-    }
-}
 macro_rules! transfer_setting {
     ($name:ident, $number:ty, $max:expr) => {
         /// Validated transfer setting for [`SessionOptions`].
@@ -134,18 +115,13 @@ pub struct SessionOptions {
     /// A blocking session needs a clock whose sleeps end while its thread waits.
     /// That of a Tokio runtime does so only if another thread runs the runtime.
     ///
-    /// `ssh` uses real time for its network timeout derived from `connect_timeout`.
     /// A blocking reader or writer cannot be interrupted by this clock.
-    /// Tokio uses runtime timers to poll for child exit on every platform
-    /// and to retry stderr reads on Windows. Pausing runtime time can delay
-    /// those polls even while the session clock advances.
     pub clock: Option<straumr_base::Shared<dyn Clock>>,
     /// Where the random part of a temporary name comes from, for an atomic upload.
     /// Defaults to the system's [`straumr_base::entropy::OsRng`].
     pub entropy: straumr_base::entropy::SharedEntropy,
     /// Time allowed from the call until the session can be used. It covers
-    /// the network connection, the key exchange and the login. Starting the
-    /// process counts too but cannot be interrupted. Must be positive and at
+    /// SSH setup, login, subsystem startup and SFTP negotiation. Must be positive and at
     /// most one day.
     /// Defaults to 30 seconds.
     pub connect_timeout: SessionTimeout,
@@ -160,8 +136,6 @@ pub struct SessionOptions {
     /// Defaults to 5 seconds.
     pub shutdown_timeout: SessionTimeout,
     /// During SSH shutdown this caps the wait after channel EOF.
-    /// Time allowed to collect process status and stderr after a pipe closes. Of
-    /// stderr that went to a file of yours there is nothing to collect.
     /// Defaults to 2 seconds.
     pub last_words_timeout: SessionTimeout,
     /// Bytes per read and write request.

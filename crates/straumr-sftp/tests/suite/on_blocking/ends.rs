@@ -77,7 +77,8 @@ fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
             flushing,
             released,
         };
-        let mut sftp = straumr_sftp::Sftp::from_io(read, writer, Some(interrupt), quick()).unwrap();
+        let mut sftp =
+            straumr_sftp::test_peer::blocking(read, writer, Some(interrupt), quick()).unwrap();
         in_flush.recv().unwrap();
         let _releases = common::Peer::start(move || {
             #[expect(
@@ -130,7 +131,8 @@ fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
         server
     });
     let mut sftp =
-        straumr_sftp::Sftp::from_io(read, Written(Some(first), failing), None, quick()).unwrap();
+        straumr_sftp::test_peer::blocking(read, Written(Some(first), failing), None, quick())
+            .unwrap();
     sftp.remove_file(remote("/a")).unwrap();
     let _server = answer.join().unwrap();
     let result = sftp.close();
@@ -178,7 +180,7 @@ fn a_blocking_session_is_not_usable_behind_a_known_end() {
         }
     }
     let (read, server) = io::pipe().unwrap();
-    let result = straumr_sftp::Sftp::from_io(
+    let result = straumr_sftp::test_peer::blocking(
         TellsEnd(read, reader),
         Opening(Some(server), gone),
         None,
@@ -286,7 +288,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
         gone: writer_gone,
     };
     let reader = TellsEnd(reader, reader_gone);
-    let mut sftp = straumr_sftp::Sftp::from_io(reader, writer, None, options).unwrap();
+    let mut sftp = straumr_sftp::test_peer::blocking(reader, writer, None, options).unwrap();
     let file = sftp
         .open(remote("/a"), OpenOptions::write(), &AttrPatch::default())
         .unwrap();

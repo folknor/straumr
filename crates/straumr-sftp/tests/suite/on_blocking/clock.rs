@@ -9,10 +9,8 @@ use std::time::{Duration, Instant};
 use common::{
     Driver, HandClock, Served, attrs, expect_request, on, quick, remote, scripted, silent, version,
 };
-#[cfg(unix)]
-use common::{HANGS_UP, NEVER_SPEAKS, STAYS, process, shell};
 use straumr_sftp::{
-    Clock, Error, SessionOptions, SessionTimeout, Sftp, Sleep, TimeoutKind, UploadCheckpoint,
+    Clock, Error, SessionOptions, SessionTimeout, Sleep, TimeoutKind, UploadCheckpoint,
     UploadOptions,
 };
 
@@ -197,7 +195,7 @@ fn a_blocking_wait_is_judged_again_before_what_woke_it_counts() {
         first: true,
     };
     let write = WhileWaiting(Arc::clone(&clock), writes);
-    let mut sftp = Sftp::from_io(read, write, None, on(&clock)).unwrap();
+    let mut sftp = straumr_sftp::test_peer::blocking(read, write, None, on(&clock)).unwrap();
     sftp.set_deadline(SECOND);
     let error = sftp.stat(remote("/a")).unwrap_err();
     assert!(
@@ -326,7 +324,7 @@ fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
         let (client_read, server_write) = io::pipe().unwrap();
         let (release, stuck) = mpsc::channel();
         let interrupt = Box::new(move || drop(release));
-        let sftp = Sftp::from_io(
+        let sftp = straumr_sftp::test_peer::blocking(
             client_read,
             Stuck(stuck, server_write),
             Some(interrupt),
@@ -342,66 +340,5 @@ fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
         assert_eq!((clock.time() - begun).unwrap(), quick().idle_timeout.get());
         assert!(started.elapsed() < 30 * SECOND);
         assert_eq!(clock.pending().len(), 0);
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn a_moved_clock_ends_the_wait_for_a_process() {
-    straumr_test_wait::watched(straumr_test_wait::patience(), || {
-        let dir = common::Scratch::new();
-        let marker = dir.path("marker");
-        let started = Instant::now();
-        // It ignores the end of its input. The time runs out only after that.
-        let clock = HandClock::new();
-        let sftp = Sftp::from_command(process(STAYS, &marker), on(&clock)).unwrap();
-        let begun = clock.time();
-        let input_ended = marker.clone();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().shutdown_timeout.get()),
-            move || input_ended.exists(),
-        );
-        sftp.close().unwrap();
-        assert!(marker.exists());
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().shutdown_timeout.get()
-        );
-
-        // It closes its output and stays, so its last words do not end.
-        let clock = HandClock::new();
-        let command = process(HANGS_UP, &marker);
-        let mut sftp = Sftp::from_command(command, on(&clock)).unwrap();
-        let begun = clock.time();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
-            || true,
-        );
-        let error = sftp.stat(remote("/a")).unwrap_err();
-        assert!(matches!(error, Error::Closed(_)), "{error}");
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().last_words_timeout.get()
-        );
-        assert_eq!(clock.pending().len(), 0);
-
-        // The same while connecting.
-        let clock = HandClock::new();
-        let begun = clock.time();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
-            || true,
-        );
-        let error = Sftp::from_command(shell(NEVER_SPEAKS, &marker), on(&clock)).unwrap_err();
-        assert!(
-            matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
-            "{error}"
-        );
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().last_words_timeout.get()
-        );
-        assert_eq!(clock.pending().len(), 0);
-        assert!(started.elapsed() < 20 * SECOND);
     });
 }

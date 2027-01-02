@@ -5,10 +5,13 @@ use std::{fmt, io};
 use straumr_base::entropy::EntropyError;
 
 use super::ledger::{DroppedChanges, DroppedCounts, Mutation};
+#[cfg(any(test, straumr_sftp_peer))]
 use crate::cause::IoCause;
+use crate::failure::Failure;
+#[cfg(any(test, straumr_sftp_peer))]
+use crate::failure::LaunchError;
 use crate::local::{LocalFault, LocalOp, LocalPathFault};
 use crate::model::{PathFault, RemotePath, StatusCode, TimeoutKind};
-use crate::process::{Failure, LaunchError};
 use crate::proto::{Extension, Op, Violation};
 use crate::session::{Misuse, SessionError, SessionLimit};
 use crate::settings::InvalidConfig;
@@ -251,35 +254,17 @@ pub enum Error {
     RandomUnavailable(EntropyError),
     /// The entropy source generated the destination itself as the temporary name.
     TemporaryNameCollision,
-    /// Starting the configured process failed. Which
-    /// program that was is left out, as is every value in [`InvalidConfig`].
-    Spawn {
-        /// Attempt that failed, when launched for a session.
-        session: Option<straumr_base::ids::SessionId>,
-        /// Whether the crate chose the default SSH program.
-        program_choice: crate::ssh::ProgramChoice,
-        /// What the system said.
-        source: IoCause,
-    },
-    /// Setting up driver pipes failed. If the child had started, the driver
-    /// requested that it be killed.
-    Pipes {
-        /// Attempt that failed, when launched for a session.
-        session: Option<straumr_base::ids::SessionId>,
-        /// Setup step and stream involved.
-        stage: crate::process::PipeStage,
-        /// What the system said.
-        source: IoCause,
-    },
-    /// All places for child processes or blocking workers are in use.
+    #[cfg(any(test, straumr_sftp_peer))]
+    /// All places for blocking workers are in use.
     WorkerCapacity {
-        /// The role that needed a place. The reaper holds one per child.
+        /// The role that needed a place.
         role: straumr_host::ThreadRole,
         /// Number of places in the shared pool.
         limit: crate::model::WorkerLimit,
         /// The attempt that needed the place.
         session: Option<straumr_base::ids::SessionId>,
     },
+    #[cfg(any(test, straumr_sftp_peer))]
     /// A named SFTP driver thread could not be started.
     WorkerSpawn {
         /// Attempt that failed, when launched for a session.
@@ -291,27 +276,9 @@ pub enum Error {
     },
     /// No SFTP session could be set up.
     Connect(Failure),
-    /// `ssh` refused the server's host key.
-    ///
-    /// This and [`Error::Authentication`] are read from standard error of `ssh`,
-    /// where others write too. Each needs a line that the `ssh` started here has marked
-    /// with its process ID, and none counts once `ssh` was seen to say that the login
-    /// succeeded. So neither is about a jump host: a refusal there is
-    /// [`Error::Connect`], with its text. A guessed ID can still deceive, so tell the
-    /// user, but trust no other key because of it.
-    ///
-    /// When OpenSSH omits its process ID, both failures are
-    /// [`Error::Connect`]. [`SshConfig::program`](crate::SshConfig::program) names other
-    /// cases.
+    /// SSH refused the server's host key.
     HostKey(Failure),
-    /// The login failed: the server refused the credentials, or `ssh` could not use
-    /// them, such as an encrypted key without its passphrase.
-    ///
-    /// The words for too many attempts are read from an unmarked line, if the marked one
-    /// behind it says that the same peer ended the connection.
-    ///
-    /// The server can say that there were too many failures before `ssh` has checked its
-    /// host key, so this alone does not show that a password is wrong.
+    /// SSH could not authenticate the requested user.
     Authentication(Failure),
     /// A time limit expired.
     TimedOut {
@@ -521,18 +488,13 @@ impl Error {
             | Self::Authentication(f)
             | Self::TimedOut { failure: f, .. }
             | Self::Closed(f) => (f.session(), f.cause()),
-            Self::Protocol { session, .. } | Self::WorkerCapacity { session, .. } => {
-                (*session, None)
-            }
+            Self::Protocol { session, .. } => (*session, None),
+            #[cfg(any(test, straumr_sftp_peer))]
+            Self::WorkerCapacity { session, .. } => (*session, None),
             Self::InvalidConfig(e) => (None, e.source()),
             Self::InvalidLocalPath(LocalPathFault::Unresolved(source)) => (None, Some(&**source)),
+            #[cfg(any(test, straumr_sftp_peer))]
             Self::WorkerSpawn {
-                session, source, ..
-            }
-            | Self::Spawn {
-                session, source, ..
-            }
-            | Self::Pipes {
                 session, source, ..
             } => (*session, Some(&**source)),
             Self::DirectoryCheck { source, .. }
@@ -570,11 +532,11 @@ impl Error {
     /// Say whose this is, if that was not known where it was made.
     pub(crate) fn in_session(mut self, id: straumr_base::ids::SessionId) -> Self {
         match &mut self {
-            Self::Protocol { session, .. }
-            | Self::WorkerCapacity { session, .. }
-            | Self::WorkerSpawn { session, .. }
-            | Self::Spawn { session, .. }
-            | Self::Pipes { session, .. } => {
+            Self::Protocol { session, .. } => {
+                session.get_or_insert(id);
+            }
+            #[cfg(any(test, straumr_sftp_peer))]
+            Self::WorkerCapacity { session, .. } | Self::WorkerSpawn { session, .. } => {
                 session.get_or_insert(id);
             }
             Self::InvalidConfig(..)
@@ -636,27 +598,15 @@ impl fmt::Display for Error {
             }
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
             Error::InvalidLocalPath(text) => write!(f, "invalid local path: {text}"),
-            Error::WorkerCapacity { role, limit, .. } => {
-                let pool = if *role == straumr_host::ThreadRole::Reaper {
-                    "child process"
-                } else {
-                    "blocking worker"
-                };
-                write!(f, "all {limit} {pool} places in use")
+            #[cfg(any(test, straumr_sftp_peer))]
+            Error::WorkerCapacity { limit, .. } => {
+                write!(f, "all {limit} blocking worker places in use")
             }
+            #[cfg(any(test, straumr_sftp_peer))]
             Error::WorkerSpawn { role, .. } => write!(f, "cannot start the {} thread", role.name()),
             Error::ForeignHandle => f.write_str("the handle was not opened by this session"),
             Error::CheckpointMismatch => f.write_str("the checkpoint does not fit this transfer"),
             Error::Internal(text) => write!(f, "internal SFTP error: {text}"),
-            Error::Pipes { stage, .. } => write!(f, "cannot set up the SFTP pipes ({stage:?})"),
-            Error::Spawn { program_choice, .. } => {
-                let program = if *program_choice == crate::ssh::ProgramChoice::DefaultSsh {
-                    "default SSH"
-                } else {
-                    "configured SFTP"
-                };
-                write!(f, "cannot start the {program} process")
-            }
             Error::Connect(failure) => write!(f, "cannot open an SFTP session: {failure}"),
             Error::HostKey(failure) => write!(f, "host key verification failed: {failure}"),
             Error::Authentication(failure) => write!(f, "authentication failed: {failure}"),
@@ -778,7 +728,7 @@ impl fmt::Display for Error {
     }
 }
 
-// quotes: the paths of the caller, and what the server and `ssh` said.
+// quotes: the paths of the caller, and what the server said.
 impl std::error::Error for Error
 where
     Self: Send + Sync + 'static,
@@ -789,7 +739,7 @@ where
 }
 
 /// No kind here makes whoever gets it repeat the call by itself, which could do
-/// something twice or go on for ever: what is not known, and why `ssh` got no
+/// something twice or go on for ever: what is not known, and why SSH got no
 /// session, are `Other`, and so is a local `Interrupted` or `WouldBlock`. A
 /// `TimedOut` has ended the session or prevented it from opening.
 impl From<Error> for io::Error {
@@ -803,10 +753,10 @@ impl From<Error> for io::Error {
             | Error::InvalidLocalPath(_)
             | Error::ForeignHandle
             | Error::CheckpointMismatch => io::ErrorKind::InvalidInput,
+            #[cfg(any(test, straumr_sftp_peer))]
             Error::WorkerCapacity { .. } => io::ErrorKind::QuotaExceeded,
-            Error::WorkerSpawn { source, .. }
-            | Error::Spawn { source, .. }
-            | Error::Pipes { source, .. } => straumr_host::stream::lasting(source.kind()),
+            #[cfg(any(test, straumr_sftp_peer))]
+            Error::WorkerSpawn { source, .. } => straumr_host::stream::lasting(source.kind()),
             Error::Local { source, .. } | Error::LocalFile { source, .. } => {
                 straumr_host::stream::lasting(source.kind())
             }
@@ -856,23 +806,11 @@ impl From<InvalidConfig> for Error {
     }
 }
 
+#[cfg(any(test, straumr_sftp_peer))]
 impl From<LaunchError> for Error {
     fn from(error: LaunchError) -> Self {
         let session = None;
         match error {
-            LaunchError::Spawn {
-                program_choice,
-                source,
-            } => Self::Spawn {
-                session,
-                program_choice,
-                source,
-            },
-            LaunchError::Pipes { stage, source } => Self::Pipes {
-                session,
-                stage,
-                source,
-            },
             LaunchError::Capacity { role, limit } => Self::WorkerCapacity {
                 role,
                 limit,
@@ -994,17 +932,17 @@ impl Fault {
 pub(crate) type Res<T> = std::result::Result<T, Fault>;
 
 macro_rules! categories {
-    ($($variant:ident),* $(,)?) => {
+    ($( $(#[$attr:meta])* $variant:ident),* $(,)?) => {
         /// Classification without private details.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[non_exhaustive]
         pub enum ErrorKind {
-            $(#[doc=concat!("See [`Error::",stringify!($variant),"`].")] $variant,)*
+            $( $(#[$attr])* #[doc=concat!("See [`Error::",stringify!($variant),"`].")] $variant,)*
         }
         impl Error {
             /// Category of the outer error.
             pub fn kind(&self) -> ErrorKind {
-                match self { $(Self::$variant { .. } => ErrorKind::$variant,)* }
+                match self { $( $(#[$attr])* Self::$variant { .. } => ErrorKind::$variant,)* }
             }
         }
     };
@@ -1019,10 +957,10 @@ categories! {
     Internal,
     RandomUnavailable,
     TemporaryNameCollision,
-    Spawn,
-    Pipes,
-    WorkerCapacity,
-    WorkerSpawn,
+#[cfg(any(test, straumr_sftp_peer))]
+WorkerCapacity,
+#[cfg(any(test, straumr_sftp_peer))]
+WorkerSpawn,
     Connect,
     HostKey,
     Authentication,

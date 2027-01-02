@@ -4,9 +4,6 @@ use crate::common;
 
 mod closes;
 mod pipes;
-// Checks the process wait as well as the portable download case.
-#[cfg(unix)]
-mod process;
 mod publication;
 mod transfers;
 
@@ -413,7 +410,7 @@ fn a_session_that_ends_with_its_first_answer_is_not_connected() {
             // The client hangs up.
             common::until_gone(&mut server).await
         });
-        let result = Sftp::from_io(read, write, quick()).await;
+        let result = straumr_sftp::test_peer::tokio(read, write, quick()).await;
         assert!(broken(result));
     });
 }

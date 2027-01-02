@@ -1352,24 +1352,21 @@ crate::cpu::observed::kernel_suite! {
             (["real-clock-wait"], real),
             (["sftp-test-spawn-owner"], spawns),
             (["sftp-layer-proto"], [
-                ("use crate::session::SessionId;", 1), ("error: crate::client::Error,", 1), ("use super::settings::Port;", 1),
+                ("use crate::session::SessionId;", 1), ("error: crate::client::Error,", 1), ("use super::settings::SessionOptions;", 1),
                 ("use super::super::transport::Output;", 1), ("use crate::{model, Error};", 1), ("use crate::*;", 1),
                 ("use crate::RemotePath;", 1), ("use crate::model::RemotePath;", 0), ("use super::{Op, StatusCode};", 0),
                 ("use crate::limits::MAX_PACKET;", 0), ("use crate::text::Hidden;", 0), ("let sessions = 1;", 0),
             ]),
             (["sftp-layer-session"], [
-                ("use crate::settings::SessionOptions;", 1), ("use crate::locks::KnownLock;", 1),
+                ("use crate::settings::SessionOptions;", 1), ("use crate::locks::DroppedLock;", 1),
                 ("use crate::session::Arrival;", 0), ("use crate::proto::Op;", 0), ("crate::telemetry::Event::A", 0),
             ]),
             (["sftp-layer-local"], [
-                ("use crate::ssh::SshConfig;", 1), ("use crate::client::Error;", 1), ("use crate::Error;", 1),
+                ("use crate::failure::Failure;", 1), ("use crate::client::Error;", 1), ("use crate::Error;", 1),
                 ("use crate::session::LimitNegotiation;", 0), ("use crate::local::LocalFault;", 0),
             ]),
-            (["sftp-layer-ssh"], [
-                ("use crate::process::Failure;", 1), ("use crate::driver::tokio::Sftp;", 1), ("use crate::settings::Port;", 0),
-            ]),
-            (["sftp-layer-process"], [
-                ("use crate::client::Error;", 1), ("use crate::driver::Launch;", 1), ("use crate::ssh::login::Plan;", 0),
+            (["sftp-layer-failure"], [
+                ("use crate::client::Error;", 1), ("use crate::driver::blocking;", 1), ("use crate::failure::Subsystem;", 0),
                 ("use crate::transport::Output;", 0),
             ]),
             (["tls-layer-registry"], [

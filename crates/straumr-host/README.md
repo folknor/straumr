@@ -103,15 +103,11 @@ thread is parked, and says so as a `SelfDriven`.
   write that waits for room finds out that there will never be any, also without a timeout,
   which Linux tells nobody.
 - `async-io-socket` enables `socket` and adds the same for the reactor of async-io, `socket::async_io::UnixStream`.
-- `process` enables `failure` and shared child supervision for SFTP and proxy discovery, including
+- `process` enables `failure` and child supervision for proxy discovery, including
   Unix error handling and Linux process descriptors through `rustix`.
   Reserve a reaper before spawning. The returned `Supervised` owns cleanup
   even on setup failure. It remembers an exit, lost ownership or a wait
   error, and never signals a child known to have exited or been reaped.
-  The two crates share the child limit and the reaper thread.
-- `tokio-process` enables `process` and `tokio` and adds asynchronous output draining and exit notification. Linux
-  uses a process descriptor when available. The Unix fallback listens for
-  child signals alongside a timer. Other platforms use the timer alone.
 - `observer` enables the shared straumr observer and the supervision tests
   that require event delivery.
 

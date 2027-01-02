@@ -56,7 +56,8 @@ So do not be timid:
 | `crates/straumr-http` | HTTP/1.1 client with HTTP/2 (`h2` by default) |
 | `crates/straumr-http-core` | Shared HTTP grammar and sans-IO engines for HTTP/1.1 and optional HTTP/2 (`h2`) |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
-| `crates/straumr-sftp` | SFTP client over the system `ssh` |
+| `crates/straumr-ssh` | SSH client for a single authenticated SFTP subsystem |
+| `crates/straumr-sftp` | SFTP client over straumr-ssh |
 | `crates/straumr-base` | What every crate shares and has once: what `Debug` shows of a foreign error, the printing of an error with its causes, what becomes of a panic that is stopped, locks that a panic does not poison and the check of the order in which they are taken, limits that never wait, the numbers that connect events and errors, the wiping of memory, operating system randomness, Base64, the calendar, clock traits, readings, deadlines and timeouts (`Timeout::Off` disables one), and the Core Foundation bindings of macOS |
 | `crates/straumr-diagnostics` | Common view and delivery of each crate's own structured reports to an observer or the application logger |
 | `crates/straumr-host` | System and Tokio clocks, timers, waits, sockets and TCP options, DNS, named threads, process supervision and reaping |

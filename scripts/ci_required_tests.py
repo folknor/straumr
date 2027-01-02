@@ -42,10 +42,6 @@ EVERYWHERE = [
     "straumr-dial::keepalive a_dialled_socket_has_the_keepalive_asked_for",
     "straumr-dial::keepalive a_dialled_socket_has_the_keepalive_asked_for_on_tokio",
     "straumr-server::keepalive an_accepted_socket_has_the_keepalive_asked_for",
-    "straumr-family-tests::sftp_process a_process_that_fails_says_why",
-    "straumr-family-tests::sftp_process a_process_that_never_stops_writing_is_given_up_on_time",
-    "straumr-family-tests::sftp_process stderr_is_let_go_while_a_descendant_holds_it",
-    "straumr-family-tests::sftp_process stderr_is_let_go_while_a_descendant_holds_it_on_tokio",
     # What the probe runs as well, here in the crate as it is published.
     "straumr-tls::probe a_client_whose_own_key_fails_shows_no_certificate",
     "straumr-tls::probe full_records_arrive_in_both_versions",
@@ -76,7 +72,6 @@ REQUIRED = {
         "straumr-tls::system http::system_ureq_hostname_exemption",
         # epoll here.
         "straumr-server blocking::park::tests::backends::native_backend",
-        "straumr-sftp::suite openssh::a_key_opens_a_working_session",
     ],
     "darwin": EVERYWHERE + PEERS + VERIFIERS + [
         "straumr-pki system::macos::decision::tests::trust_settings_stop_at_the_first_decisive_domain",
@@ -94,8 +89,6 @@ REQUIRED = {
         "straumr-server blocking::park::tests::parks_expires_notifies_and_stops",
     ],
     "win32": EVERYWHERE + VERIFIERS + [
-        "straumr-sftp::suite windows_openssh::closed_proxy_is_a_connection_failure",
-        "straumr-sftp::suite windows_openssh::unknown_host_key_is_refused",
         "straumr-pki system::tests::on_windows::system_many_checks",
         "straumr-pki system::tests::on_windows::system_verification_time",
         # Nothing but the permissions of Windows can say who may read the file.

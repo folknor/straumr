@@ -1845,6 +1845,21 @@ pub(super) fn read(
                 "close_ms_mean",
             ]
         }
+        "sftp-ssh" => {
+            plan.read(
+                "driver",
+                Domain::Choice(&["blocking", "tokio-current"]),
+                false,
+            )?;
+            plan.read(
+                "arm",
+                Domain::Choice(&["setup", "upload", "idle", "close", "stall"]),
+                false,
+            )?;
+            plan.read("sessions", Domain::Integer(1, 128, Unit::Count), false)?;
+            args.only(&["driver", "arm", "sessions"])?;
+            &["window_ms", "sessions", "sessions_done", "bytes"]
+        }
         "sftp-transfer" => {
             plan.read(
                 "driver",

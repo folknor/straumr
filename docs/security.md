@@ -66,10 +66,7 @@ limits.
   authentication, and PAC evaluation (native on Windows/macOS, opt-in portable interpreter
   elsewhere).
 - **`straumr-sftp`:** SFTP version 3 client. `over_ssh` authenticates the named
-  server through `straumr-ssh` on a caller-connected stream. With `SshConfig` the
-  external `ssh` process performs SSH key exchange, authentication and
-  encryption. This crate uses `straumr-base` for the random bytes in the names
-  of temporary files.
+  server through `straumr-ssh` on a caller-connected stream.
 - **`straumr-host`** owns timers, waits, socket options, DNS, thread creation and child supervision.
 - **`straumr-diagnostics`** provides opt-in structured event reporting. Diagnostic events carry typed fields
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
@@ -165,24 +162,9 @@ limits.
   with an empty table. The table excludes custom `Proxy-Authorization`
   headers and SOCKS4/4a usernames. Proxy credentials are never forwarded
   to the origin or printed in errors or `Debug`.
-- **SFTP (`straumr-sftp`):** `SshConfig` runs `ssh` isolated by default (no SSH
-  config file, unknown host keys refused, and `SSH_ASKPASS_REQUIRE=force` so
-  `ssh` never prompts the terminal). `SshConfig::environment` replaces the
-  process environment for program lookup and inheritance. Trust its `PATH`
-  as well as the executable. In isolated mode `ssh` inherits only the variables
-  in `ISOLATED_ENVIRONMENT`, `SSH_AUTH_SOCK` with
-  `Auth::Default`, and those that `SshConfig::inherit_env` names. Name only
-  variables you trust: some make `ssh` load code or run programs. `Secret`
-  wipes its allocation on drop (see [What is wiped](#what-is-wiped)). `RemoteName::as_local`
-  filters filename spelling. Named downloads can follow links and truncate
-  existing files. For exclusive creation under trusted parents, pass a file
-  from `LocalPath::create_new` to the streaming download method. On Unix,
-  `LocalPath::create_new_in` creates a single component relative to an open
-  directory without following links. `Error::InvalidConfig`
-  omits setting values. Known hosts follow the rules of `ssh`: a key recorded for the
-  bare host is also accepted on a port that has no key of its own. OpenSSH 10.7 and later refuse a key on
-  every port that is revoked for the bare host. For older versions revoke it for each port too.
-  `SshConfig::known_hosts` says how to keep the ports of a host apart.
+- **SFTP (`straumr-sftp`):** Supply a frozen trust store and explicit credentials.
+  Bare known_hosts entries apply only to port 22. Scope pins and revocations
+  to each intended endpoint. Unknown keys are refused.
 
 ### HTTP/2 negotiation and limits
 See the [HTTP/2 engine defaults](timeouts-and-errors.md#straumr-http-core) for the limits shared by both roles.
@@ -362,7 +344,7 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   [test-environment.md](test-environment.md)).
 - **Interop suites:** automated tests against external peers -- OpenSSL 3.6+
   (including hybrid key exchange, EMS, client certificates, and whole-chain
-  OCSP stapling), `curl`, Node.js, `gzip`, `zstd`, OpenSSH (`ssh`, `sshd`
+  OCSP stapling), `curl`, Node.js, `gzip`, `zstd`, manual OpenSSH runs (sshd
   with `internal-sftp`), and the Autobahn WebSocket test suite (both in-tree derived
   cases and an external runner against pinned upstream cases).
 - **Property-based tests:** `proptest` suites in `straumr-http-core` (including
@@ -503,7 +485,7 @@ shortens the time in which a core dump, swap or a bug that reads freed memory ca
 - **Basic logins at the server (`straumr-server`):** the user and the password that `headers::basic`
   decodes, in the one allocation that it makes for them, also if it refuses the login. The head of the
   request keeps the same login in Base64, and what you copy out of `Basic::expose` is yours.
-- **SFTP (`straumr-sftp`):** the text in a `Secret`.
+- **SFTP (`straumr-sftp`):** owned SSH passwords and key passphrases.
 
 These stay as they are:
 
@@ -521,23 +503,11 @@ These stay as they are:
 - a request that `straumr-http` sends to an HTTP proxy without a tunnel: its own buffers have
   the `Proxy-Authorization` field;
 - what the transport, the operating system and its libraries (WinHTTP, SSPI, CFNetwork) copy;
-- the environment that `ssh` gets with the password or the passphrase (see below);
 - registers, the stack, and pages that were swapped out.
 
 ## Known trade-offs
 
-- **SFTP password and passphrase handling (`straumr-sftp`):** the built-in
-  askpass runs `printenv` as `SSH_ASKPASS` and passes the password or key
-  passphrase through `ssh`'s environment variables. On Unix, the same user and
-  root can read that environment for as long as the `ssh` process lives. The
-  built-in askpass is refused on Windows, when an `SshConfigFile` is used, or
-  when `SendEnv` or `Include` options are set. Supply your own
-  `AnswerSource::Helper` program (or use key/agent authentication) if exposing
-  the secret in `ssh`'s environment is unacceptable. Also treat `Error::HostKey`
-  and `Error::Authentication` (classified from `ssh` stderr) as diagnostic
-  labels, not security decisions. A rejected option on shared stderr can
-  come from another process or the server. `Failure::rejected_option` gives
-  a version requirement to check, never a verdict on the installed client.
+- **SFTP password and passphrase handling (`straumr-sftp`):** the application owns the original secret and key file bytes. SSH wipes its owned copies.
 - **PAC scripts and WPAD (`straumr-proxy`):** on Windows and macOS, system PAC
   scripts are evaluated by WinHTTP and CFNetwork, on macOS also every script given
   as text. Elsewhere, and for a text on Windows, enabling the `pac`

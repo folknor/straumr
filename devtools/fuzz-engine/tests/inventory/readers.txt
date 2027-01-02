@@ -182,6 +182,49 @@ straumr-proxy/src/resolver/
 straumr-proxy/src/routing.rs
 straumr-proxy/src/work/
 
+# SSH
+
+= ssh_identification: identified
+straumr-ssh: Identification::feed
+
+= ssh_wire: names
+straumr-ssh: wire.rs::decode
+straumr-ssh/src/wire.rs
+
+= ssh_exchange: negotiated
+straumr-ssh: Marked::new
+straumr-ssh/src/exchange/offer.rs
+
+= ssh_key: plain
+straumr-ssh: PublicKey::parse
+straumr-ssh/src/trust/key.rs
+
+= ssh_hosts: candidate
+straumr-ssh/src/trust.rs
+straumr-ssh/src/trust/scope.rs
+
+= ssh_key_file: unlocked
+straumr-ssh: key_file.rs::decode
+straumr-ssh/src/key_file.rs
+
+= ssh_login: failure
+straumr-ssh: login/reply.rs::decode
+
+= ssh_channel: data
+straumr-ssh/src/channel/input.rs
+
+= not: client output, login settings and repository server fixture
+straumr-ssh: Outgoing::new Login::new wire/clear.rs::encode Peer::accept
+straumr-ssh/src/login/request.rs
+
+= not: transport constructors, the exchange target feeds the core directly
+straumr-ssh: Client::start Client::tracked Client::with_rng
+
+= not: no milestone beyond negotiation for the signed hybrid exchange, covered by recorded sessions
+straumr-ssh/src/exchange/hybrid.rs
+straumr-ssh/src/exchange/messages.rs
+straumr-ssh/src/exchange/verify.rs
+
 # SFTP
 
 = sftp: packet
@@ -197,23 +240,14 @@ straumr-sftp/src/session.rs
 straumr-sftp/src/session/
 straumr-sftp/src/model/
 
-= sftp: host key
-straumr-sftp: read_login
-straumr-sftp/src/ssh/login.rs
 straumr-sftp/src/text.rs
-
-= not: a hint on one line of ssh about our own command line, for the text of an error
-straumr-sftp/src/ssh/rejected.rs
-
 = not: moves pipe or authenticated SSH channel bytes into Session::receive_at
 straumr-sftp: driver/tokio.rs::Sftp::over_ssh
-straumr-sftp: driver/blocking.rs::Sftp::from_io driver/tokio.rs::Sftp::from_io
 straumr-sftp: test_peer.rs::blocking test_peer.rs::tokio
 straumr-sftp/src/driver/
 
 = not: what the application says of its paths, its server and its secrets
-straumr-sftp: RemotePath::new RemoteName::new SymlinkTarget::new Secret::passphrase Secret::password SshConfig::new User::new
-straumr-sftp/src/ssh.rs
+straumr-sftp: RemotePath::new RemoteName::new SymlinkTarget::new
 
 # WebSocket
 

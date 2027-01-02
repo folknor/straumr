@@ -1,3 +1,4 @@
+#![cfg(straumr_sftp_peer)]
 //! One source of randomness of the application's own, handed to every crate that takes one.
 //! The observer hears the whole process, so the test runs in a child.
 
@@ -15,7 +16,7 @@ use straumr_dial::Dispatch;
 use straumr_http::{Body, Multipart, Request};
 use straumr_pki::RootCertStore;
 use straumr_sftp::telemetry::Event;
-use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};
+use straumr_sftp::{RemotePath, SessionOptions, UploadOptions};
 use straumr_test_events::process_events;
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, Trust};
 use straumr_ws::{ClientHandshake, ClientOpening};
@@ -72,7 +73,8 @@ fn upload(
         ..SessionOptions::default()
     };
     let interrupt = Box::new(move || drop(stop));
-    let mut sftp = Sftp::from_io(server, Requests(ask), Some(interrupt), options).unwrap();
+    let mut sftp =
+        straumr_sftp::test_peer::blocking(server, Requests(ask), Some(interrupt), options).unwrap();
     let options = UploadOptions {
         overwrite: straumr_sftp::Overwrite::Exclusive,
         ..UploadOptions::default()

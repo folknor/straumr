@@ -1177,6 +1177,23 @@ plans["sftp-session"] = {
         if a["rtt-ms"] == nil then fail("unresolved --rtt-ms") end
     end,
 }
+plans["sftp-ssh"] = {
+    required = { "window_ms", "sessions", "sessions_done", "bytes" },
+    numeric = { ["sessions"] = "count" }, labels = "driver arm",
+    echo = "",
+    check = function(p, given)
+    end,
+    args = function(p, keys, a)
+        a["driver"] = a["driver"] or p["driver"]
+        a["arm"] = a["arm"] or p["arm"]
+        a["sessions"] = a["sessions"] or p["sessions"]
+        local allowed = { ["driver"] = true, ["arm"] = true, ["sessions"] = true }
+        for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
+        if a["driver"] == nil then fail("unresolved --driver") end
+        if a["arm"] == nil then fail("unresolved --arm") end
+        if a["sessions"] == nil then fail("unresolved --sessions") end
+    end,
+}
 plans["sftp-transfer"] = {
     required = { "window_ms", "bytes", "files", "read_chunk", "write_chunk", "window", "server_largest_data", "server_peak_data_requests" },
     numeric = { ["chunk"] = "bytes", ["window"] = "count", ["rtt-ms"] = "ms", ["names"] = "count", ["size"] = "bytes", ["files"] = "count" }, labels = "driver clock direction publish target local",

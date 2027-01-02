@@ -170,8 +170,8 @@ packages = [
     "straumr-test-pki",
     "straumr-test-proxy",
     "straumr-test-server",
-    "straumr-test-support",
     "straumr-test-sftp",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -189,15 +189,15 @@ features = [
     "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
     "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
     "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
-    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
-    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
-    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
-    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
-    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
-    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
-    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
-    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-host/tokio-socket", "straumr-http-core/h2", "straumr-http/blocking",
+    "straumr-http/h2", "straumr-http/native-roots", "straumr-http/public-suffix",
+    "straumr-http/system-trust", "straumr-http/tokio", "straumr-http/webpki-roots",
+    "straumr-pki/native-roots", "straumr-pki/public-suffix", "straumr-pki/system-trust",
+    "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-proxy/http-connector",
+    "straumr-proxy/native-roots", "straumr-proxy/pac", "straumr-proxy/public-suffix",
+    "straumr-proxy/system-trust", "straumr-proxy/tokio", "straumr-proxy/webpki-roots",
+    "straumr-server/compression", "straumr-server/extract", "straumr-server/files",
+    "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio", "straumr-ssh/tokio",
     "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
@@ -220,7 +220,13 @@ resolve = "group"
 packages = ["straumr-sftp"]
 features = ["straumr-sftp/tokio"]
 rustflags = ["--cfg", "straumr_sftp_peer"]
-only = ["repository_peer_opens_both_drivers"]
+
+[[check]]
+name = "sftp-family"
+resolve = "group"
+packages = ["straumr-family-tests"]
+rustflags = ["--cfg", "straumr_sftp_peer"]
+only = ["one_source_serves_every_crate", "sftp_goes_on", "a_blocking_driver_refuses_a_clock"]
 
 # Build and test the stream instruments with the same private entry as their recipes.
 [[check]]
@@ -385,8 +391,8 @@ packages = [
     "straumr-test-pki",
     "straumr-test-proxy",
     "straumr-test-server",
-    "straumr-test-support",
     "straumr-test-sftp",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -404,15 +410,15 @@ features = [
     "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
     "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
     "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
-    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
-    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
-    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
-    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
-    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
-    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
-    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
-    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-host/tokio-socket", "straumr-http-core/h2", "straumr-http/blocking",
+    "straumr-http/h2", "straumr-http/native-roots", "straumr-http/public-suffix",
+    "straumr-http/system-trust", "straumr-http/tokio", "straumr-http/webpki-roots",
+    "straumr-pki/native-roots", "straumr-pki/public-suffix", "straumr-pki/system-trust",
+    "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-proxy/http-connector",
+    "straumr-proxy/native-roots", "straumr-proxy/pac", "straumr-proxy/public-suffix",
+    "straumr-proxy/system-trust", "straumr-proxy/tokio", "straumr-proxy/webpki-roots",
+    "straumr-server/compression", "straumr-server/extract", "straumr-server/files",
+    "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio", "straumr-ssh/tokio",
     "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
@@ -1246,6 +1252,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-ssh",
     "straumr-tls",
     "straumr-ws",
 ]
@@ -1253,7 +1260,7 @@ features = [
     "async-io-socket", "blocking", "compression", "dial", "dns", "entropy", "extract", "failure", "files", "form", "futures-io",
     "h2", "http-connector", "json", "legacy-digests", "local-time", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "shortage", "socket", "stream", "stub",
-    "system-trust", "tcp", "test-support", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
+    "system-trust", "tcp", "test-support", "tls", "tokio", "tokio-socket", "ureq", "web", "webpki-roots",
 ]
 
 # The shape the script benches build (brokkr.d/benches.toml), with the CPU
@@ -1323,8 +1330,8 @@ packages = [
     "straumr-test-pki",
     "straumr-test-proxy",
     "straumr-test-server",
-    "straumr-test-support",
     "straumr-test-sftp",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -1342,15 +1349,15 @@ features = [
     "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
     "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
     "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
-    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
-    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
-    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
-    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
-    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
-    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
-    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
-    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-host/tokio-socket", "straumr-http-core/h2", "straumr-http/blocking",
+    "straumr-http/h2", "straumr-http/native-roots", "straumr-http/public-suffix",
+    "straumr-http/system-trust", "straumr-http/tokio", "straumr-http/webpki-roots",
+    "straumr-pki/native-roots", "straumr-pki/public-suffix", "straumr-pki/system-trust",
+    "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-proxy/http-connector",
+    "straumr-proxy/native-roots", "straumr-proxy/pac", "straumr-proxy/public-suffix",
+    "straumr-proxy/system-trust", "straumr-proxy/tokio", "straumr-proxy/webpki-roots",
+    "straumr-server/compression", "straumr-server/extract", "straumr-server/files",
+    "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio", "straumr-ssh/tokio",
     "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
@@ -1409,8 +1416,8 @@ packages = [
     "straumr-test-pki",
     "straumr-test-proxy",
     "straumr-test-server",
-    "straumr-test-support",
     "straumr-test-sftp",
+    "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -1428,15 +1435,15 @@ features = [
     "straumr-host/dns", "straumr-host/failure", "straumr-host/local-time",
     "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
     "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
-    "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/h2",
-    "straumr-http/blocking", "straumr-http/h2", "straumr-http/native-roots",
-    "straumr-http/public-suffix", "straumr-http/system-trust", "straumr-http/tokio",
-    "straumr-http/webpki-roots", "straumr-pki/native-roots", "straumr-pki/public-suffix",
-    "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots",
-    "straumr-proxy/http-connector", "straumr-proxy/native-roots", "straumr-proxy/pac",
-    "straumr-proxy/public-suffix", "straumr-proxy/system-trust", "straumr-proxy/tokio",
-    "straumr-proxy/webpki-roots", "straumr-server/compression", "straumr-server/extract",
-    "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
+    "straumr-host/tokio-socket", "straumr-http-core/h2", "straumr-http/blocking",
+    "straumr-http/h2", "straumr-http/native-roots", "straumr-http/public-suffix",
+    "straumr-http/system-trust", "straumr-http/tokio", "straumr-http/webpki-roots",
+    "straumr-pki/native-roots", "straumr-pki/public-suffix", "straumr-pki/system-trust",
+    "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-proxy/http-connector",
+    "straumr-proxy/native-roots", "straumr-proxy/pac", "straumr-proxy/public-suffix",
+    "straumr-proxy/system-trust", "straumr-proxy/tokio", "straumr-proxy/webpki-roots",
+    "straumr-server/compression", "straumr-server/extract", "straumr-server/files",
+    "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio", "straumr-ssh/tokio",
     "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
@@ -2738,7 +2745,7 @@ message = "declare the limit in crates/straumr-sftp/src/limits.rs"
 # an item from the root of the crate, where the layer does not show, turns the order into a circle.
 [[textlint]]
 name = "sftp-layer-proto"
-pattern = '\b(?:crate|super)::(?:session|locks|local|settings|ssh|process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+pattern = '\b(?:crate|super)::(?:session|locks|local|settings|failure|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
 require_live_paths = true
 paths = ["crates/straumr-sftp/src/limits.rs", "crates/straumr-sftp/src/text.rs", "crates/straumr-sftp/src/cause.rs", "crates/straumr-sftp/src/model.rs", "crates/straumr-sftp/src/model/**/*.rs", "crates/straumr-sftp/src/telemetry.rs", "crates/straumr-sftp/src/proto/**/*.rs"]
 exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
@@ -2748,7 +2755,7 @@ message = "a layer uses only those before it, by the module that owns the item: 
 
 [[textlint]]
 name = "sftp-layer-session"
-pattern = '\b(?:crate|super)::(?:locks|local|settings|ssh|process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+pattern = '\b(?:crate|super)::(?:locks|local|settings|failure|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
 require_live_paths = true
 paths = ["crates/straumr-sftp/src/session.rs", "crates/straumr-sftp/src/session/**/*.rs"]
 exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
@@ -2758,7 +2765,7 @@ message = "a layer uses only those before it, by the module that owns the item: 
 
 [[textlint]]
 name = "sftp-layer-local"
-pattern = '\b(?:crate|super)::(?:ssh|process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+pattern = '\b(?:crate|super)::(?:failure|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
 require_live_paths = true
 paths = ["crates/straumr-sftp/src/locks.rs", "crates/straumr-sftp/src/local.rs", "crates/straumr-sftp/src/local/**/*.rs", "crates/straumr-sftp/src/settings.rs", "crates/straumr-sftp/src/settings/**/*.rs"]
 exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
@@ -2767,20 +2774,10 @@ test_code = "skip"
 message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-sftp/src/lib.rs"
 
 [[textlint]]
-name = "sftp-layer-ssh"
-pattern = '\b(?:crate|super)::(?:process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
-require_live_paths = true
-paths = ["crates/straumr-sftp/src/ssh.rs", "crates/straumr-sftp/src/ssh/**/*.rs"]
-exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
-region = "code"
-test_code = "skip"
-message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-sftp/src/lib.rs"
-
-[[textlint]]
-name = "sftp-layer-process"
+name = "sftp-layer-failure"
 pattern = '\b(?:crate|super)::(?:client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
 require_live_paths = true
-paths = ["crates/straumr-sftp/src/process.rs", "crates/straumr-sftp/src/process/**/*.rs", "crates/straumr-sftp/src/transport.rs"]
+paths = ["crates/straumr-sftp/src/failure.rs", "crates/straumr-sftp/src/failure/**/*.rs", "crates/straumr-sftp/src/transport.rs"]
 exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
 region = "code"
 test_code = "skip"

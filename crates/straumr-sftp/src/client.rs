@@ -26,7 +26,6 @@ mod life;
 use life::Attempt;
 pub(crate) use life::Opening;
 #[doc(hidden)]
-pub use life::read_login;
 mod connection;
 use connection::{Connection, Entered};
 mod atomic;
@@ -43,17 +42,16 @@ pub use transfer::{
     UploadMode, UploadOptions,
 };
 
+use crate::failure::{Failure, Wait};
 use crate::local::{LocalOp, LocalResult, Sink, Source, Step};
 use crate::model::{AttrPatch, Attrs, Mode, Offset, OpenOptions, StatVfs};
 use crate::model::{ByteCount, SessionEnd, StatusCode};
 use crate::model::{Limits, PathFault, PathPair, RemoteName, RemotePath, SymlinkTarget};
-use crate::process::{Failure, Wait};
 use crate::proto::{Extension, Extensions, Op, Status};
 use crate::session::{
     Answer, Call, FileHandle, LimitNegotiation, Link, MAX_OUTSTANDING, Ticket, calls,
 };
 use crate::settings::{SessionOptions, TransferLimits};
-use crate::ssh::login::Verdict;
 use crate::telemetry::Event;
 use crate::text::ForeignText;
 use crate::transport::{StepError, Transport, TransportEnd};
@@ -128,11 +126,6 @@ impl Drop for Client {
 impl Client {
     pub(crate) fn messages(&self) -> ForeignText {
         self.connection.messages()
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn transport(&self) -> &dyn std::any::Any {
-        self.connection.transport()
     }
 
     async fn step(&mut self) -> Res<()> {

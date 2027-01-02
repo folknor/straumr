@@ -1,6 +1,6 @@
 //! Child processes. What names one is always here, since the [events](crate::telemetry) speak of
 //! it. The feature `process` adds those who start children, watch them and wait for their end.
-use straumr_base::ids::{HelperId, SessionId};
+use straumr_base::ids::HelperId;
 
 #[cfg(any(test, feature = "process"))]
 mod supervision;
@@ -15,8 +15,6 @@ pub struct ProcessId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProcessOwner {
-    /// The SFTP session with this number, which mostly speaks through `ssh`.
-    SftpSession(SessionId),
     /// A program that was asked for something once. Whoever starts it names it here, so that a
     /// report of a hung one says which it is.
     Helper {

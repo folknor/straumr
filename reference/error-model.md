@@ -41,7 +41,7 @@ knows both. Most faults this model was made for were in such conversions.
    inspection. Their formatters and registration panics print only the typed
    reason, omitting the method, pattern and prefix.
    In straumr-sftp the exceptions are the paths
-   an operation works on and what a server or `ssh` said, on one line and escaped, since there
+   an operation works on and what a server said, on one line and escaped, since there
    is no other explanation. The caller's paths are whole. What the other side said, names of
    files included, loses its middle if it is long. A path given as a setting is no exception: the name of the
    setting says which it is. This is about what we write. An error of somebody else, such as

@@ -116,9 +116,10 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let (client, _server) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
         let options = on(&clock);
-        let error = is_woken(async move { Sftp::from_io(read, write, options).await })
-            .await
-            .unwrap_err();
+        let error =
+            is_woken(async move { straumr_sftp::test_peer::tokio(read, write, options).await })
+                .await
+                .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -261,7 +262,9 @@ fn dropped_operations_add_up_to_the_idle_timeout() {
             }
             common::until_gone(&mut server).await
         });
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+            .await
+            .unwrap();
         let begun = tokio::time::Instant::now();
         let stat = sftp.stat(common::remote("/a"));
         paused::within(3 * second, stat).await.unwrap_err();
@@ -362,7 +365,9 @@ fn connecting_respects_the_connect_timeout_after_sending_init() {
             // Nobody answers what comes then.
             common::until_gone(&mut server).await
         });
-        let mut sftp = Sftp::from_io(read, write, options).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, options)
+            .await
+            .unwrap();
         let begun = tokio::time::Instant::now();
         assert!(matches!(
             sftp.stat(common::remote("/a")).await,

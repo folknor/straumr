@@ -1,12 +1,16 @@
 [package]
 name = "straumr-ssh"
-description = "SSH client contracts for the SFTP subsystem"
+description = "SSH client for the SFTP subsystem"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+keywords = ["ssh", "sftp", "sans-io", "tokio"]
+categories = ["network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 tokio = ["dep:tokio", "straumr-host/tokio"]

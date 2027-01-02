@@ -1,6 +1,6 @@
 //! A single owner from spawn through handoff, including setup failures.
 use super::observation::{Probe, look};
-use super::{Child, DESK, ExitStatus, Kept, Lease, ProcessOwner, Reaper, Stopped, io};
+use super::{Child, DESK, ExitStatus, Kept, Lease, ProcessOwner, Reaper, io};
 use crate::process::ProcessId;
 use std::sync::Arc;
 
@@ -19,19 +19,16 @@ struct Live {
     owner: ProcessOwner,
 }
 
-/// The standard streams can be moved to separate drivers. The process cannot.
+/// Owns the helper until exit or handoff to the reaper.
 pub struct Supervised {
     live: Option<Live>,
     pid: ProcessId,
     end: Option<End>,
 }
 
-/// Only the streams requested as pipes are present.
+/// The helper output, if requested as a pipe.
 pub struct Streams {
-    pub pid: ProcessId,
-    pub stdin: Option<std::process::ChildStdin>,
     pub stdout: Option<std::process::ChildStdout>,
-    pub stderr: Option<std::process::ChildStderr>,
 }
 
 impl Reaper {
@@ -45,14 +42,11 @@ impl Reaper {
     ) -> io::Result<(Supervised, Streams)> {
         let mut process = command.spawn()?;
         let streams = Streams {
-            pid: ProcessId(process.id()),
-            stdin: process.stdin.take(),
             stdout: process.stdout.take(),
-            stderr: process.stderr.take(),
         };
         Ok((
             Supervised {
-                pid: streams.pid,
+                pid: ProcessId(process.id()),
                 live: Some(Live {
                     process,
                     kept: (self.0, kept),
@@ -71,7 +65,7 @@ impl Supervised {
     }
 
     /// Repeat the first terminal answer without consulting the OS again.
-    pub fn observe(&mut self) -> Option<End> {
+    fn observe(&mut self) -> Option<End> {
         let Some(live) = self.live.as_mut() else {
             return self.end.clone();
         };
@@ -81,20 +75,14 @@ impl Supervised {
         }
         Some(end)
     }
-
-    /// No signal or wait after an observed exit or loss. Otherwise probe
-    /// immediately before signalling, even after an earlier wait error.
-    pub fn stop(mut self) -> Option<Stopped> {
-        self.finish()
-    }
-    fn finish(&mut self) -> Option<Stopped> {
-        let live = self.live.take()?;
-        Some(DESK.stop(live.process, Some(live.kept), live.owner))
-    }
 }
+
 impl Drop for Supervised {
     fn drop(&mut self) {
-        self.finish();
+        // Observation removes an exited or lost child before any handoff.
+        if let Some(live) = self.live.take() {
+            DESK.stop(live.process, Some(live.kept), live.owner);
+        }
     }
 }
 
@@ -149,20 +137,15 @@ impl Supervised {
                 return None;
             }
         }
-        super::blocking(
-            &mut self,
-            |child| match child.observe() {
-                Some(end) => super::Next::Done(Some(end)),
-                None => super::Next::Poll,
-            },
-            |_, delay| {
-                if pause(delay.expect("no descriptor remains")) {
-                    std::ops::ControlFlow::Continue(())
-                } else {
-                    std::ops::ControlFlow::Break(None)
-                }
-            },
-        )
+        let mut backoff = super::watch::live_pauses();
+        loop {
+            if let Some(end) = self.observe() {
+                return Some(end);
+            }
+            if !pause(backoff.pause()) {
+                return None;
+            }
+        }
     }
 }
 

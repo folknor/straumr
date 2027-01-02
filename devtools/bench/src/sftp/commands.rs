@@ -22,6 +22,8 @@ pub(crate) fn run(
         #[cfg(straumr_sftp_peer)]
         "sftp-session" => super::sessions::churn(args, report, setup),
         #[cfg(straumr_sftp_peer)]
+        "sftp-ssh" => super::ssh::run(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
         "sftp-transfer" => super::transfer::run(args, report, setup),
         _ => Err(format!("unknown or unavailable command {name}").into()),
     }

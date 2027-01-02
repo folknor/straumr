@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
+#[cfg(any(test, straumr_sftp_peer))]
 pub(crate) const IO_BUFFER: usize = 64 * 1024;
-pub(crate) const STDERR_BUFFER: usize = 4096;
 
 /// Threshold checked after reading, before appending. The shared queue
 /// holds at most RECEIVE_BUFFER - 1 + IO_BUFFER bytes, plus one IO_BUFFER
 /// in the reader so EOF is visible even with a full queue. These are live
 /// byte counts. Vector spare capacity and the protocol session are separate.
+#[cfg(any(test, straumr_sftp_peer))]
 pub(crate) const RECEIVE_BUFFER: usize = 1024 * 1024;
 /// One swapped batch in the writer and one refilling queue each have this
 /// much room, in addition to the session output. A
@@ -17,9 +18,6 @@ pub(crate) const RECEIVE_BUFFER: usize = 1024 * 1024;
 pub(crate) const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
 pub(crate) const STDERR_TAIL: usize = 16 * 1024;
-/// The size of the buffer from which OpenSSH log.c do_log writes a line of its log, with
-/// everything in it escaped. So a longer line is none of those, and is not looked at.
-pub(crate) const LINE_MAX: usize = 4 * 1024 + 128;
 
 /// How many ended changes, and how many atomic uploads, are kept for a caller
 /// that does not ask.
@@ -65,11 +63,6 @@ pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 pub(crate) const MAX_WINDOW: usize = MAX_OUTSTANDING / 2;
 pub(crate) const LISTING_BYTES: usize = 256 * 1024 * 1024;
 
-// OpenSSH askpass line, legacy key prompt and DNS presentation bounds.
-pub(crate) const SECRET_BYTES: usize = 1023;
-pub(crate) const PROMPT_BYTES: usize = 100;
-pub(crate) const HOST_BYTES: usize = 253;
-
 // Evidence retained by the codec and the display budgets are independent.
 pub(crate) const CAPTURE: usize = 120;
 pub(crate) const QUOTED_TEXT: usize = 120;
@@ -86,12 +79,8 @@ pub(crate) fn ramp(current: usize, maximum: usize) -> usize {
 pub(crate) const MISSING_DIRS: usize = 1024;
 pub(crate) const MISSING_DIR_BYTES: usize = 8 * 1024 * 1024;
 
-/// Threads of all blocking sessions. Descendants and foreign readers can hold a pipe, and its
-/// thread with it, indefinitely.
+#[cfg(any(test, straumr_sftp_peer))]
 pub(crate) const WORKERS: usize = 1024;
-/// Processes that are being prepared or started on blocking threads of a runtime.
-#[cfg(feature = "tokio")]
-pub(crate) const STARTS: usize = 32;
 /// Steps on local files on blocking threads of a runtime.
 #[cfg(feature = "tokio")]
 pub(crate) const LOCAL_JOBS: usize = 64;

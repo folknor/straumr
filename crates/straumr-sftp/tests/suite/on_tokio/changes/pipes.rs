@@ -52,7 +52,9 @@ fn an_endless_delivery_does_not_keep_a_dead_connection() {
                 let_go.notify_one();
                 Ok(())
             });
-            let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+            let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+                .await
+                .unwrap();
             tokio::select! {
                 biased;
                 result = sftp.download(remote("/a"), Full(asked)) => panic!("{result:?}"),
@@ -144,7 +146,9 @@ fn a_writer_that_failed_is_let_go_and_its_error_is_kept() {
             Ok(())
         });
         let write = Failing::after(1).saying_when_gone(gone);
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+            .await
+            .unwrap();
         // The request was never taken, so nothing can have come of it.
         let error = sftp.remove_file(remote("/a")).await.unwrap_err();
         let Error::Closed(failure) = error else {
@@ -170,7 +174,9 @@ fn nothing_waits_for_a_source_whose_data_cannot_be_sent() {
         server.write_all(&common::version(&[])).await.unwrap();
         // It takes the opening message and the open.
         let (write, mut taken) = Failing::telling(2);
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+            .await
+            .unwrap();
         taken.recv().await.unwrap();
         let answer = async {
             taken.recv().await.unwrap();
@@ -229,7 +235,9 @@ fn a_failed_flush_is_not_forgotten() {
             common::until_gone(&mut server).await
         });
         let write = NoFlush(Failing::after(9).saying_when_gone(gone), false);
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+            .await
+            .unwrap();
         sftp.remove_file(remote("/a")).await.unwrap();
         assert!(!sftp.is_usable());
         let result = sftp.close().await;
@@ -248,14 +256,14 @@ fn nobody_waits_for_the_reply_to_what_was_not_sent() {
         let begun = tokio::time::Instant::now();
         let (read, mut server) = tokio::io::duplex(1000);
         server.write_all(&common::version(&[])).await.unwrap();
-        let mut sftp = Sftp::from_io(read, Failing::after(1), quick())
+        let mut sftp = straumr_sftp::test_peer::tokio(read, Failing::after(1), quick())
             .await
             .unwrap();
         let result = sftp.remove_file(remote("/a")).await;
         assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
 
         let (read, _server) = tokio::io::duplex(1000);
-        let result = Sftp::from_io(read, Failing::after(0), quick()).await;
+        let result = straumr_sftp::test_peer::tokio(read, Failing::after(0), quick()).await;
         assert!(matches!(result, Err(Error::Connect(_))), "{result:?}");
         assert_eq!(begun.elapsed(), Duration::ZERO, "the idle timeout");
     });
@@ -300,7 +308,9 @@ fn a_flush_that_fails_while_closing_is_told() {
         let (read, mut server) = tokio::io::duplex(1000);
         server.write_all(&common::version(&[])).await.unwrap();
         let writer = SlowFlush(0, server);
-        let mut sftp = Sftp::from_io(read, writer, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, writer, quick())
+            .await
+            .unwrap();
         sftp.remove_file(remote("/a")).await.unwrap();
         let result = sftp.close().await;
         let Err(Error::Closed(failure)) = result else {
@@ -341,7 +351,9 @@ fn a_mute_connection_is_not_kept_for_a_sink() {
         let (write, mut taken) = Failing::telling(4);
         let read = Watched(read, Arc::clone(&gone));
         server.write_all(&common::version(&[])).await.unwrap();
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        let mut sftp = straumr_sftp::test_peer::tokio(read, write, quick())
+            .await
+            .unwrap();
         taken.recv().await.unwrap();
         let serve = async {
             for reply in [handle(0, b"h"), attrs(1, 4, 1), data(2, b"ab")] {
@@ -414,8 +426,10 @@ fn interrupted_writes_flushes_and_shutdowns_are_retried() {
             receive.await.unwrap();
             peer.write_all(&common::version(&[])).await.unwrap();
         };
-        let (_, result) =
-            straumr_test_wait::join_woken!(answer, Sftp::from_io(read, writer, quick()));
+        let (_, result) = straumr_test_wait::join_woken!(
+            answer,
+            straumr_sftp::test_peer::tokio(read, writer, quick())
+        );
         result.unwrap().close().await.unwrap();
         assert_eq!(*attempts.lock().unwrap(), [2, 2, 2]);
     });
@@ -443,9 +457,13 @@ fn close_respects_the_writers_shutdown_result() {
     }
 
     run(async {
-        let sftp = Sftp::from_io(io::Cursor::new(common::version(&[])), BadShutdown, quick())
-            .await
-            .unwrap();
+        let sftp = straumr_sftp::test_peer::tokio(
+            io::Cursor::new(common::version(&[])),
+            BadShutdown,
+            quick(),
+        )
+        .await
+        .unwrap();
         let result = sftp.close().await;
         let Err(Error::Closed(failure)) = result else {
             panic!("{result:?}");
@@ -489,10 +507,10 @@ fn each_driver_respects_the_write_count_for_the_opening_message() {
     for (count, kind) in [(0, io::ErrorKind::WriteZero), (10, io::ErrorKind::Other)] {
         let (reader, _server) = io::pipe().unwrap();
         let blocking =
-            straumr_sftp::Sftp::from_io(reader, Count(count), None, quick()).unwrap_err();
+            straumr_sftp::test_peer::blocking(reader, Count(count), None, quick()).unwrap_err();
         let on_tokio = run(async {
             let (read, _server) = tokio::io::duplex(100);
-            Sftp::from_io(read, Count(count), quick())
+            straumr_sftp::test_peer::tokio(read, Count(count), quick())
                 .await
                 .unwrap_err()
         });

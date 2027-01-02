@@ -1,16 +1,12 @@
 use super::*;
+use crate::failure::PipeFailure;
 use crate::model::PipeOp;
-use crate::process::{PipeFailure, StopFailure};
 use std::error::Error as _;
-use straumr_host::process::ProcessStopOp as StopOp;
 
 fn failure(message: &str) -> Failure {
     Failure {
-        process: Some(Box::new(crate::process::ProcessReport {
-            capture: Some(crate::process::Capture {
-                message: ForeignText::new(message),
-                ..Default::default()
-            }),
+        subsystem: Some(Box::new(crate::failure::Subsystem {
+            stderr: ForeignText::new(message),
             ..Default::default()
         })),
         ..Failure::default()
@@ -23,16 +19,6 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
     let path = RemotePath::new("/a\nb").unwrap();
     let closed = || Box::new(Error::Closed(failure("ssh said\nthis")));
     let errors = [
-        Error::Spawn {
-            session: None,
-            program_choice: crate::ssh::ProgramChoice::Configured,
-            source: cause(),
-        },
-        Error::Pipes {
-            session: None,
-            stage: crate::process::PipeStage::Wake,
-            source: cause(),
-        },
         Error::WorkerSpawn {
             session: None,
             role: straumr_host::ThreadRole::Read,
@@ -93,7 +79,7 @@ fn a_local_fault_inside_an_io_error_is_shown() {
     assert!(format!("{error:?}").contains(&format!("{fault:?}")));
 }
 
-/// The end of a connection is no limit that ran out. A process is no connection.
+/// The end of a connection is no limit that ran out.
 #[test]
 fn a_timeout_of_the_connection_is_its_end() {
     use io::ErrorKind::{ConnectionAborted, TimedOut};
@@ -102,8 +88,6 @@ fn a_timeout_of_the_connection_is_its_end() {
         (PipeOp::WriteInput, ConnectionAborted),
         (PipeOp::FlushInput, ConnectionAborted),
         (PipeOp::ShutdownInput, ConnectionAborted),
-        (PipeOp::ReadStderr, TimedOut),
-        (PipeOp::Wait, TimedOut),
     ] {
         let failure = PipeFailure::untold(operation, TimedOut.into());
         assert_eq!(failure.source.kind(), kind, "{operation:?}");
@@ -137,53 +121,13 @@ fn no_kind_asks_for_a_retry_of_what_cannot_work_or_may_have_happened() {
         (io::ErrorKind::WouldBlock, io::ErrorKind::Other),
         (io::ErrorKind::StorageFull, io::ErrorKind::StorageFull),
     ] {
-        let error = Error::Spawn {
+        let error = Error::WorkerSpawn {
             session: None,
-            program_choice: crate::ssh::ProgramChoice::Configured,
+            role: straumr_host::ThreadRole::Read,
             source: local.into(),
         };
         assert_eq!(io::Error::from(error).kind(), kind);
     }
-}
-
-#[test]
-fn setup_and_cleanup_retain_separate_causes() {
-    for stream in [
-        crate::process::Stream::Stdout,
-        crate::process::Stream::Stderr,
-    ] {
-        let stage = crate::process::PipeStage::Nonblocking(stream);
-        assert!(
-            matches!(Error::from(stage.error(io::ErrorKind::Other.into())), Error::Pipes{stage:s,..} if s==stage)
-        );
-    }
-    let f = Failure {
-        transport: Some(Box::new(PipeFailure::untold(
-            PipeOp::ReadOutput,
-            io::ErrorKind::BrokenPipe.into(),
-        ))),
-        process: Some(Box::new(crate::process::ProcessReport {
-            cleanup: Some(StopFailure {
-                operation: StopOp::Kill,
-                source: io::Error::from(io::ErrorKind::PermissionDenied).into(),
-            }),
-            ..Default::default()
-        })),
-        ..Failure::default()
-    };
-    assert_eq!(
-        f.secondary_cause().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        Error::Closed(f)
-            .source()
-            .unwrap()
-            .downcast_ref::<io::Error>()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::BrokenPipe
-    );
 }
 
 #[test]
@@ -206,16 +150,12 @@ fn collected_diagnostics_are_bounded_and_report_sink_errors() {
 #[test]
 fn metadata_omits_ssh_output() {
     let id = crate::session::next_id();
-    let mut failure = Failure::of(id);
-    failure.process = Some(Box::new(crate::process::ProcessReport {
-        capture: Some(crate::process::Capture {
-            message: ForeignText::new(b"user@host".to_vec()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }));
+    let failure = Failure {
+        session: Some(id),
+        ..failure("user@host")
+    };
     let error = Error::Authentication(failure);
-    assert!(error.to_string().contains("user@host"));
+    assert!(!error.to_string().contains("user@host"));
     let meta = error.metadata();
     assert_eq!(meta.kind, ErrorKind::Authentication);
     assert_eq!(meta.session, Some(id));

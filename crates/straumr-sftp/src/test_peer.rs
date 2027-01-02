@@ -9,7 +9,7 @@ pub fn blocking(
     interrupt: Option<Box<dyn FnOnce() + Send>>,
     options: SessionOptions,
 ) -> Result<crate::Sftp> {
-    crate::Sftp::from_io(read, write, interrupt, options)
+    crate::Sftp::peer(read, write, interrupt, options)
 }
 
 /// Open a Tokio session on the two ends of a test peer.
@@ -19,5 +19,5 @@ pub async fn tokio(
     write: impl tokio::io::AsyncWrite + Send + 'static,
     options: SessionOptions,
 ) -> Result<crate::tokio::Sftp> {
-    crate::tokio::Sftp::from_io(read, write, options).await
+    crate::tokio::Sftp::peer(read, write, options).await
 }

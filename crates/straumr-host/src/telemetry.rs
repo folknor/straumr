@@ -36,7 +36,6 @@ straumr_diagnostics::events! {Event {
     } => Meta::new(
         Warn,
         Some(match owner {
-            ProcessOwner::SftpSession(id) => Subject::Session(id),
             ProcessOwner::Helper { number, .. } => Subject::Helper(number),
         }),
     ),
@@ -52,7 +51,6 @@ straumr_diagnostics::events! {Event {
     } => Meta::new(
         Warn,
         Some(match owner {
-            ProcessOwner::SftpSession(id) => Subject::Session(id),
             ProcessOwner::Helper { number, .. } => Subject::Helper(number),
         }),
     ),

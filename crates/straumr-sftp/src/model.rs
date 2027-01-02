@@ -141,9 +141,7 @@ macro_rules! unit {
         }
     };
 }
-unit!(OptionIndex, usize, "An extra SSH option index.");
-unit!(EnvironmentIndex, usize, "An SSH environment entry index.");
-unit!(CandidateIndex, usize, "A program search candidate index.");
+#[cfg(any(test, straumr_sftp_peer))]
 unit!(WorkerLimit, usize, "Capacity of a driver worker pool.");
 unit!(Offered, usize, "Bytes offered to a local I/O operation.");
 unit!(Claimed, usize, "Bytes claimed by a local I/O operation.");
@@ -158,8 +156,6 @@ unit!(
     usize,
     "Bytes consumed from the session output buffer."
 );
-unit!(ExitCode, i32, "Process exit code.");
-unit!(SignalNumber, i32, "Terminating signal number.");
 unit!(ProtocolVersion, u32, "SFTP protocol version.");
 unit!(MessageLength, u32, "Encoded SFTP body length.");
 unit!(MessageType, u8, "SFTP message tag.");
@@ -482,7 +478,9 @@ impl StatVfs {
 }
 
 mod session;
-pub use session::{PipeOp, SessionEnd, StatusCode, TimeoutKind};
+#[cfg(any(test, straumr_sftp_peer))]
+pub use session::PipeOp;
+pub use session::{SessionEnd, StatusCode, TimeoutKind};
 
 straumr_base::positions!(
     /// Zero-based change within an SFTP session. An upload keeps its opening change.

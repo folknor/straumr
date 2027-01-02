@@ -1,10 +1,14 @@
 //! Filesystem assertions shared by repository peers and manual OpenSSH runs.
 #![forbid(unsafe_code)]
 use std::path::PathBuf;
+#[cfg(not(straumr_sftp_peer))]
+use straumr_test_support as _;
 #[cfg(unix)]
 pub mod asynchronous;
 #[cfg(unix)]
 pub mod blocking;
+#[cfg(straumr_sftp_peer)]
+pub mod encrypted;
 #[cfg(unix)]
 pub mod modes;
 impl Default for Scratch {

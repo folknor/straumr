@@ -30,7 +30,6 @@ fn an_openssl_that_fails_is_refused_whatever_it_says() {
     let tool = || Tool {
         check: check_openssl,
         name: "openssl",
-        hints: &[],
         selected: OnceLock::new(),
     };
     assert!(tool().resolve(None).unwrap().is_none());

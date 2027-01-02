@@ -622,3 +622,6 @@ impl<M: Clone> Exchange<M> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(straumr_sftp_peer)]
+pub mod fixture;

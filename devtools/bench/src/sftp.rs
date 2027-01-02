@@ -1,5 +1,7 @@
-//! SFTP workloads use two pipes per session. The decoder has its own
-//! download peer. All other sessions share the checking server.
+//! Direct streams use two pipes per session. The SSH workload instead
+//! runs an encrypted peer inside each duplex transport.
+#[cfg(not(straumr_sftp_peer))]
+use straumr_test_sftp as _;
 
 mod decode;
 #[cfg(straumr_sftp_peer)]
@@ -12,6 +14,8 @@ mod server;
 mod session;
 #[cfg(straumr_sftp_peer)]
 mod sessions;
+#[cfg(straumr_sftp_peer)]
+mod ssh;
 #[cfg(straumr_sftp_peer)]
 mod transfer;
 

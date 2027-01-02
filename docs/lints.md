@@ -163,7 +163,7 @@ Clippy reads only the nearest `clippy.toml`. That of `straumr-sftp`
 repeats the list beside bans of its own, and the `workspace` script compares it with
 the root's. It bans every open of a
 local file but the one in `local::open_regular`, since opening a named pipe can wait for
-ever. In `straumr-sftp` the process environment is read at SSH preparation.
+ever.
 What a local path means is decided once, where a `LocalPath` is made. The bans of
 `std::env::current_dir` and `std::path::absolute` keep it so. The working directory is read
 in that place alone, for a relative path without a base. The crate also bans `std::thread::sleep` and
@@ -309,7 +309,7 @@ The table gives the suffixes of the rules. For example, `sftp-layer-` and `proto
 
 | Crate | Rule prefix | Layers checked, in order | Root rule |
 | --- | --- | --- | --- |
-| `straumr-sftp` | `sftp-layer-` | `proto`, `session`, `local`, `ssh`, `process` | The layer rules themselves check crate imports. |
+| `straumr-sftp` | `sftp-layer-` | `proto`, `session`, `local`, failure | The layer rules themselves check crate imports. |
 | `straumr-pki` | `pki-layer-` | `documents`, `judgement`, then issuing | `pki-layer-root` rejects `use super::` in document roots. |
 | `straumr-tls` | `tls-layer-` | `registry`, `names`, `codec`, `crypto` | `tls-layer-root` rejects `super::`. |
 | `straumr-http-core` | `http-core-layer-` | `shared`, `h1`, `head` (owned request head), `h2` | `http-core-layer-root` rejects `use super::`. |
@@ -415,7 +415,7 @@ checked either.
 
 ## Randomness and cryptography
 
-The dependency rules keep `straumr-crypto` out of the entire SFTP build, including its tests.
+The dependency rules allow SFTP to reach straumr-crypto through straumr-ssh.
 HTTP reaches it through TLS. Only HTTP tests may depend on it directly. The shared
 `straumr_base::entropy` module supplies operating system randomness to both clients.
 
@@ -560,10 +560,6 @@ Not adopted:
   `Hidden` in `straumr-http-core` and its counterpart in `straumr-sftp`. It would find
   only a copy that prints the same. What does harm, a type that prints the text itself or
   its length in some other form, it cannot see. The redaction tests look at the output.
-- A rule that versions of OpenSSH are written only in `ssh.rs` of `straumr-sftp` and in the
-  READMEs. What `SshConfig` requires is stated there. The versions in `login.rs` are
-  history: they say since when a line of the log has the form that is parsed next to them.
-  A rule could not tell the two apart, or `10.0` from the start of an address.
 - A rule against `elapsed() <` in `tests/suite/hostile.rs` of `straumr-sftp`, whose time limits run
   on a clock moved by hand. The tests beside it use the same bound rightly, to show that
   something did not wait in real time, and a rule for a single file would miss the same

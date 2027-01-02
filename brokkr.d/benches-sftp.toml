@@ -205,3 +205,17 @@ changelog = [
   { version = 1, date = 2026-12-25, note = "First version" }]
 params.sessions = { integer = "u32", min = 1, max = 256, default = "16", help = "sessions waiting in close" }
 params.seconds = { integer = "u32", min = 1, max = 3600, default = "5", help = "observation seconds" }
+
+[bench.sftp-ssh]
+script_file = "../benches/sftp/sftp-ssh.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build", "sftp_driver"]
+rustflags = [{ from_param = "build" }, "--cfg", "straumr_sftp_peer"]
+iterations = 1
+description = "Native SSH and SFTP with an in-memory encrypted peer, including peer CPU"
+version = 1
+date = 2027-01-02
+changelog = [{version = 1, date = 2027-01-02, note = "Measure SSH through VERSION, encrypted uploads, parked sessions and shutdown with pending file closes"}]
+params.arm = { choices = ["setup", "upload", "idle", "close", "stall"], default = "setup", help = "setup through VERSION, 1 MiB upload per session, ten seconds parked, pending file close or missing channel close (100 ms bound)" }
+params.sessions = { integer = "u32", min = 1, max = 128, default = "8", help = "concurrent sessions" }
