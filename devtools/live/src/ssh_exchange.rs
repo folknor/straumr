@@ -366,19 +366,15 @@ fn drive(
 }
 
 #[cfg(unix)]
-fn openssh_version() -> io::Result<&'static str> {
-    use straumr_test_wait::{child, patience};
-    let check = child::exchange(
-        std::process::Command::new("/usr/sbin/sshd").arg("-V"),
-        &[],
-        1024,
-        patience(),
-    )?;
-    check.success().map_err(Error::other)?;
-    ["OpenSSH_10.6p2", "OpenSSH_10.7"]
-        .into_iter()
-        .find(|v| check.console_contains(v))
-        .ok_or_else(|| Error::other("expected OpenSSH 10.6p2 or 10.7"))
+mod openssh;
+
+#[cfg(unix)]
+pub(super) fn audit_installation() -> io::Result<()> {
+    let tools = openssh::OpenSsh::selected()?;
+    for path in [&tools.sshd, &tools.keygen, &tools.sftp] {
+        openssh::executable(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -392,8 +388,8 @@ fn run(case: Case) -> io::Result<Evidence> {
         process::{Command, Stdio},
     };
     use straumr_test_wait::{child, patience};
-    let path = "/usr/sbin/sshd";
-    let version = openssh_version()?;
+    let tools = openssh::OpenSsh::selected()?;
+    let version = tools.version()?;
     let dir = straumr_test_base::Scratch::new("ssh-host");
     OpenOptions::new()
         .write(true)
@@ -414,7 +410,7 @@ fn run(case: Case) -> io::Result<Evidence> {
         let guard = straumr_test_wait::Guard::new(patience(), move || {
             let _closed = interrupt.shutdown(std::net::Shutdown::Both);
         });
-        let mut cmd = Command::new(path);
+        let mut cmd = Command::new(&tools.sshd);
         let cipher = match case.2 {
             Cipher::Aes128 => "aes128-gcm@openssh.com",
             Cipher::Aes256 => "aes256-gcm@openssh.com",
@@ -437,7 +433,7 @@ fn run(case: Case) -> io::Result<Evidence> {
             .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(peer)));
         let fixture = matches!(driver, Driver::Capture)
-            .then(|| ssh::capture(case.0, version, &cmd))
+            .then(|| ssh::capture(case.0, &version, &cmd))
             .transpose()?;
         let mut child = child::Running::spawn(&mut cmd)?;
         drop(cmd);
@@ -474,10 +470,7 @@ fn run(case: Case) -> io::Result<Evidence> {
             return Err(failed(status));
         }
     }
-    Ok(Evidence {
-        version: version.into(),
-        recording,
-    })
+    Ok(Evidence { version, recording })
 }
 #[cfg(not(unix))]
 fn run(Case(_, scheme, cipher): Case) -> io::Result<Evidence> {

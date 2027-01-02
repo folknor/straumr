@@ -11,7 +11,8 @@ brokkr run straumr-live -- all
 ```
 
 `list` prints runnable IDs. `audit` compares those IDs with the independent
-release inventory in `src/required.rs`. `all` requires a clean audit before
+release inventory in `src/required.rs`. On Unix it also checks the three
+OpenSSH executables below. `all` requires a clean audit before
 starting peers. A single case can run during migration. A missing program,
 bad version, failed check or absent case must fail the run. Keep the version
 output with the release results. Use a release machine with the selected
@@ -29,8 +30,8 @@ including both protocols or drivers where applicable.
 
 ## Recording and review
 
-Use public test credentials throughout. The entire argument vector and
-wire traffic will be published. Keep passwords, personal paths, private
+Use public test credentials throughout. The argument vector and wire traffic will be published.
+SSH records the executable basename and all arguments. Keep passwords, personal paths, private
 keys and ambient user configuration out of arguments and metadata. Use
 fixed fixture IDs and public seeds. Run only against isolated test peers.
 
@@ -92,10 +93,27 @@ acceptance, then complete OpenSSH and Go sessions and SFTP with both
 drivers. Check rekey counters in the core. Replaying a valid GCM stream
 cannot establish those counters or current peer acceptance.
 
+### Selecting OpenSSH
+
+With `STRAUMR_OPENSSH_PREFIX` unset, the runner uses `/usr/sbin/sshd`,
+`/usr/bin/ssh-keygen` for host certificates and `/usr/lib/openssh/sftp-server`
+for the Go peer. To use a private installation, set an absolute prefix
+containing `sbin/sshd`, `bin/ssh-keygen` and `libexec/sftp-server`.
+The runner uses the selected `sshd -V` for evidence. A missing executable
+fails the check without searching PATH or trying another installation.
+
+```sh
+export STRAUMR_OPENSSH_PREFIX="$PWD/target/openssh-10.7/install"
+brokkr run --debug straumr-live -- audit
+brokkr run --debug straumr-live -- run sftp
+brokkr run --debug straumr-live -- run ssh.openssh10.7.revoked_bare_host
+brokkr run --debug straumr-live -- run ssh.openssh10.7.allow_procfs
+```
+
 ### SFTP over SSH
 
-Run `brokkr run --debug straumr-live -- run sftp` by hand on Unix with
-`/usr/sbin/sshd`. The 34 cases use both public `over_ssh` drivers against
+Run `brokkr run --debug straumr-live -- run sftp` by hand on Unix.
+The 34 cases use both public `over_ssh` drivers against
 OpenSSH internal-sftp with umask 0027 and disposable keys. The connection
 uses a private socket pair. The trust lookup names fixture on port 2222
 and checks that the same pin cannot authorize port 22. The shared filesystem
@@ -104,7 +122,7 @@ socket as well as stopping the parent, since a descendant can hold it open.
 
 ### SSH service recordings
 
-On Unix with /usr/sbin/sshd from OpenSSH 10.6p2 or 10.7, run these by hand from the
+On Unix with OpenSSH 10.6p2 or 10.7, run these by hand from the
 checkout root. Each case starts three successive inetd-mode peers over private
 socket pairs with a disposable host key from straumr-ssh. The first exercises
 the blocking client with a timed socket and system time. The second uses
@@ -166,7 +184,7 @@ Use `brokkr run straumr-live -- run ID` for the other observations.
 ### Go SSH sessions
 
 Use Go 1.27.4, the cached `golang.org/x/crypto` v0.38.0 and the local
-OpenSSH SFTP server at `/usr/lib/openssh/sftp-server`. From the root,
+OpenSSH SFTP server selected above. From the root,
 build the foreign peer before running the inventory. Go is only needed
 for this manual interop check. The gate replays the captures in Rust.
 

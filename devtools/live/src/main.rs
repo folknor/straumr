@@ -108,15 +108,21 @@ fn main() -> io::Result<()> {
         &[(wire::INPUTS.case, wire::run)],
     ])?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let audit_release = || -> io::Result<()> {
+        audit(&cases, required::CASES)?;
+        #[cfg(unix)]
+        ssh_exchange::audit_installation()?;
+        Ok(())
+    };
     match args.as_slice() {
         [op] if op == "list" => {
             for id in cases.keys() {
                 println!("{id}");
             }
         }
-        [op] if op == "audit" => audit(&cases, required::CASES)?,
+        [op] if op == "audit" => audit_release()?,
         [op] if op == "all" => {
-            audit(&cases, required::CASES)?;
+            audit_release()?;
             compare(&cases, cases.keys().copied())?;
         }
         [op, group] if op == "run" && group == "sftp" => {

@@ -43,7 +43,16 @@ pub fn capture<'a>(
     version: &str,
     peer: &Command,
 ) -> io::Result<(Fixture, Recorder<'a>)> {
-    Ok((fixture(), Recorder::new(inputs(case), version, peer)?))
+    // Preserve the arguments but omit the local installation or checkout directory.
+    let name = std::path::Path::new(peer.get_program())
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing SSH peer name"))?;
+    let public = Recorder::new(
+        inputs(case),
+        version,
+        Command::new(name).args(peer.get_args()),
+    )?;
+    Ok((fixture(), public))
 }
 pub fn replay<'a>(case: &str, bytes: &'a [u8]) -> io::Result<(Fixture, Replay<'a>)> {
     Ok((fixture(), Replay::open(bytes, inputs(case))?))
@@ -164,7 +173,11 @@ mod tests {
 
     #[test]
     fn deterministic_across_fragmentation() -> io::Result<()> {
-        let (mut f, mut rec) = capture("ssh.test", "fixture 1", &Command::new("fixture"))?;
+        let (mut f, mut rec) = capture(
+            "ssh.test",
+            "fixture 1",
+            Command::new("/checkout/install/fixture").arg("profile"),
+        )?;
         rec.sent(GREETING)?;
         f.completed();
         rec.received(b"line\r\nSSH-2.0-peer\r\n")?;
@@ -173,6 +186,7 @@ mod tests {
         let bytes = rec.finish()?;
         assert!(replay("different", &bytes).is_err());
         let (mut f, mut stream) = replay("ssh.test", &bytes)?;
+        assert_eq!(stream.peer.argv, ["fixture", "profile"]);
         let end = Deadline::after(f.now(), Duration::from_millis(2));
         for byte in GREETING {
             stream.write_all(&[*byte])?;

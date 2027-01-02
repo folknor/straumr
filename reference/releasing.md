@@ -204,8 +204,15 @@ brokkr clippy --lib --sweep wasm
 ## Live comparisons
 
 Use a Linux host with loopback, executable private scratch and a trusted
-PATH. Install `/usr/sbin/sshd` and `/usr/lib/openssh/sftp-server` and
-cache the pinned Go module before building the independent peer. Run from the workspace root. Record the commit and actual versions
+PATH. Cache the pinned Go module before building the independent peer.
+Run from the workspace root. With `STRAUMR_OPENSSH_PREFIX` unset, the live
+runner uses `/usr/sbin/sshd`, `/usr/bin/ssh-keygen` and
+`/usr/lib/openssh/sftp-server`. For a private build, first run
+`export STRAUMR_OPENSSH_PREFIX="$PWD/target/openssh-10.7/install"`.
+The prefix must be absolute. The audit checks `sbin/sshd`, `bin/ssh-keygen`
+and `libexec/sftp-server` under it. No OpenSSH program is sought on PATH.
+
+Record the commit and actual versions
 with the complete output. This matrix gives explicit versions for repeating
 the run. Check HTTP/2 in curl's feature list.
 
@@ -222,8 +229,8 @@ node --version
 curl --version
 gzip --version
 zstd --version
-ssh -V
-/usr/sbin/sshd -V
+"${STRAUMR_OPENSSH_PREFIX-/usr}/bin/ssh" -V
+"${STRAUMR_OPENSSH_PREFIX-/usr}/sbin/sshd" -V
 go version
 mkdir -p target/ssh8/work target/ssh8/cache
 brokkr lock run -- env CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off \

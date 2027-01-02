@@ -481,6 +481,7 @@ fn configure_openssh(
     user: &str,
     root: &std::path::Path,
     openssh: &str,
+    tools: &openssh::OpenSsh,
 ) -> io::Result<()> {
     use std::{fs, process::Command};
     use straumr_test_wait::{child, patience};
@@ -532,8 +533,9 @@ fn configure_openssh(
             root.join("host.pub"),
             format!("ssh-rsa {}\n", straumr_base::base64::encode(blob.blob())),
         )?;
+        openssh::executable(&tools.keygen)?;
         child::exchange(
-            Command::new("/usr/bin/ssh-keygen").current_dir(root).args([
+            Command::new(&tools.keygen).current_dir(root).args([
                 "-s", "host", "-I", "test", "-h", "-n", "fixture", "host.pub",
             ]),
             &[],
@@ -553,7 +555,7 @@ fn configure_openssh(
     }
     if id != "ssh.openssh.no_sftp" {
         let mask = if id == "sftp.files_without_a_meaningful_size_can_be_read"
-            && openssh == "OpenSSH_10.7"
+            && openssh::is_10_7(openssh)
         {
             "-u 0027 -O allow-procfs "
         } else if id.starts_with("sftp.") {
@@ -597,9 +599,10 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
     };
     use straumr_test_wait::{child, patience};
     let go = id.starts_with("ssh.go.");
-    let openssh = openssh_version()?;
+    let tools = openssh::OpenSsh::selected()?;
+    let openssh = tools.version()?;
     if id.starts_with("ssh.openssh10.7.")
-        && !(cfg!(target_os = "linux") && openssh == "OpenSSH_10.7")
+        && !(cfg!(target_os = "linux") && openssh::is_10_7(&openssh))
     {
         return Err(Error::other("requires Linux with OpenSSH 10.7"));
     }
@@ -612,18 +615,23 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
     let path = if go {
         std::env::current_dir()?.join("target/ssh8/peer")
     } else {
-        "/usr/sbin/sshd".into()
+        tools.sshd.clone()
     };
     let version = if go {
+        openssh::executable(&tools.sftp)?;
         let output = child::exchange(Command::new(&path).arg("version"), &[], 1024, patience())?;
         output.success().map_err(Error::other)?;
         let info = String::from_utf8(output.into_stdout()).map_err(failed)?;
+        // An older peer silently uses the system SFTP server.
+        let info = info
+            .strip_prefix("sftp-env ")
+            .ok_or_else(|| Error::other("rebuild target/ssh8/peer with SFTP path support"))?;
         if !info.trim().ends_with(" golang.org/x/crypto v0.38.0") {
             return Err(Error::other("unexpected Go SSH version"));
         }
         format!("{} and {openssh}", info.trim())
     } else {
-        openssh.into()
+        openssh.clone()
     };
     let user = if go {
         "fixture".to_owned()
@@ -656,23 +664,13 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
             .mode(0o600)
             .open(root.join("host"))?
             .write_all(case.key())?;
-        // Keep the checkout path out of the public recording. Resolve only
-        // this fixed binary in the build directory, never through ambient PATH.
-        let mut cmd = if go {
-            let mut peer = Command::new("peer");
-            peer.env(
-                "PATH",
-                path.parent()
-                    .ok_or_else(|| Error::other("missing peer directory"))?,
-            )
-            .arg(id);
-            peer
-        } else {
-            Command::new(&path)
-        };
+        let mut cmd = Command::new(&path);
+        if go {
+            cmd.env("STRAUMR_LIVE_SFTP_SERVER", &tools.sftp).arg(id);
+        }
         cmd.current_dir(root);
         if !go {
-            configure_openssh(&mut cmd, case, user, root, openssh)?;
+            configure_openssh(&mut cmd, case, user, root, &openssh, &tools)?;
             if id.starts_with("sftp.") {
                 sftp::run(case, user, cmd)?;
                 continue;

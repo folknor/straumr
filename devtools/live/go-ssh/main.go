@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime/debug"
 )
 
@@ -19,7 +20,7 @@ func main() {
 		if ok {
 			for _, dep := range info.Deps {
 				if dep.Path == "golang.org/x/crypto" && dep.Replace == nil {
-					fmt.Println(info.GoVersion, dep.Path, dep.Version)
+					fmt.Println("sftp-env", info.GoVersion, dep.Path, dep.Version)
 					return
 				}
 			}
@@ -32,6 +33,10 @@ func main() {
 }
 
 func serve() error {
+	sftp := os.Getenv("STRAUMR_LIVE_SFTP_SERVER")
+	if !filepath.IsAbs(sftp) {
+		return errors.New("expected absolute STRAUMR_LIVE_SFTP_SERVER from the live runner")
+	}
 	conn, err := net.FileConn(os.Stdin)
 	if err != nil {
 		return err
@@ -88,7 +93,7 @@ func serve() error {
 		return err
 	}
 	go ssh.DiscardRequests(reqs)
-	cmd := exec.Command("/usr/lib/openssh/sftp-server")
+	cmd := exec.Command(sftp)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = ch, ch, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return err

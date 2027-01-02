@@ -9,6 +9,13 @@ script checks through `sh -c`. No Rust test needs a shell. Benchmarks,
 manual Valgrind checks and [live release comparisons](../reference/releasing.md#live-comparisons)
 are separate. A missing peer fails the live run on every platform.
 
+For manual SSH and SFTP comparisons, `straumr-live` uses `/usr/sbin/sshd`,
+`/usr/bin/ssh-keygen` and `/usr/lib/openssh/sftp-server` by default.
+Set `STRAUMR_OPENSSH_PREFIX` to an absolute installation directory to use
+its `sbin/sshd`, `bin/ssh-keygen` and `libexec/sftp-server` instead.
+The audit checks these files. The runner queries the selected server with
+`-V` and never searches PATH for OpenSSH.
+
 SFTP transfer tests use a Rust peer over pipes and in-memory streams. The
 `sftp-peer` sweep sets `--cfg straumr_sftp_peer` for the repository entry
 `straumr_sftp::test_peer`. The ordinary doctest build checks that it is absent.
