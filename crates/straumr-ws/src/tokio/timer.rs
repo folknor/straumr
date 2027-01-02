@@ -22,13 +22,10 @@ impl<S> Core<S> {
         // The clock and its sleep, which is polled or dropped.
         nothing_locked();
         let (own, other) = (turn.side.index(), turn.side.other().index());
-        self.wanted[own] = at.map(|at| self.start.deadline(at).expect("finite delay"));
-        while let Some(first) = self
-            .wanted
-            .into_iter()
-            .flatten()
-            .reduce(|a, b| if a <= b { a } else { b })
-        {
+        self.wanted[own] = at;
+        let start = self.start;
+        let deadline = |at| start.deadline(at).expect("finite delay");
+        while let Some(first) = self.wanted.into_iter().flatten().min().map(deadline) {
             // Keep an earlier timer through a burst of traffic. Its one
             // extra wake costs less than rearming on every message.
             if self
@@ -61,11 +58,11 @@ impl<S> Core<S> {
             self.retire_timer();
             // A cancelled operation can leave a deadline behind. Retire
             // both due waits so the other half cannot spin on that timer.
-            if self.wanted[other].is_some_and(|at| at <= now) {
+            if self.wanted[other].is_some_and(|at| deadline(at) <= now) {
                 self.wanted[other] = None;
                 turn.tell_other = true;
             }
-            if self.wanted[own].is_some_and(|at| at <= now) {
+            if self.wanted[own].is_some_and(|at| deadline(at) <= now) {
                 self.wanted[own] = None;
                 return Poll::Ready(());
             }

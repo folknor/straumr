@@ -176,9 +176,8 @@ use wakers::Wakers;
 struct Core<S> {
     stream: S,
     driver: Session,
-    // Only while whole. Split moves this into Admission, accessible even
-    // during checkout. Keeping it boxed leaves the handle two words wide.
-    refusal: Option<Error>,
+    // A reunited socket can still owe the sender a deferred failure.
+    admission: handoff::Admission,
     output_end: straumr_host::stream::OutputEnd,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: Option<crate::driver::DriverAborted>,
@@ -186,7 +185,8 @@ struct Core<S> {
     start: crate::driver::epoch::Epoch,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
-    wanted: [Option<straumr_base::time::Reading>; 2],
+    // Store engine moments. Both map through the same immutable epoch.
+    wanted: [Option<Moment>; 2],
     /// An explicit flush is under way, since this many of them were done.
     flushing: Option<u64>,
 }

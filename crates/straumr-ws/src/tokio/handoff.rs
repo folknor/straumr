@@ -30,28 +30,22 @@ struct Parked<S> {
 // reservation until publication, including while a mask source runs.
 // The sender must see any refusal even during a subsequent receive.
 #[derive(Default)]
-enum Admission {
+pub(super) enum Admission {
     #[default]
     Vacant,
     Encoding,
-    Completed(Error),
     Deferred(Box<Deferred>),
 }
 
 // Reuse the reservation to report a failure. In particular, telling the
 // sender that allocation failed must not require a second allocation.
-enum Deferred {
+pub(super) enum Deferred {
     Waiting(Message),
     Failed(Error),
 }
 
 impl Admission {
     fn take_failure(&mut self) -> Option<Error> {
-        if matches!(self, Self::Completed(_))
-            && let Self::Completed(e) = core::mem::take(self)
-        {
-            return Some(e);
-        }
         if let Self::Deferred(item) = self
             && matches!(**item, Deferred::Failed(_))
             && let Self::Deferred(item) = core::mem::take(self)
@@ -203,10 +197,7 @@ impl<S> Shared<S> {
         let mut core = ws.core;
         // While split, the sender needs access to a refusal even when the
         // receiver owns the core. Only a completed refusal can cross here.
-        let admission = core
-            .refusal
-            .take()
-            .map_or(Admission::Vacant, Admission::Completed);
+        let admission = core::mem::take(&mut core.admission);
         let conn = &core.driver.phase.conn;
         Self {
             clock: core.clock.clone(),
@@ -345,8 +336,14 @@ impl<S> RecvHalf<S> {
         let mut parked = shared.parked.into_inner();
         let mut core = parked.core.take().expect("both halves are idle");
         core.wanted = [None; 2];
-        core.refusal = parked.admission.take_failure();
-        debug_assert!(matches!(parked.admission, Admission::Vacant));
+        // Neither half can still be polling. Keep the original reservation
+        // through reunite and resplit, including on allocation failure.
+        debug_assert!(match &parked.admission {
+            Admission::Vacant => true,
+            Admission::Deferred(item) => matches!(**item, Deferred::Failed(_)),
+            Admission::Encoding => false,
+        });
+        core.admission = parked.admission;
         Ok(WebSocket {
             core,
             wakers: shared.wakers,
@@ -440,7 +437,7 @@ impl<S> Access<'_, S> {
         let (mut checkout, shared, registration) = match self {
             Self::Whole(ws) => {
                 if side == Side::Send
-                    && let Some(error) = ws.core.refusal.take()
+                    && let Some(error) = ws.core.admission.take_failure()
                 {
                     return Err(error);
                 }

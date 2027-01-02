@@ -99,7 +99,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                     straumr_base::time::now(clock.as_ref()),
                 ),
                 driver,
-                refusal: None,
+                admission: handoff::Admission::Vacant,
                 output_end: straumr_host::stream::OutputEnd::default(),
                 panicked: None,
 
