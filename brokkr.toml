@@ -1489,7 +1489,7 @@ name = "workspace"
 command = "python3 -IB scripts/check_workspace.py"
 expect = "workspace ok"
 match = "last-line"
-stage = "background"
+stage = "pre-clippy"
 needs_lock = false
 
 [[script_check]]

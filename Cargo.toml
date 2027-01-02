@@ -19,7 +19,7 @@ async-io = "2.7.0"
 async-lock = "3.5.0"
 async-net = "2.0.0"
 base64 = "0.23.1"
-brotli-decompressor = { version = "6.4.2", default-features = false }
+brotli-decompressor = { version = "6.4.3", default-features = false }
 bytes = "1.12.2"
 crc32fast = { version = "1.5.6", default-features = false, features = ["std"] }
 errno = "0.3.15"
@@ -32,8 +32,8 @@ getrandom = "0.4.4"
 http = "1.6.0"
 httparse = "1.10.1"
 # Also used by idna.
-icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
-icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 idna = "1.1.0"
 libc = "0.2.192"
 log = "0.4.35"
