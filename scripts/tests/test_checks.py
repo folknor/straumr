@@ -852,13 +852,17 @@ class Checks(unittest.TestCase):
             validate.assert_not_called()
             def finish():
                 report.write_bytes(b'<testsuite><testcase name="fresh"><failure message="private"/>'
-                                   b'<system-err>private</system-err></testcase></testsuite>')
+                                   b'<system-out>fixture</system-out><system-err>panicked</system-err></testcase>'
+                                   b'<testcase name="passed"><system-out>hidden</system-out></testcase>'
+                                   b'<testcase name="aborted"><error>signal</error></testcase></testsuite>')
                 return 7
             child.wait.side_effect = finish
             child.stderr = StringIO("FAIL probe\n")
             with redirect_stderr(StringIO()) as job:
                 self.assertEqual(required.run_stage("probe", root, root), 7)
-            self.assertIn("FAIL probe", job.getvalue())
+            for message in ("FAIL probe", "private", "fixture", "panicked", "signal"):
+                self.assertIn(message, job.getvalue())
+            self.assertNotIn("hidden", job.getvalue())
             self.assertEqual((root / "probe.txt").read_text(encoding="utf-8"), "FAIL probe\nnextest exit 7\n")
             validate.assert_called_once_with("probe", report)
             archived = (root / "probe-junit.xml").read_bytes()

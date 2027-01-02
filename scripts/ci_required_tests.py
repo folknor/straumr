@@ -15,6 +15,7 @@ does not show the output of a test that passed.
 
 import os
 import platform
+import secrets
 import subprocess
 import re
 from pathlib import Path
@@ -259,7 +260,7 @@ def run_stage(kind, logs, root=Path(".")):
         args.extend(["--workspace", "--all-features"])
     log = logs / f"{kind}.txt"
     # Keep nextest's own diagnostics, even if discovery fails before JUnit
-    # starts. Captured test output stays in the private report for validate.
+    # starts. Read failures separately so captured output never enters artifacts.
     args.extend(["--failure-output", "never", "--success-output", "never",
                  "--status-level", "fail"])
     with log.open("w", encoding="utf-8") as output, subprocess.Popen(
@@ -284,10 +285,28 @@ def run_stage(kind, logs, root=Path(".")):
     return status or evidence
 
 
+def show_failure(case):
+    """Send only failed captures through Actions' masked log, never the artifact."""
+    # Arbitrary captured lines must not be interpreted as workflow commands.
+    token = secrets.token_hex(16)
+    print(f"::stop-commands::{token}", file=sys.stderr)
+    try:
+        print(f"{case.get('classname')} {case.get('name')}", file=sys.stderr)
+        for child in case:
+            if child.tag in {"failure", "error"}:
+                print(child.get("message", ""), child.text or "", file=sys.stderr)
+            elif child.tag in OUTPUT and child.text:
+                print(f"[{child.tag}]", child.text, sep="\n", file=sys.stderr)
+    finally:
+        print(f"::{token}::", file=sys.stderr)
+
+
 def archive_results(report, archive):
     """Retain test identities and results only. No messages, output or paths."""
     suite = ElementTree.Element("testsuite", name="nextest")
     for case in ElementTree.parse(report).getroot().iter("testcase"):
+        if any(child.tag in {"failure", "error"} for child in case):
+            show_failure(case)
         if len(suite) >= 50000:
             suite.set("truncated", "true")
             break
