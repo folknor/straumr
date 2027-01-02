@@ -588,6 +588,18 @@ fn configure_openssh(
 }
 
 #[cfg(unix)]
+fn refusal_exit(id: &str, version: &str, code: Option<i32>) -> bool {
+    // sshd-session cleanup_exit in 10.7 gives EXIT_INVALID_USER (7)
+    // precedence over EXIT_AUTH_ATTEMPTED (5) for our nonexistent user.
+    id == "ssh.openssh.refusal"
+        && match code {
+            Some(5) => version == "OpenSSH_10.6p2",
+            Some(7) => openssh::is_10_7(version),
+            _ => false,
+        }
+}
+
+#[cfg(unix)]
 pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
     use std::{
         fs,
@@ -699,9 +711,7 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
         if go && !status.success() {
             return Err(failed(status));
         }
-        if !matches!(status.code(), Some(0 | 255))
-            && !(id == "ssh.openssh.refusal" && status.code() == Some(5))
-        {
+        if !matches!(status.code(), Some(0 | 255)) && !refusal_exit(id, &openssh, status.code()) {
             return Err(failed(status));
         }
         if driver.is_none() {
@@ -811,6 +821,20 @@ mod tests {
             include_bytes!("../../testdata/ssh-rsa.wire"),
         )
     }
+    #[cfg(unix)]
+    #[test]
+    fn refusal_exit_is_specific_to_case_and_release() {
+        for (version, expected) in [("OpenSSH_10.6p2", 5), ("OpenSSH_10.7p2", 7)] {
+            for code in [None, Some(5), Some(6), Some(7)] {
+                assert_eq!(
+                    refusal_exit("ssh.openssh.refusal", version, code),
+                    code == Some(expected)
+                );
+                assert!(!refusal_exit("ssh.authentication", version, code));
+            }
+        }
+    }
+
     #[test]
     fn password_refusal() -> io::Result<()> {
         replay(
