@@ -489,21 +489,35 @@ fn a_queue_that_was_sent_leaves_the_next_one_all_of_its_time() {
 /// time, and it is still behind by all that was there before.
 #[test]
 fn a_peer_that_is_behind_gets_no_new_time_for_each_message() {
-    let clock = HandClock::new();
-    let rig = Rig::timed(clock.handle(), BLOCK, SHORT);
-    straumr_test_base::fill(rig.socket.test_tcp());
-    rig.push(100);
-    let end = rig.queue_end();
-    clock.slip(SHORT * 3 / 4);
-    rig.outbox.lock().sent(100, clock.time()).unwrap();
-    {
-        let mut state = rig.outbox.lock();
-        state.pace.settle(|| rig.socket.has_left());
-        state.queue.resize(100, 1);
-        state.next_block();
+    for queued in [true, false] {
+        let clock = HandClock::new();
+        let mut rig = Rig::timed(clock.handle(), BLOCK, SHORT);
+        // Drive the pump by hand. A real pump could send some or all of
+        // the message before we account for it with sent.
+        rig.outbox.lock().pumping = true;
+        rig.push(100);
+        let end = rig.queue_end();
+        clock.slip(SHORT * 3 / 4);
+        rig.outbox.lock().sent(100, clock.time()).unwrap();
+
+        // The pump can still be busy, or only the socket can have
+        // something left. Only a held socket stays full until a read.
+        let sent = straumr_test_base::fill(rig.socket.test_tcp());
+        let taken = if queued {
+            rig.outbox.has_left()
+        } else {
+            rig.socket.has_left()
+        };
+        if queued || cfg!(unix) {
+            assert!(!taken);
+        }
+        rig.outbox.lock().pace.settle(|| taken);
+        rig.take(sent);
+        rig.push(100);
+        let renewed = Deadline::At(clock.time() + SHORT);
+        assert_eq!(rig.queue_end(), if taken { renewed } else { end });
+        rig.finish();
     }
-    assert_eq!(rig.queue_end(), end);
-    rig.finish();
 }
 
 #[test]
