@@ -5,8 +5,11 @@ use super::*;
 #[test]
 fn a_stream_that_is_not_read_holds_up_no_other() {
     everywhere(|at| {
+        let clock = HandClock::new();
+        let budget = MOMENT * 2;
         let server = start_with(at, app(), |setup| {
-            setup.config.transport.write_timeout = straumr_base::time::Timeout::After(MOMENT * 2);
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
+            setup.config.transport.write_timeout = straumr_base::time::Timeout::After(budget);
         });
         let mut client = server.client_with(
             conn::Config::default()
@@ -24,6 +27,8 @@ fn a_stream_that_is_not_read_holds_up_no_other() {
             client.conn.release(other, n);
         }
         // It is given up in the end, and only that one.
+        assert!(!client.on(stuck).over());
+        clock.advance(budget);
         let cause = client.wait(stuck).reset.unwrap();
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::CANCEL)));
         assert_eq!(client.on(stuck).body.len(), 100_000);

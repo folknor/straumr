@@ -417,7 +417,7 @@ fn a_source_that_fails_is_the_applications() {
         })
     }
     type Made = fn() -> Reply;
-    let cases: [(Made, Phase, ErrorKind); 10] = [
+    let cases: [(Made, Phase, ErrorKind); 9] = [
         // As it may have kept one of another request.
         (
             || {
@@ -477,11 +477,6 @@ fn a_source_that_fails_is_the_applications() {
             ErrorKind::Other,
         ),
         (
-            || Reply::stream(FinalStatus::OK, None, Silent),
-            Phase::Response,
-            ErrorKind::TimedOut,
-        ),
-        (
             || ok().header("bad name", "x").into(),
             Phase::Response,
             ErrorKind::InvalidInput,
@@ -494,7 +489,16 @@ fn a_source_that_fails_is_the_applications() {
     ];
     for &driver in crate::drivers::WebListener::ALL {
         let tokio = driver == crate::drivers::WebListener::TokioServer;
-        for (nth, (reply, phase, kind)) in cases.into_iter().enumerate() {
+        let silent: (Made, Phase, ErrorKind) = (
+            || Reply::stream(FinalStatus::OK, None, Silent),
+            Phase::Response,
+            ErrorKind::TimedOut,
+        );
+        // Only the silent source should lose to this timer. The others
+        // return their own errors, including TimedOut.
+        let own = cases.map(|case| (case, straumr_base::time::Timeout::Off));
+        let timed = (silent, straumr_base::time::Timeout::After(SHORT));
+        for (nth, ((reply, phase, kind), silence)) in own.into_iter().chain([timed]).enumerate() {
             let mut app = App::default();
             app.routes.add(
                 Method::GET,
@@ -502,8 +506,7 @@ fn a_source_that_fails_is_the_applications() {
                 BodyLimit(0),
                 straumr_server::web::Handler::future(move |_| async move { reply() }),
             );
-            let set =
-                |config: &mut Config| config.silence = straumr_base::time::Timeout::After(SHORT);
+            let set = |config: &mut Config| config.silence = silence;
             let (out, events) = serve(tokio, app, set, |addr| ask(addr, GET.as_bytes(), false));
             let failed = failures(events);
             let at = format!("{nth} tokio={tokio}");

@@ -1148,7 +1148,13 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
             ..Config::default()
         };
         cfg.transport.connection_timeout = total;
-        let start = Instant::now();
+        // The first sleep is for the pending source. Until then even a
+        // descheduled connection has all its time to read the request.
+        let clock = HandClock::new();
+        cfg.transport.clocks.monotonic = Some(clock.handle());
+        let start = clock.time();
+        let wall = Instant::now();
+        let _expiry = clock.run_out(straumr_test_support::Wait::One(SHORT), || true);
         let stream = Socket::new(listener.accept().unwrap().0).unwrap();
         let error = serve_connection(
             stream,
@@ -1167,7 +1173,8 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         };
         assert_eq!(error.cause, cause);
         assert_eq!(error.error.kind(), ErrorKind::TimedOut);
-        assert!(start.elapsed() >= SHORT && start.elapsed() < patience());
+        assert_eq!(clock.time(), start + SHORT);
+        assert!(wall.elapsed() < patience());
     }
 }
 struct Silent;

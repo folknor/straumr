@@ -594,6 +594,17 @@ impl Write for Hello {
     }
 }
 
+/// Stop after the first byte of the server flight, with the handshake in progress.
+fn mid_handshake(addr: SocketAddr, id: &Identity) -> Peer {
+    let mut hello = Hello(Vec::new());
+    let client = Connection::client(&trust(id).build().unwrap()).unwrap();
+    assert!(TlsStream::new(&mut hello, client).is_err());
+    let mut peer = tcp(addr);
+    peer.write_all(&hello.0).unwrap();
+    peer.read_exact(&mut [0]).unwrap();
+    peer
+}
+
 /// The time stands still but where the test moves it. So nobody is held up by those who stall,
 /// and each has its whole time and no more, however slow the machine is.
 #[test]
@@ -606,15 +617,7 @@ fn stalled_dripping_and_garbage_handshakes() {
         let acceptor = Acceptor::new(id.clone()).unwrap();
         let (server, events, stats) = timed(Some(&clock), kind, acceptor, budget, 8);
         // The time of these runs once they have an answer. Nothing tells of the others below.
-        let mut answered = [(); 2].map(|()| {
-            let mut hello = Hello(Vec::new());
-            let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
-            assert!(TlsStream::new(&mut hello, client).is_err());
-            let mut peer = tcp(server.addr);
-            peer.write_all(&hello.0).unwrap();
-            peer.read_exact(&mut [0]).unwrap();
-            peer
-        });
+        let mut answered = [(); 2].map(|()| mid_handshake(server.addr, &id));
         let silent = tcp(server.addr);
         let mut partial = tcp(server.addr);
         partial.write_all(&[22, 3, 1, 1, 0, 1]).unwrap();
@@ -798,16 +801,19 @@ fn waiting_for_a_slot() {
 #[test]
 fn a_connection_budget_that_ends_a_handshake_is_named() {
     let total = Duration::from_millis(100);
-    let acceptor = Acceptor::new(identity()).unwrap();
+    let id = identity();
+    let acceptor = Acceptor::new(id.clone()).unwrap();
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     for web in [false, true] {
+        let clock = HandClock::new();
         let (tx, events) = mpsc::sync_channel(8);
         let listener = listener.try_clone().unwrap();
         let (stop, join) = if web {
             let mut server = web::blocking::Server::new(app())
                 .tls(listener, acceptor.clone())
                 .with_events(tx);
+            server.config.transport.clocks.monotonic = Some(clock.handle());
             server.config.transport.connection_timeout = straumr_base::time::Timeout::After(total);
             (
                 server.shutdown_handle(),
@@ -815,6 +821,7 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
             )
         } else {
             let mut config = blocking::Config::default();
+            config.transport.clocks.monotonic = Some(clock.handle());
             config.transport.connection_timeout = straumr_base::time::Timeout::After(total);
             let server = blocking::Server::from_listener(listener, config)
                 .unwrap()
@@ -829,7 +836,8 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
                 }),
             )
         };
-        let _silent = tcp(addr);
+        let _stalled = mid_handshake(addr, &id);
+        clock.advance(total);
         match support::next(&events) {
             ListenerEvent::Failure { phase, cause, .. } => {
                 assert_eq!(phase, Phase::Connection);

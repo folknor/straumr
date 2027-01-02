@@ -84,12 +84,18 @@ fn reset_during_wait_releases_admission() {
 }
 
 fn exercise(end: End, claim: bool) {
+    const TOTAL: Duration = Duration::from_secs(1);
+    let clock = HandClock::new();
     let s = Server::bind(
         "127.0.0.1:0",
         Config {
             transport: straumr_server::TransportConfig {
+                clocks: straumr_server::Clocks {
+                    monotonic: (end == End::Deadline).then(|| clock.handle()),
+                    ..Default::default()
+                },
                 connection_timeout: if end == End::Deadline {
-                    Timeout::After(Duration::from_secs(1))
+                    Timeout::After(TOTAL)
                 } else {
                     Timeout::Off
                 },
@@ -136,7 +142,7 @@ fn exercise(end: End, claim: bool) {
                         let _waiting = Waiting(jobs, drop_tx);
                         enqueue.send(()).unwrap();
                         assert_eq!(
-                            ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)?,
+                            ctx.wait(&rx, ctx.now() + support::BEYOND)?,
                             Wait::Ready(())
                         );
                         Ok(Response::new(straumr_server::FinalStatus::OK))
@@ -148,11 +154,12 @@ fn exercise(end: End, claim: bool) {
     });
     c.write_all(POST).unwrap();
     queued.recv_timeout(patience()).unwrap();
+    // Withdrawal may only start once the job is in the intended hands.
     let claimed = claim.then(|| queue.lock().unwrap().take().unwrap());
     let (claimed, mut reply) = claimed.unzip();
     match end {
         End::Abort => stop.abort(),
-        End::Deadline => {}
+        End::Deadline => clock.advance(TOTAL),
         End::Reset => drop(c),
         End::Reply => {
             reply.take().unwrap().send(()).unwrap();

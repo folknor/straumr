@@ -617,7 +617,7 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
         straumr_base::time::Timeout::After(SHORT),
     ] {
         let clock = HandClock::new();
-        let (opens, opened) = mpsc::channel();
+        let (sent, queued) = mpsc::channel();
         let (tx, events) = mpsc::sync_channel(4);
         let (server, connect) = demo(
             |server| {
@@ -628,23 +628,26 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
                     straumr_base::time::Timeout::Off
                 };
                 server.config.transport.connection_timeout = total;
-                if total != straumr_base::time::Timeout::Off {
-                    server.config.transport.clocks.monotonic = Some(clock.handle());
-                }
+                server.config.transport.clocks.monotonic = Some(clock.handle());
                 server.admission.max_connections = 1;
                 *server = std::mem::replace(server, Server::new(App::default())).with_events(tx);
             },
             move |mut up, _| {
-                let _told = opens.send(());
+                let sent = sent.clone();
                 Ok(move |_: Event| {
                     up.stream.write_all(&vec![7; FLOOD])?;
+                    let _told = sent.send(());
                     Ok(Next::Wait)
                 })
             },
         );
         let peer = connect(&server);
-        opened.recv_timeout(patience()).unwrap();
-        clock.advance(SHORT);
+        queued.recv_timeout(patience()).unwrap();
+        // The pump may still have room for a few blocks before it stalls.
+        eventually("the session to run out of time", || {
+            clock.advance(SHORT);
+            server.stop.stats().connections().open == 0
+        });
         let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
             panic!("another event");
         };
