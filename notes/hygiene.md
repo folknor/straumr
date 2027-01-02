@@ -349,11 +349,13 @@ Keep the short final download case in `hostile/downloads.rs` when the process ve
 
 ### Remaining repository checks and documentation
 
-**13. Replace the SFTP benches (phase F, with SSH 6).** Prepare the workloads for the
-SSH 7 switch with its owner. Move surviving stream measurements to the internal SFTP
-entry and replace measurements of the old child process, stderr workers and reaping
-with workloads for the new client. Update the catalog, scripts, fixtures and result
-contracts together. Keep host measurements outside tests.
+**13. SFTP over the SSH client (SSH 7).** Add workloads for SSH setup and
+subsystem acceptance, encrypted transfers, idle connections and channel shutdown
+with outstanding traffic or a peer that does not finish. Cover both drivers and
+concurrent sessions. Keep the direct stream workloads separate. Their pending
+file CLOSE replies cannot show SSH shutdown deadlines or transport cleanup.
+Update the catalog, scripts and result contracts together. Keep measurements
+outside tests.
 
 **15. Family tests at the SSH switch.** With SSH 6 prepare the cross-crate error,
 log level and event subject checks for the new SSH client. At SSH 7 replace the cases

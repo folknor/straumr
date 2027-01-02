@@ -14,7 +14,6 @@
 //! file: `refused_close` is `lost` if it returns success, or `reported`.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use straumr_bench::figure::field;
 
 use straumr_sftp::{
@@ -22,7 +21,7 @@ use straumr_sftp::{
 };
 use straumr_sftp::{StatusCode, proto::kinds};
 
-use super::open::{Driver, Opener, Transport, put_live, runtime, say};
+use super::open::{Driver, Opener, put_live, runtime, say};
 use super::server::{Plan, Server, entry_name};
 use crate::common::{Args, Failure, Outcome, Report};
 
@@ -37,11 +36,10 @@ enum Work {
 }
 
 /// The modes that `chmod` sets in turn.
-const MODES: [u32; 2] = [0o600, 0o640];
+pub(super) const MODES: [u32; 2] = [0o600, 0o640];
 
-/// Where the server's files are. The in-process one has any.
+/// Synthetic paths shared by the driver and the checking peer.
 struct Place {
-    dir: PathBuf,
     /// The files that are opened. `stat` and `chmod` use the first.
     files: Vec<RemotePath>,
     /// The other name of the first.
@@ -49,61 +47,21 @@ struct Place {
     remote_dir: RemotePath,
 }
 
-fn remote(path: &std::path::Path) -> Result<RemotePath, Failure> {
-    RemotePath::new(path.as_os_str().as_encoded_bytes()).map_err(say)
-}
-
 impl Place {
-    fn new(work: Work, opener: &Opener, root: &std::path::Path) -> Result<Self, Failure> {
-        let dir = root.join("remote");
+    fn new(work: Work) -> Result<Self, Failure> {
         let count = match work {
             Work::Close { held, .. } | Work::Drop { held, .. } => held as u64,
-            Work::List { entries, .. } => entries,
+            Work::List { .. } => 0,
             _ => 1,
         };
-        let names: Vec<_> = (0..count).map(|n| dir.join(entry_name(n))).collect();
-        if !opener.is_io() {
-            std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for name in &names {
-                straumr_bench::scratch::write_new(name, b"x").map_err(say)?;
-            }
-        }
-        let used = if matches!(work, Work::List { .. }) {
-            0
-        } else {
-            names.len()
-        };
         Ok(Self {
-            files: names[..used]
-                .iter()
-                .map(|name| remote(name))
-                .collect::<Result<_, _>>()?,
-            other: remote(&dir.join("other"))?,
-            remote_dir: remote(&dir)?,
-            dir,
+            files: (0..count)
+                .map(|n| RemotePath::new(format!("/memory/remote/{}", entry_name(n))))
+                .collect::<Result<_, _>>()
+                .map_err(say)?,
+            other: RemotePath::new("/memory/remote/other").map_err(say)?,
+            remote_dir: RemotePath::new("/memory/remote").map_err(say)?,
         })
-    }
-
-    /// Looks at the disk whether the last call was carried out.
-    fn finish(&self, work: Work) -> Outcome {
-        let file = self.dir.join(entry_name(0));
-        let right = match work {
-            #[cfg(unix)]
-            Work::Chmod { count } => {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = file.metadata().map_err(say)?.permissions().mode() & 0o7777;
-                mode == MODES[usize::from((count - 1) % 2 == 1)]
-            }
-            Work::Rename { count } => {
-                let there = [file.exists(), self.dir.join("other").exists()];
-                there == [count % 2 == 0, count % 2 == 1]
-            }
-            _ => true,
-        };
-        if !right {
-            return Err("the last change is not on the disk".to_owned().into());
-        }
-        Ok(())
     }
 }
 
@@ -235,17 +193,14 @@ fn go(
     report: &mut Report,
     setup: straumr_bench::window::Setup,
 ) -> straumr_bench::window::Completed {
-    let root = args.scratch()?;
     args.finish()?;
     opener.start_clock()?;
-    let iteration = (!opener.is_io())
-        .then(|| straumr_bench::scratch::Iteration::create(root))
-        .transpose()?;
-    let base = iteration
-        .as_ref()
-        .map_or(std::path::Path::new("/memory"), |dir| dir.0.as_path());
-    let place = Place::new(work, &opener, base)?;
-    opener.plan.targets = place.files.clone().into();
+    let place = Place::new(work)?;
+    opener.plan.targets = if matches!(work, Work::Rename { .. }) {
+        [place.files[0].clone(), place.other.clone()].into()
+    } else {
+        place.files.clone().into()
+    };
     let runtime = (opener.driver == Driver::Tokio).then(runtime).transpose()?;
     let (server, measured) = match &runtime {
         None => {
@@ -259,7 +214,7 @@ fn go(
             Ok::<_, Failure>((server, measured))
         })?,
     };
-    if let Some(server) = server {
+    {
         let served = server.join()?;
         served.put(report);
         report.measure(field::KNOB_PAGE, super::server::PAGE);
@@ -278,12 +233,9 @@ fn go(
                 .into());
             }
         }
-    } else {
-        place.finish(work)?;
     }
     opener.put_clock(report);
     if matches!(work, Work::Close { .. } | Work::Drop { .. }) {
-        opener.transport = Transport::Io;
         opener.plan = Plan::new(std::time::Duration::ZERO);
         opener.plan.targets = [place.files[0].clone()].into();
         opener.plan.refuse_close = true;
@@ -308,10 +260,10 @@ fn go(
 
 /// What a session made of a dropped file whose close the server refused.
 fn refused_close(
-    (result, server): (Result<(), Error>, Option<Server>),
+    (result, server): (Result<(), Error>, Server),
     file: &RemotePath,
 ) -> Result<&'static str, Failure> {
-    let served = server.ok_or("no server")?.join()?;
+    let served = server.join()?;
     if served.refused_closes != 1 {
         return Err("the dropped file was not closed, or that was not refused"
             .to_owned()
@@ -458,9 +410,8 @@ fn operation_ranges_bound_the_work_products() {
                 "batches" => ("sftp-release", "--how close --held 1"),
                 _ => ("sftp-ops", "--op stat"),
             };
-            let input = format!(
-                "--driver blocking --transport io --clock own --rtt-ms 0 --scratch work {extra} --{name} {value}"
-            );
+            let input =
+                format!("--driver blocking --clock own --rtt-ms 0 {extra} --{name} {value}");
             let args =
                 Args::parse(&input.split_whitespace().map(Into::into).collect::<Vec<_>>()).unwrap();
             assert_eq!(

@@ -7,7 +7,6 @@ PEERS = {
     'server-idle-peer': 'server/idle::peer',
     'proxy-peer': 'proxy::peer::run',
     'tls-idle-peer': 'tls_stream::idle::peer',
-    'stderr-holder': 'sftp::idle::holder',
     'ws-peer': 'ws::peer::run',
     'ws-opening-peer': 'ws::handshake::peer',
     'ws-blocking-peer': 'ws::rest::peer',
@@ -54,7 +53,6 @@ EXTRA = {
     "server-idle-peer": {"address": "path"},
     "ws-client": {"address": "path"},
     "proxy-peer": {"dns-ms": "u64"},
-    "stderr-holder": {"address": "path", "?hold": "sftp-idle.hold", "?start": ["barrier"]},
     "server-client": {
         "cpus": "path", "port": (1, 65535), "protocol": "server-reply.protocol",
         "work": ["standing", "connect", "bodies"], "?root": "path", "shape": "path",

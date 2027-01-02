@@ -6,7 +6,6 @@ pub enum Role {
     ServerIdlePeer,
     ProxyPeer,
     TlsIdlePeer,
-    StderrHolder,
     WsPeer,
     WsOpeningPeer,
     WsBlockingPeer,
@@ -20,7 +19,6 @@ impl Role {
             Self::ServerIdlePeer => "server-idle-peer",
             Self::ProxyPeer => "proxy-peer",
             Self::TlsIdlePeer => "tls-idle-peer",
-            Self::StderrHolder => "stderr-holder",
             Self::WsPeer => "ws-peer",
             Self::WsOpeningPeer => "ws-opening-peer",
             Self::WsBlockingPeer => "ws-blocking-peer",
@@ -61,13 +59,12 @@ impl Role {
         }
     }
     /// On every platform, also those without an instrument that starts it.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::HttpClientPeer,
         Self::ServerClient,
         Self::ServerIdlePeer,
         Self::ProxyPeer,
         Self::TlsIdlePeer,
-        Self::StderrHolder,
         Self::WsPeer,
         Self::WsOpeningPeer,
         Self::WsBlockingPeer,

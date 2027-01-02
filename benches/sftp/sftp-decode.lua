@@ -12,7 +12,7 @@
 -- their bytes (planned_bodies_in_place, planned_bytes_in_place,
 -- planned_bodies_joined, planned_bytes_joined).
 --
--- --arm session downloads the same amount through Sftp::from_io from a
+-- --arm session downloads the same amount through the blocking driver from a
 -- server thread in the child, serving from memory: the decoder inside the
 -- whole driver, with the driver's feed sizes. --feed, --packet and
 -- --offset belong to the decoder arm and are refused with the session arm.

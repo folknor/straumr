@@ -1,5 +1,5 @@
 -- Contract tests for the sftp benches: the argv each arm builds, which
--- params each refuses, the preflight's probes, and what a run records.
+-- params each refuses, absence of probes, and what a run records.
 
 local function flag(argv, name)
     for i, word in ipairs(argv) do
@@ -103,99 +103,6 @@ test("a plan that misses a message or a byte fails the decoder arm", function()
     end
 end)
 
-local IDLE_BLOCK = "setup_ms=10\nwindow_ms=60000\nteardown_ms=10\ncase=idle\nsessions=16\n"
-    .. "observation_s=60.000\nlive_sessions=16\nstderr_threads=16\n"
-
-test("the idle case observes sixteen sessions for a minute", function()
-    local r = run {
-        bench = "sftp-idle",
-        params = {},
-        calls = { { stderr = IDLE_BLOCK } },
-    }
-    assert(r.outcome == "completed", r.reason)
-    -- Unset, the instrument finds sftp-server itself: no probe, no flag.
-    assert(#r.preflight_calls == 0, #r.preflight_calls)
-    local argv = r.calls[1].argv
-    assert(contains(argv, "sftp-idle"))
-    assert(flag(argv, "--case") == "idle")
-    assert(flag(argv, "--sessions") == "16")
-    assert(flag(argv, "--seconds") == "60")
-    assert(not has(argv, "--sftp-server"))
-    assert(not has(argv, "--hold"))
-    assert(r.record.child.stderr_threads == 16)
-end)
-
-test("idle rejects missing stderr workers", function()
-    local block = string.gsub(IDLE_BLOCK, "stderr_threads=16", "stderr_threads=0")
-    local r = run {
-        bench = "sftp-idle",
-        params = {},
-        calls = { { stderr = block } },
-    }
-    assert(r.outcome == "failed", r.outcome)
-end)
-
-test("a missing sftp-server refuses the run before the build", function()
-    local r = run {
-        bench = "sftp-idle",
-        params = { "--sftp_server", "/nonexistent/sftp-server" },
-        preflight_calls = { { start_error = { operation = "resolve", message = "no such file" } } },
-    }
-    assert(r.stage == "preflight", r.stage)
-    assert(r.outcome == "refused", r.outcome)
-    assert(string.find(r.reason, "sftp%-server cannot run"), r.reason)
-end)
-
-test("a session that ended during the window fails the idle case", function()
-    local block = string.gsub(IDLE_BLOCK, "live_sessions=16", "live_sessions=15")
-    local r = run {
-        bench = "sftp-idle",
-        params = {},
-        calls = { { stderr = block } },
-    }
-    assert(r.outcome == "failed", r.outcome)
-end)
-
-test("stop-to-join probes its shell and passes the hold", function()
-    local r = run {
-        bench = "sftp-idle",
-        params = { "--case", "stop-to-join", "--sessions", "4" },
-        preflight_calls = { { exit = 0 } },
-        calls = { { stderr = "setup_ms=10\nwindow_ms=12\nteardown_ms=10\ncase=stop-to-join\nsessions=4\n"
-            .. "stderr_threads=4\nhold_s=20\nclose_ms=11\nworkers_gone_ms=12\nstderr_threads_left=0\nholders_alive=4\n" } },
-    }
-    assert(r.outcome == "completed", r.reason)
-    assert(#r.preflight_calls == 1, #r.preflight_calls)
-    assert(string.find(r.preflight_calls[1].program, "sh$"), r.preflight_calls[1].program)
-    local argv = r.calls[1].argv
-    assert(flag(argv, "--case") == "stop-to-join")
-    assert(flag(argv, "--hold") == "20")
-    assert(flag(argv, "--sessions") == "4")
-    assert(not has(argv, "--seconds"))
-    assert(r.record.child.workers_gone_ms == 12)
-end)
-
-test("the idle case refuses --hold and stop-to-join refuses --seconds", function()
-    local idle = run { bench = "sftp-idle", params = { "--hold", "5" } }
-    assert(idle.stage == "validate" and idle.outcome == "refused", idle.outcome)
-    local stop = run { bench = "sftp-idle", params = { "--case", "stop-to-join", "--seconds", "5" } }
-    assert(stop.stage == "validate" and stop.outcome == "refused", stop.outcome)
-end)
-
-test("the idle bench runs the Tokio driver and reads its own evidence", function()
-    local block = "setup_ms=10\nwindow_ms=60000\nteardown_ms=10\ndriver=tokio-current\ncase=idle\nsessions=16\n"
-        .. "observation_s=60.000\nlive_sessions=16\nstderr_tasks=16\n"
-    local r = run { bench = "sftp-idle", params = { "--driver", "tokio-current" }, calls = { { stderr = block } } }
-    assert(r.outcome == "completed", r.reason)
-    assert(flag(r.calls[1].argv, "--driver") == "tokio-current")
-    -- The blocking driver's evidence does not do.
-    block = string.gsub(block, "stderr_tasks", "stderr_threads")
-    r = run { bench = "sftp-idle", params = { "--driver", "tokio-current" }, calls = { { stderr = block } } }
-    assert(r.outcome == "failed", r.outcome)
-    r = run { bench = "sftp-idle", params = {}, calls = { { stderr = IDLE_BLOCK } } }
-    assert(flag(r.calls[1].argv, "--driver") == "blocking")
-end)
-
 -- A result block of `lines` with the entries of `changes` in place of theirs.
 local function block(lines, changes)
     local out = "setup_ms=1.000\nwindow_ms=1000.000\nteardown_ms=1.000\n"
@@ -230,15 +137,7 @@ test("what the sftp benches share is refused alike", function()
         ["sftp-list"] = "lists", ["sftp-release"] = "batches",
     }) do
         refused(bench, { "--driver", "tokio-current", "--clock", "tokio" }, "blocking driver")
-        refused(bench, { "--transport", "process", "--rtt", "5" }, "io transport")
-        refused(bench, { "--transport", "io", "--rtt", "5" }, "--" .. amount)
-        refused(bench, { "--transport", "io", "--sftp_server", "/x" }, "process transport")
-        local r = run {
-            bench = bench,
-            params = { "--transport", "process", "--sftp_server", "/nonexistent/sftp-server" },
-            preflight_calls = { { start_error = { operation = "resolve", message = "no such file" } } },
-        }
-        assert(r.stage == "preflight" and r.outcome == "refused", r.outcome)
+        refused(bench, { "--rtt", "5" }, "--" .. amount)
     end
 end)
 
@@ -256,7 +155,7 @@ test("sftp-transfer uploads 128 GiB from memory, and checks the session's settin
     local argv = r.calls[1].argv
     assert(contains(argv, "sftp-transfer"))
     for name, value in pairs({
-        ["--direction"] = "upload", ["--driver"] = "blocking", ["--transport"] = "io",
+        ["--direction"] = "upload", ["--driver"] = "blocking",
         ["--chunk"] = "32768", ["--window"] = "64", ["--publish"] = "plain",
         ["--local"] = "memory", ["--target"] = "none", ["--size"] = "67108864",
         ["--files"] = "2048", ["--names"] = "1", ["--clock"] = "own", ["--rtt-ms"] = "0",
@@ -269,15 +168,14 @@ end)
 
 test("a target is there only where a transfer writes a file", function()
     refused("sftp-transfer", { "--target", "new" }, "--target")
-    refused("sftp-transfer", { "--direction", "download", "--transport", "process", "--target", "new" }, "--target")
+    refused("sftp-transfer", { "--direction", "download", "--target", "new" }, "--target")
     refused("sftp-transfer", { "--direction", "download", "--publish", "atomic" }, "--publish")
     refused("sftp-transfer", { "--local", "file", "--publish", "atomic" }, "--publish")
     refused("sftp-transfer", { "--gib", "1", "--file_mib", "1000" }, "--gib")
     for _, case in ipairs({
-        { { "--transport", "process" }, "new" },
-        { { "--transport", "process", "--target", "existing" }, "existing" },
+        { { "--direction", "download", "--local", "file", "--target", "existing" }, "existing" },
         { { "--direction", "download", "--local", "file" }, "new" },
-        { { "--direction", "download", "--transport", "process" }, "none" },
+        { { "--direction", "download" }, "none" },
     }) do
         local r = run { bench = "sftp-transfer", params = case[1], calls = { { stderr = block(BULK) } } }
         assert(r.outcome == "completed", r.reason)
@@ -289,12 +187,13 @@ test("sftp-files moves files of 4 KiB with their paths, under 256 names", functi
     local r = each_fails("sftp-files", { "--files", "1000" }, {
         { "bytes", "4096000" }, { "files", "1000" }, { "read_chunk", "32768" },
         { "write_chunk", "32768" }, { "window", "64" },
+        { "server_largest_data", "4096" }, { "server_peak_data_requests", "1" },
     }, { bytes = "1", files = "999", window = "1" })
     local argv = r.calls[1].argv
     assert(contains(argv, "sftp-files"))
-    assert(flag(argv, "--transport") == "process" and flag(argv, "--local") == "file")
+    assert(not has(argv, "--transport") and flag(argv, "--local") == "file")
     assert(flag(argv, "--size") == "4096" and flag(argv, "--names") == "256")
-    assert(flag(argv, "--target") == "new")
+    assert(flag(argv, "--target") == "none")
     assert(r.record.child.us_per_file == 1000, r.record.child.us_per_file)
     refused("sftp-files", { "--publish", "atomic" }, "--publish")
 end)
@@ -309,7 +208,7 @@ end)
 
 test("sftp-list checks the pages of the io server", function()
     local r = each_fails("sftp-list", { "--entries", "250", "--lists", "10" }, {
-        { "entries", "250" }, { "lists", "10" }, { "server_listing_pages", "40" },
+        { "entries", "250" }, { "lists", "10" }, { "server_listing_pages", "40" }, { "knob_page", "100" },
     }, { entries = "249", lists = "9", server_listing_pages = "10" })
     assert(r.record.child.ns_per_entry == 400000, r.record.child.ns_per_entry)
 end)
@@ -342,31 +241,29 @@ test("sftp-session keeps the sessions beside to the end", function()
     local argv = r.calls[1].argv
     assert(flag(argv, "--beside") == "4" and flag(argv, "--beside-as") == "closing")
     assert(r.record.child.ms_per_session == 15.625)
-    refused("sftp-session", { "--transport", "io", "--beside", "4" }, "process transport")
     refused("sftp-session", { "--beside_as", "idle" }, "--beside_as")
     refused("sftp-session", { "--sessions", "65", "--concurrency", "8" }, "multiple")
 end)
 
-test("sftp-close fails if a close did not run out of time", function()
-    local lines = {
-        { "sessions", "16" }, { "shutdown_timeout_ms", "5000.000" }, { "close_ms_min", "5001" },
-        { "close_ms_max", "5002" }, { "last_close_began_ms", "1" }, { "inputs_ended", "16" },
-        { "processes_left", "0" },
-    }
-    local function go(changes)
-        return run {
-            bench = "sftp-close", params = {}, preflight_calls = { { exit = 0 } },
-            calls = { { stderr = block(lines, changes) } },
-        }
-    end
-    local r = go()
-    assert(r.outcome == "completed", r.reason)
-    assert(flag(r.calls[1].argv, "--sessions") == "16")
-    -- Whatever the default is in a revision.
-    r = go({ shutdown_timeout_ms = "60000", close_ms_min = "60001", close_ms_max = "60002" })
-    assert(r.outcome == "completed", r.reason)
-    for key, value in pairs({ close_ms_min = "12", inputs_ended = "15", processes_left = "1", sessions = "15" }) do
-        r = go({ [key] = value })
-        assert(r.outcome == "failed", key)
-    end
-end)
+for bench, seconds in pairs({ ["sftp-idle"] = "60", ["sftp-close"] = "5" }) do
+    test(bench .. " checks the observation and driver without probing host tools", function()
+        for driver, readers in pairs({ blocking = "16", ["tokio-current"] = "0" }) do
+            local lines = {
+                { "sessions", "16" }, { "live_sessions", "16" },
+                { "observation_s", seconds }, { "read_threads", readers },
+            }
+            local bad = { sessions = "15", live_sessions = "15", observation_s = "1", read_threads = "1" }
+            if bench == "sftp-close" then
+                table.insert(lines, { "held_closes", "16" })
+                bad.held_closes = "15"
+            end
+            local r = each_fails(bench, { "--driver", driver }, lines, bad)
+            assert(#r.preflight_calls == 0)
+            local argv = r.calls[1].argv
+            assert(flag(argv, "--driver") == driver)
+            assert(flag(argv, "--sessions") == "16")
+            assert(flag(argv, "--seconds") == seconds)
+            assert(not has(argv, "--sftp-server"))
+        end
+    end)
+end

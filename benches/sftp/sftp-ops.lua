@@ -13,9 +13,8 @@
 -- account of until the call returns. rename moves one file back and forth.
 --
 -- The result is the child's wall; record.child.window_ms is the requests
--- alone, and us_per_op the time for each. With the io transport the server's
--- count of requests has to agree, with a process the last change must be on
--- the disk.
+-- alone, and us_per_op the time for each. The peer checks the changes
+-- and counts requests of the expected kind.
 --
 --   brokkr bench sftp-ops --op stat,chmod,rename --driver blocking,tokio-current
 --   brokkr bench --rounds 6 --versus clock sftp-ops --clock own,tokio
@@ -25,10 +24,6 @@ local result = require("result")
 local contract = require("catalog")("sftp-ops")
 local plan = require("sftp")
 
-function preflight(params)
-    plan.preflight(params)
-end
-
 function validate(params, keys)
     contract.check(params, keys)
 end
@@ -36,7 +31,6 @@ end
 function bench(params, keys)
     local count = params.count or plan.count
     local r = contract.run(result.options(), params, keys, {
-        scratch = scratch("sftp"),
         count = count,
     }):ok()
     local child = contract.parse(r, keys)

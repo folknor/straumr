@@ -30,10 +30,6 @@ local result = require("result")
 local contract = require("catalog")("sftp-release")
 local plan = require("sftp")
 
-function preflight(params)
-    plan.preflight(params)
-end
-
 function validate(params, keys)
     contract.check(params, keys)
 end
@@ -41,7 +37,6 @@ end
 function bench(params, keys)
     local batches = params.batches or plan.batches
     local r = contract.run(result.options(), params, keys, {
-        scratch = scratch("sftp"),
         batches = batches,
     }):ok()
     local child = contract.parse(r, keys)

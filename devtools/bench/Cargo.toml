@@ -1,9 +1,8 @@
 # Benchmark instruments over the straumr crates' public API, driven by the
 # script benches in brokkr.d/benches-*.toml (`brokkr bench NAME`). Not
-# published: brokkr builds it from the tree under test. One cfg reaches inside
-# the crates, passed only through a bench's `rustflags`, never a feature, so
-# no other build sees it: `straumr_bench` (the CPU mask outside tests and the
-# selected-kernel report).
+# published: brokkr builds it from the tree under test.
+# The recipes pass straumr_bench for the CPU mask and kernel report.
+# SFTP also needs straumr_sftp_peer for the repository stream entry.
 [package]
 name = "straumr-bench"
 default-run = "straumr-bench"

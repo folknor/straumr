@@ -1,5 +1,5 @@
 //! The in-process SFTP server of the benches that move data or ask for
-//! metadata (`--transport io`): one thread between two pipes that keeps no
+//! metadata: one thread between two pipes that keeps no
 //! data, checks what it is sent, and counts what it is asked for. The session
 //! arm of `sftp-decode` has a simpler one of its own, so that what it measures
 //! stays.
@@ -83,6 +83,8 @@ pub(super) struct Plan {
     pub targets: Arc<[RemotePath]>,
     /// Refuse to close files that were opened for writing.
     pub refuse_close: bool,
+    /// Send one release handle per CLOSE and wait before replying.
+    pub hold: Option<mpsc::Sender<mpsc::Sender<()>>>,
 }
 
 impl Plan {
@@ -101,6 +103,7 @@ impl Plan {
             upload_files: u64::MAX,
             targets: Arc::new([]),
             refuse_close: false,
+            hold: None,
         }
     }
 }
@@ -331,7 +334,7 @@ fn put_attrs(into: &mut Vec<u8>, size: u64) {
     }
 }
 
-/// The name of entry `n`, here and in a real directory.
+/// The name of entry `n` in a listing.
 pub(super) fn entry_name(n: u64) -> String {
     format!("entry-{n:08}")
 }
@@ -425,7 +428,7 @@ fn serve(from: PipeReader, to: PipeWriter, plan: &Plan) -> io::Result<Served> {
                 }
                 b"posix-rename@openssh.com" => {
                     let (from, rest) = take_string(take_string(rest)?.1)?;
-                    names.rename(from, take_string(rest)?.0)?;
+                    names.rename(from, take_string(rest)?.0, plan, served.renames)?;
                     served.renames += 1;
                     replies.status(id, STATUS_OK);
                 }
@@ -471,6 +474,13 @@ fn serve(from: PipeReader, to: PipeWriter, plan: &Plan) -> io::Result<Served> {
                 let (handle, _) = take_handle(rest)?;
                 let file = open.remove(&handle);
                 let file = file.ok_or_else(|| wrong("closed what is not open"))?;
+                if let Some(hold) = &plan.hold {
+                    let (release, wait) = mpsc::channel();
+                    hold.send(release)
+                        .map_err(|_| io::Error::other("close observer gone"))?;
+                    wait.recv()
+                        .map_err(|_| io::Error::other("close abandoned"))?;
+                }
                 let refused = plan.refuse_close && matches!(file, Open::Write { .. });
                 served.refused_closes += u64::from(refused);
                 if let Open::Write { temporary, .. } = file {
@@ -582,19 +592,16 @@ fn serve(from: PipeReader, to: PipeWriter, plan: &Plan) -> io::Result<Served> {
 struct Names {
     /// The last file that was closed, if it is a temporary one.
     finished: Option<(Vec<u8>, Vec<u8>)>,
-    /// Where the last rename moved a file that is none.
-    moved: Option<Vec<u8>>,
-    mode: Option<u32>,
+    changes: usize,
 }
 
 impl Names {
-    fn rename(&mut self, from: &[u8], to: &[u8]) -> io::Result<()> {
+    fn rename(&mut self, from: &[u8], to: &[u8], plan: &Plan, number: u64) -> io::Result<()> {
         let right = if let Some((temporary, target)) = self.finished.take() {
             from == temporary && to == target
         } else {
             // Back and forth, each time from where it is.
-            let moved = self.moved.replace(to.to_vec());
-            from != to && moved.is_none_or(|moved| from == moved)
+            Some(from) == plan.target(number) && Some(to) == plan.target(number + 1)
         };
         right
             .then_some(())
@@ -603,8 +610,9 @@ impl Names {
 
     /// One file, to another mode each time.
     fn set_mode(&mut self, flags: u32, mode: u32) -> io::Result<()> {
-        let changed = self.mode.replace(mode) != Some(mode);
-        (flags == ATTR_PERMISSIONS && changed)
+        let expected = super::ops::MODES[self.changes % 2];
+        self.changes += 1;
+        (flags == ATTR_PERMISSIONS && mode == expected)
             .then_some(())
             .ok_or_else(|| wrong("set something else than another mode"))
     }

@@ -3,8 +3,8 @@
 -- upload_atomic and download.
 --
 -- Each transfer of --size bytes, one chunk at most by default, costs a few
--- round trips: open, stat, the data, one more stat for a download, close. With
--- the io transport server_requests counts them, which is where a change of
+-- round trips: open, stat, the data, one more stat for a download, close.
+-- server_requests counts them, which is where a change of
 -- their number shows first; with --rtt it shows in the wall. The local file
 -- adds its own calls: the path is looked at, then the open file. No
 -- arm has those alone. --local memory has none of them, but nothing else of a
@@ -21,16 +21,12 @@
 -- sftp-transfer.
 --
 --   brokkr bench sftp-files --direction upload,download --driver blocking,tokio-current
---   brokkr bench sftp-files --transport io --local memory --publish plain,atomic
---   brokkr bench sftp-files --transport io --rtt 5 --files 1000
+--   brokkr bench sftp-files --local memory --publish plain,atomic
+--   brokkr bench sftp-files --rtt 5 --files 1000
 
 local result = require("result")
 local contract = require("catalog")("sftp-files")
 local plan = require("sftp")
-
-function preflight(params)
-    plan.preflight(params)
-end
 
 function validate(params, keys)
     contract.check(params, keys)
@@ -56,13 +52,11 @@ function bench(params, keys)
         or child.window ~= tonumber(params.window) then
         fail("the session does not have the chunk and window that were asked for")
     end
-    if params.transport == "io" then
-        if child.server_largest_data ~= math.min(chunk, size) then
-            fail("the largest read or write had " .. child.server_largest_data .. " bytes")
-        end
-        if child.server_peak_data_requests > child.window then
-            fail("more requests in flight than the window allows")
-        end
+    if child.server_largest_data ~= math.min(chunk, size) then
+        fail("the largest read or write had " .. child.server_largest_data .. " bytes")
+    end
+    if child.server_peak_data_requests > child.window then
+        fail("more requests in flight than the window allows")
     end
     record.child = child
     result.per_op(child, child.files)

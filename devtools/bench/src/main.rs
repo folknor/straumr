@@ -1,7 +1,7 @@
 //! `straumr-bench SUBCOMMAND --NAME VALUE ...`: the instruments the script
 //! benches in `brokkr.d/benches-*.toml` drive, one subcommand per workload.
 //!
-//! Each runs a fixed amount of work through the crates' public API,
+//! Each runs a fixed amount of work through the crates,
 //! between `WINDOW_START` and `WINDOW_END` markers, and prints a `key=value`
 //! block on stderr (`common::Report`): the phase times, the work done, what
 //! proves the intended path ran. CPU, context switches, faults and I/O over

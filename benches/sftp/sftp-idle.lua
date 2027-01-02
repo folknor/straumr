@@ -1,72 +1,26 @@
--- sftp-idle measures wake-ups on idle SFTP sessions over the installed
--- sftp-server. A stderr worker that checked its pipe every
--- 50 ms used to wake about 20 times a second per session. On Unix it
--- now waits in poll for stderr or a stop signal. Read the counts from
--- one observation window. Its duration is fixed.
---
--- --case idle opens --sessions sessions and makes no call for --seconds.
--- Its result is the sidecar's window phase: read `brokkr sidecar UUID`,
--- the WINDOW_START..WINDOW_END phase, and divide vol_cs_delta by sessions
--- x seconds for the wake-ups per idle session-second (avg_cores and
--- nonvol_cs_delta beside it). The record checks the workload:
--- live_sessions must equal sessions, and stderr_threads is how many
--- straumr-stderr workers the window held.
---
--- --case stop-to-join starts each server through sh, leaving a helper that
--- holds the stderr pipe open for --hold seconds, as a ProxyCommand
--- grandchild can. The window closes every session and waits for the
--- workers to go. Read close_ms (the closes) and workers_gone_ms (until no
--- straumr-stderr thread is left). A worker that a held stderr strands shows
--- as workers_gone_ms near the hold and stderr_threads_left above zero;
--- holders_alive below sessions means a holder ended early, and the wait
--- may have been for that. Compare idle wins only with a stop-to-join run
--- of the same revision beside them.
---
--- --driver tokio-current does both with the Tokio driver, all sessions on one runtime
--- on one thread. A task takes the place of each stderr worker: read
--- stderr_tasks and stderr_tasks_left. All tasks of the runtime are counted,
--- so one that is left can also be waiting for a process.
---
---   brokkr bench sftp-idle --sessions 16 --seconds 60
---   brokkr bench sftp-idle --driver tokio-current
---   brokkr bench sftp-idle --case stop-to-join
+-- Observe sessions over pipes for a fixed window. Read the sidecar's
+-- window CPU and voluntary context switches per session-second.
+-- The client makes no calls between the handshake and teardown.
 
 local result = require("result")
 local contract = require("catalog")("sftp-idle")
-local plan = require("sftp")
-
-function preflight(params)
-    plan.preflight(params)
-    if params.case == "stop-to-join" then
-        local p = binary_with({ program = "sh", deadline = 10 }, "-c", "exit 0")
-        if p.start_error then
-            fail("stop-to-join needs sh on PATH: " .. p.start_error)
-        end
-    end
-end
 
 function validate(params, keys)
     contract.check(params, keys)
 end
 
 function bench(params, keys)
-    -- What reads the stderr of a session, by driver.
-    local reader = params.driver == "tokio-current" and "stderr_tasks" or "stderr_threads"
-    local args = {
-        driver = params.driver or plan.driver,
-    }
-    if params.case == "idle" then
-        args.seconds = params.seconds or plan.seconds
-    else
-        args.hold = params.hold or plan.hold
-    end
-    local r = contract.run(result.options(), params, keys, args):ok()
+    local r = contract.run(result.options(), params, keys):ok()
     local child = contract.parse(r, keys)
-    if child.live_sessions ~= nil and child.live_sessions ~= child.sessions then
-        fail("sessions ended during the window")
+    local count = tonumber(params.sessions)
+    if child.sessions ~= count or child.live_sessions ~= count then
+        fail("the sessions did not stay open throughout the window")
     end
-    if child[reader] ~= child.sessions then
-        fail("expected one stderr worker or task per session")
+    if child.read_threads ~= (params.driver == "blocking" and count or 0) then
+        fail("unexpected reader thread count")
+    end
+    if child.observation_s < tonumber(params.seconds) then
+        fail("the observation ended early")
     end
     record.child = child
 end

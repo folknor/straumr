@@ -22,7 +22,7 @@ from peers import PEERS, SHARED, roles, extra
 # Options with no default that remain optional after the script chooses work.
 OPTIONAL = {
     'http-reply': 'bytes headers fields', 'http-compress': 'bytes type reply',
-    'mlkem': 'set', 'sftp-idle': 'seconds hold', 'sftp-decode': 'packet offset feed',
+    'mlkem': 'set', 'sftp-decode': 'packet offset feed',
     'roots-load': 'bundle scratch', 'web-verify': 'ocsp', 'signature': 'pem',
     'tls-idle': 'extra', 'tls-idle-peer': 'extra',
 }
@@ -51,8 +51,6 @@ def bindings(name, params, data):
                 spec = dict(path=True, source=k)
             else:
                 continue
-        if k == 'sftp_server':
-            k, spec = 'sftp-server', dict(path=True, source='sftp_server')
         if k == 'beside_as':
             k, spec = 'beside-as', dict(spec, source=k)
         if k == 'rtt':
@@ -67,7 +65,7 @@ def bindings(name, params, data):
     for bench, k in [('crl-verify', 'leaf'), ('web-verify', 'ocsp'), ('http-decode', 'encoded')]:
         if name == bench:
             options[k] = dict(path=True)
-    if name.startswith('proxy-') or name in ('roots-load', 'sftp-files', 'sftp-transfer', 'sftp-list', 'sftp-ops', 'sftp-release'):
+    if name.startswith('proxy-') or name in ('roots-load', 'sftp-files', 'sftp-transfer'):
         options['scratch'] = dict(path=True)
     if name == 'sftp-decode':
         options['bytes'] = dict(integer='u64', min=1 << 30, max=(2**32-1) << 30, step=1 << 30)
@@ -169,7 +167,7 @@ def unit(key):
 def rust_plan(name, options, checks, required, when=()):
     lines = [f'        {q(name)} => {{']
     for k, spec in options.items():
-        optional = spec.get('optional', False) or k in OPTIONAL.get(name, '').split() or k == 'sftp-server'
+        optional = spec.get('optional', False) or k in OPTIONAL.get(name, '').split()
         if 'integer' in spec:
             low = spec.get('min', 0)
             high = spec.get('max', 2**int(spec['integer'][1:])-1)
@@ -241,7 +239,7 @@ def lua_plan(name, params, options, checks, required, when):
             val = f'tonumber({val}) * 1024'
         elif spec.get('selector'):
             val = f'keys[{q(k)}]'
-        elif spec.get('path') and k != 'sftp-server':
+        elif spec.get('path'):
             if k in ('scratch', 'pem', 'bundle', 'leaf', 'encoded', 'ocsp', 'extra', 'key') and (
                     k in ('scratch', 'pem', 'bundle', 'encoded', 'ocsp', 'extra') or
                     (name, k) in [('crl-verify', 'leaf'), ('cert-issue', 'key')]):
@@ -252,7 +250,7 @@ def lua_plan(name, params, options, checks, required, when):
     lines.extend([f'        local allowed = {{ {allowed} }}',
                   '        for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end'])
     for k in options:
-        if k not in OPTIONAL.get(name, '').split() and k != 'sftp-server':
+        if k not in OPTIONAL.get(name, '').split():
             lines.append(f'        if a[{q(k)}] == nil then fail("unresolved --{k}") end')
     lines.extend(['    end,', '}'])
     return '\n'.join(lines)
@@ -342,6 +340,8 @@ def sources():
         check = ' && '.join(f'cfg!(feature = "{f}")' for f in features) or 'true'
         if name in ('p256-arithmetic','chacha20poly1305') or 'kernel_' in instrument['required']:
             check = 'cfg!(straumr_bench)'
+        if name.startswith('sftp-') and name != 'sftp-decode':
+            check = 'cfg!(straumr_sftp_peer)'
         needs.append(f'    "{name}" => Needs {{ linux: {str(platform).lower()}, isolation: Isolation::{isolation.title()}, runtime: Policy::{runtime}, built: {check} }},')
         options = bindings(name, params, data)
         if name == 'signature' and SIGNATURES.keys() != set(options['key']['choices']):
@@ -356,11 +356,8 @@ def sources():
         # Old binaries have no knob columns. The measured build checks
         # its own declaration before emitting a frame.
         local = {'http-compress': ['knob_min_length'], 'server-idle': ['knob_tolerance_ms']}
-        conditional = list(when)
-        if name == 'sftp-list':
-            conditional.append(('transport == "io"', 'knob_page'))
         rust.append(rust_plan(name, options, checks + encoded.get(name, []),
-                              required + local.get(name, []), conditional))
+                              required + local.get(name, []), list(when)))
         public[name], conditions[name] = options, checks
         dispatch[name] = instrument['run']
     for peer in PEERS:
@@ -398,6 +395,8 @@ pub(super) const END: &str = {boundaries["END"]};
         for name, handler in entries.items():
             module, function = handler.split('::', 1)
             cfg = 'feature = "pac"' if name == 'proxy-pac' else 'unix' if name.startswith('tls-idle') else None
+            if module == 'sftp' and name != 'sftp-decode':
+                cfg = 'straumr_sftp_peer'
             groups.setdefault(module, []).append((name, function, cfg))
         routes.append(signature+' { match name {')
         for module, handlers in groups.items():
@@ -430,8 +429,7 @@ pub(super) const END: &str = {boundaries["END"]};
     tests.extend(f'    "{name}",' for name in sorted(benches))
     tests.extend(['}', '''for _, name in ipairs(names) do
     test(name .. " resolves its default instrument arguments", function()
-        local before = name == "sftp-close" and { { exit = 0 } } or {}
-        local r = run { bench = name, preflight_calls = before, calls = { { exit = 0, stderr = "" } } }
+        local r = run { bench = name, calls = { { exit = 0, stderr = "" } } }
         assert(#r.calls == 1 and r.calls[1].argv[1] == name, tostring(r.reason))
         assert(r.outcome ~= "completed", "accepted an empty report")
     end)

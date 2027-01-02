@@ -24,8 +24,11 @@ def errors(config, text=lambda path: path.read_text(encoding='utf-8')):
             continue
         files.add(str(path.relative_to(ROOT)))
         for name, recipe in tomllib.loads(expected).get('bench', {}).items():
+            flags = [{"from_param": "build"}]
+            if name.startswith("sftp-"):
+                flags.extend(["--cfg", "straumr_sftp_peer"])
             if (recipe.get("target") != "straumr-bench" or recipe.get("profile") != "release"
-                    or recipe.get("rustflags") != [{"from_param": "build"}]
+                    or recipe.get("rustflags") != flags
                     or len(set(recipe.get("uses", [])) & {"build", "crypto_build"}) != 1
                     or set(recipe.get("features", [])) - features.keys()):
                 yield f"{name}: wrong recipe or features"

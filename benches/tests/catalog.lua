@@ -65,8 +65,7 @@ local names = {
 }
 for _, name in ipairs(names) do
     test(name .. " resolves its default instrument arguments", function()
-        local before = name == "sftp-close" and { { exit = 0 } } or {}
-        local r = run { bench = name, preflight_calls = before, calls = { { exit = 0, stderr = "" } } }
+        local r = run { bench = name, calls = { { exit = 0, stderr = "" } } }
         assert(#r.calls == 1 and r.calls[1].argv[1] == name, tostring(r.reason))
         assert(r.outcome ~= "completed", "accepted an empty report")
     end)

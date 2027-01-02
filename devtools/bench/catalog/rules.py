@@ -123,10 +123,6 @@ encoded = {
         ('size * files % 1073741824 != 0 or size * files > 4611686017353646080',
          'the transfer must be a whole number of GiB fitting in u32'),
     ],
-    'sftp-idle': [
-        ('(case == "idle") != (seconds != 0) or (case == "stop-to-join") != (hold != 0)',
-         'give --seconds for idle or --hold for stop-to-join'),
-    ],
     'sftp-decode': [
         ('(arm == "decoder") != (feed != 0) or (arm == "decoder") != (offset != "") or (arm == "decoder") != (packet != "")',
          'only the decoder needs --feed, --offset and --packet'),

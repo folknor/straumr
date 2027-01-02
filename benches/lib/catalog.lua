@@ -991,19 +991,20 @@ plans["server-upload"] = {
     end,
 }
 plans["sftp-close"] = {
-    required = { "window_ms", "sessions", "shutdown_timeout_ms", "close_ms_min", "close_ms_max", "last_close_began_ms", "inputs_ended", "processes_left" },
-    numeric = { ["sessions"] = "count" }, labels = "driver",
+    required = { "window_ms", "sessions", "live_sessions", "observation_s", "read_threads", "held_closes" },
+    numeric = { ["sessions"] = "count", ["seconds"] = "s" }, labels = "driver",
     echo = "",
     check = function(p, given)
     end,
     args = function(p, keys, a)
         a["driver"] = a["driver"] or p["driver"]
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
         a["sessions"] = a["sessions"] or p["sessions"]
-        local allowed = { ["driver"] = true, ["sftp-server"] = true, ["sessions"] = true }
+        a["seconds"] = a["seconds"] or p["seconds"]
+        local allowed = { ["driver"] = true, ["sessions"] = true, ["seconds"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["sessions"] == nil then fail("unresolved --sessions") end
+        if a["seconds"] == nil then fail("unresolved --seconds") end
     end,
 }
 plans["sftp-decode"] = {
@@ -1028,17 +1029,15 @@ plans["sftp-decode"] = {
     end,
 }
 plans["sftp-files"] = {
-    required = { "window_ms", "bytes", "files", "read_chunk", "write_chunk", "window" },
-    numeric = { ["chunk"] = "bytes", ["window"] = "count", ["size"] = "bytes", ["files"] = "count", ["rtt-ms"] = "ms", ["names"] = "count" }, labels = "driver clock transport direction publish target local",
+    required = { "window_ms", "bytes", "files", "read_chunk", "write_chunk", "window", "server_largest_data", "server_peak_data_requests" },
+    numeric = { ["chunk"] = "bytes", ["window"] = "count", ["size"] = "bytes", ["files"] = "count", ["rtt-ms"] = "ms", ["names"] = "count" }, labels = "driver clock direction publish target local",
     echo = "",
     check = function(p, given)
         if (p["clock"] == "tokio") and (p["driver"] == "tokio-current") then fail("--clock tokio is for the blocking driver") end
     end,
     args = function(p, keys, a)
         a["driver"] = a["driver"] or p["driver"]
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
         a["clock"] = a["clock"] or p["clock"]
-        a["transport"] = a["transport"] or p["transport"]
         a["chunk"] = a["chunk"] or tonumber(p["chunk"]) * 1024
         a["direction"] = a["direction"] or p["direction"]
         a["publish"] = a["publish"] or p["publish"]
@@ -1049,11 +1048,10 @@ plans["sftp-files"] = {
         a["files"] = a["files"] or p["files"]
         a["rtt-ms"] = a["rtt-ms"] or p["rtt"] or "0"
         a["names"] = a["names"] or "256"
-        local allowed = { ["driver"] = true, ["sftp-server"] = true, ["clock"] = true, ["transport"] = true, ["chunk"] = true, ["direction"] = true, ["publish"] = true, ["target"] = true, ["window"] = true, ["local"] = true, ["size"] = true, ["files"] = true, ["rtt-ms"] = true, ["scratch"] = true, ["names"] = true }
+        local allowed = { ["driver"] = true, ["clock"] = true, ["chunk"] = true, ["direction"] = true, ["publish"] = true, ["target"] = true, ["window"] = true, ["local"] = true, ["size"] = true, ["files"] = true, ["rtt-ms"] = true, ["scratch"] = true, ["names"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["clock"] == nil then fail("unresolved --clock") end
-        if a["transport"] == nil then fail("unresolved --transport") end
         if a["chunk"] == nil then fail("unresolved --chunk") end
         if a["direction"] == nil then fail("unresolved --direction") end
         if a["publish"] == nil then fail("unresolved --publish") end
@@ -1068,116 +1066,93 @@ plans["sftp-files"] = {
     end,
 }
 plans["sftp-idle"] = {
-    required = { "window_ms", "sessions" },
-    numeric = { ["sessions"] = "count", ["seconds"] = "s", ["hold"] = "s" }, labels = "case driver",
+    required = { "window_ms", "sessions", "live_sessions", "observation_s", "read_threads" },
+    numeric = { ["sessions"] = "count", ["seconds"] = "s" }, labels = "driver",
     echo = "",
     check = function(p, given)
     end,
-    extra = function(p, require_field)
-        if p["case"] == "idle" then require_field("live_sessions observation_s") end
-        if p["case"] == "stop-to-join" then require_field("close_ms workers_gone_ms holders_alive") end
-        if p["driver"] == "blocking" then require_field("stderr_threads") end
-        if p["driver"] == "tokio-current" then require_field("stderr_tasks") end
-        if (p["case"] == "stop-to-join") and (p["driver"] == "blocking") then require_field("stderr_threads_left") end
-        if (p["case"] == "stop-to-join") and (p["driver"] == "tokio-current") then require_field("stderr_tasks_left") end
-    end,
     args = function(p, keys, a)
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
-        a["case"] = a["case"] or p["case"]
         a["driver"] = a["driver"] or p["driver"]
         a["sessions"] = a["sessions"] or p["sessions"]
         a["seconds"] = a["seconds"] or p["seconds"]
-        a["hold"] = a["hold"] or p["hold"]
-        local allowed = { ["sftp-server"] = true, ["case"] = true, ["driver"] = true, ["sessions"] = true, ["seconds"] = true, ["hold"] = true }
+        local allowed = { ["driver"] = true, ["sessions"] = true, ["seconds"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
-        if a["case"] == nil then fail("unresolved --case") end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["sessions"] == nil then fail("unresolved --sessions") end
+        if a["seconds"] == nil then fail("unresolved --seconds") end
     end,
 }
 plans["sftp-list"] = {
-    required = { "window_ms", "entries", "lists" },
-    numeric = { ["entries"] = "count", ["lists"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock transport",
+    required = { "window_ms", "entries", "lists", "server_listing_pages", "knob_page" },
+    numeric = { ["entries"] = "count", ["lists"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock",
     echo = "",
     check = function(p, given)
         if (p["clock"] == "tokio") and (p["driver"] == "tokio-current") then fail("--clock tokio is for the blocking driver") end
     end,
     args = function(p, keys, a)
         a["driver"] = a["driver"] or p["driver"]
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
         a["clock"] = a["clock"] or p["clock"]
-        a["transport"] = a["transport"] or p["transport"]
         a["entries"] = a["entries"] or p["entries"]
         a["lists"] = a["lists"] or p["lists"]
         a["rtt-ms"] = a["rtt-ms"] or p["rtt"] or "0"
-        local allowed = { ["driver"] = true, ["sftp-server"] = true, ["clock"] = true, ["transport"] = true, ["entries"] = true, ["lists"] = true, ["rtt-ms"] = true, ["scratch"] = true }
+        local allowed = { ["driver"] = true, ["clock"] = true, ["entries"] = true, ["lists"] = true, ["rtt-ms"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["clock"] == nil then fail("unresolved --clock") end
-        if a["transport"] == nil then fail("unresolved --transport") end
         if a["entries"] == nil then fail("unresolved --entries") end
         if a["lists"] == nil then fail("unresolved --lists") end
         if a["rtt-ms"] == nil then fail("unresolved --rtt-ms") end
-        if a["scratch"] == nil then fail("unresolved --scratch") end
     end,
 }
 plans["sftp-ops"] = {
     required = { "window_ms", "op", "count" },
-    numeric = { ["count"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock transport op",
+    numeric = { ["count"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock op",
     echo = "count",
     check = function(p, given)
         if (p["clock"] == "tokio") and (p["driver"] == "tokio-current") then fail("--clock tokio is for the blocking driver") end
     end,
     args = function(p, keys, a)
         a["driver"] = a["driver"] or p["driver"]
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
         a["clock"] = a["clock"] or p["clock"]
-        a["transport"] = a["transport"] or p["transport"]
         a["op"] = a["op"] or p["op"]
         a["count"] = a["count"] or p["count"]
         a["rtt-ms"] = a["rtt-ms"] or p["rtt"] or "0"
-        local allowed = { ["driver"] = true, ["sftp-server"] = true, ["clock"] = true, ["transport"] = true, ["op"] = true, ["count"] = true, ["rtt-ms"] = true, ["scratch"] = true }
+        local allowed = { ["driver"] = true, ["clock"] = true, ["op"] = true, ["count"] = true, ["rtt-ms"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["clock"] == nil then fail("unresolved --clock") end
-        if a["transport"] == nil then fail("unresolved --transport") end
         if a["op"] == nil then fail("unresolved --op") end
         if a["count"] == nil then fail("unresolved --count") end
         if a["rtt-ms"] == nil then fail("unresolved --rtt-ms") end
-        if a["scratch"] == nil then fail("unresolved --scratch") end
     end,
 }
 plans["sftp-release"] = {
     required = { "window_ms", "how", "files", "listed_closes", "listed_other", "listed_forgotten", "refused_close" },
-    numeric = { ["held"] = "count", ["batches"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock transport how",
+    numeric = { ["held"] = "count", ["batches"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock how",
     echo = "",
     check = function(p, given)
         if (p["clock"] == "tokio") and (p["driver"] == "tokio-current") then fail("--clock tokio is for the blocking driver") end
     end,
     args = function(p, keys, a)
         a["driver"] = a["driver"] or p["driver"]
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
         a["clock"] = a["clock"] or p["clock"]
-        a["transport"] = a["transport"] or p["transport"]
         a["how"] = a["how"] or p["how"]
         a["held"] = a["held"] or p["held"]
         a["batches"] = a["batches"] or p["batches"]
         a["rtt-ms"] = a["rtt-ms"] or p["rtt"] or "0"
-        local allowed = { ["driver"] = true, ["sftp-server"] = true, ["clock"] = true, ["transport"] = true, ["how"] = true, ["held"] = true, ["batches"] = true, ["rtt-ms"] = true, ["scratch"] = true }
+        local allowed = { ["driver"] = true, ["clock"] = true, ["how"] = true, ["held"] = true, ["batches"] = true, ["rtt-ms"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["clock"] == nil then fail("unresolved --clock") end
-        if a["transport"] == nil then fail("unresolved --transport") end
         if a["how"] == nil then fail("unresolved --how") end
         if a["held"] == nil then fail("unresolved --held") end
         if a["batches"] == nil then fail("unresolved --batches") end
         if a["rtt-ms"] == nil then fail("unresolved --rtt-ms") end
-        if a["scratch"] == nil then fail("unresolved --scratch") end
     end,
 }
 plans["sftp-session"] = {
     required = { "window_ms", "sessions_done", "peak_sessions", "beside", "beside_after", "open_ms_mean", "close_ms_mean" },
-    numeric = { ["sessions"] = "count", ["concurrency"] = "count", ["beside"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock transport beside-as",
+    numeric = { ["sessions"] = "count", ["concurrency"] = "count", ["beside"] = "count", ["rtt-ms"] = "ms" }, labels = "driver clock beside-as",
     echo = "",
     check = function(p, given)
         if ((tonumber(p["sessions"]) or 0) % (tonumber(p["concurrency"]) or 0)) ~= 0 then fail("--sessions must be a multiple of --concurrency") end
@@ -1185,19 +1160,16 @@ plans["sftp-session"] = {
     end,
     args = function(p, keys, a)
         a["driver"] = a["driver"] or p["driver"]
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
         a["clock"] = a["clock"] or p["clock"]
-        a["transport"] = a["transport"] or p["transport"]
         a["sessions"] = a["sessions"] or p["sessions"]
         a["concurrency"] = a["concurrency"] or p["concurrency"]
         a["beside"] = a["beside"] or p["beside"]
         a["beside-as"] = a["beside-as"] or p["beside_as"]
         a["rtt-ms"] = a["rtt-ms"] or p["rtt-ms"] or "0"
-        local allowed = { ["driver"] = true, ["sftp-server"] = true, ["clock"] = true, ["transport"] = true, ["sessions"] = true, ["concurrency"] = true, ["beside"] = true, ["beside-as"] = true, ["rtt-ms"] = true }
+        local allowed = { ["driver"] = true, ["clock"] = true, ["sessions"] = true, ["concurrency"] = true, ["beside"] = true, ["beside-as"] = true, ["rtt-ms"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["clock"] == nil then fail("unresolved --clock") end
-        if a["transport"] == nil then fail("unresolved --transport") end
         if a["sessions"] == nil then fail("unresolved --sessions") end
         if a["concurrency"] == nil then fail("unresolved --concurrency") end
         if a["beside"] == nil then fail("unresolved --beside") end
@@ -1206,17 +1178,15 @@ plans["sftp-session"] = {
     end,
 }
 plans["sftp-transfer"] = {
-    required = { "window_ms", "bytes", "files", "read_chunk", "write_chunk", "window" },
-    numeric = { ["chunk"] = "bytes", ["window"] = "count", ["rtt-ms"] = "ms", ["names"] = "count", ["size"] = "bytes", ["files"] = "count" }, labels = "driver clock transport direction publish target local",
+    required = { "window_ms", "bytes", "files", "read_chunk", "write_chunk", "window", "server_largest_data", "server_peak_data_requests" },
+    numeric = { ["chunk"] = "bytes", ["window"] = "count", ["rtt-ms"] = "ms", ["names"] = "count", ["size"] = "bytes", ["files"] = "count" }, labels = "driver clock direction publish target local",
     echo = "",
     check = function(p, given)
         if (p["clock"] == "tokio") and (p["driver"] == "tokio-current") then fail("--clock tokio is for the blocking driver") end
     end,
     args = function(p, keys, a)
         a["driver"] = a["driver"] or p["driver"]
-        a["sftp-server"] = a["sftp-server"] or p["sftp_server"]
         a["clock"] = a["clock"] or p["clock"]
-        a["transport"] = a["transport"] or p["transport"]
         a["chunk"] = a["chunk"] or tonumber(p["chunk"]) * 1024
         a["direction"] = a["direction"] or p["direction"]
         a["publish"] = a["publish"] or p["publish"]
@@ -1227,11 +1197,10 @@ plans["sftp-transfer"] = {
         a["names"] = a["names"] or "1"
         a["size"] = a["size"] or p["size"]
         a["files"] = a["files"] or p["files"]
-        local allowed = { ["driver"] = true, ["sftp-server"] = true, ["clock"] = true, ["transport"] = true, ["chunk"] = true, ["direction"] = true, ["publish"] = true, ["target"] = true, ["window"] = true, ["local"] = true, ["rtt-ms"] = true, ["scratch"] = true, ["names"] = true, ["size"] = true, ["files"] = true }
+        local allowed = { ["driver"] = true, ["clock"] = true, ["chunk"] = true, ["direction"] = true, ["publish"] = true, ["target"] = true, ["window"] = true, ["local"] = true, ["rtt-ms"] = true, ["scratch"] = true, ["names"] = true, ["size"] = true, ["files"] = true }
         for k in pairs(a) do if not allowed[k] then fail("undeclared --" .. k) end end
         if a["driver"] == nil then fail("unresolved --driver") end
         if a["clock"] == nil then fail("unresolved --clock") end
-        if a["transport"] == nil then fail("unresolved --transport") end
         if a["chunk"] == nil then fail("unresolved --chunk") end
         if a["direction"] == nil then fail("unresolved --direction") end
         if a["publish"] == nil then fail("unresolved --publish") end
@@ -1672,18 +1641,10 @@ local function omission(name, p, given)
     if name == "sftp-decode" and p.arm == "session" and (p.feed or p.packet or p.offset) then
         fail("--feed, --packet and --offset are for the decoder arm")
     end
-    if name == "sftp-idle" then
-        if p.case == "idle" and p.hold then fail("--hold is for the stop-to-join case") end
-        if p.case == "stop-to-join" and p.seconds then fail("--seconds is for the idle case") end
-    end
     if name == "sftp-session" and not p.beside and p.beside_as then
         fail("--beside_as says what the --beside sessions do")
     end
-    if p.transport == "io" and (p.sftp_server or p.beside) then
-        fail("--sftp_server and --beside are for the process transport")
-    end
     if work[name] and p.rtt then
-        if p.transport ~= "io" then fail("--rtt is for the io transport") end
         if not given[work[name]] then fail("with --rtt give --" .. work[name]) end
     end
     if name == "sftp-transfer" and tonumber(p.gib) * 1024 % tonumber(p.file_mib) ~= 0 then
@@ -1693,8 +1654,7 @@ local function omission(name, p, given)
         if p.publish and (p.direction ~= "upload" or p["local"] ~= "memory") then
             fail("--publish is for uploads from memory")
         end
-        if p.target and not ((p.direction == "upload" and p.transport == "process")
-            or (p.direction == "download" and p["local"] == "file")) then
+        if p.target and (p.direction ~= "download" or p["local"] ~= "file") then
             fail("--target is for transfers that write a file here")
         end
     end

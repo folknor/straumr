@@ -1615,18 +1615,16 @@ pub(super) fn read(
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
-            plan.read("sftp-server", Domain::Path, true)?;
             plan.read("sessions", Domain::Integer(1, 256, Unit::Count), false)?;
-            args.only(&["driver", "sftp-server", "sessions"])?;
+            plan.read("seconds", Domain::Integer(1, 3600, Unit::Seconds), false)?;
+            args.only(&["driver", "sessions", "seconds"])?;
             &[
                 "window_ms",
                 "sessions",
-                "shutdown_timeout_ms",
-                "close_ms_min",
-                "close_ms_max",
-                "last_close_began_ms",
-                "inputs_ended",
-                "processes_left",
+                "live_sessions",
+                "observation_s",
+                "read_threads",
+                "held_closes",
             ]
         }
         "sftp-decode" => {
@@ -1671,9 +1669,7 @@ pub(super) fn read(
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
-            plan.read("sftp-server", Domain::Path, true)?;
             plan.read("clock", Domain::Choice(&["own", "tokio"]), false)?;
-            plan.read("transport", Domain::Choice(&["io", "process"]), false)?;
             plan.read("chunk", Domain::Integer(1024, 261120, Unit::Bytes), false)?;
             if !plan.number("chunk").is_multiple_of(1024) {
                 return Err("--chunk has a fractional input unit".into());
@@ -1694,9 +1690,7 @@ pub(super) fn read(
             plan.read("names", Domain::Integer(256, 256, Unit::Count), false)?;
             args.only(&[
                 "driver",
-                "sftp-server",
                 "clock",
-                "transport",
                 "chunk",
                 "direction",
                 "publish",
@@ -1719,52 +1713,26 @@ pub(super) fn read(
                 "read_chunk",
                 "write_chunk",
                 "window",
+                "server_largest_data",
+                "server_peak_data_requests",
             ]
         }
         "sftp-idle" => {
-            plan.read("sftp-server", Domain::Path, true)?;
-            plan.read("case", Domain::Choice(&["idle", "stop-to-join"]), false)?;
             plan.read(
                 "driver",
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
             plan.read("sessions", Domain::Integer(1, 256, Unit::Count), false)?;
-            plan.read("seconds", Domain::Integer(1, 3600, Unit::Seconds), true)?;
-            plan.read("hold", Domain::Integer(1, 600, Unit::Seconds), true)?;
-            args.only(&[
-                "sftp-server",
-                "case",
-                "driver",
+            plan.read("seconds", Domain::Integer(1, 3600, Unit::Seconds), false)?;
+            args.only(&["driver", "sessions", "seconds"])?;
+            &[
+                "window_ms",
                 "sessions",
-                "seconds",
-                "hold",
-            ])?;
-            if ((plan.word("case") == "idle") != (plan.number("seconds") != 0))
-                || ((plan.word("case") == "stop-to-join") != (plan.number("hold") != 0))
-            {
-                return Err("give --seconds for idle or --hold for stop-to-join".into());
-            }
-            if plan.word("case") == "idle" {
-                plan.extra.extend(["live_sessions", "observation_s"]);
-            }
-            if plan.word("case") == "stop-to-join" {
-                plan.extra
-                    .extend(["close_ms", "workers_gone_ms", "holders_alive"]);
-            }
-            if plan.word("driver") == "blocking" {
-                plan.extra.extend(["stderr_threads"]);
-            }
-            if plan.word("driver") == "tokio-current" {
-                plan.extra.extend(["stderr_tasks"]);
-            }
-            if (plan.word("case") == "stop-to-join") && (plan.word("driver") == "blocking") {
-                plan.extra.extend(["stderr_threads_left"]);
-            }
-            if (plan.word("case") == "stop-to-join") && (plan.word("driver") == "tokio-current") {
-                plan.extra.extend(["stderr_tasks_left"]);
-            }
-            &["window_ms", "sessions"]
+                "live_sessions",
+                "observation_s",
+                "read_threads",
+            ]
         }
         "sftp-list" => {
             plan.read(
@@ -1772,30 +1740,21 @@ pub(super) fn read(
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
-            plan.read("sftp-server", Domain::Path, true)?;
             plan.read("clock", Domain::Choice(&["own", "tokio"]), false)?;
-            plan.read("transport", Domain::Choice(&["io", "process"]), false)?;
             plan.read("entries", Domain::Integer(1, 1000000, Unit::Count), false)?;
             plan.read("lists", Domain::Integer(1, 4294967295, Unit::Count), false)?;
             plan.read("rtt-ms", Domain::Integer(0, 1000, Unit::Millis), false)?;
-            plan.read("scratch", Domain::Path, false)?;
-            args.only(&[
-                "driver",
-                "sftp-server",
-                "clock",
-                "transport",
-                "entries",
-                "lists",
-                "rtt-ms",
-                "scratch",
-            ])?;
+            args.only(&["driver", "clock", "entries", "lists", "rtt-ms"])?;
             if (plan.word("clock") == "tokio") && (plan.word("driver") == "tokio-current") {
                 return Err("--clock tokio is for the blocking driver".into());
             }
-            if plan.word("transport") == "io" {
-                plan.extra.extend(["knob_page"]);
-            }
-            &["window_ms", "entries", "lists"]
+            &[
+                "window_ms",
+                "entries",
+                "lists",
+                "server_listing_pages",
+                "knob_page",
+            ]
         }
         "sftp-ops" => {
             plan.read(
@@ -1803,23 +1762,11 @@ pub(super) fn read(
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
-            plan.read("sftp-server", Domain::Path, true)?;
             plan.read("clock", Domain::Choice(&["own", "tokio"]), false)?;
-            plan.read("transport", Domain::Choice(&["io", "process"]), false)?;
             plan.read("op", Domain::Choice(&["stat", "chmod", "rename"]), false)?;
             plan.read("count", Domain::Integer(1, 4294967295, Unit::Count), false)?;
             plan.read("rtt-ms", Domain::Integer(0, 1000, Unit::Millis), false)?;
-            plan.read("scratch", Domain::Path, false)?;
-            args.only(&[
-                "driver",
-                "sftp-server",
-                "clock",
-                "transport",
-                "op",
-                "count",
-                "rtt-ms",
-                "scratch",
-            ])?;
+            args.only(&["driver", "clock", "op", "count", "rtt-ms"])?;
             if (plan.word("clock") == "tokio") && (plan.word("driver") == "tokio-current") {
                 return Err("--clock tokio is for the blocking driver".into());
             }
@@ -1831,9 +1778,7 @@ pub(super) fn read(
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
-            plan.read("sftp-server", Domain::Path, true)?;
             plan.read("clock", Domain::Choice(&["own", "tokio"]), false)?;
-            plan.read("transport", Domain::Choice(&["io", "process"]), false)?;
             plan.read("how", Domain::Choice(&["close", "drop"]), false)?;
             plan.read("held", Domain::Integer(1, 512, Unit::Count), false)?;
             plan.read(
@@ -1842,18 +1787,7 @@ pub(super) fn read(
                 false,
             )?;
             plan.read("rtt-ms", Domain::Integer(0, 1000, Unit::Millis), false)?;
-            plan.read("scratch", Domain::Path, false)?;
-            args.only(&[
-                "driver",
-                "sftp-server",
-                "clock",
-                "transport",
-                "how",
-                "held",
-                "batches",
-                "rtt-ms",
-                "scratch",
-            ])?;
+            args.only(&["driver", "clock", "how", "held", "batches", "rtt-ms"])?;
             if (plan.word("clock") == "tokio") && (plan.word("driver") == "tokio-current") {
                 return Err("--clock tokio is for the blocking driver".into());
             }
@@ -1873,9 +1807,7 @@ pub(super) fn read(
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
-            plan.read("sftp-server", Domain::Path, true)?;
             plan.read("clock", Domain::Choice(&["own", "tokio"]), false)?;
-            plan.read("transport", Domain::Choice(&["io", "process"]), false)?;
             plan.read(
                 "sessions",
                 Domain::Integer(1, 4294967295, Unit::Count),
@@ -1887,9 +1819,7 @@ pub(super) fn read(
             plan.read("rtt-ms", Domain::Integer(0, 0, Unit::Millis), false)?;
             args.only(&[
                 "driver",
-                "sftp-server",
                 "clock",
-                "transport",
                 "sessions",
                 "concurrency",
                 "beside",
@@ -1921,9 +1851,7 @@ pub(super) fn read(
                 Domain::Choice(&["blocking", "tokio-current"]),
                 false,
             )?;
-            plan.read("sftp-server", Domain::Path, true)?;
             plan.read("clock", Domain::Choice(&["own", "tokio"]), false)?;
-            plan.read("transport", Domain::Choice(&["io", "process"]), false)?;
             plan.read("chunk", Domain::Integer(1024, 261120, Unit::Bytes), false)?;
             if !plan.number("chunk").is_multiple_of(1024) {
                 return Err("--chunk has a fractional input unit".into());
@@ -1955,9 +1883,7 @@ pub(super) fn read(
             )?;
             args.only(&[
                 "driver",
-                "sftp-server",
                 "clock",
-                "transport",
                 "chunk",
                 "direction",
                 "publish",
@@ -1985,6 +1911,8 @@ pub(super) fn read(
                 "read_chunk",
                 "write_chunk",
                 "window",
+                "server_largest_data",
+                "server_peak_data_requests",
             ]
         }
         "signature" => {
@@ -3065,13 +2993,6 @@ pub(super) fn read(
                 "client-key",
                 "extra",
             ])?;
-            &[]
-        }
-        "stderr-holder" => {
-            plan.read("address", Domain::Path, false)?;
-            plan.read("hold", Domain::Integer(1, 600, Unit::Seconds), true)?;
-            plan.read("start", Domain::Choice(&["barrier"]), true)?;
-            args.only(&["address", "hold", "start"])?;
             &[]
         }
         "ws-peer" => {

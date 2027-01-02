@@ -221,6 +221,14 @@ features = ["straumr-sftp/tokio"]
 rustflags = ["--cfg", "straumr_sftp_peer"]
 only = ["repository_peer_opens_both_drivers"]
 
+# Build and test the stream instruments with the same private entry as their recipes.
+[[check]]
+name = "sftp-instruments"
+resolve = "group"
+packages = ["straumr-bench"]
+rustflags = ["--cfg", "straumr_bench", "--cfg", "straumr_sftp_peer"]
+only = ["sftp::"]
+
 # Exercise reaper ownership and scheduling with event delivery compiled out.
 [[check]]
 name = "process-without-observer"

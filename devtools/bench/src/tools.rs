@@ -7,45 +7,34 @@ use std::{
     sync::OnceLock,
 };
 
-pub static SH: Tool = Tool::new("sh", &[]);
-pub static SFTP_SERVER: Tool = Tool::new(
-    "sftp-server",
-    &[
-        "/usr/lib/openssh",
-        "/usr/lib/ssh",
-        "/usr/libexec/openssh",
-        "/usr/libexec",
-    ],
-);
+pub static SH: Tool = Tool::new("sh");
 #[cfg(target_os = "linux")]
-pub static UNSHARE: Tool = Tool::new("unshare", &[]);
+pub static UNSHARE: Tool = Tool::new("unshare");
 #[cfg(target_os = "linux")]
-pub static IP: Tool = Tool::new("ip", &[]);
+pub static IP: Tool = Tool::new("ip");
 #[cfg(target_os = "linux")]
-pub static SLEEP: Tool = Tool::new("sleep", &[]);
+pub static SLEEP: Tool = Tool::new("sleep");
 #[cfg(target_os = "linux")]
-pub static MOUNT: Tool = Tool::new("mount", &[]);
+pub static MOUNT: Tool = Tool::new("mount");
 #[cfg(target_os = "linux")]
-pub static MKDIR: Tool = Tool::new("mkdir", &[]);
+pub static MKDIR: Tool = Tool::new("mkdir");
 #[cfg(target_os = "linux")]
-pub static CP: Tool = Tool::new("cp", &[]);
+pub static CP: Tool = Tool::new("cp");
 
 pub struct Tool {
     name: &'static str,
-    hints: &'static [&'static str],
     selected: OnceLock<Result<PathBuf, String>>,
 }
 
 impl Tool {
-    const fn new(name: &'static str, hints: &'static [&'static str]) -> Self {
+    const fn new(name: &'static str) -> Self {
         Self {
             name,
-            hints,
             selected: OnceLock::new(),
         }
     }
 
-    // Repeated session opens must not measure PATH searches.
+    // Repeated calls must not measure PATH searches.
     pub fn path(&self) -> Result<PathBuf, String> {
         static PATH: OnceLock<Option<OsString>> = OnceLock::new();
         self.selected
@@ -58,7 +47,6 @@ impl Tool {
         let dirs = search
             .into_iter()
             .flat_map(env::split_paths)
-            .chain(self.hints.iter().map(PathBuf::from))
             .filter(|p| p.is_absolute());
         let mut refused = None;
         for dir in dirs {
@@ -75,7 +63,7 @@ impl Tool {
     }
 }
 
-pub fn executable(path: &Path) -> io::Result<()> {
+fn executable(path: &Path) -> io::Result<()> {
     if !path.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -92,7 +80,7 @@ fn lookup_skips_relative_and_unusable_entries() {
     use straumr_test_base::{Scratch, program};
     let scratch = Scratch::new("bench-path");
     let dir = scratch.path();
-    let tool = Tool::new("peer", &[]);
+    let tool = Tool::new("peer");
     let name = format!("peer{}", env::consts::EXE_SUFFIX);
     std::fs::create_dir(dir.join(&name)).unwrap();
     let bad = env::join_paths([Path::new(""), Path::new("."), dir]).unwrap();

@@ -1,27 +1,18 @@
-//! The SFTP decoder, transfers, requests about files, and sessions as they
-//! open, idle and close.
-//!
-//! `sftp-decode --arm decoder` feeds `straumr_sftp::proto::Decoder` a
-//! stream of DATA replies built here; `--arm session` downloads a file
-//! through `Sftp::from_io` from a server thread in this process.
-//! `sftp-idle --case idle` holds `sftp-server` sessions open over a window
-//! whose cost the sidecar reads; `--case stop-to-join` closes sessions whose
-//! stderr a descendant still holds and times how long the workers take to
-//! go.
-//!
-//! The rest runs both drivers, against a server thread of this process
-//! (`server`) or `sftp-server`: `sftp-transfer` uploads and downloads
-//! (`transfer`), `sftp-ops`, `sftp-list` and `sftp-release` make requests about
-//! files (`ops`), and `sftp-session` and `sftp-close` open and close sessions
-//! (`sessions`). `open` has what they share.
+//! SFTP workloads use two pipes per session. The decoder has its own
+//! download peer. All other sessions share the checking server.
 
 mod decode;
-mod idle;
+#[cfg(straumr_sftp_peer)]
 mod open;
+#[cfg(straumr_sftp_peer)]
 mod ops;
+#[cfg(straumr_sftp_peer)]
 mod server;
+#[cfg(straumr_sftp_peer)]
 mod session;
+#[cfg(straumr_sftp_peer)]
 mod sessions;
+#[cfg(straumr_sftp_peer)]
 mod transfer;
 
 use crate::common::{Args, Report};
@@ -40,6 +31,11 @@ fn sftp_decode(
     // accepts packet and feed options, checked in the generated plan.
     match arm.as_str() {
         "decoder" => decode::run(args, report, setup),
+        #[cfg(not(straumr_sftp_peer))]
+        "session" => {
+            Err(crate::common::Class::Unavailable.error("the session arm needs straumr_sftp_peer"))
+        }
+        #[cfg(straumr_sftp_peer)]
         "session" => session::run(args, report, setup),
         _ => Err(args.reject("unknown SFTP decode arm")),
     }

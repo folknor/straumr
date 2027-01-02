@@ -6,21 +6,23 @@ pub(crate) fn run(
     setup: straumr_bench::window::Setup,
 ) -> straumr_bench::window::Completed {
     match name {
+        #[cfg(straumr_sftp_peer)]
         "sftp-close" => super::sessions::close(args, report, setup),
         "sftp-decode" => super::sftp_decode(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
         "sftp-files" => super::transfer::run(args, report, setup),
-        "sftp-idle" => super::idle::run(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
+        "sftp-idle" => super::sessions::idle(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
         "sftp-list" => super::ops::list(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
         "sftp-ops" => super::ops::ops(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
         "sftp-release" => super::ops::release(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
         "sftp-session" => super::sessions::churn(args, report, setup),
+        #[cfg(straumr_sftp_peer)]
         "sftp-transfer" => super::transfer::run(args, report, setup),
-        _ => Err(format!("unknown or unavailable command {name}").into()),
-    }
-}
-pub(crate) fn peer(name: &str, args: &mut crate::common::Args) -> crate::common::Outcome {
-    match name {
-        "stderr-holder" => super::idle::holder(args),
         _ => Err(format!("unknown or unavailable command {name}").into()),
     }
 }

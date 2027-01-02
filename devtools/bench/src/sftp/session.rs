@@ -1,5 +1,5 @@
 //! `sftp-decode --arm session`: one download of `--bytes` through
-//! `Sftp::from_io` and the public `download`, from a scripted server on a
+//! `test_peer::blocking` and the public `download`, from a scripted server on a
 //! thread of this process over two `std::io::pipe` pairs. The file is
 //! served from memory, so no disk is touched, and the sink checks both ends of each write.
 //!
@@ -14,7 +14,7 @@ use std::thread;
 use straumr_bench::figure::field;
 
 use straumr_sftp::proto::kinds;
-use straumr_sftp::{RemotePath, SessionOptions, SessionTimeout, Sftp};
+use straumr_sftp::{RemotePath, SessionOptions, SessionTimeout, test_peer};
 
 use super::server::contents;
 use super::transfer::Memory;
@@ -46,7 +46,7 @@ pub fn run(
         shutdown_timeout: long,
         ..SessionOptions::default()
     };
-    let mut sftp = Sftp::from_io(client_read, client_write, None, options)
+    let mut sftp = test_peer::blocking(client_read, client_write, None, options)
         .map_err(|e| format!("connect: {e}"))?;
     let path = RemotePath::new("/bench/file").map_err(|e| e.to_string())?;
     let mut sink = Memory::new(0, bytes);

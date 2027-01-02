@@ -7,18 +7,10 @@ local function omission(name, p, given)
     if name == "sftp-decode" and p.arm == "session" and (p.feed or p.packet or p.offset) then
         fail("--feed, --packet and --offset are for the decoder arm")
     end
-    if name == "sftp-idle" then
-        if p.case == "idle" and p.hold then fail("--hold is for the stop-to-join case") end
-        if p.case == "stop-to-join" and p.seconds then fail("--seconds is for the idle case") end
-    end
     if name == "sftp-session" and not p.beside and p.beside_as then
         fail("--beside_as says what the --beside sessions do")
     end
-    if p.transport == "io" and (p.sftp_server or p.beside) then
-        fail("--sftp_server and --beside are for the process transport")
-    end
     if work[name] and p.rtt then
-        if p.transport ~= "io" then fail("--rtt is for the io transport") end
         if not given[work[name]] then fail("with --rtt give --" .. work[name]) end
     end
     if name == "sftp-transfer" and tonumber(p.gib) * 1024 % tonumber(p.file_mib) ~= 0 then
@@ -28,8 +20,7 @@ local function omission(name, p, given)
         if p.publish and (p.direction ~= "upload" or p["local"] ~= "memory") then
             fail("--publish is for uploads from memory")
         end
-        if p.target and not ((p.direction == "upload" and p.transport == "process")
-            or (p.direction == "download" and p["local"] == "file")) then
+        if p.target and (p.direction ~= "download" or p["local"] ~= "file") then
             fail("--target is for transfers that write a file here")
         end
     end

@@ -124,14 +124,14 @@ pub fn run(
 
     let root = args.scratch()?;
     args.finish()?;
-    let writes = call == Call::DownloadFile || (call.is_upload() && !opener.is_io());
+    let writes = call == Call::DownloadFile;
     if writes == (target == "none") {
         return Err(
             args.reject("--target is for transfers that write a file here, and those need it")
         );
     }
     opener.start_clock()?;
-    let disk = !opener.is_io() || local == "file";
+    let disk = local == "file";
     let iteration = disk
         .then(|| straumr_bench::scratch::Iteration::create(root))
         .transpose()?;
@@ -145,22 +145,13 @@ pub fn run(
             .collect()
     };
     let (local, remote) = (paths(&near), paths(&far));
-    for dir in [&near, &far].into_iter().filter(|_| disk) {
-        std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if disk {
+        std::fs::create_dir(&near).map_err(say)?;
     }
-    // What is read has to be there.
     if call == Call::UploadFile {
         make(&local, size)?;
     }
-    if !call.is_upload() && !opener.is_io() {
-        make(&remote, size)?;
-    }
-    let written = match call {
-        Call::DownloadFile => local.clone(),
-        Call::Download => Vec::new(),
-        _ if opener.is_io() => Vec::new(),
-        _ => remote.clone(),
-    };
+    let written = if writes { local.clone() } else { Vec::new() };
 
     if target == "existing" {
         // None of these contents is right for any transfer.
@@ -207,7 +198,7 @@ pub fn run(
             Ok::<_, Failure>((server, measured))
         })?,
     };
-    if let Some(server) = server {
+    {
         let served = server.join()?;
         served.put(report);
         let commits = u64::from(work.call == Call::UploadAtomic) * files;
