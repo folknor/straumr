@@ -68,6 +68,7 @@ struct Script {
     fragment: bool,
     flush: bool,
     input: Option<&'static [u8]>,
+    delay_read: Option<Arc<HandClock>>,
     reader: Option<Waker>,
     writer: Option<Waker>,
     calls: usize,
@@ -80,6 +81,9 @@ impl AsyncRead for Script {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.calls += 1;
+        if let Some(clock) = self.delay_read.take() {
+            clock.advance(Duration::from_secs(1));
+        }
         if let Some(bytes) = self.input.take() {
             buf.put_slice(bytes);
             Poll::Ready(Ok(()))
@@ -373,5 +377,33 @@ fn caller_alarm_survives_pending_and_can_be_cancelled() {
             client.poll_maintain(&mut cx, &mut alarm, end),
             Poll::Ready(Ok(Progress::Deadline))
         ));
+    }
+}
+
+#[test]
+fn input_probe_rechecks_the_connection_budget_after_reading() {
+    for input in [None, Some(&b"S"[..])] {
+        let clock = HandClock::new();
+        let end = Deadline::after(clock.time(), Duration::from_secs(1));
+        let mut client = Client::start(
+            Script {
+                input,
+                delay_read: Some(Arc::clone(&clock)),
+                ..Default::default()
+            },
+            clock.handle(),
+            &trust(),
+            &server(),
+            end,
+        )
+        .unwrap();
+        let mut alarm = Alarm::off(clock.handle());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            client.poll_input(&mut cx, &mut alarm, Deadline::Never),
+            Poll::Ready(Err(Error::ConnectionTimeout))
+        ));
+        assert!(matches!(client.next_deadline(), Err(Error::Closed)));
+        assert!(client.stream.sent.is_empty());
     }
 }

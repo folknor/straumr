@@ -41,6 +41,11 @@ struct Pipes {
 }
 
 impl Pipes {
+    fn record(&mut self, failure: PipeFailure) {
+        crate::failure::reports::Report::begin(&failure, self.session).tell();
+        drop(PipeFailure::record(&mut self.failure, Some(failure)));
+    }
+
     /// Reads once, if nothing is left of the last read. Whatever ends the input ends it for good.
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TransportEnd>> {
         if self.unread.is_some() {
@@ -57,10 +62,7 @@ impl Pipes {
             }
             Ok(()) => {}
             Err(error) => {
-                drop(PipeFailure::record(
-                    &mut self.failure,
-                    Some(PipeFailure::new(self.session, PipeOp::ReadOutput, error)),
-                ));
+                self.record(PipeFailure::untold(PipeOp::ReadOutput, error));
             }
         }
         self.read = None;
@@ -94,6 +96,36 @@ impl Pipes {
     /// Try one write so the caller can check its deadline between short writes.
     /// Ready when all is written and flushed, or cannot be.
     fn poll_output(&mut self, cx: &mut Context<'_>, session: &mut Link<'_>) -> Poll<()> {
+        // If a foreign writer unwinds, it may already have taken the entire
+        // offer. Seal it before a later operation can retry or read a reply.
+        struct Writing<'a, 's> {
+            pipes: &'a mut Pipes,
+            session: &'a mut Link<'s>,
+            returned: bool,
+        }
+        impl Drop for Writing<'_, '_> {
+            fn drop(&mut self) {
+                if !self.returned {
+                    self.pipes.log.lose();
+                    self.session.end_output(&mut self.pipes.log);
+                    straumr_base::panics::discard(std::mem::replace(
+                        &mut self.pipes.write,
+                        Writer::Stopped,
+                    ));
+                }
+            }
+        }
+        let mut guard = Writing {
+            pipes: self,
+            session,
+            returned: false,
+        };
+        let result = guard.pipes.write_and_flush(cx, guard.session);
+        guard.returned = true;
+        result
+    }
+
+    fn write_and_flush(&mut self, cx: &mut Context<'_>, session: &mut Link<'_>) -> Poll<()> {
         if let Writer::Open {
             stream: write,
             dirty,
@@ -132,14 +164,7 @@ impl Pipes {
                 // Replies to earlier requests may still come, and then the end
                 // of the other pipe. Closing this one lets the server get there.
                 Err(error) => {
-                    drop(PipeFailure::record(
-                        &mut self.failure,
-                        Some({
-                            let failure = PipeFailure::from_fault(PipeOp::WriteInput, error);
-                            crate::failure::reports::Report::begin(&failure, self.session).tell();
-                            failure
-                        }),
-                    ));
+                    self.record(PipeFailure::from_fault(PipeOp::WriteInput, error));
                     self.stop_writing(session);
                 }
             }
@@ -151,10 +176,7 @@ impl Pipes {
             && *dirty
         {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_flush(cx), cx)) {
-                drop(PipeFailure::record(
-                    &mut self.failure,
-                    Some(PipeFailure::new(self.session, PipeOp::FlushInput, error)),
-                ));
+                self.record(PipeFailure::untold(PipeOp::FlushInput, error));
                 self.stop_writing(session);
             } else {
                 *dirty = false;
@@ -305,10 +327,7 @@ impl Transport for Pipes {
         };
         if let Writer::Closing(write) = &mut self.write {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_shutdown(cx), cx)) {
-                drop(PipeFailure::record(
-                    &mut self.failure,
-                    Some(PipeFailure::new(self.session, PipeOp::ShutdownInput, error)),
-                ));
+                self.record(PipeFailure::untold(PipeOp::ShutdownInput, error));
                 self.stop_writing(session);
                 return Poll::Ready(Err(TransportEnd::Ended));
             }
@@ -328,17 +347,12 @@ impl Pipes {
         // Output that `poll_close` has closed has not failed.
         matches!(self.write, Writer::Stopped) && !session.awaits_reply()
     }
-}
 
-impl Pipes {
     fn last_words(&mut self) -> Failure {
         let mut f = Failure::of(self.session);
-        f.transport = self.pipe_failure().map(Box::new);
+        f.transport = self.failure.clone().map(Box::new);
         self.stop();
         f
-    }
-    fn pipe_failure(&self) -> Option<PipeFailure> {
-        self.failure.clone()
     }
     fn stop(&mut self) {
         self.timer.disarm();
@@ -598,6 +612,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes.len(), 9 + 15); // INIT and the first REMOVE
+    }
+
+    #[::tokio::test]
+    async fn unwinding_a_peer_write_ends_output_without_retrying() {
+        struct Once(bool);
+        impl AsyncWrite for Once {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                assert!(!self.0, "lost write");
+                self.0 = true;
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                unreachable!()
+            }
+        }
+        let (reader, mut server) = ::tokio::io::duplex(32);
+        server.write_all(crate::driver::VERSION).await.unwrap();
+        let mut sftp = Sftp::peer(reader, Once(false), SessionOptions::default())
+            .await
+            .unwrap();
+        let path = RemotePath::new("/a").unwrap();
+        let mut returned = false;
+        straumr_base::panics::contain(|| {
+            let mut call = std::pin::pin!(sftp.remove_file(&path));
+            drop(
+                call.as_mut()
+                    .poll(&mut Context::from_waker(std::task::Waker::noop())),
+            );
+            returned = true;
+        });
+        assert!(!returned);
+        assert!(!sftp.is_usable());
+        assert!(sftp.stat(&path).await.is_err());
+        let changes = sftp.take_dropped_changes();
+        assert_eq!(changes.changes.len(), 1);
+        assert_eq!(
+            changes.changes[0].outcome(),
+            &crate::client::Outcome::Unknown
+        );
     }
 
     /// Accept INIT in full, then take a second for each byte of REMOVE.

@@ -13,6 +13,7 @@ enum Reply {
     Version,
     Late,
     Truncated,
+    EofAfterVersion,
 }
 
 struct Script {
@@ -29,7 +30,7 @@ impl Script {
         let event = self.channel.input(packet, self.log.arrival()).unwrap();
         assert!(matches!(
             event,
-            Event::None | Event::Ready | Event::Data | Event::Eof
+            Event::None | Event::Ready | Event::Data | Event::Eof | Event::Close
         ));
     }
 }
@@ -40,7 +41,7 @@ impl Port for Script {
         &mut self.log
     }
     fn finished(&self) -> bool {
-        false
+        self.channel.finished()
     }
     fn channel(&self) -> Option<&Channel<Arrival>> {
         Some(&self.channel)
@@ -57,7 +58,9 @@ impl Port for Script {
         ))
     }
     fn eof(&mut self) -> Result<()> {
-        panic!("unexpected local EOF")
+        assert!(self.eof, "unexpected local EOF");
+        assert_eq!(self.channel.send_eof(), Ok(()));
+        Ok(())
     }
     fn drive(
         &mut self,
@@ -66,7 +69,7 @@ impl Port for Script {
         _: Deadline,
         mode: Turn,
     ) -> Poll<Result<Progress>> {
-        if matches!(mode, Turn::Input) {
+        if matches!(mode, Turn::Input) && !self.eof {
             return Poll::Pending;
         }
         self.turns += 1;
@@ -75,11 +78,19 @@ impl Port for Script {
             if matches!(reply, Reply::Late) {
                 self.clock.advance(Duration::from_secs(31));
             }
-            self.eof = matches!(reply, Reply::Truncated);
-            let n = if self.eof { 8u8 } else { 9 };
+            self.eof = matches!(reply, Reply::Truncated | Reply::EofAfterVersion);
+            let n = if matches!(reply, Reply::Truncated) {
+                8u8
+            } else {
+                9
+            };
             let mut data = vec![94, 0, 0, 0, 0, 0, 0, 0, n];
             data.extend_from_slice(&VERSION[..usize::from(n)]);
             self.input(&data);
+        } else if self.channel.peer_eof() {
+            self.input(&[97, 0, 0, 0, 0]);
+            assert!(matches!(self.channel.control(), Ok(Some(bytes)) if bytes[0] == 97));
+            assert_eq!(self.channel.written(), Ok(()));
         } else if self.eof {
             self.input(&[96, 0, 0, 0, 0]);
         } else {
@@ -157,4 +168,12 @@ fn extended_data_is_retained_without_renewing_idle() {
         panic!("{error:?}")
     };
     assert_eq!(failure.message().as_bytes(), b"xxxx");
+}
+
+#[test]
+fn blocking_close_reciprocates_when_peer_eof_is_already_waiting() {
+    let client = open(Reply::EofAfterVersion).unwrap();
+    let sftp = crate::driver::blocking::Sftp { client };
+    let report = sftp.close_with_report().unwrap().unwrap();
+    assert!(report.subsystem.unwrap().finished);
 }

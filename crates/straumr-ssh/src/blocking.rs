@@ -173,9 +173,9 @@ impl<S: BoundedIo, R: CryptoRng, L: Ledger> Client<S, R, L> {
         let mut pump = self.pump.take().ok_or(Error::Closed)?;
         self.port.mode = Mode::Probe;
         let mut cx = Context::from_waker(Waker::noop());
-        let result = pump.step(&mut self.port, &mut cx, until, read_only)?;
+        let result = pump.probe(&mut self.port, &mut cx, until, read_only);
         self.port.blocked = None;
-        pump.core.advance(self.port.reading(), &mut cx)?;
+        let result = result?;
         self.pump = Some(pump);
         Ok(result)
     }

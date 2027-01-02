@@ -231,6 +231,20 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
         Ok(())
     }
 
+    /// A single nonblocking turn can spend the remaining phase or connection
+    /// budget even when the stream returns Pending.
+    pub fn probe(
+        &mut self,
+        port: &mut impl Port<M>,
+        cx: &mut Context<'_>,
+        until: Deadline,
+        read_only: bool,
+    ) -> Result<Poll<Progress>> {
+        let result = self.step(port, cx, until, read_only)?;
+        self.core.advance(port.reading(), cx)?;
+        Ok(result)
+    }
+
     /// Pending holds no offer. A port must register both blocked directions
     /// before sleeping. A final read-only look must never start a write.
     pub fn step(

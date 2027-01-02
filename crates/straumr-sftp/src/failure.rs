@@ -121,18 +121,6 @@ impl PipeFailure {
         candidate
     }
 
-    /// Tell of a failure and keep it.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn new(
-        session: straumr_base::ids::SessionId,
-        operation: PipeOp,
-        error: io::Error,
-    ) -> Self {
-        let failure = Self::untold(operation, error);
-        crate::failure::reports::Report::begin(&failure, session).tell();
-        failure
-    }
-
     /// For whoever makes it known under a lock, with a [`Report`](crate::failure::reports::Report).
     pub(crate) fn untold(operation: PipeOp, error: io::Error) -> Self {
         Self::from_fault(operation, LocalFault::transport(error))

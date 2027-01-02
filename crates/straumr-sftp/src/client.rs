@@ -175,7 +175,6 @@ impl Client {
 
     /// The close of the session begins. A server that has closed its output already is no failure
     /// then: ours is still to be closed, and that says whether all of it was taken.
-    #[cfg(feature = "tokio")]
     pub(crate) fn begin_last(&mut self) -> Operation<'_> {
         self.begin_after(Transport::take_end)
     }

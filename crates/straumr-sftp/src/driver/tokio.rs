@@ -84,14 +84,8 @@ impl<T: AsyncWrite + Unpin> Sink for Async<T> {
 }
 
 macro_rules! wait {
-    ($client:expr, close()) => {
-        wait!(@ $client.begin_last(), close())
-    };
-    ($client:expr, $method:ident($($argument:expr),*)) => {
-        wait!(@ $client.begin(), $method($($argument),*))
-    };
-    (@ $operation:expr, $method:ident($($argument:expr),*)) => {{
-        let operation = $operation;
+    ($client:expr, $method:ident($($argument:expr),*)) => {{
+        let operation = begin_operation!($client, $method);
         let result = operation.client.$method($($argument),*).await;
         operation.deliver(result)
     }};

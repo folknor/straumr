@@ -234,7 +234,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
         };
         let result = match mode {
             Drive::Duplex { handshake } => port.drive(&mut pump, cx, until, handshake)?,
-            Drive::Input => pump.step(&mut port, cx, until, true)?,
+            Drive::Input => pump.probe(&mut port, cx, until, true)?,
         };
         self.pump = Some(pump);
         result.map(Ok)

@@ -15,6 +15,17 @@ fn opened() -> (crate::session::Session, crate::session::OutputLog) {
     (session, log)
 }
 
+// Close must be able to reciprocate an EOF already waiting on the wire.
+// Only calls that can start new work probe for an idle end first.
+macro_rules! begin_operation {
+    ($client:expr, close) => {
+        $client.begin_last()
+    };
+    ($client:expr, $method:ident) => {
+        $client.begin()
+    };
+}
+
 pub(crate) mod blocking;
 mod packet;
 mod subsystem;

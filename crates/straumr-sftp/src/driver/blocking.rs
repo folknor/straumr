@@ -46,7 +46,7 @@ fn run<F: Future>(operation: F) -> Result<F::Output, Error> {
 
 macro_rules! block {
     ($client:expr, $method:ident($($argument:expr),*)) => {{
-        let operation=$client.begin();
+        let operation = begin_operation!($client, $method);
         let result: Res<_> = run(operation.client.$method($($argument),*))
             .map_err(Into::into)
             .and_then(|result| result);
@@ -59,7 +59,7 @@ macro_rules! block {
 /// Dropping it ends the connection at once. Use [`Sftp::close`] to let the
 /// server finish.
 pub struct Sftp {
-    client: Client,
+    pub(super) client: Client,
 }
 
 impl Sftp {
