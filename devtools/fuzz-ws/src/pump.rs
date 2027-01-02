@@ -231,6 +231,15 @@ fn asked(output: &[u8], lost: bool) -> bool {
     lost || output.ends_with(b"\r\n\r\n")
 }
 
+/// Bytes past the first HTTP/1.1 request head, before any second request.
+/// A short write can stop on a body-like byte inside the head.
+fn request_body(output: &[u8]) -> &[u8] {
+    let Some(end) = output.windows(4).position(|part| part == b"\r\n\r\n") else {
+        return &[];
+    };
+    &output[end + 4..]
+}
+
 /// The number of HEADERS behind the preface of HTTP/2.
 fn streams(output: &[u8]) -> usize {
     let mut rest = output.get(24..).unwrap_or_default();
@@ -986,7 +995,7 @@ impl Case<'_> {
             }
         }
         if self.plan.expects {
-            self.upload(&self.arrivals(&heard[0]), marks);
+            self.upload(&self.arrivals(&heard[0]), again, marks);
         }
         if let Some(again) = again {
             self.second(again, marks);
@@ -1023,7 +1032,7 @@ impl Case<'_> {
     }
 
     fn sent_body(&self, heard: &Heard) -> bool {
-        self.line.output()[..heard.after.0].ends_with(&[b'u'; UPLOAD])
+        request_body(&self.line.output()[..heard.after.0]) == [b'u'; UPLOAD]
     }
 
     /// Whether the request had gone out by then. On HTTP/2 they go in their order.
@@ -1409,7 +1418,7 @@ impl Case<'_> {
 
     /// The body of a request is not touched if the answer is there first, and sent without being
     /// asked for if nothing comes.
-    fn upload(&self, arrivals: &Arrivals, marks: &mut Marks) {
+    fn upload(&self, arrivals: &Arrivals, again: Option<&Heard>, marks: &mut Marks) {
         // From when the connection took the request on.
         let until = self.begun(0) + CONTINUE;
         let step = held(self.faults);
@@ -1439,7 +1448,10 @@ impl Case<'_> {
             marks.reached("upload");
         } else if self.faults.timed() && settled < Some(until) {
             assert!(self.asked.is_empty(), "a body that nobody wants is read");
-            assert!(!self.line.output().ends_with(b"u"));
+            // Include late writes after the caller finished, up to the next GET.
+            let output = self.line.output();
+            let end = again.map_or(output.len(), |next| next.before.0);
+            assert_eq!(request_body(&output[..end]), b"");
             marks.reached("no upload");
         }
     }

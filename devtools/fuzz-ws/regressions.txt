@@ -2,6 +2,7 @@ async_losses/a-flush-that-the-other-half-finishes
 async_losses/a-send-behind-a-shutdown-that-fails | shutdown failed
 blocking_losses/a-shutdown-that-is-put-off-for-a-turn | shutdown resumed
 http_pump/a-head-for-a-slow-reader-just-as-the-wait-for-it-ends | no answer behind a loss
+http_pump/a-write-stops-in-100-continue | body cut by a loss | no upload
 http_pump/more-of-a-stream-behind-its-idle-timeout | stream data after idle timeout
 openings/a-loss-that-says-timeout | loss stays
 openings/a-turn-for-others-behind-a-call-that-was-put-off | not opened
