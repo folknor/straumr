@@ -551,9 +551,9 @@ impl Message {
 
 /// Cuts the byte stream from a server into messages, however it arrives.
 ///
-/// A body that arrives in one piece is decoded where it lies. All that is
-/// kept between calls is the start of one unfinished message, so there is no
-/// consumed prefix whose removal would move the bytes after it.
+/// A body that arrives in one piece is decoded where it lies. The decoder
+/// buffers at most one unfinished frame and can retain spare DATA buffers
+/// returned through [`Self::recycle`].
 #[derive(Default)]
 pub struct Decoder {
     /// The length prefix of the message being read, or as much of it as has
@@ -575,8 +575,8 @@ impl fmt::Debug for Decoder {
 }
 
 impl Decoder {
-    /// Take back the buffer of a [`Reply::Data`] once its bytes are used, to
-    /// decode a later reply into instead of allocating one.
+    /// Offer a spent [`Reply::Data`] buffer for reuse. The decoder drops it if
+    /// its capacity exceeds [`MAX_PACKET`] or the spare pool is full.
     pub fn recycle(&mut self, data: Vec<u8>) {
         if self.spare.len() < SPARE_DATA && data.capacity() <= MAX_PACKET {
             self.spare.push(data);

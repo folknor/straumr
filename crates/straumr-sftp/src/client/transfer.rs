@@ -27,7 +27,8 @@ pub enum ChangePolicy {
     /// Check saved attributes on resume and compare again after a sized download.
     #[default]
     Verify,
-    /// Skip comparisons and accept early EOF.
+    /// Skip attribute comparisons and accept early EOF. A stated end used by
+    /// [`Length::Stat`] must still cover the resumed prefix.
     Allow,
 }
 
@@ -171,7 +172,8 @@ pub struct UploadOptions {
     /// [`upload_atomic`](crate::Sftp::upload_atomic).
     pub overwrite: Overwrite,
     /// With `Durability::Fsync` flush the file to storage before close. Fails
-    /// with [`Error::Unsupported`] if the server cannot. This does not flush
+    /// with [`Error::Unsupported`] if the extension is missing or incompatible.
+    /// A refusal of the advertised request returns [`Error::Status`]. This does not flush
     /// the directory that holds the name.
     pub durability: Durability,
 }
@@ -183,8 +185,10 @@ pub struct UploadOptions {
 /// an operation times out or its future is dropped. A sink that accepts bytes
 /// before it writes them has to be flushed before that means the file has them.
 ///
-/// Resuming is refused if the remote size or modification time differ. That
-/// catches most changes but proves nothing: modification times count whole
+/// With [`ChangePolicy::Verify`], resuming at a nonzero offset requires the
+/// server to report matching values for any saved size and modification time.
+/// At offset zero the new opening snapshot replaces the saved one.
+/// Matching attributes do not establish identity. Modification times count whole
 /// seconds and can be set. The caller must know that the remote file, on the
 /// same server and account, is the same version.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -202,7 +206,7 @@ impl DownloadCheckpoint {
     /// and the original remote attributes.
     ///
     /// The delivered position and reported length have different types.
-    /// ```compile_fail
+    /// ```compile_fail,E0308
     /// use straumr_sftp::{ByteCount, DownloadCheckpoint, RemotePath};
     /// let path = RemotePath::new("/source").unwrap();
     /// DownloadCheckpoint::resume(path, ByteCount::new(7), None, None);
@@ -233,12 +237,12 @@ impl DownloadCheckpoint {
             .unwrap_or_default()
     }
 
-    /// The first reported file size.
+    /// Saved file size, if reported. An attempt at offset zero refreshes it.
     pub fn size(&self) -> Option<crate::model::ByteCount> {
         self.0.as_ref()?.snapshot.size
     }
 
-    /// The first reported modification time in Unix epoch seconds.
+    /// Saved modification time in Unix seconds, refreshed at offset zero.
     pub fn mtime(&self) -> Option<crate::model::UnixSeconds> {
         self.0.as_ref()?.snapshot.mtime
     }
@@ -374,7 +378,7 @@ impl UploadCheckpoint {
     /// offset requires that evidence, or it fails with [`Error::CheckpointMismatch`].
     ///
     /// A flag cannot grant permission to truncate the existing file.
-    /// ```compile_fail
+    /// ```compile_fail,E0308
     /// use straumr_sftp::{Offset, RemotePath, UploadCheckpoint};
     /// let path = RemotePath::new("/target").unwrap();
     /// UploadCheckpoint::resume(path, Offset::new(0), true);
@@ -469,7 +473,8 @@ pub enum Publication {
 pub enum Leftover {
     /// There is none.
     None,
-    /// The server kept it: it refused to remove it, or could not be asked.
+    /// The server confirmed creation and no removal or publication is known
+    /// to have succeeded. This includes a file still awaiting cleanup.
     Present,
     /// It may or may not exist.
     Unknown,
@@ -542,7 +547,8 @@ impl InterruptedUpload {
         }
     }
 
-    /// Result of removing the temporary name, if attempted and settled.
+    /// Recorded removal outcome, including an unanswered request when
+    /// the session ended.
     pub fn cleanup(&self) -> Option<crate::client::Outcome> {
         if let AtomicResult::Removal(_, fate) = &self.result {
             Some(fate.clone().into_outcome(None))

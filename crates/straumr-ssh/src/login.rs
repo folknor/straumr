@@ -1,5 +1,5 @@
 //! RFC 4252 client after encrypted acceptance of ssh-userauth.
-//! The transport owns this machine. Drop it to cancel a pending operation.
+//! The exchange owns login state. Dropping it drops any pending signing operation.
 use crate::{
     limits,
     settings::{
@@ -24,7 +24,7 @@ const MAX_PAYLOAD: usize = limits::PACKET - 5;
 
 /// Constructed inside the connection only after service acceptance.
 /// Never turn externally supplied exchange evidence into a destination.
-pub struct Destination {
+pub(crate) struct Destination {
     pub(crate) server: Server,
     pub(crate) host: PublicKey,
     pub(crate) session: [u8; 32],
@@ -107,9 +107,9 @@ enum State {
 /// Snapshot at the first byte of a packet. Default covers reads made
 /// before the service started, including read-ahead across acceptance.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub struct ReadMark(Option<Attempt>);
+pub(crate) struct ReadMark(Option<Attempt>);
 
-pub enum Event<'a> {
+pub(crate) enum Event<'a> {
     Banner(Banner<'a>),
     Continue,
     Authenticated { server_sig_algs: Option<String> },
@@ -167,9 +167,9 @@ impl Active {
 }
 
 /// An error or success consumes all credentials and pending work.
-pub struct Machine(Option<Active>);
+pub(crate) struct Machine(Option<Active>);
 impl Machine {
-    pub fn start(plan: Login<Identity>, dest: Destination) -> Self {
+    pub(crate) fn start(plan: Login<Identity>, dest: Destination) -> Self {
         let (user, attempts) = plan.into_parts();
         Self(Some(Active {
             dest,
@@ -185,7 +185,7 @@ impl Machine {
 
     /// Start once and poll immediately. Repeat with the latest waker
     /// while signing, including while transport output is suspended.
-    pub fn advance(&mut self, cx: &mut Context<'_>) -> Result<()> {
+    pub(crate) fn advance(&mut self, cx: &mut Context<'_>) -> Result<()> {
         let mut a = self.0.take().ok_or(Error::Closed)?;
         if matches!(a.state, State::Choose) && !a.choose(None) {
             return Err(Error::NoCommonSignature);
@@ -199,14 +199,14 @@ impl Machine {
         self.0 = Some(a);
         Ok(())
     }
-    pub fn signing(&self) -> bool {
+    pub(crate) fn signing(&self) -> bool {
         self.0
             .as_ref()
             .is_some_and(|a| matches!(a.state, State::Signing(..)))
     }
 
     /// Take once when the send gate opens. Encrypt and drop immediately.
-    pub fn take_payload(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+    pub(crate) fn take_payload(&mut self) -> Option<Zeroizing<Vec<u8>>> {
         let a = self.0.as_mut()?;
         let State::Ready(attempt, bytes) = &mut a.state else {
             return None;
@@ -217,7 +217,7 @@ impl Machine {
     }
 
     /// Only after the write that settled the last byte of the packet tag.
-    pub fn sent(&mut self) -> Result<()> {
+    pub(crate) fn sent(&mut self) -> Result<()> {
         let mut a = self.0.take().ok_or(Error::Closed)?;
         let State::Writing(attempt) = a.state else {
             return Err(Error::Unexpected);
@@ -227,19 +227,19 @@ impl Machine {
         Ok(())
     }
 
-    pub fn read_mark(&self) -> ReadMark {
+    pub(crate) fn read_mark(&self) -> ReadMark {
         self.0.as_ref().map(Active::mark).unwrap_or_default()
     }
 
     /// While true, route the very next packet here before transport
     /// dispatch (including IGNORE, DEBUG and renewal), or terminate.
-    pub fn requires_success(&self) -> bool {
+    pub(crate) fn requires_success(&self) -> bool {
         self.0
             .as_ref()
             .is_some_and(|a| matches!(a.state, State::MustSucceed(_)))
     }
 
-    pub fn input<'a>(&mut self, payload: &'a [u8], mark: ReadMark) -> Result<Event<'a>> {
+    pub(crate) fn input<'a>(&mut self, payload: &'a [u8], mark: ReadMark) -> Result<Event<'a>> {
         let mut a = self.0.take().ok_or(Error::Closed)?;
         let expect = match a.state {
             State::MustSucceed(_) if mark != a.mark() => return Err(Error::Unexpected),

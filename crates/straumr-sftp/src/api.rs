@@ -22,9 +22,8 @@ macro_rules! shared_methods {
             self.client.messages()
         }
 
-        /// The number of this session, which no other in the process has. The diagnostic
-        /// events about it have the same, and so has [`Error::session`](crate::Error::session)
-        /// of the error that ends it.
+        /// Process-wide session number shared by diagnostic events and errors
+        /// that carry a [`session number`](crate::Error::session).
         pub fn session(&self) -> straumr_base::ids::SessionId {
             self.client.id()
         }
@@ -66,39 +65,34 @@ macro_rules! shared_methods {
             self.client.looks_usable()
         }
 
-        /// What became of the last atomic upload, if it did not succeed. After a
-        /// dropped future that can still change until another call has asked the
-        /// server something: see [`InterruptedUpload`](crate::InterruptedUpload).
-        /// It is still there after the connection is lost.
+        /// The latest atomic upload whose temporary open was queued, unless
+        /// its caller received success. Earlier checks can fail without replacing
+        /// the previous record. After cancellation, settlement can still change
+        /// the outcome. See [`InterruptedUpload`](crate::InterruptedUpload).
+        /// The record remains available after connection loss.
         pub fn interrupted_upload(&self) -> Option<$crate::InterruptedUpload> {
             self.client.interrupted_upload()
         }
 
-        /// What became of the changes whose calls were dropped after the
-        /// server was asked for them. A change that is not here was never asked
-        /// for, or the caller has been told before, or it is one of those counted
-        /// as [`forgotten`](crate::DroppedChanges::forgotten).
+        /// Collect changes left by dropped calls and files. Check
+        /// [`forgotten`](crate::DroppedChanges::forgotten) for omissions.
         ///
-        /// One that the server has not answered yet is [`Outcome::Unknown`]. It
-        /// comes again, under the same number and with its answer, after the next
-        /// operation on the server: each first waits for what dropped ones have
-        /// asked for, and never fails because of what they are told. All others
-        /// are handed out once. An atomic upload that is not cleaned up yet comes
-        /// again as well, and says until then only what is known so far: see
+        /// A pending change appears as [`Outcome::Unknown`](crate::Outcome::Unknown)
+        /// under the same number until settled. The next server operation first
+        /// waits for outstanding replies. A refusal belongs to the dropped call.
+        /// Final outcomes are handed out once, even when the session ended
+        /// without an answer and the outcome remains unknown. An active atomic
+        /// upload appears on each call until settlement. See
         /// [`InterruptedUpload`](crate::InterruptedUpload).
         ///
-        /// Dropping a [`RemoteFile`](crate::RemoteFile) that was open for writing
-        /// asks for its close, which is here as
-        /// [`Mutation::CloseFile`](crate::Mutation::CloseFile) until the server has
-        /// accepted it. It is then gone rather than [`Outcome::Done`]: a number that
-        /// was here before and is not any more, with nothing forgotten, was closed.
+        /// Dropping a writable [`RemoteFile`](crate::RemoteFile) queues a
+        /// [`Mutation::CloseFile`](crate::Mutation::CloseFile). A successful
+        /// close disappears from the report. On Tokio, if you instead drop
+        /// the `close_file` future, its successful close appears as
+        /// [`Outcome::Done`](crate::Outcome::Done).
         ///
-        /// The data of a dropped `upload_with` is not here, but in its
-        /// checkpoint. An exclusive file that a dropped upload made is known to
-        /// the checkpoint as well.
-        ///
-        /// [`Outcome::Unknown`]: $crate::Outcome::Unknown
-        /// [`Outcome::Done`]: $crate::Outcome::Done
+        /// For a dropped `upload_with`, the checkpoint records acknowledged
+        /// data and any confirmed exclusive creation.
         pub fn take_dropped_changes(&mut self) -> $crate::DroppedChanges {
             self.client.take_dropped_changes()
         }
@@ -128,8 +122,7 @@ macro_rules! shared_methods {
             $run!(self.client, read_link(path.borrow()))
         }
 
-        /// Set the attributes that `attrs` holds: size, owner, permissions or
-        /// times.
+        /// Set the supplied size, owner, permissions, times and extended attributes.
         pub $($async)? fn set_attrs(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
@@ -288,7 +281,7 @@ macro_rules! shared_methods {
         /// [size of the file](crate::Transferred::end). A server that does not tell the size is
         /// asked for more until the file ends.
         ///
-        /// On an error the sink has received part of the file. After that, and
+        /// On error the sink may have received none, some or all of the file. After that, and
         /// after a dropped Tokio future, it can still be writing: see
         /// [`Sftp::download_with`].
         pub $($async)? fn download(
@@ -350,7 +343,7 @@ macro_rules! shared_methods {
 
         /// As [`Sftp::upload`], with options, starting at `checkpoint` and keeping
         /// it up to date, including when a Tokio future is dropped. See
-        /// [`UploadCheckpoint`] for how to resume; the source will have been read
+        /// [`UploadCheckpoint`] for how to resume; the source may have been read
         /// further than the checkpoint. The size that it returns includes
         /// what came before the resume, for which the server has to tell the size
         /// of the file: [`SizeUnknown`](crate::Error::SizeUnknown) if it does not.
@@ -446,23 +439,27 @@ macro_rules! shared_methods {
         /// because all requests have already been answered. The event
         /// [`SftpShutdownTimedOut`](crate::telemetry::Event::SftpShutdownTimedOut) tells of it.
         ///
-        /// Nobody can ask for dropped changes after this. If any of those that
-        /// [`Sftp::take_dropped_changes`] would give was not made, or may not
-        /// have been, the error is [`Unsettled`](crate::Error::Unsettled) and has them all. A
-        /// dropped atomic upload counts only if its outcome is not known or its
-        /// temporary file is still there. Success means that each was published
+        /// Nobody can ask for dropped changes after this. Close returns
+        /// [`Unsettled`](crate::Error::Unsettled) with the remaining records
+        /// if any changes were forgotten or are not known to have succeeded.
+        /// A dropped atomic upload counts if publication is uncertain or
+        /// the temporary file may remain. Success means that each was published
         /// or undone, not which: ask before closing, after a call that asks the
         /// server something, such as [`Sftp::stat`].
         pub $($async)? fn close(mut self) -> Result<()> {
             $run!(self.client, close()).map(drop)
         }
 
-        /// Close with the same settlement rules as [`Sftp::close`], retaining
-        /// the final subsystem observations even on success. Returns None for a
-        /// session that has already ended. An unsuccessful subsystem
-        /// exit does not invalidate confirmed replies. After channel EOF, the
-        /// last words timeout caps the remaining wait for exit and close within
-        /// the shutdown budget. Check [`Subsystem::finished`](crate::Subsystem::finished)
+        /// Close with the same settlement rules as [`Sftp::close`]. An already
+        /// ended session returns its pending error or
+        /// [`Disconnected`](crate::Error::Disconnected), subject to the same
+        /// unsettled-change reporting.
+        ///
+        /// On success over SSH, the report includes the final subsystem
+        /// observations even when the shutdown wait expired. An unsuccessful
+        /// subsystem exit does not invalidate confirmed replies. After channel
+        /// EOF, the last words timeout caps the remaining wait for exit and close
+        /// within the shutdown budget. Check [`Subsystem::finished`](crate::Subsystem::finished)
         /// to tell whether both closes and the final flush completed.
         pub $($async)? fn close_with_report(mut self) -> Result<Option<$crate::Failure>> {
             $run!(self.client, close())

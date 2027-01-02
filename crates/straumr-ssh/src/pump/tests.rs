@@ -114,8 +114,10 @@ impl Port<usize> for Polling {
 #[test]
 fn pending_releases_the_offer_and_a_busy_writer_preserves_input_and_wakes() {
     let now = HandClock::new().time();
-    let mut waits = Deadlines::default();
-    waits.retry_signer(now);
+    let waits = Deadlines {
+        signer: Deadlines::signer_retry(now),
+        ..Deadlines::default()
+    };
     let mut pump = Pump::new(Duplex {
         output: Outgoing::new(vec![1; 32], 4).unwrap(),
         input: Vec::new(),

@@ -113,7 +113,7 @@ pub trait LoginSigner: Send + Sync {
 /// Scheme signature bytes without the outer SSH algorithm and string.
 /// P-384 returns the two positive SSH mpints r and s. RSA returns the
 /// PKCS#1 v1.5 signature octets with the selected SHA-2 digest.
-/// Verify against the request before sending.
+/// The client verifies the signature against the request before sending it.
 pub type Answer = Result<Zeroizing<Vec<u8>>, SignError>;
 
 /// The future registers the latest waker before returning pending. A

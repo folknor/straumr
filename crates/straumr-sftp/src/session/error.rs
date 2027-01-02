@@ -8,8 +8,10 @@ use straumr_base::ids::SessionId;
 
 /// Why a [`Session`](super::Session) does not do what it was asked for.
 ///
-/// Only [`Protocol`](Self::Protocol), and a [`Limit`](Self::Limit) from
-/// [`Session::receive`](super::Session::receive), end the session.
+/// [`Protocol`](Self::Protocol) and [`Limit`](Self::Limit) errors from
+/// [`Session::receive`](super::Session::receive) or
+/// [`Session::receive_at`](super::Session::receive_at) end the session.
+/// Limits encountered while queuing requests leave it usable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionError {

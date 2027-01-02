@@ -61,9 +61,10 @@ pub struct Subsystem {
     pub error: Option<std::sync::Arc<straumr_ssh::blocking::Error>>,
     /// The remote exit request, when received.
     pub exit: Option<straumr_ssh::channel::Exit>,
-    /// The bounded tail of the server's extended data.
+    /// The bounded tail of SSH extended data of type stderr.
     pub stderr: ForeignText,
-    /// Both sides closed and the final reply was flushed.
+    /// Channel setup succeeded, both sides closed, channel data drained
+    /// and the final transport flush completed.
     pub finished: bool,
 }
 

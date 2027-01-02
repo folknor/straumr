@@ -17,20 +17,20 @@ pub enum Writes {}
 /// A request paired with its successful reply and accounting requirement.
 /// Erasing the reply type preserves the effect.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use straumr_sftp::{RemotePath,session::{Call,calls}};
 /// fn read_only(_:Call<'_,()>){}
 /// read_only(calls::remove(&RemotePath::new("p").unwrap()));
 /// ```
-/// ```compile_fail
-/// use straumr_sftp::{DirHandle,Offset,ReadLength,session::calls};
+/// ```compile_fail,E0308
+/// use straumr_sftp::{Offset, ReadLength, session::{DirHandle, calls}};
 /// fn read(dir:&DirHandle){calls::read(dir,Offset::new(0),ReadLength::new(1));}
 /// ```
-/// ```compile_fail
-/// use straumr_sftp::{FileHandle,session::calls};
+/// ```compile_fail,E0308
+/// use straumr_sftp::session::{FileHandle, calls};
 /// fn list(file:&FileHandle){calls::read_dir(file);}
 /// ```
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use straumr_sftp::{proto::RawHandle,session::calls};
 /// fn close(raw:&RawHandle){calls::close(raw);}
 /// ```

@@ -221,10 +221,10 @@ impl RemoteName {
         std::str::from_utf8(&self.0).ok()
     }
 
-    /// The name, if it can be one local file name on Unix and on Windows: text
+    /// A UTF-8 component screened for Unix and Windows syntax. It must be text
     /// without separators, drive or stream syntax, control characters or
-    /// device names. A local file of that name may still exist, and may be a
-    /// link that leads elsewhere.
+    /// device names. Filesystem length limits are not checked. A local file
+    /// of that name may still exist and may be a link that leads elsewhere.
     pub fn as_local(&self) -> Option<&str> {
         let name = self.to_str()?;
         let forbidden = |c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c);

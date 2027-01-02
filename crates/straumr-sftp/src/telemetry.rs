@@ -7,10 +7,10 @@ use straumr_diagnostics::{
     Metadata as Meta,
 };
 straumr_diagnostics::events! {Event {
-    /// The server refused to close a file.
+    /// The server refused to close a file or directory handle.
     ///
     /// Every event of a session has its number, which is unique in the process and counts from
-    /// one. The session says it too, and so does an error that ended one.
+    /// one. See [`crate::Sftp::session`] and [`crate::Error::session`] for correlation.
     SftpCloseRefused {
         /// Session that owns this operation.
         session: SessionId,
@@ -18,7 +18,7 @@ straumr_diagnostics::events! {Event {
         request: RequestId,
         /// Status returned by the server.
         status: StatusCode,
-        /// The caller had stopped waiting for the reply.
+        /// The session handled this close as cleanup without a caller ticket.
         abandoned: bool,
     } => Meta::new(Warn, Some(Subject::Session(session))),
     /// Temporary upload name generation failed before any remote change.
@@ -84,7 +84,7 @@ straumr_diagnostics::events! {Event {
     SftpShutdownTimedOut {
         /// Session that owns this operation.
         session: SessionId,
-        /// Time allowed for shutdown.
+        /// Shutdown budget capped by the session deadline, before the separate EOF cap.
         timeout: std::time::Duration,
     } => Meta::new(Debug, Some(Subject::Session(session))),
     /// An interrupted upload may have left its temporary file on the server.

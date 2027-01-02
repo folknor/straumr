@@ -359,8 +359,10 @@ impl Session {
         })
     }
 
-    /// Whether the server has been asked for something, in full, that it has not answered. If
-    /// not, and nothing more can be sent, nothing more is to come.
+    /// Whether INIT or an unanswered request fits within the output handed
+    /// to the driver. With a queue this includes bytes still waiting to be
+    /// written. After output ends, the frozen writer account determines
+    /// which replies can still arrive.
     pub fn awaits_reply(&self) -> bool {
         let sent = self.ended_at.map_or(self.sent, |end| end.answerable);
         !self.has_version() && self.opening <= sent || self.awaits_before(sent)

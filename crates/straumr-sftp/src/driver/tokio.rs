@@ -4,13 +4,13 @@
 //! of the runtime in which connecting began, paused or not. That runtime must have its time
 //! driver enabled, and has to be running for a limit to end a wait.
 //!
-//! A future can be dropped at any point. The session stays usable unless it was
-//! ending already. The next one that has something to ask of the server first
-//! waits for what the dropped one had sent, closes its files and removes its
-//! temporary file. A request that changes something may have been carried out
-//! all the same. [`Sftp::take_dropped_changes`] says whether it was.
+//! Dropping a future that borrows a session leaves the session usable unless
+//! it was ending already. The next server operation first waits for outstanding
+//! replies and attempts to close transient handles and remove temporary files.
+//! A request may have taken effect. Check [`Sftp::take_dropped_changes`] for
+//! recorded outcomes and [`local_file_at_rest`] for named local downloads.
 //!
-//! With a named local file it is the same: see [`local_file_at_rest`].
+//! Dropping the future that opens or closes the session drops the connection.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -192,8 +192,10 @@ impl Sftp {
     /// Close an open file. For a file that was written, an error here can
     /// be the only sign that the data was not stored.
     ///
-    /// The file is closed even if the future is never polled. If it was opened
-    /// for writing, [`Sftp::take_dropped_changes`] says how that went.
+    /// This queues the close before returning the future. If you drop it without
+    /// polling, the next server operation or session close drives the request.
+    /// For a file opened for writing, [`Sftp::take_dropped_changes`] reports
+    /// the outcome of a dropped close.
     pub fn close_file(
         &mut self,
         file: crate::client::RemoteFile,

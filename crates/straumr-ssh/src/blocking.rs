@@ -26,7 +26,7 @@ use straumr_host::stream::{
     WritePolicy, transport::Pacing,
 };
 
-/// Owns the connected stream, authenticated transport and any read-ahead.
+/// Owns the connected stream, SSH state and any read-ahead.
 /// Begin login after handshake, then drive with maintain.
 pub struct Client<S, R = OsRng, L: Ledger = ()> {
     port: Socket<S, L>,
@@ -94,7 +94,8 @@ impl<S: BoundedIo, R: CryptoRng, L: Ledger> Client<S, R, L> {
             .is_some_and(|pump| pump.flushed() && pump.core.exchange.finished())
     }
 
-    /// Begin login on this connection after handshake. Drive until channel().ready().
+    /// After the handshake, begin login and drive until the channel exists
+    /// and [accepts the subsystem](Channel::ready).
     pub fn login(&mut self, plan: Login<Identity>) -> Result<()> {
         let now = self.port.reading();
         let core = &mut self.pump.as_mut().ok_or(Error::Closed)?.core;
@@ -136,6 +137,7 @@ impl<S: BoundedIo, R: CryptoRng, L: Ledger> Client<S, R, L> {
     pub fn take_debug(&mut self) -> Result<Option<String>> {
         Ok(self.exchange_mut()?.take_debug())
     }
+    /// Take the login banners received so far. Escape untrusted text before display.
     pub fn take_banners(&mut self) -> Result<Vec<(String, String)>> {
         Ok(self.exchange_mut()?.take_banners())
     }
@@ -180,7 +182,7 @@ impl<S: BoundedIo, R: CryptoRng, L: Ledger> Client<S, R, L> {
         Ok(result)
     }
 
-    /// Run until progress, service acceptance, or the caller's absolute end.
+    /// Run until progress, an application handoff ([`Progress::Ready`]), or the caller's deadline.
     /// A caller deadline leaves the connection resumable. Protocol and
     /// transport failures, including unwinding through a call, end it.
     pub fn maintain(&mut self, until: Deadline) -> Result<Progress> {

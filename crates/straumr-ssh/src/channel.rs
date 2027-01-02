@@ -186,6 +186,7 @@ impl<M> Channel<M> {
             _ => None,
         }
     }
+    /// The server accepted the SFTP subsystem. This can remain true after close.
     pub fn ready(&self) -> bool {
         matches!(&self.phase, Phase::Session(s) if s.subsystem == Subsystem::Running)
     }
@@ -215,6 +216,8 @@ impl<M> Channel<M> {
     pub fn sent_close(&self) -> bool {
         self.end.sent_close
     }
+    /// Both closes have crossed and no ordinary data remains. Check the driver
+    /// separately for successful setup and the final transport flush.
     pub fn finished(&self) -> bool {
         self.end.peer_close && self.end.sent_close && self.receive.data.is_none()
     }

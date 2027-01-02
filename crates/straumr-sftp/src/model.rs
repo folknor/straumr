@@ -216,7 +216,7 @@ unit!(FileCount, u64, "A count of filesystem entries.", Default);
 unit!(
     PacketLimit,
     std::num::NonZeroU64,
-    "Maximum encoded packet bytes."
+    "Maximum request body bytes, excluding the length prefix."
 );
 unit!(
     ReadLimit,
@@ -312,7 +312,7 @@ pub enum FileType {
     Directory,
     /// Symbolic link.
     Symlink,
-    /// Other type bits, including zero.
+    /// Other type bits. The decoder represents zero type bits as an absent file type.
     Other(u32),
 }
 
@@ -438,7 +438,7 @@ pub struct Limits {
     /// Maximum request body bytes, excluding the length prefix. The drivers
     /// enforce this after negotiation. It does not constrain server replies.
     pub packet: Option<PacketLimit>,
-    /// The longest read it answers in full.
+    /// Advertised maximum read length. Short replies are still possible.
     pub read: Option<ReadLimit>,
     /// The longest write it accepts.
     pub write: Option<WriteLimit>,
@@ -467,7 +467,7 @@ pub struct StatVfs {
 }
 
 impl StatVfs {
-    /// Bytes an unprivileged user may still write.
+    /// Available bytes from the reported fragment counts, capped at `u64::MAX`.
     pub fn available_bytes(&self) -> ByteCount {
         ByteCount(
             self.blocks_available

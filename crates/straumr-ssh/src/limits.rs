@@ -1,4 +1,5 @@
-//! Per connection. Byte counts include line terminators and exclude allocator overhead.
+//! SSH protocol, driver and host store limits. Line lengths include terminators.
+//! Byte budgets exclude allocator overhead.
 use std::time::Duration;
 
 pub const IDENTIFICATION: usize = 255;

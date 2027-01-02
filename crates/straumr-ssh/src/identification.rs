@@ -21,7 +21,8 @@ pub struct Identification {
     failure: Option<Error>,
 }
 impl Identification {
-    /// Stops exactly after LF. Subsequent input belongs to the binary transport.
+    /// Stops after the LF of the server identification line. Subsequent
+    /// input belongs to the binary transport.
     pub fn feed(&mut self, input: &[u8]) -> Result<usize, Error> {
         if let Some(e) = self.failure {
             return Err(e);

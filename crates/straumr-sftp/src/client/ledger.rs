@@ -202,8 +202,9 @@ impl Mutation {
         }
     }
 
-    /// The path that a refusal names: of two it is the old one, and of a
-    /// symbolic link the link.
+    /// The source of a rename or hard link, the link name for a symbolic link,
+    /// and the affected path otherwise. For a refused atomic publication,
+    /// [`Error::Status`](crate::Error::Status) names the destination instead.
     pub fn path(&self) -> &RemotePath {
         match self {
             Self::Open { path, .. }
@@ -327,9 +328,10 @@ pub struct DroppedChanges {
     pub changes: Vec<DroppedChange>,
     /// Atomic uploads, the oldest first. Their opening change numbers tell them apart.
     pub uploads: Vec<InterruptedUpload>,
-    /// How many more there were. The session keeps about a thousand of each, and
-    /// first lets go of changes that were made, and of uploads that were
-    /// published or cleaned up without a trace.
+    /// Records omitted since the previous collection. Final changes and atomic
+    /// uploads each have a budget of 1,024 records and 8 MiB of accounted
+    /// storage. Failed and uncertain outcomes take priority over successes
+    /// and fully cleaned up uploads.
     pub forgotten: crate::model::Forgotten,
 }
 

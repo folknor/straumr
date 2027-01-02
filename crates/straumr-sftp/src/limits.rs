@@ -26,7 +26,7 @@ pub(crate) const MOST_KEPT: usize = 1024;
 // A v3 peer must accept 34000-byte packets. Leave room for request
 // fields and the handle even when the configured chunk grows.
 pub(crate) const UNSTATED_LIMIT: u32 = 32 * 1024;
-/// How many requests may await a reply.
+/// Ordinary request slots, including uncollected replies. Cleanup can use extra slots.
 pub const MAX_OUTSTANDING: usize = 1024;
 
 /// Maximum high-level file handles awaiting release per session.

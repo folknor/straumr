@@ -110,7 +110,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
             .is_some_and(|pump| pump.flushed() && pump.core.exchange.finished())
     }
 
-    /// Begin login on this connection after handshake. Drive until channel().ready().
+    /// After the handshake, begin login and drive until the channel exists
+    /// and [accepts the subsystem](Channel::ready).
     pub fn login(&mut self, plan: Login<Identity>) -> Result<()> {
         let now = time::now(self.clock.as_ref());
         let core = &mut self.pump.as_mut().ok_or(Error::Closed)?.core;
@@ -152,6 +153,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
     pub fn take_debug(&mut self) -> Result<Option<String>> {
         Ok(self.exchange_mut()?.take_debug())
     }
+    /// Take the login banners received so far. Escape untrusted text before display.
     pub fn take_banners(&mut self) -> Result<Vec<(String, String)>> {
         Ok(self.exchange_mut()?.take_banners())
     }
@@ -168,7 +170,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
         pump.next(time::now(self.clock.as_ref()))
     }
 
-    /// Stop at the first progress, service acceptance or caller deadline.
+    /// Stop at the first progress, application handoff ([`Progress::Ready`]) or caller deadline.
     pub async fn maintain(&mut self, until: Deadline) -> Result<Progress> {
         self.drive(until, false).await
     }
@@ -197,6 +199,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
     }
 
     /// Try one input turn without writing or flushing queued output.
+    /// Use an alarm on the same clock as for [`Self::poll_maintain`].
+    /// A pending probe does not arm a timer for the next deadline.
     pub fn poll_input(
         &mut self,
         cx: &mut Context<'_>,

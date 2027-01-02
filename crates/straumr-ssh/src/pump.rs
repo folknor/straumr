@@ -82,7 +82,7 @@ impl<R: CryptoRng, M: Clone> Core<M> for Session<R, M> {
         }
         let signing = self.exchange.poll_session(now, cx, &mut self.rng)?;
         self.retry = if signing && self.blocking {
-            Deadline::after(now, limits::SIGNER_RETRY)
+            Deadlines::signer_retry(now)
         } else {
             Deadline::Never
         };
@@ -162,8 +162,11 @@ pub(crate) trait Port<M> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Progress {
+    /// The driver made progress. Check the channel before driving again.
     Moved,
+    /// The caller's deadline passed. The connection can be resumed.
     Deadline,
+    /// Service acceptance, channel data awaiting consumption, or completed shutdown.
     Ready,
 }
 

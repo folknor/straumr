@@ -13,36 +13,28 @@ pub enum WaitError {
     Unbounded,
 }
 
-/// Independent waits can coexist, including during rekey.
+/// The exchange folds key age and renewal into its phase deadline.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Deadlines {
+pub(crate) struct Deadlines {
     pub connection: Deadline,
     pub phase: Deadline,
-    pub renewal: Deadline,
     pub operation: Deadline,
     pub signer: Deadline,
 }
 
 impl Deadlines {
-    /// A pending blocking signer is polled again by this absolute time.
-    /// Arm once per pending result. Socket activity must not postpone it.
-    pub fn retry_signer(&mut self, now: Reading) {
-        self.signer = Deadline::after(now, limits::SIGNER_RETRY);
+    /// Wake the blocking driver to poll a pending signer again.
+    pub(crate) fn signer_retry(now: Reading) -> Deadline {
+        Deadline::after(now, limits::SIGNER_RETRY)
     }
 
     pub fn next(&self, now: Reading) -> Result<Deadline, WaitError> {
-        [
-            self.connection,
-            self.phase,
-            self.renewal,
-            self.operation,
-            self.signer,
-        ]
-        .into_iter()
-        .try_fold(Deadline::Never, |end, other| {
-            other.passed(now).ok_or(WaitError::ForeignClock)?;
-            end.earlier(other).ok_or(WaitError::ForeignClock)
-        })
+        [self.connection, self.phase, self.operation, self.signer]
+            .into_iter()
+            .try_fold(Deadline::Never, |end, other| {
+                other.passed(now).ok_or(WaitError::ForeignClock)?;
+                end.earlier(other).ok_or(WaitError::ForeignClock)
+            })
     }
 }
 
@@ -79,7 +71,7 @@ impl<S: BoundedIo> Blocking<S> {
 
     /// Check immediately before each read, write or flush. Install the
     /// returned bound with the caller's persistent stream Operation.
-    pub fn for_call(&mut self, waits: &Deadlines) -> Result<(&mut S, Bound), WaitError> {
+    pub(crate) fn for_call(&mut self, waits: &Deadlines) -> Result<(&mut S, Bound), WaitError> {
         let end = waits.next(self.alarm.reading())?;
         self.alarm.set(end);
         if !self.stream.bounded() {
@@ -127,7 +119,7 @@ mod tests {
         let now = Reading::system();
         let mut waits = Deadlines::default();
         assert_eq!(waits.next(now), Ok(Deadline::Never));
-        waits.retry_signer(now);
+        waits.signer = Deadlines::signer_retry(now);
         let later = now.saturating_add(limits::SIGNER_RETRY / 2);
         assert_eq!(
             waits.next(later),
@@ -135,8 +127,8 @@ mod tests {
         );
         waits.phase = Deadline::At(later);
         assert_eq!(waits.next(later), Ok(waits.phase));
-        waits.renewal = Deadline::At(now);
-        assert_eq!(waits.next(later), Ok(waits.renewal));
+        waits.connection = Deadline::At(now);
+        assert_eq!(waits.next(later), Ok(waits.connection));
         let other = TimeSource::new(())
             .base()
             .reading(now.on(TimeBase::System).unwrap());

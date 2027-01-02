@@ -15,8 +15,9 @@ type Bound<T> = Result<T, LocalPathFault>;
 ///
 /// The file has exactly the last name that was given. A path that says a directory, as `file/`,
 /// `file/.` and `..` do, is refused, and so is a name that the system would change. On Windows
-/// that is one with a dot or a space at its end, or of a device. Drive-relative paths such as
-/// `D:file` are refused there too, and so are namespaces other than those of drives and shares,
+/// this includes names whose trailing dots or spaces are stripped during resolution.
+/// Drive-relative paths such as `D:file` are refused there too, as are namespaces
+/// other than those of drives and shares,
 /// `\\?\Volume{..}\` among them. Everything before the last name is read as the system reads it.
 ///
 /// Making one looks at no file, and checks neither confinement nor ownership. Use a trusted
@@ -36,7 +37,7 @@ impl AsRef<Path> for LocalPath {
 
 impl LocalPath {
     /// Resolve a name relative to an absolute base without consulting the current directory.
-    /// An absolute name overrides the base.
+    /// An absolute name ignores the base after checking that it is absolute and NUL-free.
     pub fn under(base: impl AsRef<Path>, name: impl AsRef<Path>) -> Result<Self, LocalPathFault> {
         Anchor::new(base.as_ref()).and_then(|base| bind(name.as_ref(), || Ok(&base)))
     }

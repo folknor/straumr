@@ -31,11 +31,11 @@ impl std::fmt::Display for PipeOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TimeoutKind {
-    /// Connecting to the server.
+    /// Opening SSH and SFTP on the connected stream.
     Connect,
     /// The deadline for the session has passed.
     Deadline,
-    /// No progress from the server.
+    /// No complete SFTP reply or confirmed output during the idle budget.
     Idle,
 }
 
@@ -55,9 +55,9 @@ impl std::fmt::Display for TimeoutKind {
 pub enum SessionEnd {
     /// The transport ended during opening without a more specific verdict.
     Connect,
-    /// SSH refused the host key.
+    /// SSH could not establish the server identity.
     HostKey,
-    /// SSH reported a login refusal.
+    /// SSH login failed, including local signing errors.
     Authentication,
     /// A session deadline expired.
     TimedOut(TimeoutKind),

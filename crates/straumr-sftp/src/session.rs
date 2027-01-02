@@ -349,13 +349,13 @@ impl Session {
         }
     }
 
-    /// The number of this session, which no other in the process has. The diagnostic events
-    /// about it have the same, and so does the error that ends it.
+    /// Process-wide session number shared by diagnostic events and
+    /// [`SessionError::Protocol`] errors.
     pub fn id(&self) -> SessionId {
         self.id
     }
 
-    /// Whether this session can continue exchanging messages.
+    /// Whether the decoder can still accept input, even after [`Self::end_output`].
     pub fn is_usable(&self) -> bool {
         self.decoder.is_some()
     }
@@ -365,8 +365,9 @@ impl Session {
         !matches!(self.phase, Opening::AwaitingVersion)
     }
 
-    /// Whether the opening is over, so that requests are taken: the server has answered the
-    /// opening message and, if it has the extension for that, said what its limits are.
+    /// Whether opening completed, including any limits query, even if refused.
+    /// This stays true after a receive failure or the end of output.
+    /// [`Self::request`] checks those conditions separately.
     pub fn is_ready(&self) -> bool {
         self.limit_negotiation().is_some()
     }
@@ -484,8 +485,9 @@ impl Session {
         self.request_limit
     }
 
-    /// How many bytes of data one write to this file can have, by the limits of the server.
-    /// None at all if its handle takes up the whole request.
+    /// Space for data in a WRITE after subtracting the header and handle from
+    /// the request body budget. Returns zero if they exhaust it. Apply the
+    /// separate advertised [`Limits::write`] bound as well.
     pub fn write_room(&self, file: &FileHandle) -> Result<WriteLength> {
         file.check(self.id)?;
         Ok(WriteLength::new(Request::write_room(
@@ -548,8 +550,8 @@ impl Session {
     ///
     /// INIT or the corresponding request must have been handed over in full
     /// before the first fragment of a reply.
-    /// After an error the two sides no longer agree on the state of the
-    /// connection, and the session refuses further input and requests.
+    /// Protocol and limit errors end the session. Completed replies remain
+    /// available. [`SessionError::Misuse`] leaves the session unchanged.
     pub fn receive(&mut self, mut bytes: &[u8]) -> Result<()> {
         if self.account == Account::Logged {
             return Err(Misuse::Logged.into());
@@ -561,9 +563,10 @@ impl Session {
     /// As [`Session::receive`], for a driver with an [`OutputLog`]. `arrival` is that of the
     /// first of `bytes`, and says what had been written by then.
     ///
-    /// What is used is taken off the front of `bytes`. Something is left only as long as
-    /// [`Session::is_deferred`]. Then give the rest again, before anything newer, once the
-    /// write under way has its result.
+    /// On success, consumed bytes are removed from the front of `bytes`.
+    /// If [`Session::is_deferred`] is true, call again once the write settles,
+    /// with the same arrival and the remaining slice, even if empty.
+    /// Do this before supplying newer input.
     pub fn receive_at(&mut self, bytes: &mut &[u8], arrival: &Arrival) -> Result<()> {
         if arrival.session() != self.id {
             return Err(Misuse::Foreign.into());
@@ -810,7 +813,7 @@ impl Session {
     }
 
     /// Hand back the buffer of a [`Answer::Data`] once its bytes are used, so
-    /// a later read reply is decoded into it rather than into a new one.
+    /// the decoder can reuse it for a later reply if its spare pool has room.
     pub fn recycle(&mut self, data: Vec<u8>) {
         if let Some(decoder) = &mut self.decoder {
             decoder.recycle(data);

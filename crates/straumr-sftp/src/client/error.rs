@@ -219,11 +219,11 @@ impl fmt::Display for InternalFault {
 /// Query the client's `is_usable()` after an operation to determine whether
 /// the connection can still be used.
 ///
-/// No error says which host it is about, and neither does a session. A caller with several
-/// sessions has to keep the name beside each and add it to what it logs. Only the caller has
-/// it in every case: a connect that fails leaves no session to ask, and a session made from
-/// a command was told no host. [`Error::session`] leads from an error that ended a session,
-/// or kept it from opening, to the diagnostic events about that session.
+/// Keep the intended host and port alongside each connection attempt for logging.
+/// Both drivers take the server in the SSH settings passed to [`over_ssh`](crate::Sftp::over_ssh).
+/// Neither the SFTP client nor its errors expose that endpoint. Opening can fail
+/// before you receive a client or even before a session number is assigned.
+/// Use [`Error::session`] when available to find the corresponding diagnostic events.
 ///
 /// If the session ends before the server has answered a request that changes
 /// something, the error is [`Error::Unconfirmed`], or for the rename of an atomic
@@ -237,7 +237,7 @@ impl fmt::Display for InternalFault {
 pub enum Error {
     /// The connection settings cannot be used. Nothing was started.
     InvalidConfig(InvalidConfig),
-    /// The remote path cannot be used for this operation. Nothing was sent.
+    /// The remote path cannot be used. No request for this operation was sent.
     InvalidPath(PathFault),
     /// The path cannot name a local file. It is not in here.
     InvalidLocalPath(LocalPathFault),
@@ -250,7 +250,7 @@ pub enum Error {
     /// A mistake of this crate.
     Internal(InternalFault),
     /// [`SessionOptions::entropy`](crate::SessionOptions::entropy) gave no random bytes for
-    /// a temporary upload name. Nothing was asked of the server.
+    /// a temporary upload name. No temporary file was requested.
     RandomUnavailable(EntropyError),
     /// The entropy source generated the destination itself as the temporary name.
     TemporaryNameCollision,
@@ -276,7 +276,7 @@ pub enum Error {
     },
     /// No SFTP session could be set up.
     Connect(Failure),
-    /// SSH refused the server's host key.
+    /// SSH could not resolve trust, agree on a host key scheme or verify the host.
     HostKey(Failure),
     /// SSH could not authenticate the requested user.
     Authentication(Failure),
@@ -313,7 +313,7 @@ pub enum Error {
         /// Both operands and their roles for link and rename requests.
         operands: Option<Box<Mutation>>,
     },
-    /// The session ended after the server was sent this and before it answered.
+    /// The session ended without an answer to a request that may have reached the server.
     /// The change may have been made or not.
     Unconfirmed {
         /// What the server was asked for.
@@ -370,7 +370,7 @@ pub enum Error {
     },
     /// A limit the caller set, or a fixed limit of this crate, was reached.
     LimitExceeded(Limit),
-    /// The remote file is not the one the transfer began with. Bytes already
+    /// The file no longer matches the transfer evidence. Bytes already
     /// delivered must be discarded. Resumable transfers reset the checkpoint.
     Changed(RemotePath, Change),
     /// After an upload the remote file does not have the expected size.
@@ -465,10 +465,10 @@ impl Error {
             },
         }
     }
-    /// The number of the session that this error ended or kept from opening, as the diagnostic
-    /// events about it have it. `None` for one that is about a single call or its arguments,
-    /// that came before transport setup (including SSH settings resolution), or that only repeats that
-    /// the session is over.
+    /// The diagnostic session number carried by this error or its underlying failure.
+    /// Both drivers assign it before resolving SSH trust. Clock setup can fail
+    /// earlier. Argument errors, individual request refusals and [`Self::Disconnected`]
+    /// carry no number. A missing number does not guarantee a usable session.
     pub fn session(&self) -> Option<straumr_base::ids::SessionId> {
         self.details().0
     }
@@ -573,7 +573,9 @@ impl Error {
         self
     }
 
-    /// The server's status code, if it answered with one.
+    /// The refusal code for [`Self::Status`] or a partial read or write wrapping it.
+    /// [`Self::DirectoryCheck`] reports the original creation refusal.
+    /// Other errors, including [`Self::CommitUnknown`], return `None`.
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             Error::Status { code, .. } => Some(*code),
@@ -738,10 +740,11 @@ where
     }
 }
 
-/// No kind here makes whoever gets it repeat the call by itself, which could do
-/// something twice or go on for ever: what is not known, and why SSH got no
-/// session, are `Other`, and so is a local `Interrupted` or `WouldBlock`. A
-/// `TimedOut` has ended the session or prevented it from opening.
+/// Authentication errors become `PermissionDenied`. Other SSH setup failures
+/// become `Other`, except for expiry of the connection budget (`TimedOut`).
+/// Uncertain outcomes and local `Interrupted` or `WouldBlock` errors also become
+/// `Other` to avoid automatic retries. Local I/O can itself report `TimedOut`,
+/// so check [`Error::TimedOut`] to identify a session timeout.
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match &error {

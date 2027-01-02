@@ -86,9 +86,10 @@ pub struct Evidence<'a> {
     pub server_sig_algs: Option<&'a str>,
 }
 
-/// Each call to input stops at one identification or binary packet.
-/// Retain its unread suffix until the next Input turn. No credential
-/// material enters the transport during this exchange.
+/// Drives the initial exchange, login, channel and key renewals.
+/// Each input call stops at the identification line or one binary packet.
+/// Keep any unread suffix with its original mark and [`ReadState`].
+/// Supply credentials through [`Self::login`] only after [`Turn::Accepted`].
 pub struct Exchange<M = ()> {
     hosts: Candidates,
     now: Reading,
@@ -148,7 +149,7 @@ impl<M: Clone> Exchange<M> {
         })
     }
     /// Last requested DEBUG display, with untrusted control characters escaped.
-    /// A caller that does not consume these retains at most one packet.
+    /// Only one message is retained. Escaping can expand it beyond the packet size.
     pub fn take_debug(&mut self) -> Option<String> {
         self.display.take()
     }

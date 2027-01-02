@@ -16,8 +16,8 @@ use crate::session::LimitNegotiation;
 /// clock can represent ends at its last instant.
 ///
 /// It cannot be turned off, unlike the deadline that `set_deadline` gives a whole session,
-/// which [`Timeout::Off`](straumr_base::time::Timeout::Off) removes. Each of these is the
-/// budget of one wait for the other side of the protocol, and such a wait has to end by itself:
+/// which [`Timeout::Off`](straumr_base::time::Timeout::Off) removes.
+/// See [`SessionOptions`] for the opening, idle and shutdown budgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionTimeout(Duration);
 
@@ -120,14 +120,14 @@ pub struct SessionOptions {
     /// Where the random part of a temporary name comes from, for an atomic upload.
     /// Defaults to the system's [`straumr_base::entropy::OsRng`].
     pub entropy: straumr_base::entropy::SharedEntropy,
-    /// Time allowed from the call until the session can be used. It covers
-    /// SSH setup, login, subsystem startup and SFTP negotiation. Must be positive and at
-    /// most one day.
+    /// Time from the start of opening (first poll on Tokio) until the session
+    /// can be used. Covers SSH setup, login, subsystem startup and SFTP negotiation.
+    /// Must be positive and at most one day.
     /// Defaults to 30 seconds.
     pub connect_timeout: SessionTimeout,
     /// How long to wait without progress once connected. Progress is a complete
-    /// reply or output accepted by the transport. A server that sends a reply
-    /// one byte at a time makes none. Time spent in a local source or sink is free, and
+    /// SFTP reply or SFTP output confirmed by a complete SSH packet write. Partial
+    /// replies alone do not reset the timer. Time spent in a local source or sink is free, and
     /// so is time between operations. An operation whose future is dropped has
     /// used up what it waited.
     /// Defaults to 60 seconds.

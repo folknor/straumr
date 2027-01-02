@@ -1,13 +1,12 @@
 use super::*;
 /// An open remote file. It belongs to the session that opened it.
 ///
-/// Use `close_file` to receive the server's close status. A file that is dropped
-/// is closed by the next operation of its session that asks the server something,
-/// or by the session's `close`. If it was open for writing and the server refuses
-/// to close it, or the session ends before, `take_dropped_changes` tells of it,
-/// or else `close` fails with [`Error::Unsettled`]: some servers store the last of
-/// the data only then. A file that is still held when the session closes is not
-/// in that account.
+/// Use `close_file` to receive the server's close status. Dropping a file
+/// queues a close for the next server operation or the session's `close`.
+/// Some servers report storage failures only at close. If a dropped writable
+/// file's close fails or remains unconfirmed, `take_dropped_changes` reports it
+/// or `close` returns [`Error::Unsettled`]. Files still held when the session
+/// closes are outside that account.
 #[derive(Debug)]
 #[must_use = "dropping this file schedules it for cleanup"]
 pub struct RemoteFile {
