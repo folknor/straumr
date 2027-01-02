@@ -25,6 +25,7 @@ straumr-http = { workspace = true, features = ["h2", "tokio"] }
 straumr-proxy = { workspace = true, features = ["http-connector", "pac", "tokio"] }
 straumr-server = { workspace = true, features = ["h2", "compression", "extract", "multipart", "stub", "tls", "tokio", "web"] }
 straumr-sftp = { workspace = true, features = ["tokio"] }
+straumr-ssh.workspace = true
 straumr-test-base.workspace = true
 straumr-test-events.workspace = true
 straumr-test-support.workspace = true

@@ -459,27 +459,88 @@ are unavailable. This includes `WebSocket::from_upgraded`.
 
 ### `straumr-sftp`
 
-`SessionOptions` uses `SessionTimeout` (positive, at most one day;
-`Duration::MAX` is refused):
+With `over_ssh`, you supply a connected stream and handle the dial timeout.
+The four timeouts in `SessionOptions` each take a `SessionTimeout`.
+
+<!-- guide_tables sftp -->
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `connect_timeout` | 30 s | From connected handoff through SFTP negotiation. |
-| `idle_timeout` | 60 s | Wait without progress once connected (a complete reply or output accepted by the transport; local file I/O and idle time between calls do not count). |
-| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer to finish after settling outstanding requests in `close`. The session deadline can shorten this wait. On expiry the driver drops the transport. That alone is no failure of `close`, since every request had its answer before. |
-| `last_words_timeout` | 2 s | Waiting for subsystem exit and stderr after channel EOF. The remaining shutdown budget also applies. |
+| `connect_timeout` | 30 s | From connected stream handoff through SSH handshake, login, subsystem startup and SFTP version and limits negotiation. |
+| `idle_timeout` | 60 s | Wait without a complete reply or a complete SSH packet of SFTP output written to the stream. SSH control traffic does not count as progress. Local file I/O and time between calls are free. |
+| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer after settling outstanding requests in `close`. The session deadline can shorten this wait. On expiry the driver drops the transport. This alone does not fail `close` because every request already has an answer. |
+| `last_words_timeout` | 2 s | Waiting for subsystem exit and stderr after channel EOF during close. The remaining shutdown budget also applies. |
 
-With `over_ssh`, the socket is already connected. The connect budget covers
-SSH setup through SFTP version and limits negotiation. Output progress counts
-when a whole SSH packet carrying SFTP data reaches the stream. SSH control
-traffic does not renew the idle budget. During close, channel EOF starts the
-last words timeout within the remaining shutdown budget.
+<!-- /guide_tables sftp -->
 
 `Sftp::set_deadline(timeout)` sets a deadline from now on the session clock, in addition
 to `idle_timeout`. Time between calls counts, but an unused session only notices expiry
 when asked to do work. The deadline can wake a pending async transfer. It cannot
 interrupt a blocking local read or write. Calling it again replaces the deadline.
 Pass `Timeout::Off` to remove it.
+
+The other numeric settings in `SessionOptions` control transfers and directory
+listings. Use `Sftp::transfer_limits()` to see the negotiated ceilings.
+
+<!-- guide_tables sftp-transfer -->
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `chunk_size` | 32 KiB | Data per read or write request. Accepts up to 261,867 B. Peer limits and packet space can reduce the effective size. |
+| `window` | 64 | Requests in flight per transfer. Accepts up to 512. |
+| `max_entries` | 1,000,000 | Entries in one directory listing. |
+| `max_listing_bytes` | 256 MiB | Entry structures, filenames and extended attributes in one listing, excluding spare capacity and allocator overhead. |
+
+<!-- /guide_tables sftp-transfer -->
+
+These fixed limits apply across transfers in the same session.
+
+<!-- guide_tables sftp-limits -->
+
+| SFTP limit | Value | What it counts |
+| --- | --- | --- |
+| `session::MAX_OUTSTANDING` | 1,024 | Request slots, including uncollected replies. Cleanup has a separate reserve. |
+| `session::REPLY_BYTES` | 64 MiB | Checked replies waiting for collection. |
+| `session::MAX_OPEN_FILES` | 4,096 | High-level file handles awaiting release. |
+| `proto::MAX_PACKET` | 256 KiB | Message size excluding the length prefix. |
+| `proto::MAX_HANDLE` | 256 B | Handle size. |
+
+<!-- /guide_tables sftp-limits -->
+
+### `straumr-ssh`
+
+The handshake and login limits in `straumr_ssh::limits` run inside the SFTP connect budget.
+For example, a slow handshake leaves less time for login. Raising
+`connect_timeout` gives the phases more time in total but leaves each SSH
+limit in force. Key renewal has its own deadline even during login.
+
+<!-- guide_tables ssh -->
+
+| SSH limit | Value | When it applies |
+| --- | --- | --- |
+| `HANDSHAKE` | 30 s | Initial identification and key exchange through host verification. |
+| `LOGIN` | 60 s | From starting login until the SFTP channel is ready, including time in the signer. |
+| `SIGNER_RETRY` | 10 ms | The blocking driver polls a pending signer again after this interval. |
+| `KEY_AGE` | 3600 s | Key renewal becomes due. After a long idle period the next turn starts renewal. |
+| `REKEY_BYTES` | 1 GiB | Wire bytes under one key in either direction that trigger renewal. Packet counters or a peer request may trigger it sooner. |
+| `REKEY` | 30 s | Time to complete a renewal once it starts. |
+
+<!-- /guide_tables ssh -->
+
+The SSH channel carries a stream. One SFTP message can span several SSH
+packets, so the channel data limit does not cap the SFTP chunk size.
+
+<!-- guide_tables ssh-limits -->
+
+| SSH limit | Value | What it counts |
+| --- | --- | --- |
+| `ATTEMPTS` | 6 | Credentials in one login plan. |
+| `PACKET` | 256 KiB | SSH packet length including padding, excluding the length field and authentication tag. |
+| `WINDOW` | 2 MiB | Initial receive window in bytes, shared by channel data and stderr. |
+| `CHANNEL_DATA` | 32 KiB | Channel data in one SSH message. |
+| `STDERR_TAIL` | 16 KiB | Most recent stderr retained for diagnostics. |
+
+<!-- /guide_tables ssh-limits -->
 
 ### HTTP client defaults
 
@@ -1003,7 +1064,10 @@ How each crate separates its own time limits from a broken connection:
 - **`straumr-sftp`** reports `Error::TimedOut { limit, failure }` with
   `Expired::Connect(timeout)`, `Expired::Deadline` or `Expired::Idle(timeout)`.
   `limit.duration()` returns the configured time or `None` for an overall
-  deadline. The first session-ending error is returned once and
+  deadline. During setup, `Expired::Connect` means the SFTP connect budget
+  ran out. If the SSH handshake or login limit expires first, the driver
+  returns `Error::Connect` with the SSH timeout in the subsystem report.
+  The first session-ending error is returned once and
   later calls return `Error::Disconnected`.
 
 ## Telling whether a request may be sent again

@@ -224,7 +224,7 @@ From the review of both plans on 2027-01-01 (Codex, write-l4), attached to strau
 | C. Parts | SSH 2. 06-12 as soon as their fixtures, CPU work and helpers are there. | SSH's work in crypto goes in turn with 06, in the fuzzers with 04. The new crate is in the gate from its first commit |
 | D. Transport | SSH 3, then 4. 18. 23 after 11, on its own. 13-15 end | The recording with RSA and GCM. The clock changes of 21 |
 | E. Services | SSH 5. 17 after 18 and 07. The rest of 21. | |
-| H. End | 16 ends against the final constants. 24 retires HostTool and ends. SSH 8 and 02 finish the live runs | |
+| H. End | 24 retires HostTool and ends. SSH 8 and 02 finish the live runs | |
 
 ### Corrections to the briefs
 
@@ -234,8 +234,7 @@ From the same review. **They win over the briefs below**, so read the row of you
 |---|---|
 | 02 | Three things are kept apart: replay of bytes, decoding by an independent reader, and the behaviour of a running peer. A recording cannot show that OpenSSL accepts a key that we made just now. Such cases stay live. List what each replaced test showed |
 | 13, 14, 24 | One writer for each file, `test_checks.py` and `check_workspace.py` above all |
-| 16 | 16 waits for the last SFTP constants |
-| 18-21 | 18 before 16, 17 and 21. An error keeps its kind and the system's cause where host wraps it |
+| 18-21 | 18 before 17 and 21. An error keeps its kind and the system's cause where host wraps it |
 | 22 | Stays dropped. The choice of an askpass mechanism named under "Production behaviour" is gone too |
 | 24 | Package checks are not in `brokkr check`: name the gate, the package checks and the release checks apart |
 
@@ -246,7 +245,7 @@ From the same review. **They win over the briefs below**, so read the row of you
   change what it reads.
 - Start 01-04 together. Once 01 gives the child program interface and 02 gives the replay
   interface, dispatch 06-12 by crate. They can prepare cases while the helpers are being built.
-  Run 12-15 on separate paths alongside them. Finish 16 after the SSH switch.
+  Run 12-15 on separate paths alongside them.
 - The scope of a crate includes its tests and manifest. Each owner updates the callers and
   documentation of their change. Schedule edits to the same file in sequence, including
   manifests, Cargo.lock, shared guides and scripts. Hand off the actual paths and test names
@@ -272,22 +271,12 @@ against OpenSSH and Go. Keep straumr#245 open until its Linux run is on record.
 ### Crate conversions
 
 For **each of 06-12**, remove the A2.8-9 prose and source assertions and guide helper calls in
-scope. Keep executable examples, real behavioural assertions and independent data cases. Send
-16 the constants behind any table where a wrong figure could hurt a user. Convert A3 layout
-sites to ordinary modules. For shared support, including repeated plain modules, merge compatible
+scope. Keep executable examples, real behavioural assertions and independent data cases.
+Convert A3 layout sites to ordinary modules. For shared support, including repeated plain modules, merge compatible
 targets or move helpers to a test kit. Check target discovery and feature coverage before and
 after. For **each C case**, use 01 for process behaviour, a deterministic peer or 02 for wire
 behaviour, and retain the independent live case for release. Missing tools must never select
 a pass, skip or failure. Include direct commands and on-disk scripts in the search.
-
-### Remaining repository checks and documentation
-
-**16. SFTP guide tables after the SSH switch.** Once the client has its final
-constants, add its tables in `docs/timeouts-and-errors.md` to the family example
-`guide_tables`. Supply the named tables from the SFTP defaults and mark their regions
-like those of the other crates. Keep the SFTP timeout ceiling separate from
-`MAX_WAIT`. Run `brokkr run --debug guide_tables` and verify a repeat with
-`brokkr run --debug guide_tables -- --check`.
 
 ### Production behaviour
 

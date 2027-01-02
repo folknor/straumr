@@ -6,6 +6,7 @@ use straumr_base::time::Timeout;
 mod http;
 mod proxy;
 mod server;
+mod sftp;
 mod tls;
 mod ws;
 
@@ -18,6 +19,7 @@ fn main() {
     let mut tables = Vec::new();
     http::tables(&mut tables);
     server::tables(&mut tables);
+    sftp::tables(&mut tables);
     tls::tables(&mut tables);
     ws::tables(&mut tables);
     proxy::tables(&mut tables);
