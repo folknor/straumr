@@ -57,7 +57,7 @@ out of the packages. A normal or build dependency cannot use this exception.
 | Full host gate | `brokkr fmt` then `python3 -IB scripts/test_scratch.py check` | Unscoped `brokkr check`, including seed and regression replay, tests and doctests |
 | Package files | `python3 -IB scripts/check_package_files.py` | Cargo file lists and licences without builds |
 | Release rehearsal | `python3 -IB scripts/check_release.py` | Library feature isolation, verified archives, locked dependencies and documentation |
-| Every release | Cross-target Clippy and live comparisons below, then the three native workflows on the release commit | Save target results, peer versions, case results and workflow links |
+| Every release | Cross-target Clippy and live comparisons below, then the three native workflows on the release commit, or on an earlier one as step 4 allows | Save target results, peer versions, case results and workflow links |
 
 Use a short absolute `STRAUMR_TEST_SCRATCH` outside the checkout and build
 trees. The [test environment](../docs/test-environment.md) describes cleanup.
@@ -151,7 +151,11 @@ from an unpacked crate.
        gh workflow run macos.yml --ref main
        gh run list --commit SHA
 
-   A run on a later commit does not count.
+   A run on a later commit does not count. A run on an earlier one does if every commit after it
+   changes only Markdown in `reference/` or `notes/`, `AGENTS.md`, `CLAUDE.md` or `CHANGELOG.md`.
+   The workflows neither build nor test those, so do not repeat them for a commit of the fuzz log,
+   the release date or a procedure. Compare with `git diff --name-only TESTED RELEASED` and record
+   both commits. READMEs and `docs/` are not on this list: their examples are compiled as doctests.
 5. When adding a new crate: log in with `cargo login`, by an account with a
    verified email address, and see that each new name is free. `cargo search NAME` finds
    exact names first. Crates.io takes `-` and `_` for the same.

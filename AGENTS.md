@@ -96,8 +96,10 @@ local gate cannot: the tests on Windows and macOS, and the oldest Rust version w
 promise, on which the tests run on Linux too, built for the baseline CPU. None
 of them runs on a push. Before any release, start every one of them by hand on
 the commit to be released (`gh workflow run FILE --ref main`), and release only
-when all have passed. They see only what has been pushed. The whole procedure is in
-`reference/releasing.md`.
+when all have passed. They see only what has been pushed. Do not repeat them when
+all that has changed since they passed is Markdown that they neither build nor
+test, such as the fuzz log. Step 4 in `reference/releasing.md` says which files
+those are, and has the whole procedure around it.
 
 Clippy sweeps for other targets and CI are run before a release, per `reference/releasing.md`. Do not report them as not run.
 
