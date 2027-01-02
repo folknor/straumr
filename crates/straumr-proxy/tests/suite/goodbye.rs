@@ -28,7 +28,7 @@ use straumr_proxy::{
     },
 };
 use straumr_test_host::Peer;
-use straumr_test_host::head_so_far;
+use straumr_test_proxy::head_so_far;
 use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
 use straumr_test_wait::patience;
