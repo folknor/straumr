@@ -188,7 +188,7 @@ impl Stream {
 /// judge: a peer that takes no more may still send.
 fn over(outbox: &Outbox, error: Halt) -> io::Error {
     match error {
-        Halt::Lost(e) => straumr_host::stream::over(e.into_io()),
+        Halt::Lost(_) => crate::time::for_application(error),
         other => straumr_host::stream::over(outbox.reported(outbox.fail(other))),
     }
 }
@@ -295,7 +295,7 @@ impl Write for Stream {
 
 impl straumr_host::stream::Punctual for Stream {
     fn say_goodbye(&mut self, _: straumr_host::stream::Confirmation) -> io::Result<()> {
-        self.close().map_err(crate::goodbye::socket_abort)
+        self.close()
     }
     fn shut_output(&self) -> io::Result<straumr_host::stream::WriteEnd> {
         Ok(straumr_host::stream::WriteEnd::Sent)

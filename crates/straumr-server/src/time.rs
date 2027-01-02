@@ -255,6 +255,22 @@ pub(crate) fn retry_in_steps<T>(
     }
 }
 
+/// A driver over an upgraded stream distinguishes an OS abort from a
+/// cancellation or terminal timeout by its system code. TLS can hide
+/// that code in either direction of the stream.
+#[cfg(any(feature = "tls", feature = "web"))]
+pub(crate) fn socket_abort(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::ConnectionAborted && error.raw_os_error().is_none() {
+        let cause = said(&error);
+        if cause.kind() == error.kind()
+            && let Some(code) = cause.raw_os_error()
+        {
+            return io::Error::from_raw_os_error(code);
+        }
+    }
+    error
+}
+
 /// An error as the application gets it that has taken a stream over. It takes
 /// `TimedOut` and `WouldBlock` as a call to try again, so they are left to
 /// the budgets it set itself, and to a read that ends early for a stop of the server. A
@@ -265,7 +281,7 @@ pub(crate) fn for_application(halt: Halt) -> io::Error {
         Halt::Over(reason) => io::Error::new(io::ErrorKind::ConnectionAborted, reason),
         Halt::CalledBack => straumr_host::stream::recalled(),
         Halt::Budget(_) => expired(),
-        Halt::Lost(error) => straumr_host::stream::over(error.into_io()),
+        Halt::Lost(error) => straumr_host::stream::over(socket_abort(error.into_io())),
     }
 }
 

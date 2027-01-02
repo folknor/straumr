@@ -142,14 +142,7 @@ fn without_room<S: straumr_host::stream::BoundedIo>(
     set_write_timeout: fn(&mut S, Timeout, bool),
     close: fn(&mut S) -> io::Result<()>,
 ) {
-    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_pem(&identity.certificate_pem()).unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-        .server_name("localhost")
-        .build()
-        .unwrap();
-    let acceptor = Acceptor::new(identity).unwrap();
+    let (acceptor, client) = identities();
     for Ends { near, far, room } in Ends::each() {
         let held = room == straumr_test_base::Room::UntilRead;
         let client = Tls::client(&client).unwrap();
@@ -207,29 +200,7 @@ fn the_close_timeout_ends_a_goodbye_without_room() {
 fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
     watched(patience() * 2, || {
         without_room(
-            |acceptor, socket, clock| {
-                socket.set_nonblocking(true).unwrap();
-                let inbound = Inbound::Tls(Arc::new(socket), acceptor.clone());
-                let unopened = Unopened::register(
-                    inbound,
-                    crate::blocking::listener::Registration::Claimed,
-                    clock.handle(),
-                );
-                let mut config = Config::default();
-                config.transport.clocks.monotonic = Some(clock.handle());
-                let admission = crate::Admission::default();
-                let life =
-                    crate::life::Life::attached(&config.transport, clock.time(), unopened.slot());
-                let link = Link::open(unopened, admission, life, &config);
-                let (link, _) = link.map_err(Failed::into_error).unwrap();
-                Stream::new(
-                    link,
-                    crate::tuning::StreamTimeouts {
-                        read: Timeout::Off,
-                        write: Timeout::Off,
-                    },
-                )
-            },
+            takeover,
             |stream, timeout, held| {
                 if held {
                     // The held pair is Unix in a TcpStream for the TLS fixture.
@@ -242,4 +213,56 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
             Stream::close,
         );
     });
+}
+
+fn identities() -> (Acceptor, straumr_tls::tls::ClientTarget) {
+    let identity = Identity::self_signed_loopback(&["localhost"]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&identity.certificate_pem()).unwrap();
+    let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let acceptor = Acceptor::new(identity).unwrap();
+    (acceptor, client)
+}
+
+fn takeover(acceptor: &Acceptor, socket: std::net::TcpStream, clock: &Arc<HandClock>) -> Stream {
+    socket.set_nonblocking(true).unwrap();
+    let inbound = Inbound::Tls(Arc::new(socket), acceptor.clone());
+    let unopened = Unopened::register(
+        inbound,
+        crate::blocking::listener::Registration::Claimed,
+        clock.handle(),
+    );
+    let mut config = Config::default();
+    config.transport.clocks.monotonic = Some(clock.handle());
+    let admission = crate::Admission::default();
+    let life = crate::life::Life::attached(&config.transport, clock.time(), unopened.slot());
+    let link = Link::open(unopened, admission, life, &config);
+    let (link, _) = link.map_err(Failed::into_error).unwrap();
+    Stream::new(
+        link,
+        crate::tuning::StreamTimeouts {
+            read: Timeout::Off,
+            write: Timeout::Off,
+        },
+    )
+}
+
+#[test]
+fn a_socket_abort_reading_after_close_reaches_websocket_shutdown() {
+    let (acceptor, client) = identities();
+    let Ends { near, far, .. } = Ends::tcp();
+    let client = Tls::client(&client).unwrap();
+    let connecting = thread::spawn(move || TlsStream::new(far, client).unwrap());
+    let stream = takeover(&acceptor, near, &HandClock::new());
+    let mut ws = WebSocket::from_upgraded(stream, &CLOSE, Connection::server());
+    ws.finish().unwrap();
+    let _peer = connecting.join().unwrap();
+    let Transport::Tls(channel, _) = &ws.get_ref().link.stream else {
+        panic!("expected TLS")
+    };
+    channel.borrow_mut().abort_next_read();
+    ws.shutdown().unwrap();
 }

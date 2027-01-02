@@ -206,3 +206,71 @@ fn endpoint_has_room(stream: &Stream) -> bool {
     let mut fds = [PollFd::new(tcp, PollFlags::OUT)];
     poll(&mut fds, Some(&Timespec::default())).unwrap() != 0
 }
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn a_tokio_takeover_exposes_socket_aborts_on_every_operation() {
+    use crate::tls::{Acceptor, Identity};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    struct Aborted(Option<io::Error>);
+    impl Aborted {
+        fn fail<T>(&mut self) -> Poll<io::Result<T>> {
+            Poll::Ready(Err(self.0.take().expect("one transport operation")))
+        }
+    }
+    impl AsyncRead for Aborted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.fail()
+        }
+    }
+    impl AsyncWrite for Aborted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.fail()
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.fail()
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.fail()
+        }
+    }
+    let acceptor = Acceptor::new(Identity::self_signed_loopback(&["localhost"]).unwrap()).unwrap();
+    for tls in [false, true] {
+        for operation in ["read", "write", "vectored", "flush", "shutdown"] {
+            let mut failure = straumr_test_host::socket_abort();
+            let code = failure.raw_os_error().unwrap();
+            if tls {
+                let Err(error) = acceptor.accept_async(Aborted(Some(failure))).await else {
+                    panic!("no ClientHello")
+                };
+                assert!(straumr_tls::transport_error(&error).is_some());
+                failure = error;
+            }
+            let mut stream =
+                Stream::new(Aborted(Some(failure))).taken(&crate::TransportConfig::default(), None);
+            let error = match operation {
+                "read" => stream.read_u8().await.unwrap_err(),
+                "write" => stream.write(b"x").await.unwrap_err(),
+                "vectored" => stream
+                    .write_vectored(&[IoSlice::new(b"x")])
+                    .await
+                    .unwrap_err(),
+                "flush" => stream.flush().await.unwrap_err(),
+                _ => stream.shutdown().await.unwrap_err(),
+            };
+            assert_eq!(
+                error.raw_os_error(),
+                Some(code),
+                "{operation} tls={tls}: {error:?}"
+            );
+        }
+    }
+}

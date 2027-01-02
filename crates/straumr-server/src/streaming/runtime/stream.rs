@@ -212,7 +212,7 @@ impl Stream {
                         *flushed = flushes;
                     }
                     pace.watch(false, alarm.reading());
-                    return Poll::Ready(done);
+                    return Poll::Ready(done.map_err(crate::time::socket_abort));
                 }
                 Poll::Pending => std::task::ready!(alarm.poll_until(cx, end)),
             }
@@ -252,7 +252,12 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        let read = Pin::new(&mut self.0).poll_read(cx, buf);
+        if self.1.is_some() {
+            read.map_err(crate::time::socket_abort)
+        } else {
+            read
+        }
     }
 }
 impl AsyncWrite for Stream {

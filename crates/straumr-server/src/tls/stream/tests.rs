@@ -59,7 +59,7 @@ fn accepted_over(
 fn a_socket_abort_during_tls_goodbye_reaches_websocket_shutdown() {
     use straumr_ws::{Connection, blocking::WebSocket};
     for (failure, departed) in [
-        (io::Error::from(rustix::io::Errno::CONNABORTED), true),
+        (straumr_test_host::socket_abort(), true),
         (ErrorKind::ConnectionAborted.into(), false),
         (ErrorKind::TimedOut.into(), false),
     ] {
@@ -246,6 +246,7 @@ fn wire_to<P>(
     let acceptor = crate::tls::Acceptor::new(identity).unwrap();
     let inbound = blocking::source::Inbound::Tls(Arc::clone(&socket), acceptor);
     let wire = Wire {
+        fail_read: None,
         fail_send: None,
         opening: None,
         clock: system(),
@@ -854,4 +855,23 @@ fn a_driver_panic_stands_even_after_a_recall() {
         check(kept.told());
         check(kept.into_cause().into_io());
     }
+}
+
+#[cfg(feature = "web")]
+impl Channel {
+    pub(crate) fn abort_next_read(&mut self) {
+        self.tls.get_mut().fail_read = Some(straumr_test_host::socket_abort());
+    }
+}
+
+#[test]
+fn a_socket_abort_after_tls_took_plaintext_keeps_its_code() {
+    let (mut stream, _peer) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+    let abort = straumr_test_host::socket_abort();
+    let code = abort.raw_os_error().unwrap();
+    stream.channel.tls.get_mut().fail_send = Some(abort);
+    assert_eq!(stream.write(b"x").unwrap(), 1);
+    assert_eq!(stream.flush().unwrap_err().raw_os_error(), Some(code));
+    assert_eq!(stream.write(b"y").unwrap_err().raw_os_error(), Some(code));
+    assert_eq!(stream.close().unwrap_err().raw_os_error(), Some(code));
 }

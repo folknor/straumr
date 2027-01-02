@@ -1,26 +1,9 @@
 //! How a connection is closed, on every driver.
 use crate::time::{Halt, Transfer};
 use crate::{Phase, TransportConfig, failure::Failed, life::Life, time::Deadline};
-#[cfg(any(test, feature = "tls", feature = "web"))]
-use std::io;
 use std::time::Duration;
 
 pub(crate) use straumr_host::stream::WriteEnd;
-
-/// A driver above Punctual can recognize a socket abort only by its system
-/// code. TLS wraps the socket error, and a timeout or cancellation can have
-/// the same outer kind. Expose only a genuine socket abort at this boundary.
-#[cfg(any(feature = "tls", feature = "web"))]
-pub(crate) fn socket_abort(error: io::Error) -> io::Error {
-    let cause = crate::time::said(&error);
-    if error.kind() == io::ErrorKind::ConnectionAborted
-        && cause.kind() == error.kind()
-        && let Some(code) = cause.raw_os_error()
-    {
-        return io::Error::from_raw_os_error(code);
-    }
-    error
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Purpose {
@@ -192,6 +175,7 @@ mod tests {
         events::{EventSink, Whose},
     };
     use std::{
+        io,
         pin::pin,
         sync::Arc,
         sync::mpsc,
