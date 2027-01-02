@@ -377,7 +377,7 @@ mod drive {
                 .enable_all()
                 .build()
                 .unwrap();
-            measure(|| {
+            let ((idle, peers, stop, serving), allocations) = measure(|| {
                 rt.block_on(async {
                     let mut app = App::default();
                     app.routes.add(
@@ -394,6 +394,7 @@ mod drive {
                     let listener = TcpListener::loopback();
                     let address = listener.local_addr().unwrap();
                     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                    let stats = server.stats();
                     let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
                     let mut peers = Vec::with_capacity(connections);
                     for _ in 0..connections {
@@ -416,17 +417,20 @@ mod drive {
                         }
                         peers.push(peer);
                     }
-                    // They have yet to find that there is nothing more to read.
-                    for _ in 0..8 {
-                        tokio::task::yield_now().await;
-                    }
-                    let idle = live();
-                    drop(peers);
-                    drop(stop);
-                    serving.await.unwrap().unwrap();
-                    idle
+                    straumr_test_wait::eventually_async("all connections idle", async || {
+                        let now = stats.connections();
+                        usize::try_from(now.open).unwrap() == connections && now.idle == now.open
+                    })
+                    .await;
+                    (live(), peers, stop, serving)
                 })
-            })
+            });
+            // A clean HTTP/2 goodbye allocates a close future. A reset can
+            // skip it. Neither is part of serving the requests.
+            drop(peers);
+            drop(stop);
+            rt.block_on(serving).unwrap().unwrap();
+            (idle, allocations)
         };
         for (h2, most) in [(false, 8 << 10), (true, 11 << 10)] {
             let (few, _) = run(h2, 1, 2, 0);
