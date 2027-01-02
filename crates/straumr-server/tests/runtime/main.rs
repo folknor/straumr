@@ -1097,16 +1097,23 @@ fn both_entries_go_by_the_clock_of_their_runtime() {
         straumr_test_wait::watched(patience(), move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .start_paused(true)
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let start = tokio::time::Instant::now();
-                if listens {
+                // Dial has a timer of its own. A paused runtime can spend all of it
+                // while the OS is still reporting that the socket is ready.
+                let connected = if listens {
                     let listener = TcpListener::loopback();
-                    let mut peer = TcpStream::dial(listener.local_addr().unwrap())
+                    let peer = TcpStream::dial(listener.local_addr().unwrap())
                         .await
                         .unwrap();
+                    Some((listener, peer))
+                } else {
+                    None
+                };
+                tokio::time::pause();
+                let start = tokio::time::Instant::now();
+                if let Some((listener, mut peer)) = connected {
                     let mut server = Server::new(App::default());
                     server.config = config();
                     let (stop, stopped) = oneshot::channel::<()>();
