@@ -43,7 +43,10 @@ fn failed_client(error: io::Error) -> TlsStream<FailedRead> {
 fn only_a_socket_abort_under_tls_is_a_departure() {
     for (error, departed) in [
         (ErrorKind::ConnectionAborted.into(), false),
-        (straumr_host::stream::over(ErrorKind::TimedOut.into()), false),
+        (
+            straumr_host::stream::over(ErrorKind::TimedOut.into()),
+            false,
+        ),
         (socket_abort(), true),
     ] {
         let mut client = failed_client(error);

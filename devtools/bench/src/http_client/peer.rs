@@ -620,7 +620,9 @@ fn disconnects_do_not_hide_protocol_errors() {
     assert!(departure::departed(&io::ErrorKind::ConnectionReset.into()));
     assert!(!departure::departed(&io::Error::other("connection reset")));
     assert!(!departure::departed(&io::ErrorKind::TimedOut.into()));
-    assert!(!departure::departed(&io::ErrorKind::ConnectionAborted.into()));
+    assert!(!departure::departed(
+        &io::ErrorKind::ConnectionAborted.into()
+    ));
     assert!(!departure::departed(&straumr_host::stream::over(
         io::ErrorKind::TimedOut.into()
     )));
