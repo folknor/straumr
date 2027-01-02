@@ -9,19 +9,5 @@ pub(super) fn disconnect(body: &[u8]) -> wire::Result<Error> {
     })
 }
 pub(super) fn extensions(body: &[u8]) -> wire::Result<Option<String>> {
-    wire::decode(body, |r| {
-        let mut algorithms = None;
-        for _ in 0..r.uint32()? {
-            if r.name()? == "server-sig-algs" {
-                if algorithms.is_some() {
-                    return Err(wire::Error::Invalid);
-                }
-                let value = r.string()?;
-                algorithms = Some(wire::names(value)?.to_owned());
-            } else {
-                r.string()?;
-            }
-        }
-        Ok(algorithms)
-    })
+    wire::decode(body, wire::Reader::extensions).map(|names| names.map(str::to_owned))
 }

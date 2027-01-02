@@ -116,3 +116,39 @@ the corresponding .wire file. The ssh_exchange tests replay all three
 offline through the core and both clients with read and write
 fragments of one, seven and up to 8192 bytes. Only the core replay checks
 the fixture clock schedule. The drivers share an in-memory transport that never waits.
+
+### SSH sessions
+
+Run these by hand on the same Unix peer. Each successful session checks INIT,
+VERSION, exclusive creation of a file in a fresh scratch directory, WRITE,
+READ with exact byte comparison, CLOSE, both EOFs, status zero and both
+channel closes. The driver runs use OS entropy. The last peer supplies the
+recording. It uses public deterministic inputs, including disposable keys.
+The recorded command identifies the local test user and scratch path.
+Replay never executes that command or opens those files.
+
+```sh
+brokkr run straumr-live -- record ssh.authentication devtools/live/testdata/ssh-auth.new
+brokkr run straumr-live -- record ssh.openssh.session256 devtools/live/testdata/ssh-rsa.new
+brokkr run straumr-live -- record ssh.openssh.refusal devtools/live/testdata/ssh-refusal.new
+```
+
+Review and replace the matching .wire files. The first tries explicit none
+then a P-384 signer against an RSA host with AES-128-GCM. The second uses a
+local RSA key against a P-384 host with AES-256-GCM and a 16 KiB server
+renewal threshold. Both request fresh keys before INIT. The last requires a
+refusal of the test password after none for an invalid user. The three tests
+replay through the core and both drivers at all three fragment sizes with
+the packet clock. They check the result and require complete replay.
+
+Use `brokkr run straumr-live -- run ID` for the other observations.
+
+| ID | Required result |
+|---|---|
+| ssh.openssh.large | 200 blocks of 24,576 bytes each way and multiple renewals with a 1 MiB server limit |
+| ssh.known_hosts | Pin imported from supplied text |
+| ssh.host_certificate | Certificate-only host refused during negotiation |
+| ssh.encrypted_key | P-384 login after decoding the protected test key |
+| ssh.reconnect | Two fresh connections per driver |
+| ssh.openssh.no_hybrid | Curve-only offer refused |
+| ssh.openssh.no_sftp | Missing subsystem refused and channel close sent |

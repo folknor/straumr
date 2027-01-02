@@ -3,26 +3,28 @@
 use super::*;
 use std::collections::VecDeque;
 
-pub(super) enum Client {
+pub(super) enum Client<M = ()> {
     Identification(Identification),
     Initial(Kex<(Box<Verified>, Deadline)>),
-    Running(Running),
-    Rekey(Running, Kex<Box<Direction>>, Deadline),
+    Running(Running<M>),
+    Rekey(Running<M>, Kex<Box<Direction>>, Deadline),
     Closed,
 }
 
-pub(super) struct Running {
+pub(super) struct Running<M> {
     pub(super) keys: Box<Verified>,
-    pub(super) service: Service,
+    pub(super) service: Service<M>,
     pub(super) replies: Replies,
     pub(super) renew: Deadline,
 }
 
-pub(super) enum Service {
+pub(super) enum Service<M> {
     AwaitAccept {
         extensions: bool,
     },
     Accepted,
+    Login(Box<login::Machine>),
+    Channel(Box<channel::Channel<M>>),
     #[cfg(test)]
     Echo {
         received: usize,
@@ -99,19 +101,28 @@ pub(super) enum Action {
     Debug,
     Unimplemented,
     Unknown,
+    Login,
+    Channel,
     #[cfg(test)]
     Echo,
 }
 
-impl Client {
-    pub(super) fn running(&self) -> Option<&Running> {
+impl<M> Client<M> {
+    pub(super) fn running(&self) -> Option<&Running<M>> {
         match self {
             Self::Running(r) | Self::Rekey(r, ..) => Some(r),
             _ => None,
         }
     }
 
-    pub(super) fn sender(&mut self) -> Option<&mut Running> {
+    pub(super) fn running_mut(&mut self) -> Option<&mut Running<M>> {
+        match self {
+            Self::Running(r) | Self::Rekey(r, ..) => Some(r),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sender(&mut self) -> Option<&mut Running<M>> {
         match self {
             Self::Running(r) | Self::Rekey(r, Kex::AwaitNewKeys(_), _) => Some(r),
             _ => None,
@@ -119,6 +130,12 @@ impl Client {
     }
 
     pub(super) fn action(&self, n: u8) -> Result<Action> {
+        if let Some(Service::Login(machine)) = self.running().map(|r| &r.service)
+            && machine.requires_success()
+            && n != 52
+        {
+            return Err(Error::Unexpected);
+        }
         match self {
             Self::Initial(k) => return k.action(n),
             Self::Rekey(_, k, _) => {
@@ -137,6 +154,12 @@ impl Client {
             _ => None,
         };
         match n {
+            7 | 51..=53 | 60..=79 if matches!(service, Some(Service::Login(_))) => {
+                Ok(Action::Login)
+            }
+            80..=82 | 90..=100 if matches!(service, Some(Service::Channel(_))) => {
+                Ok(Action::Channel)
+            }
             1 => Ok(Action::Disconnect),
             2 => Ok(Action::Ignore),
             3 => Ok(Action::Unimplemented),

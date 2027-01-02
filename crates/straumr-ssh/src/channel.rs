@@ -177,6 +177,19 @@ impl<M> Default for Channel<M> {
 }
 
 impl<M> Channel<M> {
+    pub(crate) fn awaiting(&self) -> Option<(u8, u8)> {
+        match &self.phase {
+            Phase::Opening => Some((91, 92)),
+            Phase::Session(s) if s.subsystem == Subsystem::Requested => Some((99, 100)),
+            _ => None,
+        }
+    }
+    pub fn ready(&self) -> bool {
+        matches!(&self.phase, Phase::Session(s) if s.subsystem == Subsystem::Running)
+    }
+    pub(crate) fn refused(&self) -> bool {
+        matches!(&self.phase, Phase::Session(s) if s.subsystem == Subsystem::Refused)
+    }
     pub fn exit(&self) -> Option<&Exit> {
         self.end.exit.as_ref()
     }

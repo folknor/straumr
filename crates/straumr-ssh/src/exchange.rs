@@ -1,7 +1,8 @@
 //! Strict SSH transport with independent directional key changes.
 use crate::{
+    channel,
     identification::{self, Identification},
-    limits,
+    limits, login,
     packet::{Marked, Offer, Outgoing},
     settings::{Scheme, Server},
     trust::{Candidates, HostTrust, PublicKey, Source, TrustError},
@@ -21,6 +22,7 @@ use straumr_crypto::{
 #[path = "client.rs"]
 mod client;
 mod messages;
+mod session;
 use client::{Action, Client, Kex, Running, Service};
 use messages::{disconnect, extensions};
 mod gcm;
@@ -46,6 +48,9 @@ pub enum Error {
     Signature,
     Trust(TrustError),
     Authentication,
+    Login(login::Error),
+    Channel(channel::Error),
+    SubsystemRefused,
     Exhausted,
     ChangedHost,
     ReplyLimit,
@@ -89,7 +94,12 @@ pub struct Exchange<'a, M = ()> {
     now: Reading,
     deadline: Deadline,
     display: Option<String>,
-    state: Client,
+    destination: Server,
+    banner: Vec<(String, String)>,
+    packet_state: ReadState,
+    service_output: bool,
+    renewals: u64,
+    state: Client<M>,
     server: Vec<u8>,
     mark: Option<crate::packet::PacketMark<M>>,
     output: Option<Outgoing>,
@@ -97,6 +107,14 @@ pub struct Exchange<'a, M = ()> {
     sent: u32,
     received: u32,
 }
+/// Requests fully on the wire when a raw read arrived. Keep this alongside
+/// the caller's opaque mark even across coalesced packets and later writes.
+#[derive(Default, Clone, Copy)]
+pub struct ReadState {
+    attempt: login::ReadMark,
+    channel: Option<(u8, u8)>,
+}
+
 pub enum Turn<'a> {
     Write(Offer<'a>),
     Input,
@@ -109,6 +127,14 @@ impl<'a, M: Clone> Exchange<'a, M> {
             hosts,
             now,
             display: None,
+            destination: Server {
+                host: server.host.clone(),
+                port: server.port,
+            },
+            banner: Vec::new(),
+            packet_state: Default::default(),
+            service_output: false,
+            renewals: 0,
             deadline: Deadline::after(now, limits::HANDSHAKE),
             server: Vec::new(),
             mark: None,
@@ -175,6 +201,7 @@ impl<'a, M: Clone> Exchange<'a, M> {
             .state
             .running()
             .is_some_and(|r| matches!(r.service, Service::Accepted))
+            || self.channel().is_some_and(channel::Channel::ready)
         {
             self.deadline = Deadline::Never;
         }
@@ -189,6 +216,13 @@ impl<'a, M: Clone> Exchange<'a, M> {
             return Ok(());
         }
         self.output = None;
+        if std::mem::take(&mut self.service_output) {
+            match &mut self.state.running_mut().ok_or(Error::Closed)?.service {
+                Service::Login(m) => m.sent().map_err(Error::Login)?,
+                Service::Channel(c) => c.written().map_err(Error::Channel)?,
+                _ => return Err(Error::Unexpected),
+            }
+        }
         self.state = match std::mem::replace(&mut self.state, Client::Closed) {
             Client::Initial(Kex::WriteNewKeys(keys)) => {
                 self.sent = 0;
@@ -266,8 +300,19 @@ impl<'a, M: Clone> Exchange<'a, M> {
         Err(Error::Truncated)
     }
 
+    /// For the initial exchange. Only input_marked can authorize answers
+    /// to login and channel requests.
     pub fn input(&mut self, read: &Marked<'_, M>, rng: &mut impl CryptoRng) -> Result<usize> {
-        let result = self.receive(read, rng).and_then(|n| {
+        self.input_marked(read, ReadState::default(), rng)
+    }
+
+    pub fn input_marked(
+        &mut self,
+        read: &Marked<'_, M>,
+        attempt: ReadState,
+        rng: &mut impl CryptoRng,
+    ) -> Result<usize> {
+        let result = self.receive(read, attempt, rng).and_then(|n| {
             self.prepare(rng)?;
             Ok(n)
         });
@@ -277,7 +322,12 @@ impl<'a, M: Clone> Exchange<'a, M> {
         result
     }
 
-    fn receive(&mut self, read: &Marked<'_, M>, rng: &mut impl CryptoRng) -> Result<usize> {
+    fn receive(
+        &mut self,
+        read: &Marked<'_, M>,
+        attempt: ReadState,
+        rng: &mut impl CryptoRng,
+    ) -> Result<usize> {
         self.settled()?;
         if self.output.is_some() && !self.duplex() {
             return Err(Error::Unexpected);
@@ -297,6 +347,7 @@ impl<'a, M: Clone> Exchange<'a, M> {
             return Err(Error::Closed);
         }
         if self.buffer.is_empty() {
+            self.packet_state = attempt;
             self.mark = crate::packet::PacketMark::first(read);
         }
         let n = bytes.len().min(4usize.saturating_sub(self.buffer.len()));
@@ -388,10 +439,13 @@ impl<'a, M: Clone> Exchange<'a, M> {
                     Client::Rekey(r, Kex::initiated(reply), end)
                 }
                 _ => {
-                    if let Some(r) = state.sender()
-                        && let Some(payload) = r.replies.pop()
-                    {
-                        self.queue(Some(&mut r.keys), &payload, rng)?;
+                    if let Some(r) = state.sender() {
+                        if let Some(payload) = r.replies.pop() {
+                            self.queue(Some(&mut r.keys), &payload, rng)?;
+                        } else if let Some(payload) = r.payload()? {
+                            self.queue(Some(&mut r.keys), &payload, rng)?;
+                            self.service_output = true;
+                        }
                     }
                     state
                 }
@@ -448,11 +502,11 @@ impl<'a, M: Clone> Exchange<'a, M> {
 
     fn dispatch(
         &mut self,
-        mut state: Client,
+        mut state: Client<M>,
         marked: &Marked<'_, M>,
         sequence: u32,
         rng: &mut impl CryptoRng,
-    ) -> Result<Client> {
+    ) -> Result<Client<M>> {
         let payload = marked.bytes();
         let action = state.action(payload[0])?;
         if action == Action::Disconnect {
@@ -495,6 +549,7 @@ impl<'a, M: Clone> Exchange<'a, M> {
             (Action::NewKeys, Client::Rekey(mut r, Kex::AwaitNewKeys(receive), _))
                 if payload.len() == 1 =>
             {
+                self.renewals += 1;
                 r.keys.receive = *receive;
                 Ok(Client::Running(r))
             }
@@ -509,13 +564,14 @@ impl<'a, M: Clone> Exchange<'a, M> {
 
     fn service(
         &mut self,
-        r: &mut Running,
+        r: &mut Running<M>,
         action: Action,
         sequence: u32,
         marked: &Marked<'_, M>,
     ) -> Result<()> {
         let body = &marked.bytes()[1..];
         match action {
+            Action::Login | Action::Channel => self.deliver(r, marked)?,
             Action::Accept => {
                 if wire::decode(body, wire::Reader::string)? != b"ssh-userauth" {
                     return Err(Error::Unexpected);

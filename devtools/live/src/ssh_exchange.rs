@@ -38,7 +38,31 @@ const CASES_DATA: [Case; 3] = [
     Case("ssh.openssh.aes256-gcm", Scheme::RsaSha256, Cipher::Aes256),
     Case("ssh.openssh.p384", Scheme::P384, Cipher::Aes128),
 ];
+#[cfg(any(unix, test))]
+mod session;
+#[cfg(unix)]
+use session::run_session;
+#[cfg(not(unix))]
+fn run_session(_: &str) -> io::Result<Evidence> {
+    Err(Error::other("requires Unix"))
+}
 pub const CASES: &[(&str, Run)] = &[
+    ("ssh.authentication", || run_session("ssh.authentication")),
+    ("ssh.encrypted_key", || run_session("ssh.encrypted_key")),
+    ("ssh.reconnect", || run_session("ssh.reconnect")),
+    ("ssh.known_hosts", || run_session("ssh.known_hosts")),
+    ("ssh.host_certificate", || {
+        run_session("ssh.host_certificate")
+    }),
+    ("ssh.openssh.session256", || {
+        run_session("ssh.openssh.session256")
+    }),
+    ("ssh.openssh.large", || run_session("ssh.openssh.large")),
+    ("ssh.openssh.refusal", || run_session("ssh.openssh.refusal")),
+    ("ssh.openssh.no_hybrid", || {
+        run_session("ssh.openssh.no_hybrid")
+    }),
+    ("ssh.openssh.no_sftp", || run_session("ssh.openssh.no_sftp")),
     (CASES_DATA[0].0, || run(CASES_DATA[0])),
     (CASES_DATA[1].0, || run(CASES_DATA[1])),
     (CASES_DATA[2].0, || run(CASES_DATA[2])),
@@ -80,9 +104,17 @@ fn destination(case: Case) -> io::Result<(Server, HostTrust)> {
         port: 22.try_into().map_err(failed)?,
     };
     let mut store = HostStore::new();
-    store
-        .pin(Scope::exact(&server).map_err(failed)?, case.pin()?)
-        .map_err(failed)?;
+    if case.0 == "ssh.known_hosts" {
+        let line = format!(
+            "fixture ssh-rsa {}\n",
+            straumr_base::base64::encode(case.pin()?.blob())
+        );
+        store = store.import_known_hosts(line.as_bytes()).map_err(failed)?;
+    } else {
+        store
+            .pin(Scope::exact(&server).map_err(failed)?, case.pin()?)
+            .map_err(failed)?;
+    }
     let trust = store.freeze().map_err(failed)?;
     Ok((server, trust))
 }
@@ -378,7 +410,10 @@ mod asynchronous {
             _: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let n = self.read(buf.initialize_unfilled())?;
+            let n = match self.read(buf.initialize_unfilled()) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                result => result?,
+            };
             buf.advance(n);
             Poll::Ready(Ok(()))
         }

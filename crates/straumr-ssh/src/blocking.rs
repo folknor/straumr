@@ -1,9 +1,12 @@
 //! Caller-driven SSH over one connected, bounded stream.
 pub use crate::pump::{Error, Progress};
 use crate::{
+    channel::Channel,
     exchange::{Evidence, Exchange},
-    pump::{Core, Initial, Port, Pump, Result},
-    settings::Server,
+    login::Identity,
+    packet::{Accepted, Ledger},
+    pump::{Connection, Core, Port, Pump, Result, Session},
+    settings::{Login, Server},
     trust::HostTrust,
     wait::{Blocking, Deadlines, WaitError},
 };
@@ -24,10 +27,10 @@ use straumr_host::stream::{
 };
 
 /// Owns the connected stream, authenticated transport and any read-ahead.
-/// The current stopping point is encrypted acceptance of ssh-userauth.
-pub struct Client<'a, S, R = OsRng> {
-    port: Socket<S>,
-    pump: Option<Pump<Initial<'a, R>, ()>>,
+/// Begin login after handshake, then drive with maintain.
+pub struct Client<'a, S, R = OsRng, L: Ledger = ()> {
+    port: Socket<S, L>,
+    pump: Connection<'a, R, L::Mark>,
 }
 
 impl<'a, S: BoundedIo> Client<'a, S> {
@@ -49,7 +52,19 @@ impl<'a, S: BoundedIo, R: CryptoRng> Client<'a, S, R> {
         connection: Deadline,
         rng: R,
     ) -> Result<Self> {
-        let port = Socket::new(stream);
+        Self::tracked(stream, trust, server, connection, rng, ())
+    }
+}
+impl<'a, S: BoundedIo, R: CryptoRng, L: Ledger> Client<'a, S, R, L> {
+    pub fn tracked(
+        stream: Blocking<S>,
+        trust: &'a HostTrust,
+        server: &Server,
+        connection: Deadline,
+        rng: R,
+        ledger: L,
+    ) -> Result<Self> {
+        let port = Socket::new(stream, ledger);
         let now = port.reading();
         if connection.passed(now).ok_or(WaitError::ForeignClock)? {
             return Err(Error::ConnectionTimeout);
@@ -57,7 +72,10 @@ impl<'a, S: BoundedIo, R: CryptoRng> Client<'a, S, R> {
         let exchange = Exchange::start(trust, server, now)?;
         Ok(Self {
             port,
-            pump: Some(Pump::new(Initial {
+            pump: Some(Pump::new(Session {
+                read: Default::default(),
+                retry: Deadline::Never,
+                blocking: true,
                 exchange,
                 rng,
                 connection,
@@ -65,7 +83,63 @@ impl<'a, S: BoundedIo, R: CryptoRng> Client<'a, S, R> {
         })
     }
 
-    /// Earliest required wake while parked. Never after service acceptance.
+    fn exchange_mut(&mut self) -> Result<&mut Exchange<'a, L::Mark>> {
+        Ok(&mut self.pump.as_mut().ok_or(Error::Closed)?.core.exchange)
+    }
+
+    /// Both closes, drained channel data and the final transport flush.
+    pub fn finished(&self) -> bool {
+        self.pump.as_ref().is_some_and(|pump| {
+            pump.flushed() && pump.core.exchange.channel().is_some_and(Channel::finished)
+        })
+    }
+
+    /// Begin login on this connection after handshake. Drive until channel().ready().
+    pub fn login(&mut self, plan: Login<Identity>) -> Result<()> {
+        let now = self.port.reading();
+        let core = &mut self.pump.as_mut().ok_or(Error::Closed)?.core;
+        core.exchange.advance(now, &mut core.rng)?;
+        Ok(core.exchange.login(plan)?)
+    }
+
+    pub fn channel(&self) -> Option<&Channel<L::Mark>> {
+        self.pump.as_ref()?.core.exchange.channel()
+    }
+    pub fn consume_data(&mut self, bytes: usize) -> Result<()> {
+        Ok(self.exchange_mut()?.consume_data(bytes)?)
+    }
+    pub fn send(&mut self, bytes: &[u8]) -> Result<Accepted> {
+        let now = self.port.reading();
+        let core = &mut self.pump.as_mut().ok_or(Error::Closed)?.core;
+        core.exchange.advance(now, &mut core.rng)?;
+        Ok(core.exchange.send(bytes, &mut core.rng)?)
+    }
+    pub fn renew(&mut self) -> Result<()> {
+        Ok(self.exchange_mut()?.renew()?)
+    }
+    pub fn renewals(&self) -> Result<u64> {
+        Ok(self
+            .pump
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .core
+            .exchange
+            .renewals())
+    }
+    pub fn send_eof(&mut self) -> Result<()> {
+        Ok(self.exchange_mut()?.send_eof()?)
+    }
+    pub fn close(&mut self) -> Result<()> {
+        Ok(self.exchange_mut()?.close_channel()?)
+    }
+    pub fn take_banners(&mut self) -> Result<Vec<(String, String)>> {
+        Ok(self.exchange_mut()?.take_banners())
+    }
+    pub fn ledger(&mut self) -> &mut L {
+        &mut self.port.ledger
+    }
+
+    /// Earliest required wake while parked. The handshake parks at service acceptance until login.
     pub fn next_deadline(&self) -> Result<Deadline> {
         let pump = self.pump.as_ref().ok_or(Error::Closed)?;
         if self.evidence().is_some() {
@@ -105,7 +179,8 @@ impl<'a, S: BoundedIo, R: CryptoRng> Client<'a, S, R> {
     }
 }
 
-struct Socket<S> {
+struct Socket<S, L> {
+    ledger: L,
     stream: Blocking<S>,
     read: Operation,
     write: Operation,
@@ -123,10 +198,11 @@ enum Mode {
     Slice,
 }
 
-impl<S: BoundedIo> Socket<S> {
-    fn new(stream: Blocking<S>) -> Self {
+impl<S: BoundedIo, L: Ledger> Socket<S, L> {
+    fn new(stream: Blocking<S>, ledger: L) -> Self {
         Self {
             stream,
+            ledger,
             read: Operation::default(),
             write: Operation::default(),
             read_probe: Operation::default(),
@@ -137,7 +213,11 @@ impl<S: BoundedIo> Socket<S> {
         }
     }
 
-    fn drive<C: Core<()>>(&mut self, pump: &mut Pump<C, ()>, until: Deadline) -> Result<Progress> {
+    fn drive<C: Core<L::Mark>>(
+        &mut self,
+        pump: &mut Pump<C, L::Mark>,
+        until: Deadline,
+    ) -> Result<Progress> {
         let mut cx = Context::from_waker(Waker::noop());
         let mut budget = Budget::default();
         self.mode = Mode::Normal;
@@ -241,7 +321,7 @@ fn call<T>(
     Ok(op.within(Some(hard), || probe.within(short, work))??)
 }
 
-impl<S: BoundedIo> Port<()> for Socket<S> {
+impl<S: BoundedIo, L: Ledger> Port<L::Mark> for Socket<S, L> {
     fn reading(&self) -> Reading {
         time::now(self.stream.clock().clock().as_ref())
     }
@@ -251,14 +331,14 @@ impl<S: BoundedIo> Port<()> for Socket<S> {
         waits: &Deadlines,
         bytes: &mut [u8],
         probe: bool,
-    ) -> Result<Poll<(usize, ())>> {
+    ) -> Result<Poll<(usize, L::Mark)>> {
         let (stream, hard) = self.stream.for_call(waits)?;
         let slice = (probe && self.mode != Mode::Exchange).then_some(Duration::ZERO);
         let result = call(&mut self.read, &mut self.read_probe, hard, slice, || {
             stream.read(bytes)
         })?;
         match result {
-            Ok(n) => Ok(Poll::Ready((n, ()))),
+            Ok(n) => Ok(Poll::Ready((n, self.ledger.arrival()))),
             Err(e) => {
                 match stream::after_read(&e) {
                     AfterRead::Interrupted => self.interrupted = true,
@@ -284,11 +364,14 @@ impl<S: BoundedIo> Port<()> for Socket<S> {
         possible: usize,
         probe: bool,
     ) -> Result<Poll<usize>> {
-        debug_assert_eq!(possible, 0);
+        self.ledger.offer(possible);
         self.output(waits, probe, |stream| stream.write(bytes))
     }
+    fn packet(&mut self) {
+        self.ledger.packet();
+    }
     fn settled(&mut self, confirmed: usize) {
-        debug_assert_eq!(confirmed, 0);
+        self.ledger.settle(confirmed);
     }
     fn flush(&mut self, waits: &Deadlines, probe: bool) -> Result<Poll<()>> {
         self.output(waits, probe, S::flush)

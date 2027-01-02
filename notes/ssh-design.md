@@ -197,8 +197,8 @@ for input or lends the evidence of service acceptance. Settle each offer before 
 with its mark, including across the outbound NEWKEYS. An accepted exchange owns the authenticated
 transport, session ID and verified host. The evidence alone cannot start a service on another connection.
 
-The private `Client` in src/client.rs keeps `Running` inside `Rekey`. Its service currently
-stops at acceptance. Join login and channel there. Dispatch service input only through the
+The private `Client` in src/client.rs keeps `Running` inside `Rekey`. Its service moves from acceptance
+through login to the channel. Dispatch service input only through the
 receive gate in `Client::action` and take new output only through `Client::sender`, with the
 wire slot empty and the reply FIFO drained. An already sealed packet keeps its place.
 Queue required replies in order. Keep reading when full and fail if another reply cannot fit.
@@ -314,13 +314,22 @@ One `session` channel, one request for `sftp`, and data only after the server ag
 - The server's error output goes into a limited tail and takes part in the same window.
 - Reading goes on while a write waits. Control messages move without credit.
 
-After login, start with `channel::Channel::<M>::default()`. Give `input` the authenticated payload
-and its original mark. Drain `data` with `consume_data` before admitting more ordinary data.
-Enqueue each `Event::Reply` immediately in the bounded connection FIFO. Drain replies before
-calling `control`, then `send`, only with the send gate open and an empty write slot.
-A `send` result of `None` consumes nothing. Pass `Data::accepted` to the packet ledger.
-Call `written` once when a control or data packet finishes, never for a FIFO reply.
-Only then can an open or subsystem answer be accepted or advertised credit reused.
+After either driver's `handshake`, call `login(plan)` once. Drive `maintain` until
+`channel().is_some_and(Channel::ready)`. A refused subsystem sends close before
+the driver returns the error. During transfers alternate `send` and `maintain`,
+draining `channel().data()` with `consume_data`. Use `send_eof` for a half-close,
+`close` for local close and drive through `Client::finished` for both closes and
+the final flush. Inspect exit, stderr and peer EOF separately on the channel.
+`renew` schedules a local key change and `renewals` counts completed renewals.
+The driver connection budget runs through subsystem acceptance. Step 7 must
+keep that same absolute deadline through SFTP VERSION.
+
+In the core, call `Exchange::poll_session` with a current context. Capture
+`Exchange::read_mark` alongside each raw read and give both marks to
+`input_marked`, including for every suffix. Plain `input` is for the handshake
+and cannot authorize login or channel request answers. The connection drains
+mandatory replies before channel control, then data. Only complete packet
+settlement advances the pending request or returns advertised credit.
 Batch released credit once the receive deficit exceeds three maximum data packets.
 Keep up to 4 KiB of the open failure description or exit signal message.
 `Event::Refused` schedules close. `finished` requires both closes and drained input.
@@ -357,21 +366,11 @@ fragmented SFTP reply by its own first byte. Raw EOF is announced once after buf
 channel EOF. Truncation is terminal. When input stalls retain the unconsumed marked suffix and report
 what must move (output, channel consumption or signer) before asking for more input.
 
-```rust
-impl<M: Clone> Client<M> {
-    pub fn input(&mut self, wire: Marked<'_, M>) -> Result<usize>;
-    pub fn input_ended(&mut self) -> Result<()>;          // the socket, not the channel
-    pub fn advance(&mut self, now: Reading) -> Result<()>;
-    pub fn next_deadline(&self) -> Deadline;
-    pub fn needs(&self) -> Needs;                         // input, room, a signer, or nothing
-    pub fn event(&mut self) -> Result<Option<Event<'_, M>>>;
-    pub fn consume_data(&mut self, bytes: usize) -> Result<()>;  // also a part. Gives back that much credit
-    pub fn send(&mut self, data: &[u8]) -> Result<Accepted>;     // queued, no more
-    pub fn offer(&mut self, cap: NonZeroUsize) -> Result<Option<Offer<'_>>>;
-    pub fn send_eof(&mut self) -> Result<()>;
-    pub fn close(&mut self) -> Result<()>;
-}
-```
+Both drivers' `tracked` constructors take an RNG and a `packet::Ledger`.
+The adapter supplies `arrival`, `offer` and `settle`. A pending write settles
+zero. On failure or unwind with an outstanding offer, the adapter records
+loss. The ledger remains accessible through `ledger()` after driver failure.
+The default unit ledger ignores counts and uses unit marks.
 
 The case that decides it: a read races a write that returns short, and a later write finishes the request before the read is looked at. That read still
 counts as early. So the mark is taken at the read and never again. New keys, error output and other control traffic do not keep an idle SFTP operation alive.
@@ -450,14 +449,19 @@ entropy separately from recording. The gate replays each recording through the
 core and both clients with three fragment sizes. The ssh_exchange fuzz target drives
 server wire input through the same core.
 
+OpenSSH session replays in devtools/live now include P-384 and RSA login,
+both ciphers, client and server renewals, SFTP write and readback and a
+refused login. See [the requirement matrix](ssh-conformance.md) for coverage.
+Live none and password attempts on the local peer were refused. Successful
+none and password logins still need a peer provisioned for those methods.
+Step 8 also retains the Go and OpenSSH 10.7 cases.
+
 ## Order of work
 
 Step 1 is the contract in crates/straumr-ssh and above. Keep the crate unpublished through
 construction and in all four workspace sweeps. Switch to the published library lanes with the
 family integration. Remaining steps keep their numbers. Each is done when its tests pass.
 
-5. Side by side: renewed keys with traffic that crosses, login, and the channel.
-6. Recordings of whole sessions for both drivers.
 7. straumr-sftp over it. The process code goes in the same change.
 8. Live runs, README, `docs/security.md`, CHANGELOG.
 

@@ -7,9 +7,12 @@
 //! parked, and its original absolute deadlines still apply on resumption.
 pub use crate::pump::{Error, Progress};
 use crate::{
+    channel::Channel,
     exchange::{Evidence, Exchange},
-    pump::{Core, Initial, Port, Pump, Result},
-    settings::Server,
+    login::Identity,
+    packet::{Accepted, Ledger},
+    pump::{Connection, Core, Port, Pump, Result, Session},
+    settings::{Login, Server},
     trust::HostTrust,
     wait::{Deadlines, WaitError},
 };
@@ -28,11 +31,12 @@ use straumr_crypto::rng::CryptoRng;
 use straumr_host::stream::Budget;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// One connected stream through encrypted acceptance of ssh-userauth.
-pub struct Client<'a, S, R = OsRng> {
+/// One connected stream with one SFTP channel.
+pub struct Client<'a, S, R = OsRng, L: Ledger = ()> {
     stream: S,
     clock: Shared<dyn Clock>,
-    pump: Option<Pump<Initial<'a, R>, ()>>,
+    ledger: L,
+    pump: Connection<'a, R, L::Mark>,
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> Client<'a, S> {
@@ -57,6 +61,19 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<'a, S, R> {
         connection: Deadline,
         rng: R,
     ) -> Result<Self> {
+        Self::tracked(stream, clock, trust, server, connection, rng, ())
+    }
+}
+impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<'a, S, R, L> {
+    pub fn tracked(
+        stream: S,
+        clock: impl Into<Shared<dyn Clock>>,
+        trust: &'a HostTrust,
+        server: &Server,
+        connection: Deadline,
+        rng: R,
+        ledger: L,
+    ) -> Result<Self> {
         let clock = clock.into();
         let now = time::now(clock.as_ref());
         if connection.passed(now).ok_or(WaitError::ForeignClock)? {
@@ -66,7 +83,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<'a, S, R> {
         Ok(Self {
             stream,
             clock,
-            pump: Some(Pump::new(Initial {
+            ledger,
+            pump: Some(Pump::new(Session {
+                read: Default::default(),
+                retry: Deadline::Never,
+                blocking: false,
                 exchange,
                 rng,
                 connection,
@@ -78,7 +99,63 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<'a, S, R> {
         self.pump.as_ref()?.core.exchange.evidence()
     }
 
-    /// Earliest required wake while parked. Never after service acceptance.
+    fn exchange_mut(&mut self) -> Result<&mut Exchange<'a, L::Mark>> {
+        Ok(&mut self.pump.as_mut().ok_or(Error::Closed)?.core.exchange)
+    }
+
+    /// Both closes, drained channel data and the final transport flush.
+    pub fn finished(&self) -> bool {
+        self.pump.as_ref().is_some_and(|pump| {
+            pump.flushed() && pump.core.exchange.channel().is_some_and(Channel::finished)
+        })
+    }
+
+    /// Begin login on this connection after handshake. Drive until channel().ready().
+    pub fn login(&mut self, plan: Login<Identity>) -> Result<()> {
+        let now = time::now(self.clock.as_ref());
+        let core = &mut self.pump.as_mut().ok_or(Error::Closed)?.core;
+        core.exchange.advance(now, &mut core.rng)?;
+        Ok(core.exchange.login(plan)?)
+    }
+
+    pub fn channel(&self) -> Option<&Channel<L::Mark>> {
+        self.pump.as_ref()?.core.exchange.channel()
+    }
+    pub fn consume_data(&mut self, bytes: usize) -> Result<()> {
+        Ok(self.exchange_mut()?.consume_data(bytes)?)
+    }
+    pub fn send(&mut self, bytes: &[u8]) -> Result<Accepted> {
+        let now = time::now(self.clock.as_ref());
+        let core = &mut self.pump.as_mut().ok_or(Error::Closed)?.core;
+        core.exchange.advance(now, &mut core.rng)?;
+        Ok(core.exchange.send(bytes, &mut core.rng)?)
+    }
+    pub fn renew(&mut self) -> Result<()> {
+        Ok(self.exchange_mut()?.renew()?)
+    }
+    pub fn renewals(&self) -> Result<u64> {
+        Ok(self
+            .pump
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .core
+            .exchange
+            .renewals())
+    }
+    pub fn send_eof(&mut self) -> Result<()> {
+        Ok(self.exchange_mut()?.send_eof()?)
+    }
+    pub fn close(&mut self) -> Result<()> {
+        Ok(self.exchange_mut()?.close_channel()?)
+    }
+    pub fn take_banners(&mut self) -> Result<Vec<(String, String)>> {
+        Ok(self.exchange_mut()?.take_banners())
+    }
+    pub fn ledger(&mut self) -> &mut L {
+        &mut self.ledger
+    }
+
+    /// Earliest required wake while parked. The handshake parks at service acceptance until login.
     pub fn next_deadline(&self) -> Result<Deadline> {
         let pump = self.pump.as_ref().ok_or(Error::Closed)?;
         if self.evidence().is_some() {
@@ -113,6 +190,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<'a, S, R> {
             let mut pump = self.pump.take().ok_or(Error::Closed)?;
             let mut port = Socket {
                 stream: &mut self.stream,
+                ledger: &mut self.ledger,
                 alarm: &mut alarm,
                 cx: Context::from_waker(cx.waker()),
             };
@@ -124,16 +202,17 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<'a, S, R> {
     }
 }
 
-struct Socket<'a, 'cx, S> {
+struct Socket<'a, 'cx, S, L> {
+    ledger: &'a mut L,
     stream: &'a mut S,
     alarm: &'a mut Alarm,
     cx: Context<'cx>,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, '_, S> {
-    fn drive<C: Core<()>>(
+impl<S: AsyncRead + AsyncWrite + Unpin, L: Ledger> Socket<'_, '_, S, L> {
+    fn drive<C: Core<L::Mark>>(
         &mut self,
-        pump: &mut Pump<C, ()>,
+        pump: &mut Pump<C, L::Mark>,
         cx: &mut Context<'_>,
         until: Deadline,
         handshake: bool,
@@ -189,15 +268,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, '_, S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Port<()> for Socket<'_, '_, S> {
+impl<S: AsyncRead + AsyncWrite + Unpin, L: Ledger> Port<L::Mark> for Socket<'_, '_, S, L> {
     fn reading(&self) -> Reading {
         self.alarm.reading()
     }
 
-    fn read(&mut self, waits: &Deadlines, bytes: &mut [u8], _: bool) -> Result<Poll<(usize, ())>> {
+    fn read(
+        &mut self,
+        waits: &Deadlines,
+        bytes: &mut [u8],
+        _: bool,
+    ) -> Result<Poll<(usize, L::Mark)>> {
         let mut buf = ReadBuf::new(bytes);
         let read = self.attempt(waits, |s, cx| s.poll_read(cx, &mut buf))?;
-        Ok(read.map(|()| (buf.filled().len(), ())))
+        Ok(read.map(|()| (buf.filled().len(), self.ledger.arrival())))
     }
 
     fn write(
@@ -207,12 +291,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Port<()> for Socket<'_, '_, S> {
         possible: usize,
         _: bool,
     ) -> Result<Poll<usize>> {
-        debug_assert_eq!(possible, 0);
+        self.ledger.offer(possible);
         self.attempt(waits, |s, cx| s.poll_write(cx, bytes))
     }
 
+    fn packet(&mut self) {
+        self.ledger.packet();
+    }
     fn settled(&mut self, confirmed: usize) {
-        debug_assert_eq!(confirmed, 0);
+        self.ledger.settle(confirmed);
     }
 
     fn flush(&mut self, waits: &Deadlines, _: bool) -> Result<Poll<()>> {

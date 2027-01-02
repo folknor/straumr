@@ -23,7 +23,7 @@ fn feed(x: &mut Exchange<'_>, peer: &mut Direction, payload: &[u8]) -> Result<()
     let wire = peer.seal(payload, &mut rng)?;
     for piece in wire.chunks(3) {
         assert_eq!(
-            x.input(&Marked::new(piece, ()).unwrap(), &mut rng)?,
+            x.input_marked(&Marked::new(piece, ()).unwrap(), x.read_mark(), &mut rng)?,
             piece.len()
         );
     }
@@ -338,4 +338,239 @@ fn disconnect_destroys_pending_output_and_replies() {
     );
     assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
     assert!(x.output.is_none());
+}
+
+// All three directions of progress matter here. The old receive key is
+// still usable after our offer, and the send gate reopens before peer NEWKEYS.
+fn cross(x: &mut Exchange<'_>, tx: &mut Direction, rx: &mut Direction, traffic: &[&[u8]]) {
+    let round = x.renewals().to_be_bytes();
+    x.renew().unwrap();
+    let ours = take(x, rx);
+    assert_eq!(ours[0], 20);
+    for msg in traffic {
+        feed(x, tx, msg).unwrap();
+    }
+    assert!(x.output.is_none());
+    let offer = proposal(LISTS, false);
+    let wire = tx.seal(&offer, &mut drbg(b"pad", &round)).unwrap();
+    x.input(
+        &Marked::new(&wire, ()).unwrap(),
+        &mut drbg(b"cross", &round),
+    )
+    .unwrap();
+    let init = take(x, rx);
+    let hybrid = hybrid::Hybrid::start(&mut drbg(b"cross", &round)).unwrap();
+    assert_eq!(init, hybrid.init().unwrap());
+    let prefix = hybrid::transcript([identification::CLIENT, &x.server, &ours, &offer]).unwrap();
+    let next = hybrid
+        .finish(prefix, key(b"host").blob(), &[9; 1120])
+        .unwrap();
+    let mut reply = vec![31];
+    reply.extend(sign_hash(b"host", b"host", &next.h));
+    feed(x, tx, &reply).unwrap();
+    assert_eq!(take(x, rx), [21]);
+    *rx = Direction::new(Cipher::Aes256, &next, &agreement().h, *b"AC").unwrap();
+    feed(x, tx, &[21]).unwrap();
+    *tx = Direction::new(Cipher::Aes128, &next, &agreement().h, *b"BD").unwrap();
+}
+
+struct SlowKey;
+impl crate::settings::LoginSigner for SlowKey {
+    fn start_sign(
+        &self,
+        r: crate::settings::SignRequest<'_>,
+    ) -> std::result::Result<crate::settings::SignOp, crate::settings::SignError> {
+        assert_eq!(r.server.host, "test");
+        assert_eq!(r.host_key, key(b"host").blob());
+        assert_eq!(r.message[4..36], agreement().h);
+        let mut w = Writer::new(110).map_err(|_| crate::settings::SignError::Failed)?;
+        for n in p384_key(b"user")
+            .sign_natural(r.message)
+            .map_err(|_| crate::settings::SignError::Failed)?
+            .components()
+        {
+            w.positive(&n)
+                .map_err(|_| crate::settings::SignError::Failed)?;
+        }
+        let mut first = true;
+        let mut answer = Some(w.finish());
+        Ok(crate::settings::SignOp::new(std::future::poll_fn(
+            move |cx| {
+                if std::mem::take(&mut first) {
+                    straumr_base::time::repoll(cx.waker());
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(Ok(answer.take().unwrap()))
+                }
+            },
+        )))
+    }
+}
+
+#[test]
+fn signing_login_open_subsystem_data_and_close_cross_renewals() {
+    use crate::{
+        packet::Accepted,
+        settings::{Credential, Login},
+    };
+    use std::task::{Context, Waker};
+    let t = trust(b"host");
+    let mut x = active(&t);
+    let a = agreement();
+    let mut tx = Direction::new(Cipher::Aes128, &a, &a.h, *b"BD").unwrap();
+    let mut rx = Direction::new(Cipher::Aes256, &a, &a.h, *b"AC").unwrap();
+    x.state.sender().unwrap().service = Service::Accepted;
+    x.state.sender().unwrap().keys.algorithms = Some(EC.into());
+    let id = login::Identity::external(key(b"user"), &[Scheme::P384], Box::new(SlowKey)).unwrap();
+    x.login(Login::new("user".into(), vec![Credential::PublicKey(id)]).unwrap())
+        .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut rng = drbg(b"login", b"");
+    let end = x.deadline();
+    assert!(x.poll_session(x.now, &mut cx, &mut rng).unwrap());
+    cross(&mut x, &mut tx, &mut rx, &[b"\x35\0\0\0\x01x\0\0\0\0"]);
+    assert_eq!(x.take_banners(), [("x".into(), String::new())]);
+    assert!(!x.poll_session(x.now, &mut cx, &mut rng).unwrap());
+    assert_eq!(take(&mut x, &mut rx)[0], 50);
+    cross(&mut x, &mut tx, &mut rx, &[b"\x07\0\0\0\0", &[52]]);
+    assert_eq!(take(&mut x, &mut rx)[0], 90);
+    cross(
+        &mut x,
+        &mut tx,
+        &mut rx,
+        &[b"\x5b\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\x80\0"],
+    );
+    assert_eq!(take(&mut x, &mut rx)[0], 98);
+    assert_eq!(x.deadline(), end);
+    cross(
+        &mut x,
+        &mut tx,
+        &mut rx,
+        &[b"\x5d\0\0\0\0\0\0\0\x04", b"\x63\0\0\0\0"],
+    );
+    assert!(x.channel().unwrap().ready());
+    assert_eq!(
+        x.send(b"12345", &mut rng),
+        Ok(Accepted::Queued(4.try_into().unwrap()))
+    );
+    let Turn::Write(w) = x.turn(NonZeroUsize::MAX).unwrap() else {
+        panic!()
+    };
+    let mut bytes = w.wire().to_vec();
+    assert_eq!(w.possible(), 4);
+    assert_eq!(w.settle(bytes.len() - 1), Ok(0));
+    x.renew().unwrap();
+    x.advance(x.now, &mut rng).unwrap();
+    let Turn::Write(w) = x.turn(NonZeroUsize::MAX).unwrap() else {
+        panic!()
+    };
+    assert_eq!(w.wire(), bytes.last_chunk::<1>().unwrap());
+    assert_eq!(w.settle(1), Ok(4));
+    assert_eq!(
+        rx.open(&mut bytes).unwrap(),
+        b"\x5e\0\0\0\x09\0\0\0\x041234"
+    );
+    cross(
+        &mut x,
+        &mut tx,
+        &mut rx,
+        &[b"\x5e\0\0\0\0\0\0\0\x02hi", b"\x50\0\0\0\x01q\x01"],
+    );
+    assert_eq!(x.channel().unwrap().data().unwrap().bytes(), b"hi");
+    x.consume_data(2).unwrap();
+    assert_eq!(take(&mut x, &mut rx), [82]);
+    x.send_eof().unwrap();
+    assert_eq!(take(&mut x, &mut rx), [96, 0, 0, 0, 9]);
+    cross(
+        &mut x,
+        &mut tx,
+        &mut rx,
+        &[&[96, 0, 0, 0, 0], &[97, 0, 0, 0, 0]],
+    );
+    assert_eq!(take(&mut x, &mut rx), [97, 0, 0, 0, 9]);
+    assert!(x.channel().unwrap().finished());
+    assert_eq!(x.renewals(), 6);
+}
+
+#[test]
+fn a_buffered_answer_cannot_overtake_login_open_or_subsystem() {
+    use crate::settings::{Credential, Login};
+    use std::task::{Context, Waker};
+    let t = trust(b"host");
+    let a = agreement();
+    for stage in 0..3 {
+        let mut x = active(&t);
+        let mut tx = Direction::new(Cipher::Aes128, &a, &a.h, *b"BD").unwrap();
+        let mut rx = Direction::new(Cipher::Aes256, &a, &a.h, *b"AC").unwrap();
+        x.state.sender().unwrap().service = Service::Accepted;
+        x.login(Login::new("test".into(), vec![Credential::NoCredentials]).unwrap())
+            .unwrap();
+        let mut rng = drbg(b"early", b"");
+        x.poll_session(x.now, &mut Context::from_waker(Waker::noop()), &mut rng)
+            .unwrap();
+        let answers: [&[u8]; 3] = [
+            &[52],
+            b"\x5b\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\x80\0",
+            &[99, 0, 0, 0, 0],
+        ];
+        for answer in &answers[..stage] {
+            take(&mut x, &mut rx);
+            feed(&mut x, &mut tx, answer).unwrap();
+        }
+        let early = x.read_mark();
+        let packet = tx.seal(answers[stage], &mut rng).unwrap();
+        take(&mut x, &mut rx);
+        x.input_marked(&Marked::new(&packet[..1], ()).unwrap(), early, &mut rng)
+            .unwrap();
+        assert!(
+            x.input_marked(
+                &Marked::new(&packet[1..], ()).unwrap(),
+                x.read_mark(),
+                &mut rng
+            )
+            .is_err()
+        );
+        assert!(matches!(x.state, Client::Closed));
+    }
+}
+
+#[test]
+fn late_extensions_exclude_transport_and_login_expiry_survives_rekey() {
+    use crate::settings::{Credential, Login};
+    use std::task::{Context, Waker};
+    let t = trust(b"host");
+    let a = agreement();
+    for next in [
+        None,
+        Some(2),
+        Some(4),
+        Some(20),
+        Some(51),
+        Some(53),
+        Some(200),
+    ] {
+        let mut x = active(&t);
+        let mut tx = Direction::new(Cipher::Aes128, &a, &a.h, *b"BD").unwrap();
+        let mut rx = Direction::new(Cipher::Aes256, &a, &a.h, *b"AC").unwrap();
+        x.state.sender().unwrap().service = Service::Accepted;
+        x.login(Login::new("name".into(), vec![Credential::NoCredentials]).unwrap())
+            .unwrap();
+        let mut rng = drbg(b"deadline", b"");
+        let end = x.now + limits::LOGIN;
+        x.poll_session(x.now, &mut Context::from_waker(Waker::noop()), &mut rng)
+            .unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 50);
+        if let Some(n) = next {
+            feed(&mut x, &mut tx, &[7, 0, 0, 0, 0]).unwrap();
+            assert_eq!(x.state.action(n), Err(Error::Unexpected));
+            assert_eq!(feed(&mut x, &mut tx, &[n]), Err(Error::Unexpected));
+        } else {
+            x.advance(end - Duration::from_secs(1), &mut rng).unwrap();
+            x.renew().unwrap();
+            assert_eq!(take(&mut x, &mut rx)[0], 20);
+            assert_eq!(x.deadline(), Deadline::At(end));
+            assert_eq!(x.advance(end, &mut rng), Err(Error::Timeout));
+        }
+        assert!(matches!(x.state, Client::Closed));
+    }
 }

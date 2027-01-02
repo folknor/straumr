@@ -116,6 +116,10 @@ pub struct Offer<'p> {
 }
 
 impl Offer<'_> {
+    /// Whether the entire offer would finish this packet (including control packets).
+    pub fn finishes(&self) -> bool {
+        self.offset + self.len == self.packet.wire.len()
+    }
     pub fn wire(&self) -> &[u8] {
         &self.packet.wire[self.offset..][..self.len]
     }
@@ -142,6 +146,24 @@ impl Offer<'_> {
         self.packet.offset = Some(self.offset + count);
         Ok(self.completed(count))
     }
+}
+
+/// Driver callbacks. Publish before every offer, including retries.
+/// Pending settles zero. An error or unwind without settlement means
+/// unknown delivery. Keep the published bound until the caller records loss.
+pub trait Ledger {
+    type Mark: Clone;
+    /// One identification or packet completed in either direction.
+    fn packet(&mut self) {}
+    fn arrival(&mut self) -> Self::Mark;
+    fn offer(&mut self, possible: usize);
+    fn settle(&mut self, complete: usize);
+}
+impl Ledger for () {
+    type Mark = ();
+    fn arrival(&mut self) {}
+    fn offer(&mut self, _: usize) {}
+    fn settle(&mut self, _: usize) {}
 }
 
 #[cfg(test)]

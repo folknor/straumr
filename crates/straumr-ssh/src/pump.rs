@@ -58,48 +58,86 @@ pub(crate) trait Core<M: Clone> {
     /// Whether input can also be consumed while output or its flush is pending.
     fn duplex(&self) -> bool;
     fn work(&mut self) -> Result<Work<'_>>;
+    fn read_started(&mut self) {}
+    fn boundary(&self) -> bool {
+        false
+    }
     fn input(&mut self, read: &Marked<'_, M>) -> Result<usize>;
     fn input_ended(&mut self) -> Result<()>;
 }
 
-pub(crate) struct Initial<'a, R> {
-    pub exchange: Exchange<'a>,
+pub(crate) struct Session<'a, R, M> {
+    pub exchange: Exchange<'a, M>,
+    pub read: exchange::ReadState,
+    pub retry: Deadline,
+    pub blocking: bool,
     pub rng: R,
     pub connection: Deadline,
 }
 
-impl<R: CryptoRng> Core<()> for Initial<'_, R> {
-    fn advance(&mut self, now: Reading, _: &mut Context<'_>) -> Result<()> {
-        self.exchange.advance(now, &mut self.rng)?;
+impl<R: CryptoRng, M: Clone> Core<M> for Session<'_, R, M> {
+    fn advance(&mut self, now: Reading, cx: &mut Context<'_>) -> Result<()> {
         if self.connection.passed(now).ok_or(WaitError::ForeignClock)? {
             return Err(Error::ConnectionTimeout);
+        }
+        let signing = self.exchange.poll_session(now, cx, &mut self.rng)?;
+        self.retry = if signing && self.blocking {
+            Deadline::after(now, limits::SIGNER_RETRY)
+        } else {
+            Deadline::Never
+        };
+        if self
+            .exchange
+            .channel()
+            .is_some_and(crate::channel::Channel::ready)
+        {
+            self.connection = Deadline::Never;
         }
         Ok(())
     }
     fn deadlines(&self) -> Deadlines {
         Deadlines {
             phase: self.exchange.deadline(),
+            signer: self.retry,
             connection: self.connection,
             ..Deadlines::default()
         }
     }
     fn duplex(&self) -> bool {
-        self.exchange.duplex()
+        !self.exchange.stalled() && self.exchange.duplex()
     }
     fn work(&mut self) -> Result<Work<'_>> {
+        if self.exchange.stalled() {
+            if self
+                .exchange
+                .channel()
+                .is_some_and(|c| c.refused() && c.sent_close())
+            {
+                return Err(exchange::Error::SubsystemRefused.into());
+            }
+            return Ok(Work::Ready);
+        }
         Ok(match self.exchange.turn(NonZeroUsize::MAX)? {
             Turn::Accepted(_) => Work::Ready,
             Turn::Input => Work::Input,
             Turn::Write(offer) => Work::Output(offer),
         })
     }
-    fn input(&mut self, read: &Marked<'_, ()>) -> Result<usize> {
-        Ok(self.exchange.input(read, &mut self.rng)?)
+    fn boundary(&self) -> bool {
+        self.exchange.at_boundary()
+    }
+    fn read_started(&mut self) {
+        self.read = self.exchange.read_mark();
+    }
+    fn input(&mut self, read: &Marked<'_, M>) -> Result<usize> {
+        Ok(self.exchange.input_marked(read, self.read, &mut self.rng)?)
     }
     fn input_ended(&mut self) -> Result<()> {
         Ok(self.exchange.input_ended()?)
     }
 }
+
+pub(crate) type Connection<'a, R, M> = Option<Pump<Session<'a, R, M>, M>>;
 
 pub(crate) trait Port<M> {
     fn reading(&self) -> Reading;
@@ -117,6 +155,7 @@ pub(crate) trait Port<M> {
         probe: bool,
     ) -> Result<Poll<usize>>;
     fn settled(&mut self, confirmed: usize);
+    fn packet(&mut self) {}
     fn flush(&mut self, waits: &Deadlines, probe: bool) -> Result<Poll<()>>;
 }
 
@@ -148,17 +187,24 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
         }
     }
 
+    pub fn flushed(&self) -> bool {
+        !self.flush
+    }
+
     pub fn next(&self, now: Reading) -> Result<Deadline> {
         Ok(self.core.deadlines().next(now)?)
     }
 
-    fn consume(&mut self) -> Result<()> {
+    fn consume(&mut self, port: &mut impl Port<M>) -> Result<()> {
         if let Some((range, mark)) = &mut self.pending {
             let read =
                 Marked::new(&self.bytes[range.clone()], mark.clone()).ok_or(Error::Closed)?;
             let used = self.core.input(&read)?;
             if used == 0 || used > range.len() {
                 return Err(Error::Closed);
+            }
+            if self.core.boundary() {
+                port.packet();
             }
             range.start += used;
             if range.start == range.end {
@@ -201,7 +247,7 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
         // for input at the expense of output.
         if duplex && self.prefer_read {
             if buffered {
-                self.consume()?;
+                self.consume(port)?;
                 return Ok(moved);
             }
             if self.read(port, &waits, true)?.is_ready() {
@@ -219,7 +265,7 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
             match self.core.work()? {
                 Work::Ready => return Ok(Poll::Ready(Progress::Ready)),
                 Work::Input if buffered => {
-                    self.consume()?;
+                    self.consume(port)?;
                     return Ok(moved);
                 }
                 Work::Input => return self.read(port, &waits, false),
@@ -239,6 +285,9 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
                             return Err(io::Error::from(io::ErrorKind::WriteZero).into());
                         }
                         self.flush = n == len;
+                        if self.flush {
+                            port.packet();
+                        }
                         self.prefer_read = true;
                         return Ok(moved);
                     }
@@ -249,7 +298,7 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
             return self.read(port, &waits, true);
         }
         if duplex {
-            self.consume()?;
+            self.consume(port)?;
             return Ok(moved);
         }
         Ok(Poll::Pending)
@@ -270,6 +319,7 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
                 if n == 0 {
                     self.eof = true;
                 } else {
+                    self.core.read_started();
                     self.pending = Some((0..n, mark));
                 }
                 self.prefer_read = true;

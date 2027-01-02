@@ -16,7 +16,7 @@ use straumr_test_wire::replay::{Inputs, Replay};
 pub struct Fixture {
     pub entropy: FixtureDrbg<Sha256>,
     pub signer: Signer,
-    clock: Arc<HandClock>,
+    pub clock: Arc<HandClock>,
 }
 pub struct Signer {
     key: EcdsaPrivateKey,
@@ -28,7 +28,12 @@ pub fn inputs(case: &str) -> Inputs<'_> {
         case,
         entropy: "HMAC-DRBG SHA256 seed=straumr-ssh-v1 nonce=wire",
         clock: "unix=1800000000 +1ms per completed identification or packet, either direction",
-        signer: "p384_key(straumr-ssh-v1) RFC6979 SHA384",
+        signer: match case {
+            "ssh.openssh.session256" => "straumr-ssh testdata rsa, PKCS1v15 SHA512",
+            "ssh.openssh.refusal" => "none, invalid-test-user password fixture",
+            "ssh.encrypted_key" => "straumr-ssh testdata protected, P384",
+            _ => "p384_key(straumr-ssh-v1) RFC6979 SHA384",
+        },
     }
 }
 pub fn capture<'a>(
@@ -41,7 +46,7 @@ pub fn capture<'a>(
 pub fn replay<'a>(case: &str, bytes: &'a [u8]) -> io::Result<(Fixture, Replay<'a>)> {
     Ok((fixture(), Replay::open(bytes, inputs(case))?))
 }
-fn fixture() -> Fixture {
+pub fn fixture() -> Fixture {
     let seed = b"straumr-ssh-v1";
     let key = p384_key(seed);
     let mut w = Writer::new(140).unwrap();

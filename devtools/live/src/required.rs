@@ -91,6 +91,11 @@ pub const CASES: &[&str] = &[
     "ssh.openssh.aes128-gcm",
     "ssh.openssh.aes256-gcm",
     "ssh.openssh.p384",
+    "ssh.openssh.session256",
+    "ssh.openssh.large",
+    "ssh.openssh.refusal",
+    "ssh.openssh.no_hybrid",
+    "ssh.openssh.no_sftp",
     "ssh.go.aes128-gcm",
     "ssh.go.aes256-gcm",
 ];
