@@ -202,6 +202,34 @@ const OPERATIONAL: &[(&str, isize)] = &[
     ("errSecMissingEntitlement", -34_018),
 ];
 
+// Security.framework's SecPolicyChecks.list maps several different checks
+// to the same OSStatus. Preserve the primary code without inferring a
+// particular certificate, constraint or hostname exception from it.
+const POLICY_REFUSALS: &[EvaluationCode] = &[
+    EvaluationCode(-67603), // errSecUnknownCriticalExtensionFlag
+    EvaluationCode(-67604), // errSecNoBasicConstraints
+    EvaluationCode(-67605), // errSecNoBasicConstraintsCA
+    EvaluationCode(-67608), // errSecInvalidKeyUsageForPolicy
+    EvaluationCode(-67609), // errSecInvalidExtendedKeyUsage
+    EvaluationCode(-67610), // errSecInvalidIDLinkage
+    EvaluationCode(-67611), // errSecPathLengthConstraintExceeded
+    EvaluationCode(-67612), // errSecInvalidRoot
+    EvaluationCode(-67618), // errSecUnknownCertExtension
+    EvaluationCode(-67654), // errSecTrustSettingDeny
+    EvaluationCode(-67655), // errSecInvalidSubjectName
+    EvaluationCode(-67689), // errSecInvalidName
+    EvaluationCode(-67735), // errSecUnsupportedKeySize
+    EvaluationCode(-67811), // errSecPublicKeyInconsistent
+    EvaluationCode(-67815), // errSecInvalidDigestAlgorithm
+    EvaluationCode(-67835), // errSecInvalidPolicyIdentifiers
+    EvaluationCode(-67880), // errSecMissingRequiredExtension
+    EvaluationCode(-67899), // errSecCertificatePolicyNotAllowed
+    EvaluationCode(-67900), // errSecCertificateNameNotAllowed
+    EvaluationCode(-67901), // errSecCertificateValidityPeriodTooLong
+    EvaluationCode(-67902), // errSecCertificateIsCA
+    EvaluationCode(-67903), // errSecCertificateDuplicateExtension
+];
+
 /// What `SecTrustEvaluateWithError` said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::system) enum Evaluation {
@@ -246,16 +274,17 @@ pub(in crate::system) fn verdict(
         Evaluation::Not(None) => return Err(unavailable(None)),
         Evaluation::Not(Some(code)) => {
             if OPERATIONAL.iter().any(|(_, value)| *value == code)
-                || !matches!(
-                    EvaluationCode(code),
-                    CERTIFICATE_EXPIRED
-                        | CERTIFICATE_NOT_VALID_YET
-                        | CERTIFICATE_REVOKED
-                        | NOT_TRUSTED
-                        | CREATE_CHAIN_FAILED
-                        | HOST_NAME_MISMATCH
-                        | INTERNAL_ERROR
-                )
+                || !(POLICY_REFUSALS.contains(&EvaluationCode(code))
+                    || matches!(
+                        EvaluationCode(code),
+                        CERTIFICATE_EXPIRED
+                            | CERTIFICATE_NOT_VALID_YET
+                            | CERTIFICATE_REVOKED
+                            | NOT_TRUSTED
+                            | CREATE_CHAIN_FAILED
+                            | HOST_NAME_MISMATCH
+                            | INTERNAL_ERROR
+                    ))
             {
                 return Err(unavailable(Some(crate::PlatformCode::MacEvaluation(code))));
             }
@@ -667,6 +696,35 @@ mod tests {
         // This one can stand for any fault of a path.
         let said = last_word(Evaluation::Not(Some(-67671)), true);
         assert!(matches!(said, Err(VerifierError::Refused(_))));
+    }
+
+    #[test]
+    fn policy_failures_are_refusals_even_with_a_hostname_exemption() {
+        // EKU, path length, name and policy constraints, maximum validity.
+        for code in [-67609, -67611, -67689, -67835, -67901] {
+            let result = verdict(
+                Judgement::begin(),
+                Evaluation::Not(Some(code)),
+                true,
+                || panic!("policy failure cannot be excepted"),
+                || panic!("policy failure is not an unknown anchor"),
+            );
+            let platform = crate::PlatformCode::MacEvaluation(code);
+            let Err(VerifierError::Refused(error)) = result else {
+                panic!("{code}: {result:?}");
+            };
+            assert_eq!(error.platform_code(), Some(platform));
+            assert_eq!(
+                error.reason(),
+                &CertificateReason::Verifier {
+                    code: Some(platform)
+                }
+            );
+            assert!(matches!(
+                last_word(Evaluation::OtherDomain(code), false),
+                Err(VerifierError::Unavailable(_))
+            ));
+        }
     }
 
     fn last_word(said: Evaluation, anchor_untrusted: bool) -> Result<(), VerifierError> {
