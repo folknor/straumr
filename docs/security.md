@@ -65,7 +65,7 @@ limits.
   SOCKS4/4a/5/5h, TLS to `https` proxies, Basic/Digest/NTLM/SSPI proxy
   authentication, and PAC evaluation (native on Windows/macOS, opt-in portable interpreter
   elsewhere).
-- **`straumr-sftp`:** SFTP version 3 client. `over_ssh` authenticates the named
+- **`straumr-ssh` and `straumr-sftp`** provide one authenticated SSH subsystem and an SFTP version 3 client. `over_ssh` authenticates the named
   server through `straumr-ssh` on a caller-connected stream.
 - **`straumr-host`** owns timers, waits, socket options, DNS, thread creation and child supervision.
 - **`straumr-diagnostics`** provides opt-in structured event reporting. Diagnostic events carry typed fields
@@ -162,9 +162,132 @@ limits.
   with an empty table. The table excludes custom `Proxy-Authorization`
   headers and SOCKS4/4a usernames. Proxy credentials are never forwarded
   to the origin or printed in errors or `Debug`.
-- **SFTP (`straumr-sftp`):** Supply a frozen trust store and explicit credentials.
-  Bare known_hosts entries apply only to port 22. Scope pins and revocations
-  to each intended endpoint. Unknown keys are refused.
+- **SSH and SFTP** require a frozen trust store and explicit login plan.
+  [Opening an SFTP connection](../crates/straumr-sftp/README.md#connecting)
+  shows both file import and a direct pin.
+
+### SSH host identity
+
+The application connects the transport, including any tunnel, and supplies
+the intended server separately. SSH reads no default files, configuration,
+agent or credentials, runs no command and asks no questions. The server
+name is an ASCII name folded to lowercase or a canonical IP literal.
+Outer brackets on the supplied host are removed. The lookup token is
+`name` for port 22 and `[name]:port` otherwise. **Another port never
+falls back to the bare name**, including for revocations. List each port
+or revoke a key everywhere with `Scope::any()`.
+
+`known_hosts` supports comma-separated patterns, `*`, `?`, line-local
+negation and hashed names. Globs match the complete token, so `*` can
+cover all ports while `[*]:22` covers only port 22. HMAC-SHA1 is used
+only to match hashed names. Import consumes the store on failure because
+a skipped line could have revoked an earlier grant. Check the line and
+reason in `ImportError`. The cumulative limits include skipped lines
+(8 MiB, 65,536 lines, 65,536 patterns). Inspect `HostStore::records`
+for the disposition and source of each entry.
+
+An unsupported plain key, certificate or `@cert-authority` grants
+nothing. An unknown ordinary key still needs valid Base64 and a matching
+embedded type. An unknown revoked type fails the import. Revocation
+of a recognized certificate covers its subject key. Matching revocations
+win across files, encodings and signature algorithms. Without a usable
+pin SSH fails before sending identification. Only compatible host
+schemes are offered. A match in the store proves no possession by itself.
+The exchange also verifies the signature before releasing evidence of the
+key, canonical SHA-256 fingerprint and matching entry. Login belongs to
+that connection alone. Renewal requires a fresh proof with the same key.
+Server key announcements never update the snapshot. Apply a new trust
+policy by reconnecting.
+
+### SSH transport and login
+
+The client implements a narrower suite than RFC 4253 requires. There is
+no switch to accept a server missing either strict key exchange
+(`kex-strict-s-v00@openssh.com`) or `mlkem768x25519-sha256`. The hybrid
+protects the key exchange. Authentication remains classical. Both host
+and login keys are plain ECDSA P-384 or RSA (3072-16384 bits). Preference
+is P-384, RSA with SHA-512, then RSA with SHA-256. No Ed25519, P-256,
+SHA-1 signatures, composite signatures or host certificates. The key blob
+for both RSA schemes uses `ssh-rsa`. Each direction independently selects
+OpenSSH AES-128-GCM then AES-256-GCM, without compression or a separate MAC.
+
+- The client identifies itself as `SSH-2.0-straumr`. It accepts 2.0 and
+  compatibility version 1.99, including LF alone for 1.99. Limits include
+  terminators. The identification fits 255 bytes and the preceding text
+  fits 1,023 lines of up to 8 KiB each, 64 KiB in total.
+- The first binary packet must be KEXINIT or a disconnect. Strict ordering
+  excludes even DEBUG and IGNORE during initial exchange. A wrong guess
+  costs one discarded packet. The hybrid concatenates ML-KEM then X25519
+  (1,216 bytes out, 1,120 back), rejects an all-zero curve result and
+  encodes the SHA-256 digest of the two secrets in that order as an SSH
+  string for the transcript and derivation. The first exchange hash
+  remains the session identifier.
+- GCM authenticates the clear length and protects a body aligned to 16
+  bytes with a 16-byte tag. Each direction switches separately at NEWKEYS,
+  resetting its packet sequence and byte count. Its invocation counter
+  starts at the low 64 bits of the IV. Renewal starts at 1 GiB in either
+  direction, one hour or the reserve of 64 counter increments. Exhaustion
+  ends the connection. Each service direction pauses between its KEXINIT
+  and NEWKEYS. A sealed packet never changes during a crossing renewal.
+- The initial offer includes `ext-info-c`. EXT_INFO may follow the first
+  NEWKEYS or immediately precede login success. The later list replaces
+  the earlier one. Unknown message numbers outside strict initial exchange
+  receive UNIMPLEMENTED with the packet sequence. Known messages in the
+  wrong state end the connection. Login-specific numbers depend on the
+  pending attempt.
+- The application prepares one UTF-8 user and one to six ordered credentials.
+  After a refusal the latest method list filters remaining attempts.
+  A key credited as a partial success is skipped. `NoCredentials` expressly
+  requests the unadvertised method `none`. A successful reply must follow a
+  sent request. The client cannot tell whether the server actually checked
+  a submitted credential. Password changes and keyboard-interactive login
+  are unsupported. Banners, stderr and peer diagnostics are untrusted.
+- The client signs directly. Without `server-sig-algs` it tries RSA only
+  with SHA-512. An external signer receives the verified destination,
+  scheme and full signing input. One operation belongs to one attempt,
+  continues across renewals and is dropped on termination. The client
+  checks the result before sending. Signer failure ends login.
+
+### SSH progress and SFTP delivery
+
+Neither driver works in the background. Nothing progresses while a
+blocking application makes no call. Advance the same clock across both
+protocols. A parked exchange can expire. An overdue renewal begins before
+new application output on resumption. The blocking transport must honor
+its bounded I/O contract. A signer must progress independently of a blocked
+caller. Blocking retries pending signatures within 10 ms, while Tokio
+uses the registered waker. The SSH handshake, login through subsystem
+acceptance and each renewal have separate caps of 30, 60 and 30 seconds.
+An earlier application deadline wins. The SFTP connection budget starts
+at connected handoff and covers VERSION and any initial limits query. Renewal and diagnostic
+traffic do not count as SFTP progress.
+
+One session channel requests only `sftp`, even at zero initial credit.
+Data waits for acceptance and credit. The 2 MiB receive window covers
+data and stderr together. Return credit once for consumed bytes. Channel
+data packets are limited to 32 KiB, SSH packet length to 256 KiB, queued
+control replies to 32 and 64 KiB together, banners to 16 KiB total and
+the retained stderr tail to 16 KiB. Control replies can move without
+channel credit. The client refuses extra channels and unsupported requests
+in order, replying only when requested and suppressing channel replies
+after sending close. Half-closes, exit evidence, both closes and the final
+flush are separate observations.
+
+The [SSH drivers](../crates/straumr-ssh/README.md#driving-the-connection)
+and the SFTP adapter share the following rules.
+
+- Before a write the packet ledger records how many channel bytes could
+  arrive if the offer includes the end of the tag. Even a write that
+  never returns may have delivered those bytes. Only a count through the
+  tag settles them. Known non-delivery settles zero. Unknown delivery,
+  including unwind, ends the offer permanently. Short writes retain the
+  exact suffix. Control packets settle no SFTP bytes.
+- Capture the read mark at the raw read. The first wire byte determines
+  the packet mark through buffering, decryption and partial consumption.
+  A fragmented SFTP reply is judged by its own first byte. A later write
+  cannot legitimize an early reply. Drain buffered replies before reporting
+  failure. Transport truncation differs from channel EOF, and EOF within
+  an SFTP frame cannot complete the frame.
 
 ### HTTP/2 negotiation and limits
 See the [HTTP/2 engine defaults](timeouts-and-errors.md#straumr-http-core) for the limits shared by both roles.
@@ -344,8 +467,7 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   [test-environment.md](test-environment.md)).
 - **Interop suites:** automated tests against external peers -- OpenSSL 3.6+
   (including hybrid key exchange, EMS, client certificates, and whole-chain
-  OCSP stapling), `curl`, Node.js, `gzip`, `zstd`, manual OpenSSH runs (sshd
-  with `internal-sftp`), and the Autobahn WebSocket test suite (both in-tree derived
+  OCSP stapling), `curl`, Node.js, `gzip`, `zstd`, manual SSH runs with OpenSSH and Go, and the Autobahn WebSocket test suite (both in-tree derived
   cases and an external runner against pinned upstream cases).
 - **Property-based tests:** `proptest` suites in `straumr-http-core` (including
   differential checks against an independent reference HTTP/1.1 parser and
@@ -357,7 +479,7 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   scripted server that has X25519 or P-256 alone among them, TLS streams, one TLS within another
   and waits for a signer, ML-DSA, P-384+ML-KEM-1024
   shares, HTTP/1.1, HPACK, HTTP/2, a whole server connection, the forms, queries, JSON, cookies,
-  conditions, ranges and forwarding fields it reads, SFTP, proxy
+  conditions, ranges and forwarding fields it reads, SSH, SFTP, proxy
   replies/URLs/bypass, NTLM challenges, PAC answers, the bodies that the HTTP client decodes, and the gzip
   encoder of replies, whose output `zlib-rs` has to decode) and
   `devtools/fuzz-ws` (WebSocket framing, handshakes, drivers, and differential
@@ -411,7 +533,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 `#[allow(unsafe_code)]` or `#[expect(unsafe_code, ...)]` exceptions.
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-diagnostics`, `straumr-http-core`,
-  `straumr-dial`, `straumr-http`, `straumr-ws`, `straumr-sftp`.
+  `straumr-dial`, `straumr-http`, `straumr-ws`, `straumr-ssh`, `straumr-sftp`.
 - **`straumr-host` (`#![deny(unsafe_code)]`):** registration of a Linux
   process descriptor with Tokio (`src/process/watch.rs`) and Windows
   `PeekNamedPipe` on child stderr (`src/process/windows_pipe.rs`). It also uses Unix `getaddrinfo` and
@@ -485,7 +607,8 @@ shortens the time in which a core dump, swap or a bug that reads freed memory ca
 - **Basic logins at the server (`straumr-server`):** the user and the password that `headers::basic`
   decodes, in the one allocation that it makes for them, also if it refuses the login. The head of the
   request keeps the same login in Base64, and what you copy out of `Basic::expose` is yours.
-- **SFTP (`straumr-sftp`):** owned SSH passwords and key passphrases.
+- **SSH (`straumr-ssh`)** wipes owned passwords, passphrases, decoded private key material,
+  signature answers and plaintext login packets.
 
 These stay as they are:
 
@@ -507,7 +630,14 @@ These stay as they are:
 
 ## Known trade-offs
 
-- **SFTP password and passphrase handling (`straumr-sftp`):** the application owns the original secret and key file bytes. SSH wipes its owned copies.
+- **SSH private key files** may contain one armored OpenSSH P-384 or two-prime
+  RSA key, plain or bcrypt with AES-256-CTR. Limits are 256 KiB, 256 rounds
+  and 64 salt bytes. CTR does not authenticate the file. Protect it against
+  replacement and wipe the original bytes and any copies made by your signer.
+  A wrong passphrase and corrupt protected contents give the same error.
+  **Opening a protected file can be observed through the machine's cache.**
+  bcrypt uses secret-dependent table lookups. If local observers are a
+  concern, keep the key on an isolated signer and use `Identity::external`.
 - **PAC scripts and WPAD (`straumr-proxy`):** on Windows and macOS, system PAC
   scripts are evaluated by WinHTTP and CFNetwork, on macOS also every script given
   as text. Elsewhere, and for a text on Windows, enabling the `pac`

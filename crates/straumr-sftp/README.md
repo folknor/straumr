@@ -15,11 +15,29 @@ The Tokio driver takes an asynchronous stream. On close or failure,
 
 ## Connecting
 
-The application owns dialing, routing and reading credentials. Freeze a HostStore
-with trusted pins or imported known_hosts bytes. Supply a nonempty login plan.
-The example uses an unencrypted OpenSSH private key. Pass a Passphrase to
-key_file::decode for encrypted keys. Protect the original key file and wipe
-any other copies. No driver consults SSH configuration, agents or default files.
+Add `straumr-sftp`, `straumr-ssh`, `straumr-base` and `straumr-host` at
+the same version. Ask the administrator for the server's host public key,
+verify it independently and have your **login** public key authorized
+for your account. No driver reads SSH configuration, default files or agents.
+
+The suite is narrower than RFC 4253 requires. A server needs OpenSSH
+strict key exchange, the `mlkem768x25519-sha256` hybrid, OpenSSH AES-GCM
+(128 or 256 bits) and no compression. Both host and user keys can be
+ECDSA P-384 or RSA (3072-16384 bits with SHA-2 signatures). Servers with
+only Ed25519, P-256 or host certificates are refused.
+
+For port 22 a trusted `known_hosts` line has the form
+`files.example.org ssh-rsa BASE64_KEY`. For port 2222 use
+`[files.example.org]:2222 ssh-rsa BASE64_KEY` and set `server.port` to
+2222. Another port never falls back to the bare name. Repeat any
+`@revoked` entries for the intended ports. For P-384 use the key type
+`ecdsa-sha2-nistp384`.
+
+The example uploads a local file using a plain OpenSSH private key.
+From the checkout run
+`brokkr run --debug sftp_upload -- HOST USER KNOWN_HOSTS KEY LOCAL REMOTE`
+with the names and paths substituted. Choose a remote destination you
+are willing to overwrite.
 
 ```rust,no_run
 use straumr_sftp::{LocalPath, RemotePath, SessionOptions, Sftp, UploadCheckpoint, UploadOptions};
@@ -43,13 +61,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let trust = HostStore::new()
         .import_known_hosts(&std::fs::read(known_hosts)?)
-        .map_err(|_| "invalid known_hosts")?
+        .map_err(|e| format!("invalid known_hosts line {} ({:?})", e.line, e.reason))?
         .freeze()
-        .map_err(|_| "invalid host trust")?;
+        .map_err(|e| format!("host trust failed ({e:?})"))?;
     let bytes = straumr_base::wipe::Zeroizing::new(std::fs::read(key)?);
-    let identity =
-        Identity::local(key_file::decode(&bytes, None).map_err(|_| "invalid or encrypted key")?)
-            .map_err(|_| "invalid identity")?;
+    let private = key_file::decode(&bytes, None)?;
+    drop(bytes);
+    let identity = Identity::local(private).map_err(|_| "invalid identity")?;
     let login = Login::new(user.clone(), vec![Credential::PublicKey(identity)])
         .map_err(|_| "invalid user")?;
     let stream = std::net::TcpStream::connect((host.as_str(), server.port.get()))?;
@@ -75,9 +93,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Enable the tokio feature to use tokio::Sftp. Pass an AsyncRead + AsyncWrite
-stream to over_ssh and await each operation. The application drives the
-connection through calls. Dropping the client closes its transport.
+### Direct pin and password
+
+Instead of reading files, build the settings from a verified binary SSH
+public key blob (the decoded Base64 field) and a password you obtain locally.
+Pass the result as the second argument to `over_ssh` above.
+
+```rust
+use straumr_base::wipe::Zeroizing;
+use straumr_ssh::{
+    login::Identity, settings::{Credential, Login, Password, Server, Settings},
+    trust::{HostStore, HostTrust, PublicKey, Scope},
+};
+
+fn settings(server: Server, blob: &[u8], user: String, secret: Zeroizing<String>)
+    -> Result<Settings<HostTrust, Identity>, String>
+{
+    let mut store = HostStore::new();
+    let scope = Scope::exact(&server).map_err(|e| format!("{e:?}"))?;
+    let key = PublicKey::parse(blob).map_err(|e| format!("{e:?}"))?;
+    store.pin(scope, key).map_err(|e| format!("{e:?}"))?;
+    let trust = store.freeze().map_err(|e| format!("{e:?}"))?;
+    let login = Login::new(user, vec![Credential::Password(Password(secret))])
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(Settings { server, trust, login })
+}
+```
+
+Use one nonempty user and one to six ordered credentials. SSH sends your
+UTF-8 user and password verbatim. Add `Credential::NoCredentials` only for
+a server you allow to grant login by the SSH method `none`.
+
+Nothing progresses while a blocking application makes no call. Budget
+dialing separately. The connection timeout covers handoff through the
+SFTP version reply and any initial limits query. Enable `tokio` to pass an asynchronous stream to
+`tokio::Sftp::over_ssh` and await each operation. Neither driver runs a
+background task. Call `close` to observe shutdown before dropping the client.
+
+### If you cannot connect
+
+For an opening failure inspect `failure.subsystem` and its `error`. The
+SSH driver's `Protocol` variant gives the reason.
+
+| Failure | What to check |
+|---|---|
+| Invalid import | Correct the indicated line and import the whole file again. Skipping it may omit a revocation. |
+| `PassphraseRequired` or `WrongPassphraseOrCorruptKey` | Supply `Some(Passphrase(Zeroizing::new(bytes)))` to `key_file::decode` and check both passphrase and file. For unsupported formats or cost limits use one armored OpenSSH P-384 or two-prime RSA key up to 256 KiB, plain or bcrypt with AES-256-CTR (at most 256 rounds, 64 salt bytes). |
+| `HostKey` with `Unknown`, `Unsupported` or `NoHostScheme` | Check the intended port and name, the imported records and the server's enabled plain keys. Verify a compatible key independently. |
+| `HostKey` with revocation, mismatch, changed key or invalid signature | Stop and confirm the route and any rotation with the administrator. A matching revocation overrides pins. |
+| `Connect` with `MissingStrict`, `NoMethod`, `NoCipher` or `Compression` | Ask the administrator to enable the suite above. There is no fallback. |
+| `Authentication` | For `Refused` inspect completed factors, the last attempt and `methods()`. Check authorization and any additional factor. Keyboard-interactive is unavailable. Change expired passwords separately. For signer errors check the signer and its public key. |
+| `OpenFailed` or `SubsystemRefused` | Check the account's session permissions and the server's SFTP subsystem configuration. |
+| Timeout or disconnect | Check budgets, connection activity and server logs. Before reconnecting, account for unconfirmed changes as described below. |
+
+Protect the original key bytes against disclosure and replacement. Someone
+monitoring this machine's cache can observe secret-dependent accesses during
+bcrypt decoding. Use `Identity::external` for an isolated signer if needed.
+See [straumr-ssh](https://docs.rs/straumr-ssh) for the full opening sequence.
 
 ## Remote files and transfers
 

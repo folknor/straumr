@@ -30,6 +30,8 @@ pub fn inputs(case: &str) -> Inputs<'_> {
         clock: "unix=1800000000 +1ms per completed identification or packet, either direction",
         signer: match case {
             "ssh.openssh.session256" => "straumr-ssh testdata rsa, PKCS1v15 SHA512",
+            "ssh.go.aes128-gcm" => "password fixture",
+            "ssh.go.aes256-gcm" => "none",
             "ssh.openssh.refusal" => "none, invalid-test-user password fixture",
             "ssh.encrypted_key" => "straumr-ssh testdata protected, P384",
             _ => "p384_key(straumr-ssh-v1) RFC6979 SHA384",

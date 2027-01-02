@@ -12,8 +12,10 @@ use straumr_ssh::{
 };
 
 fn profile(id: &'static str) -> Case {
-    if id == "ssh.openssh.session256" {
+    if matches!(id, "ssh.openssh.session256" | "ssh.go.aes256-gcm") {
         Case(id, Scheme::P384, Cipher::Aes256)
+    } else if id == "ssh.go.aes128-gcm" {
+        Case(id, Scheme::P384, Cipher::Aes128)
     } else {
         Case(id, Scheme::RsaSha512, Cipher::Aes128)
     }
@@ -28,6 +30,10 @@ fn plan(case: Case, user: &str) -> io::Result<Login<Identity>> {
     )
     .map_err(failed)?;
     let attempts = match case.0 {
+        "ssh.go.aes128-gcm" => vec![Credential::Password(Password(
+            straumr_base::wipe::Zeroizing::new("fixture".into()),
+        ))],
+        "ssh.go.aes256-gcm" => vec![Credential::NoCredentials],
         "ssh.openssh.refusal" => vec![
             Credential::NoCredentials,
             Credential::Password(Password(straumr_base::wipe::Zeroizing::new(
@@ -469,6 +475,117 @@ fn connected(
 }
 
 #[cfg(unix)]
+fn configure_openssh(
+    cmd: &mut std::process::Command,
+    case: Case,
+    user: &str,
+    root: &std::path::Path,
+    openssh: &str,
+) -> io::Result<()> {
+    use std::{fs, process::Command};
+    use straumr_test_wait::{child, patience};
+    let id = case.0;
+    let (kind, key) = if id == "ssh.openssh.session256" {
+        ("ssh-rsa", CASES_DATA[0].pin()?.blob().to_vec())
+    } else {
+        (
+            "ecdsa-sha2-nistp384",
+            if id == "ssh.encrypted_key" {
+                CASES_DATA[2].pin()?.blob().to_vec()
+            } else {
+                ssh::fixture().signer.identity().to_vec()
+            },
+        )
+    };
+    fs::write(
+        root.join("authorized"),
+        format!("restrict {kind} {}\n", straumr_base::base64::encode(&key)),
+    )?;
+
+    let cipher = match case.2 {
+        Cipher::Aes128 => "aes128-gcm@openssh.com",
+        Cipher::Aes256 => "aes256-gcm@openssh.com",
+    };
+    cmd.args([
+        "-i",
+        "-e",
+        "-f",
+        "/dev/null",
+        "-h",
+        "host",
+        "-o",
+        "UsePAM=no",
+        "-o",
+        "StrictModes=no",
+        "-o",
+        "KbdInteractiveAuthentication=no",
+        "-o",
+        &format!("AllowUsers={user}"),
+        "-o",
+        &format!("AuthorizedKeysFile={}/authorized", root.display()),
+        "-o",
+        &format!("Ciphers={cipher}"),
+    ]);
+    if id == "ssh.host_certificate" {
+        let blob = case.pin()?;
+        fs::write(
+            root.join("host.pub"),
+            format!("ssh-rsa {}\n", straumr_base::base64::encode(blob.blob())),
+        )?;
+        child::exchange(
+            Command::new("/usr/bin/ssh-keygen").current_dir(root).args([
+                "-s", "host", "-I", "test", "-h", "-n", "fixture", "host.pub",
+            ]),
+            &[],
+            4096,
+            patience(),
+        )?
+        .success()
+        .map_err(Error::other)?;
+        cmd.args([
+            "-o",
+            "HostCertificate=host-cert.pub",
+            "-o",
+            "HostKeyAlgorithms=rsa-sha2-512-cert-v01@openssh.com",
+        ]);
+    } else {
+        cmd.args(["-o", &format!("HostKeyAlgorithms={}", case.1.name())]);
+    }
+    if id != "ssh.openssh.no_sftp" {
+        let mask = if id == "sftp.files_without_a_meaningful_size_can_be_read"
+            && openssh == "OpenSSH_10.7"
+        {
+            "-u 0027 -O allow-procfs "
+        } else if id.starts_with("sftp.") {
+            "-u 0027 "
+        } else {
+            ""
+        };
+        cmd.args([
+            "-o",
+            &format!("Subsystem=sftp internal-sftp {mask}-d {}", root.display()),
+        ]);
+    }
+    if id == "ssh.openssh.no_hybrid" {
+        cmd.args(["-o", "KexAlgorithms=curve25519-sha256"]);
+    }
+    if id == "ssh.openssh.large" {
+        cmd.args(["-o", "RekeyLimit=1M"]);
+    } else if id == "ssh.openssh.session256" {
+        cmd.args(["-o", "RekeyLimit=16K"]);
+    }
+    cmd.args([
+        "-o",
+        if id == "ssh.openssh.refusal" {
+            "PasswordAuthentication=yes"
+        } else {
+            "PasswordAuthentication=no"
+        },
+    ]);
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
     use std::{
         fs,
@@ -479,16 +596,41 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
         process::{Command, Stdio},
     };
     use straumr_test_wait::{child, patience};
-    let case = profile(id);
-    let version = "OpenSSH_10.6p2";
-    let path = "/usr/sbin/sshd";
-    let check = child::exchange(Command::new(path).arg("-V"), &[], 1024, patience())?;
-    check.success().map_err(Error::other)?;
-    if !check.console_contains(version) {
-        return Err(Error::other("expected OpenSSH 10.6p2"));
+    let go = id.starts_with("ssh.go.");
+    let openssh = openssh_version()?;
+    if id.starts_with("ssh.openssh10.7.")
+        && !(cfg!(target_os = "linux") && openssh == "OpenSSH_10.7")
+    {
+        return Err(Error::other("requires Linux with OpenSSH 10.7"));
     }
-    let user = String::from_utf8(child::checked(Command::new("/usr/bin/id").arg("-un"), 4096))
-        .map_err(failed)?;
+    let id = if id == "ssh.openssh10.7.allow_procfs" {
+        "sftp.files_without_a_meaningful_size_can_be_read"
+    } else {
+        id
+    };
+    let case = profile(id);
+    let path = if go {
+        std::env::current_dir()?.join("target/ssh8/peer")
+    } else {
+        "/usr/sbin/sshd".into()
+    };
+    let version = if go {
+        let output = child::exchange(Command::new(&path).arg("version"), &[], 1024, patience())?;
+        output.success().map_err(Error::other)?;
+        let info = String::from_utf8(output.into_stdout()).map_err(failed)?;
+        if !info.trim().ends_with(" golang.org/x/crypto v0.38.0") {
+            return Err(Error::other("unexpected Go SSH version"));
+        }
+        format!("{} and {openssh}", info.trim())
+    } else {
+        openssh.into()
+    };
+    let user = if go {
+        "fixture".to_owned()
+    } else {
+        String::from_utf8(child::checked(Command::new("/usr/bin/id").arg("-un"), 4096))
+            .map_err(failed)?
+    };
     let user = user.trim();
     if user.is_empty()
         || !user
@@ -514,102 +656,27 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
             .mode(0o600)
             .open(root.join("host"))?
             .write_all(case.key())?;
-        let (kind, key) = if id == "ssh.openssh.session256" {
-            ("ssh-rsa", CASES_DATA[0].pin()?.blob().to_vec())
-        } else {
-            (
-                "ecdsa-sha2-nistp384",
-                if id == "ssh.encrypted_key" {
-                    CASES_DATA[2].pin()?.blob().to_vec()
-                } else {
-                    ssh::fixture().signer.identity().to_vec()
-                },
+        // Keep the checkout path out of the public recording. Resolve only
+        // this fixed binary in the build directory, never through ambient PATH.
+        let mut cmd = if go {
+            let mut peer = Command::new("peer");
+            peer.env(
+                "PATH",
+                path.parent()
+                    .ok_or_else(|| Error::other("missing peer directory"))?,
             )
-        };
-        fs::write(
-            root.join("authorized"),
-            format!("restrict {kind} {}\n", straumr_base::base64::encode(&key)),
-        )?;
-        let mut cmd = Command::new(path);
-        let cipher = match case.2 {
-            Cipher::Aes128 => "aes128-gcm@openssh.com",
-            Cipher::Aes256 => "aes256-gcm@openssh.com",
-        };
-        cmd.current_dir(root).args([
-            "-i",
-            "-e",
-            "-f",
-            "/dev/null",
-            "-h",
-            "host",
-            "-o",
-            "UsePAM=no",
-            "-o",
-            "StrictModes=no",
-            "-o",
-            "KbdInteractiveAuthentication=no",
-            "-o",
-            &format!("AllowUsers={user}"),
-            "-o",
-            &format!("AuthorizedKeysFile={}/authorized", root.display()),
-            "-o",
-            &format!("Ciphers={cipher}"),
-        ]);
-        if id == "ssh.host_certificate" {
-            let blob = case.pin()?;
-            fs::write(
-                root.join("host.pub"),
-                format!("ssh-rsa {}\n", straumr_base::base64::encode(blob.blob())),
-            )?;
-            child::exchange(
-                Command::new("/usr/bin/ssh-keygen").current_dir(root).args([
-                    "-s", "host", "-I", "test", "-h", "-n", "fixture", "host.pub",
-                ]),
-                &[],
-                4096,
-                patience(),
-            )?
-            .success()
-            .map_err(Error::other)?;
-            cmd.args([
-                "-o",
-                "HostCertificate=host-cert.pub",
-                "-o",
-                "HostKeyAlgorithms=rsa-sha2-512-cert-v01@openssh.com",
-            ]);
+            .arg(id);
+            peer
         } else {
-            cmd.args(["-o", &format!("HostKeyAlgorithms={}", case.1.name())]);
-        }
-        if id != "ssh.openssh.no_sftp" {
-            let mask = if id.starts_with("sftp.") {
-                "-u 0027 "
-            } else {
-                ""
-            };
-            cmd.args([
-                "-o",
-                &format!("Subsystem=sftp internal-sftp {mask}-d {}", root.display()),
-            ]);
-        }
-        if id == "ssh.openssh.no_hybrid" {
-            cmd.args(["-o", "KexAlgorithms=curve25519-sha256"]);
-        }
-        if id == "ssh.openssh.large" {
-            cmd.args(["-o", "RekeyLimit=1M"]);
-        } else if id == "ssh.openssh.session256" {
-            cmd.args(["-o", "RekeyLimit=16K"]);
-        }
-        cmd.args([
-            "-o",
-            if id == "ssh.openssh.refusal" {
-                "PasswordAuthentication=yes"
-            } else {
-                "PasswordAuthentication=no"
-            },
-        ]);
-        if id.starts_with("sftp.") {
-            sftp::run(case, user, cmd)?;
-            continue;
+            Command::new(&path)
+        };
+        cmd.current_dir(root);
+        if !go {
+            configure_openssh(&mut cmd, case, user, root, openssh)?;
+            if id.starts_with("sftp.") {
+                sftp::run(case, user, cmd)?;
+                continue;
+            }
         }
         let (stream, peer) = UnixStream::pair()?;
         let interrupt = stream.try_clone()?;
@@ -618,7 +685,7 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
         });
         cmd.stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(peer)));
-        let (fixture, mut recorder) = ssh::capture(id, version, &cmd)?;
+        let (fixture, mut recorder) = ssh::capture(id, &version, &cmd)?;
         let mut child = child::Running::spawn(&mut cmd)?;
         drop(cmd);
         let result = match driver {
@@ -631,6 +698,9 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
         guard.disarm();
         let status = child.wait(patience())?;
         result?;
+        if go && !status.success() {
+            return Err(failed(status));
+        }
         if !matches!(status.code(), Some(0 | 255))
             && !(id == "ssh.openssh.refusal" && status.code() == Some(5))
         {
@@ -640,10 +710,7 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
             recording = Some(recorder.finish()?);
         }
     }
-    Ok(Evidence {
-        version: version.into(),
-        recording,
-    })
+    Ok(Evidence { version, recording })
 }
 
 #[cfg(test)]
@@ -653,12 +720,16 @@ mod tests {
         let case = profile(id);
         for fragment in [8192, 7, 1] {
             let (f, mut stream) = ssh::replay(id, recording)?;
-            let user = stream
-                .peer
-                .argv
-                .iter()
-                .find_map(|v| v.strip_prefix("AllowUsers="))
-                .unwrap();
+            let user = if id.starts_with("ssh.go.") {
+                "fixture"
+            } else {
+                stream
+                    .peer
+                    .argv
+                    .iter()
+                    .find_map(|v| v.strip_prefix("AllowUsers="))
+                    .unwrap()
+            };
             let result = drive_session(case, user, f, &mut stream, fragment);
             stream.finish()?;
             expected(case, result)?;
@@ -713,6 +784,20 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn go_password_file_and_close() -> io::Result<()> {
+        replay(
+            "ssh.go.aes128-gcm",
+            include_bytes!("../../testdata/ssh-go128.wire"),
+        )
+    }
+    #[test]
+    fn go_no_credentials_file_and_close() -> io::Result<()> {
+        replay(
+            "ssh.go.aes256-gcm",
+            include_bytes!("../../testdata/ssh-go256.wire"),
+        )
     }
     #[test]
     fn p384_login_file_and_close() -> io::Result<()> {

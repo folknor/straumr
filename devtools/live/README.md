@@ -104,7 +104,7 @@ socket as well as stopping the parent, since a descendant can hold it open.
 
 ### SSH service recordings
 
-On Unix with /usr/sbin/sshd from OpenSSH 10.6p2, run these by hand from the
+On Unix with /usr/sbin/sshd from OpenSSH 10.6p2 or 10.7, run these by hand from the
 checkout root. Each case starts three successive inetd-mode peers over private
 socket pairs with a disposable host key from straumr-ssh. The first exercises
 the blocking client with a timed socket and system time. The second uses
@@ -162,3 +162,43 @@ Use `brokkr run straumr-live -- run ID` for the other observations.
 | ssh.reconnect | Two fresh connections per driver |
 | ssh.openssh.no_hybrid | Curve-only offer refused |
 | ssh.openssh.no_sftp | Missing subsystem refused and channel close sent |
+
+### Go SSH sessions
+
+Use Go 1.27.4, the cached `golang.org/x/crypto` v0.38.0 and the local
+OpenSSH SFTP server at `/usr/lib/openssh/sftp-server`. From the root,
+build the foreign peer before running the inventory. Go is only needed
+for this manual interop check. The gate replays the captures in Rust.
+
+```sh
+mkdir -p target/ssh8/work target/ssh8/cache
+brokkr lock run -- env CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off GOTMPDIR="$PWD/target/ssh8/work" GOCACHE="$PWD/target/ssh8/cache" go build -C devtools/live/go-ssh -mod=readonly -o ../../../target/ssh8/peer .
+brokkr run --debug straumr-live -- run ssh.go.aes128-gcm
+brokkr run --debug straumr-live -- run ssh.go.aes256-gcm
+```
+
+The peer takes a private socket pair on stdin and the disposable P-384
+host key in its working directory. It opens no listener and uses no host
+account database. The AES-128 case requires the fixture password. The
+AES-256 case accepts explicit `NoCredentials`. Both run the same renewal,
+SFTP file round trip and shutdown checks as the OpenSSH sessions. To
+refresh the captures, use `record` with new destinations as above and
+review before replacing `ssh-go128.wire` and `ssh-go256.wire`.
+
+### Linux with OpenSSH 10.7
+
+The 10.7 cases refuse to run on 10.6p2. Run all three commands on 10.7.
+
+```sh
+brokkr run --debug straumr-live -- run ssh.openssh10.7.revoked_bare_host
+brokkr run --debug straumr-live -- run ssh.openssh10.7.allow_procfs
+brokkr run --debug straumr-live -- run sftp
+```
+
+The first checks that the bare revocation defeats a matching pin on 22
+and that the same key, separately pinned on 2222, can complete a session.
+The client never falls back to the bare name on that port. The second
+runs `sftp.files_without_a_meaningful_size_can_be_read` with
+`-O allow-procfs` and checks that reading /proc/self/status through EOF
+returns content despite its reported size. The full 34-case run uses that
+option for the same case only.

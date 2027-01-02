@@ -1,4 +1,4 @@
-//! Contracts between the SSH client, its drivers and the SFTP subsystem.
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 pub mod blocking;

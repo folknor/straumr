@@ -168,6 +168,14 @@ pub const CASES: &[(&str, Run)] = &[
         "sftp.tokio.local_files_resume_and_preserve_unopened_destination",
         || run_session("sftp.tokio.local_files_resume_and_preserve_unopened_destination"),
     ),
+    ("ssh.go.aes128-gcm", || run_session("ssh.go.aes128-gcm")),
+    ("ssh.go.aes256-gcm", || run_session("ssh.go.aes256-gcm")),
+    ("ssh.openssh10.7.revoked_bare_host", || {
+        run_session("ssh.openssh10.7.revoked_bare_host")
+    }),
+    ("ssh.openssh10.7.allow_procfs", || {
+        run_session("ssh.openssh10.7.allow_procfs")
+    }),
     ("ssh.authentication", || run_session("ssh.authentication")),
     ("ssh.encrypted_key", || run_session("ssh.encrypted_key")),
     ("ssh.reconnect", || run_session("ssh.reconnect")),
@@ -220,13 +228,45 @@ impl Case {
 }
 #[cfg(any(unix, test))]
 fn destination(case: Case) -> io::Result<(Server, HostTrust)> {
+    let revoked = case.0 == "ssh.openssh10.7.revoked_bare_host";
     let sftp = case.0.starts_with("sftp.");
     let server = Server {
         host: "fixture".into(),
-        port: (if sftp { 2222 } else { 22 }).try_into().map_err(failed)?,
+        port: (if sftp || revoked { 2222 } else { 22 })
+            .try_into()
+            .map_err(failed)?,
     };
     let mut store = HostStore::new();
-    if case.0 == "ssh.known_hosts" {
+    if revoked {
+        let key = straumr_base::base64::encode(case.pin()?.blob());
+        let bare_lines = format!("fixture ssh-rsa {key}\n@revoked fixture ssh-rsa {key}\n");
+        store = store
+            .import_known_hosts(bare_lines.as_bytes())
+            .map_err(failed)?;
+        let trust = store.freeze().map_err(failed)?;
+        let bare = Server {
+            host: server.host.clone(),
+            port: 22.try_into().map_err(failed)?,
+        };
+        if !matches!(
+            trust.resolve(&bare),
+            Err(straumr_ssh::trust::TrustError::Revoked)
+        ) {
+            return Err(Error::other(
+                "bare revocation did not defeat the port 22 pin",
+            ));
+        }
+        if !matches!(
+            trust.resolve(&server),
+            Err(straumr_ssh::trust::TrustError::Unknown)
+        ) {
+            return Err(Error::other("another port fell back to the bare name"));
+        }
+        let lines = format!("{bare_lines}[fixture]:2222 ssh-rsa {key}\n");
+        store = HostStore::new()
+            .import_known_hosts(lines.as_bytes())
+            .map_err(failed)?;
+    } else if case.0 == "ssh.known_hosts" {
         let line = format!(
             "fixture ssh-rsa {}\n",
             straumr_base::base64::encode(case.pin()?.blob())
@@ -326,6 +366,22 @@ fn drive(
 }
 
 #[cfg(unix)]
+fn openssh_version() -> io::Result<&'static str> {
+    use straumr_test_wait::{child, patience};
+    let check = child::exchange(
+        std::process::Command::new("/usr/sbin/sshd").arg("-V"),
+        &[],
+        1024,
+        patience(),
+    )?;
+    check.success().map_err(Error::other)?;
+    ["OpenSSH_10.6p2", "OpenSSH_10.7"]
+        .into_iter()
+        .find(|v| check.console_contains(v))
+        .ok_or_else(|| Error::other("expected OpenSSH 10.6p2 or 10.7"))
+}
+
+#[cfg(unix)]
 fn run(case: Case) -> io::Result<Evidence> {
     use std::{
         fs::OpenOptions,
@@ -337,12 +393,7 @@ fn run(case: Case) -> io::Result<Evidence> {
     };
     use straumr_test_wait::{child, patience};
     let path = "/usr/sbin/sshd";
-    let version = "OpenSSH_10.6p2";
-    let check = child::exchange(Command::new(path).arg("-V"), &[], 1024, patience())?;
-    check.success().map_err(Error::other)?;
-    if !check.console_contains(version) {
-        return Err(Error::other("expected OpenSSH 10.6p2"));
-    }
+    let version = openssh_version()?;
     let dir = straumr_test_base::Scratch::new("ssh-host");
     OpenOptions::new()
         .write(true)
@@ -433,6 +484,22 @@ fn run(Case(_, scheme, cipher): Case) -> io::Result<Evidence> {
     Err(Error::other(format!(
         "OpenSSH capture for {scheme:?} and {cipher:?} requires Unix"
     )))
+}
+
+#[test]
+fn bare_revocation_and_explicit_other_port() -> io::Result<()> {
+    let case = Case(
+        "ssh.openssh10.7.revoked_bare_host",
+        Scheme::RsaSha512,
+        Cipher::Aes128,
+    );
+    let (server, trust) = destination(case)?;
+    let pins = trust.resolve(&server).map_err(failed)?;
+    assert_eq!(
+        pins.source(case.1, &case.pin()?),
+        Ok(straumr_ssh::trust::Source::File { import: 1, line: 3 })
+    );
+    Ok(())
 }
 
 #[test]

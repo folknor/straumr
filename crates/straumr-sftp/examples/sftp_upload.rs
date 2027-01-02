@@ -20,13 +20,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let trust = HostStore::new()
         .import_known_hosts(&std::fs::read(known_hosts)?)
-        .map_err(|_| "invalid known_hosts")?
+        .map_err(|e| format!("invalid known_hosts line {} ({:?})", e.line, e.reason))?
         .freeze()
-        .map_err(|_| "invalid host trust")?;
+        .map_err(|e| format!("host trust failed ({e:?})"))?;
     let bytes = straumr_base::wipe::Zeroizing::new(std::fs::read(key)?);
-    let identity =
-        Identity::local(key_file::decode(&bytes, None).map_err(|_| "invalid or encrypted key")?)
-            .map_err(|_| "invalid identity")?;
+    let private = key_file::decode(&bytes, None)?;
+    drop(bytes);
+    let identity = Identity::local(private).map_err(|_| "invalid identity")?;
     let login = Login::new(user.clone(), vec![Credential::PublicKey(identity)])
         .map_err(|_| "invalid user")?;
     let stream = std::net::TcpStream::connect((host.as_str(), server.port.get()))?;
