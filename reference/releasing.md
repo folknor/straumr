@@ -37,7 +37,7 @@ version, and none has to work with one.
 
 A requirement on a crate from the registry is the version in `Cargo.lock`. The oldest
 one that a dependent can get is then the one that was tested. After `cargo update`, or
-`ccu`, bring the two together again. The release check compares them.
+`ccu`, bring the two together again. The workspace gate and release check both compare them.
 
 ## What a package holds
 

@@ -11,7 +11,6 @@ straumr-server = { workspace = true, features = ["compression", "h2", "tokio", "
 straumr-test-support.workspace = true
 straumr-test-crypto.workspace = true
 straumr-ssh = { workspace = true, features = ["tokio"] }
-straumr-sftp = { workspace = true, features = ["tokio"] }
 straumr-host = { workspace = true, features = ["socket"] }
 straumr-test-pki.workspace = true
 straumr-test-proxy.workspace = true
@@ -23,7 +22,6 @@ tokio = { workspace = true, features = ["rt", "io-util", "net"] }
 straumr-base.workspace = true
 straumr-crypto.workspace = true
 straumr-test-base.workspace = true
-straumr-test-sftp.workspace = true
 straumr-test-host.workspace = true
 straumr-test-tls.workspace = true
 straumr-tls.workspace = true
@@ -31,6 +29,10 @@ crc32fast.workspace = true
 straumr-test-wait.workspace = true
 straumr-test-wire.workspace = true
 straumr-test-ws = { workspace = true, features = ["dial"] }
+
+[target.'cfg(unix)'.dependencies]
+straumr-sftp = { workspace = true, features = ["tokio"] }
+straumr-test-sftp.workspace = true
 
 [lints]
 workspace = true

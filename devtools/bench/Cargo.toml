@@ -45,11 +45,8 @@ straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }
 straumr-sftp = { workspace = true, features = ["tokio"] }
 straumr-test-sftp.workspace = true
 straumr-ws = { workspace = true, features = ["tokio", "dial"] }
-# The traits of straumr-tls's third driver, and a timer with a descriptor as a signing device.
+# The traits of straumr-tls's third driver.
 futures-io.workspace = true
-rustix = { workspace = true, features = ["time", "fs"] }
-# A listener with room for one connection, whose next caller hears nothing.
-socket2.workspace = true
 # Runs the server's Tokio driver.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "rt", "time", "sync", "io-util"] }
 # The traits of a reply's asynchronous source.
@@ -64,9 +61,14 @@ straumr-test-wire.workspace = true
 straumr-diagnostics.workspace = true
 straumr-host = { workspace = true, features = ["stream"] }
 
-# The load on the web servers: CPUs for each side.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+# CPU affinity, descriptor limits and the signing timer.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["thread", "process"] }
+rustix = { workspace = true, features = ["thread", "process", "time"] }
+# A listener with room for one connection, whose next caller hears nothing.
+socket2.workspace = true
 
 [lints]
 workspace = true

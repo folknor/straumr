@@ -1,6 +1,6 @@
 # Changelog
 
-All crates of the straumr family share one version and are released together. As long as
+Crates published together share one version. A release can omit straumr-sftp. As long as
 the version is 0.0.x, any release may change the public API, and Cargo treats every one as
 breaking: raise the requirements on all straumr crates together.
 
@@ -243,6 +243,18 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 ### straumr-diagnostics and straumr-host
 
+- **Breaking.** I/O fields in events now carry `straumr_base::IoCode`.
+  Use `.kind` for the classification and `.raw` for the optional OS code.
+  Observe `straumr_diagnostics::ReportsOmitted` in place of `ProcessReportsDropped`.
+- Use `BlockingClock::new` to validate an application clock or `BlockingClock::system()`
+  for the system clock. `require` is gone. Inspect `clock()` and check a deadline
+  with `accepts`. A deadline from another timeline gives `WrongClock` in timers,
+  sleepers and callback waits, and `InvalidInput` on timed sockets.
+- Child supervision reserves up to 256 children per process independently of
+  the 256 queued reports. Remove `tokio-process` from your manifest. The SFTP child pipe,
+  polling and stop interfaces are gone. The `local-time` feature adds
+  `straumr_host::local_time::offset_seconds`.
+
 - **straumr-host** and **straumr-dial** share `straumr_host::failure::{SocketOperation, OptionName, SocketError, SocketFailure}`.
   Use `SocketOperation::Set(OptionName::NoDelay)` for example. `SocketError::of` finds the operation and original cause
   in an I/O error. The server reports accepted socket setup failures as `FailureCause::Socket` when the operation is known
@@ -352,6 +364,10 @@ These have changed as well:
 
 ### straumr-crypto
 
+- **Breaking.** `SecureDrbg<Md4>` and `SecureDrbg<Md5>` still implement
+  `RngCore` but no longer satisfy `CryptoRng`. Use e.g. `SecureDrbg<Sha256>`
+  where the stronger bound is required.
+
 - ECDSA signing returns `rng::NonceExhausted` if it rejects all 128 deterministic candidates.
   RSA, EC and algorithm-independent public keys have value equality, including PSS restrictions.
 - DER writers take checked tags. `Encoded` holds a whole element and `Fields` a run of them.
@@ -407,6 +423,14 @@ These have changed as well:
 
 ### straumr-pki
 
+- On Unix the direct dependency on `rustix` now requires `native-roots` or
+  `system-trust`. On Windows the bindings in `windows-sys` require `system-trust`.
+- **Breaking.** `RootPlan::from_env` and `with_overrides` return a `Result`.
+  Root locations are captured with the settings. Capture errors persist
+  for those settings. A later load can retry an unreadable file.
+- `x509::Time::unix_second()` replaces `unix_seconds()`. It returns `UnixSecond`,
+  also used for both validity bounds in the server's `ServerIdentityAges`.
+
 - `x509::Error` retains unknown key and curve identifiers. Clone it when keeping a second copy.
   `ReportedError` omits the identifiers in diagnostics.
 - CRL bundles count unsupported CRL labels and ambiguous damage. A broken key block that
@@ -448,11 +472,11 @@ These have changed as well:
 | `PlatformError::operation()`, a `PlatformOperation` | `PlatformError` is an enum: `Call` with a `PlatformCall` and the code, `Input` and `Answer` |
 | `check_for_cert` returning the status | A `VerifiedStaple`, with `require_good` |
 | `add_der`, `add_pem` of `RootCertStore` returning `()` | An `Admission`: new, there already, or freed from the limit of a bundle |
-| `RootCertStore::native`, `add_native_roots`, `add_native_roots_reporting` | `RootPlan::from_env().load(&mut store)?`. It fails with an `InstalledRootsError`, and the store is as it was then |
+| `RootCertStore::native`, `add_native_roots`, `add_native_roots_reporting` | `RootPlan::from_env()?.load(&mut store)?`. It fails with an `InstalledRootsError`, and the store is as it was then |
 | `NativeRoots` with the fields `loaded`, `sources`, `skipped` and `source_error` | It is the result of a load that succeeded, with `loaded()` and a `report()`. The `InstalledRootsError` of one that failed has a `reason()` and a `report()`. Both reports are a `RootLoadReport` |
 | `SystemTrust::skipped()` | `SystemTrust::installed_report()`, which is `None` where the system judges |
 | `TlsInstalledRootsSkipped { count }` | `PkiInstalledRootsSkipped { load, aborted }`. `load.skipped_count()` is the number, and the event also comes for a load that was stopped with nothing skipped |
-| `RootCertStore::add_native_roots_from(file, dirs)` | `RootPlan::with_overrides(file, dirs).load(&mut store)` |
+| `RootCertStore::add_native_roots_from(file, dirs)` | `RootPlan::with_overrides(file, dirs)?.load(&mut store)` |
 | `RootCertStore::distrust_spki_sha256`, `distrust_cert_sha256`, `is_distrusted` | `add_spki_sha256`, `add_cert_sha256` and `is_distrusted` of a `DistrustList`. Give it to `CertificatePolicy::with_distrust`, and to `distrust` of `RootTrust` and `ClientAuth` in **straumr-tls**. **Each of them needs it**, where a store brought its entries along |
 | `CertificatePolicy::configured(roots, crls, rules)` | `configured(roots, distrust, crls, rules)`, and the list is the second argument of `Trust::new` too |
 | `CrlStore::add` | It returns a `Result` |
@@ -523,6 +547,11 @@ These have changed as well:
 
 ### straumr-http-core
 
+- Use `ClientConn::send_request` with `Request::with_fields` to supply generated
+  proxy authorization. This replaces `send_request_with_proxy_authorization`.
+  `UsageError::source()` exposes the broken request rule or the field's cause.
+  HTTP and WebSocket callers can share `straumr_http_core::header_names`.
+
 **HTTP/1.1 has a module, `h1`, as HTTP/2 has `h2`.** The root of the crate has what both share.
 
 | Before | Now |
@@ -583,6 +612,10 @@ These have changed as well:
 
 ### straumr-dial
 
+- DNS admission is per pool. Dial limits configured root loads to 16 across
+  the process. Direct PKI loads are outside that limit. Asynchronous TLS signer
+  waits and certificate checks share a worker pool with capacity reserved for each.
+
 - `tls::RootPool::PROCESS_LIMIT` gives the maximum number of configured root loads
   that can run at once across all policies in the process.
 
@@ -624,6 +657,9 @@ These have changed as well:
 
 ### straumr-http
 
+- Remove `connector` from the features in your manifest. Use `straumr-dial` for dialling and select
+  `blocking` or `tokio` for the corresponding HTTP driver.
+
 | Before | Now |
 |---|---|
 | `Config::resolver`, `Config::tcp_keepalive`, `ClientLimits::dns`, `ClientLimits::attempt_delay` | `Config::dial`: `resolver`, `keepalive`, `dns`, `attempt_delay` |
@@ -663,6 +699,11 @@ These have changed as well:
   waits for the room if the limits allow no second dial.
 
 ### straumr-server
+
+- Compression leaves replies with pending trailers intact. Session cookie names
+  beginning with `__Http-` in any letter case require `Secure`.
+- Each listener and poll loop backs off independently on repeated resource
+  failures, up to one second. Unix socket cleanup requires the path lock.
 
 - A build without `web` no longer has `router`. If you use a `Router` with the callback server, turn `web` on.
 - `ContentError` and `Format` need one of `json`, `form`, `multipart` or `extract`, and each of their variants the feature that it is for.
@@ -741,6 +782,10 @@ These have changed as well:
 
 ### straumr-ws
 
+- Mark private request fields with `ClientRequest::with_sensitive_header`.
+  Blocking handshakes reject executor-dependent clocks before I/O.
+  Upgraded blocking connections take a validated `BlockingClock`.
+
 - `ClientHandshake::write_request`, `Decision::write_response_with` and
   `Decision::write_bounded` return `HeadError` on failure. Match `Config` or
   `Allocation`. Plain `Decision::write_response` returns `Result<(), AllocationFailed>`.
@@ -804,6 +849,14 @@ These have changed as well:
 
 ### straumr-proxy
 
+- **Breaking.** The portable PAC interpreter replaces Boa with a JavaScript
+  subset and a 32 MiB script heap per worker. Check scripts against the
+  [supported language](crates/straumr-proxy/README.md). Windows and macOS
+  keep their native engines. Script dates use a separate clock from lookup
+  deadlines, and cached scripts are compared in full.
+- `ProxyHelperSelected` reports the helper, PID and `HelperDirectoryIndex`
+  so observers can identify the selected search entry without logging paths.
+
 | Before | Now |
 |---|---|
 | `Handshake::step()` and `holds_secret()` | `step()?` checks the pending write. `Step::Send { bytes, disclosure }` and `Step::Login { needs_credentials }` carry the disclosure and credential requirements |
@@ -840,7 +893,37 @@ These have changed as well:
 - An asynchronous lookup could wait for ever if all threads of the pool that it shared waited for one. A settings reader that asks its own resolver fails at once.
 - The feature `http-connector` no longer brings in the pooled client. `pac` does.
 
+### straumr-ssh
+
+The package includes both workspace licences. Test keys and recorded sessions
+stay in the repository.
+
 ### straumr-sftp
+
+**Breaking since 0.0.2.** Both drivers use the new `straumr-ssh` client.
+There is no system `ssh` fallback. Servers must support strict key exchange,
+`mlkem768x25519-sha256`, OpenSSH AES-GCM and a plain P-384 or RSA host key
+(3072-16384 bits, SHA-2). This loses host certificates, Ed25519, P-256 and
+other suites accepted by the installed client.
+
+- Replace `connect`, `connect_validated`, `from_command` and `from_io` with
+  [`over_ssh`](crates/straumr-sftp/README.md#connecting). Dial first and
+  establish any proxy or jump route yourself. Use a bounded blocking stream
+  such as `TimedSocket` or a Tokio stream. For another SFTP transport drive
+  `session::Session` yourself.
+- Supply the intended `Server` name and nonzero port independently of routing.
+  Pin verified keys or import complete `known_hosts` bytes and freeze the
+  store. No default files, `AcceptNew`, authority grants or file updates.
+  Another port never falls back to the bare name, even for revocations.
+- Replace `Auth::Default` and implicit user, agent and key selection with an
+  explicit user and ordered `Login`. Read identity files yourself and use
+  `key_file::decode` with an optional local passphrase or supply an external
+  signer. Use `Credential::Password` for password login. Only an explicit
+  `NoCredentials` requests login without proof.
+- Remove executable, directory, environment, askpass, SSH configuration and
+  pass-through option settings. The application resolves paths and supplies
+  secrets. Budget dialing separately. Setup runs from handoff through SFTP
+  VERSION. No child keeps the connection moving between calls.
 
 | Before | Now |
 |---|---|
@@ -851,7 +934,7 @@ These have changed as well:
 | `UploadCheckpoint::resume(path, offset, created)` | `Provenance::MadeByThisUpload` or `Unknown` in place of the flag |
 | `Attrs` to set attributes | `AttrPatch`. One made from `Attrs` leaves out the size, so that a copy cannot cut another file |
 | `Handle` | `session::FileHandle` and `session::DirHandle` |
-| Process evidence | `Failure::subsystem` records the SSH error, exit status or signal and bounded stderr tail |
+| Process evidence, `Failure::login_marks`, `rejected_option` and stderr-based classification | Inspect `Failure::subsystem` for the typed SSH error, exit status or signal and bounded remote stderr tail |
 | `Error::TimedOut` with a text | `limit`, an `Expired`, and the `failure` |
 | `download_file(remote, "file", ..)`, `upload_file("file", ..)` | `&LocalPath::resolve("file")?`, or `LocalPath::under(base, "file")?` |
 | `tokio::local_file_at_rest(path)` as an `io::Result` | It takes a `&LocalPath` and cannot fail |
@@ -862,6 +945,10 @@ These have changed as well:
 | `Session` failing with an `Error` | With a `SessionError`. A `Decoder` gives a `DecodeError`, `Message::decode` a `Violation`, and `Request::encode` a `RequestTooLong` |
 | `Session` taking requests behind the version of the server | Behind the answer to the limits too, which it asks for by itself as request 0: `is_ready()` |
 
+- `Violation::EarlyVersion` reports VERSION before INIT was sent.
+  More than two dot entries in a listing cause `PathFault::ExcessDotEntries`.
+  `TransferLimits::write_bytes` is a `WriteLength` upper bound per WRITE.
+  Zero means no positive write fits. The handle can reduce the available space.
 - A transfer refuses a local path that cannot name a file, such as `file/.`, and on Windows a drive-relative path,
   a name with a dot or a space at its end, or a device. `Error::LocalFile` has the absolute path.
 - `Error::metadata` gives the session, category and status without paths or server text.

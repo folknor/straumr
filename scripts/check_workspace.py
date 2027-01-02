@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "devtools/fuzz-runner"))
 import fuzz_runner
 import check_library_features as libraries
+import check_release as release
 from bench_inventory import errors as registry_errors
 from test_inputs import INPUTS, owner_errors
 from workspace import DEPENDENCY_TABLES, LICENSES, ROOT, published, read, report, workspace
@@ -575,8 +576,11 @@ def main():
     packages = set()
     features = set()
     names = set()
-    package_info = read(ROOT / "Cargo.toml")["workspace"]["package"]
+    manifest_workspace = read(ROOT / "Cargo.toml")["workspace"]
+    package_info = manifest_workspace["package"]
     errors = list(version_errors(package_info))
+    graph = release.resolution(read(ROOT / "Cargo.lock")["package"])
+    errors.extend(release.check_workspace(manifest_workspace, inventory, published(inventory), graph))
     errors.extend(core_foundation_errors(ROOT / "crates"))
     errors.extend(ci_errors(package_info["rust-version"]))
     errors.extend(fuzz_members(inventory))

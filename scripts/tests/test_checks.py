@@ -566,6 +566,16 @@ class Checks(unittest.TestCase):
                 errors = list(release.check_workspace(config, {"app": app}, {"app": app}, {("app", "0.1.2"): set()}))
                 self.assertEqual(errors, [f"app: expected a path and =0.1.2 for app, got {req}"] * wrong)
 
+    def test_registry_minimum_matches_the_members_own_locked_edge(self):
+        config = {"package": {"version": "0.1.2"}, "dependencies": {}}
+        dep = dict(name="parser", source=release.CRATES_IO, kind="dev", req="^1.0.1")
+        tool = dict(version="0.0.0", dependencies=[dep])
+        graph = {("tool", "0.0.0"): {("parser", "1.0.2")}, ("parser", "1.0.1"): set()}
+        self.assertEqual(list(release.check_workspace(config, {"tool": tool}, {}, graph)),
+                         ["tool: asks for parser ^1.0.1, locked 1.0.2"])
+        dep["req"] = "^1.0.2"
+        self.assertEqual(list(release.check_workspace(config, {"tool": tool}, {}, graph)), [])
+
     def test_release_siblings_are_exact_in_the_archive(self):
         packages = {"app": {"publish": None}, "peer": {"publish": None}}
         pkg = dict(name="app", version="0.1.2", manifest_path=str(release.ROOT / "crates/app/Cargo.toml"))

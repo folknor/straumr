@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["ssh", "sftp", "sans-io", "tokio"]
 categories = ["network-programming"]
+exclude = ["/testdata"]
 
 [package.metadata.docs.rs]
 all-features = true
