@@ -21,6 +21,10 @@
 //! that point already, and the second comes after a whole one. So everything
 //! that the finished exchanges cause is counted. It ends with its stdin.
 
+// path: Share the socket check without linking the certificate and loopback fixtures into the benchmark.
+#[path = "../../../../crates/straumr-test-tls/src/departure.rs"]
+mod departure;
+
 use crate::tls_fixture::{FixturePolicy, LOAD};
 use straumr_bench::wire::Version;
 
@@ -574,18 +578,52 @@ async fn connection(
     result
 }
 
-// The client closes pooled and held connections at the end of the run.
-// Its response checks distinguish a premature close.
-fn disconnected(error: &std::io::Error) -> bool {
-    straumr_host::failure::departed(error)
+#[test]
+fn tls_keeps_the_socket_abort_beneath_its_error() {
+    use std::io;
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
+
+    struct Aborted;
+    impl io::Read for Aborted {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("the first write must fail")
+        }
+    }
+    impl io::Write for Aborted {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            #[cfg(unix)]
+            let abort = rustix::io::Errno::CONNABORTED.into();
+            #[cfg(windows)]
+            let abort = io::Error::from_raw_os_error(10053); // WSAECONNABORTED
+            Err(abort)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let trust = Trust::dangerously_accept_invalid_certificates();
+    let target = ClientConfig::builder(ClientPolicy::public(), trust)
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let client = Connection::client(&target).unwrap();
+    let Err(error) = straumr_tls::TlsStream::new(Aborted, client) else {
+        panic!("handshake succeeded on an aborted socket")
+    };
+    assert!(departure::departed(&error), "{error:?}");
 }
 
 #[test]
 fn disconnects_do_not_hide_protocol_errors() {
     use std::io;
-    assert!(disconnected(&io::ErrorKind::ConnectionReset.into()));
-    assert!(!disconnected(&io::Error::other("connection reset")));
-    assert!(!disconnected(&io::ErrorKind::TimedOut.into()));
+    assert!(departure::departed(&io::ErrorKind::ConnectionReset.into()));
+    assert!(!departure::departed(&io::Error::other("connection reset")));
+    assert!(!departure::departed(&io::ErrorKind::TimedOut.into()));
+    assert!(!departure::departed(&io::ErrorKind::ConnectionAborted.into()));
+    assert!(!departure::departed(&straumr_host::stream::over(
+        io::ErrorKind::TimedOut.into()
+    )));
 }
 
 /// Reads and writes in turns, so that credit is seen while an answer goes out
@@ -692,12 +730,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
         if !self.machine.fence(wanted) {
             slot.fenced.store(wanted, SeqCst);
         }
+        // The client closes pooled and held connections at the end of the run.
+        // Its response checks distinguish a premature close.
         let mut progress = false;
         if !self.broken {
             let written = self.write(cx, shared, slot);
             if let Err(error) = &written
                 && shared.script.strict
-                && !disconnected(error)
+                && !departure::departed(error)
             {
                 return Err(error.to_string().into());
             }
@@ -716,7 +756,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
                 slot.fenced.fetch_max(self.machine.fenced(), SeqCst);
                 progress = true;
             }
-            Poll::Ready(Err(error)) if shared.script.strict && !disconnected(&error) => {
+            Poll::Ready(Err(error)) if shared.script.strict && !departure::departed(&error) => {
                 return Err(error.to_string().into());
             }
             Poll::Ready(_) => return Ok(Turn::Over),

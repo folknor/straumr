@@ -1,9 +1,11 @@
 //! Peer helpers and certificates for loopback servers and TLS integration tests.
 #![forbid(unsafe_code)]
 
+mod departure;
 pub mod party;
 pub mod staples;
 
+pub use departure::departed;
 use straumr_base::entropy::OsRng;
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
@@ -16,16 +18,6 @@ use straumr_pki::{
 };
 use straumr_test_support::{FIXTURE, UnixValidity};
 use straumr_tls::tls::{Identity, SigningKey, Trust};
-
-/// TLS keeps the socket code on its transport error. A local cancellation
-/// or terminal timeout can have the same outer kind as a socket abort.
-/// Only follow wrappers belonging to TLS, including TLS inside a tunnel.
-pub fn departed(mut error: &std::io::Error) -> bool {
-    while let Some(cause) = straumr_tls::transport_error(error) {
-        error = cause;
-    }
-    straumr_host::failure::departed(error)
-}
 
 /// Peers that also allow a truncated stream or an incomplete request.
 pub fn eof_or_departed(error: &std::io::Error) -> bool {
