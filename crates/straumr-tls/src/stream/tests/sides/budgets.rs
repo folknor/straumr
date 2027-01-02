@@ -157,6 +157,43 @@ fn a_last_alert_has_its_own_attempts_and_wakes_nobody() {
     assert_eq!(s.get_ref().alert, Some(AlertDescription::BadRecordMac));
 }
 
+#[test]
+fn a_fatal_alert_after_short_writes_on_an_open_stream() {
+    use crate::stream::limits::WRITES;
+    // TLS 1.3 adds 22 bytes to the application data. After a full turn of
+    // one-byte writes, the suffix and the 24-byte alert share one last turn.
+    for suffix in [0, WRITES - 24, WRITES - 24 + 1] {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        room(&mut s, 0);
+        let data = vec![9; WRITES - 22 + suffix];
+        assert!(matches!(tasks.write(&mut s, &data), Poll::Ready(Ok(n)) if n == data.len()));
+        assert!(tasks.flush(&mut s).is_pending());
+
+        room(&mut s, usize::MAX);
+        s.get_mut().write_piece = 1;
+        s.get_mut().say(b"bad");
+        *s.get_mut().inbox.last_mut().unwrap() ^= 1;
+        let check = |result: Poll<io::Result<()>>| {
+            let Poll::Ready(Err(error)) = result else {
+                panic!("expected a terminal TLS error");
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(Error::of(&error), Some(&Error::BadRecordMac));
+        };
+        check(tasks.read(&mut s));
+        if suffix + 24 <= WRITES {
+            assert_eq!(s.get_mut().peer.recv(), data);
+            assert_eq!(s.get_ref().alert, Some(AlertDescription::BadRecordMac));
+        } else {
+            assert_eq!(s.get_ref().alert, None);
+            assert_eq!(s.get_ref().unflushed.len(), 2 * WRITES);
+        }
+        check(tasks.read(&mut s));
+        check(tasks.flush(&mut s));
+        check(tasks.close(&mut s));
+    }
+}
+
 /// A flush of the transport's own is the writer's, and sends nothing that a reader waits for.
 #[test]
 fn a_reader_hears_nothing_of_a_flush_that_owed_nothing() {

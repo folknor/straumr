@@ -225,14 +225,18 @@ impl Run<'_> {
         }
     }
 
-    /// The peer hears of a fault in what it sent, behind all that was written.
+    /// The final attempt sends the remaining output first. Even with room,
+    /// short writes can use its entire share before the alert reaches the peer.
     fn told_of(&mut self, world: &World, error: &Error, lost: bool) {
         if error.peer_alert().is_some() || lost || self.output.is_some() || self.leaving {
             return;
         }
-        let [calls, vain] = world.call.answers;
-        assert!(calls > 0, "nobody is told of {error}");
-        if vain == 0
+        let reply = &world.call.reply;
+        assert!(reply.attempted_write, "no write attempted for {error}");
+        let exhausted = !self.blocking()
+            && (reply.interrupted > SHARE || (reply.writes == SHARE && world.unflushed));
+        if !exhausted
+            && !reply.stalled
             && world.lost.is_none()
             && !world.panicked
             && (world.alive || world.alert.is_some())
@@ -505,14 +509,16 @@ impl Run<'_> {
         self.output_came(before, came);
     }
 
-    /// `failed`: the handshake ended in this poll. Then the alert has a share of its own, since
-    /// nobody comes back for the rest of it.
+    /// The input that ends TLS separates ordinary writes from the one
+    /// final attempt. Neither can borrow unused writes from the other.
     fn poll_limits(&self, handshake: bool, failed: bool) {
         let world = self.world.borrow();
         let call = &world.call;
         let steps = if handshake { SHARE } else { 1 };
-        let writes = if failed { 2 * SHARE } else { SHARE };
-        assert!(call.writes <= writes, "{} writes", call.writes);
+        let last = if failed { call.reply.writes } else { 0 };
+        let ordinary = call.writes - last;
+        assert!(ordinary <= SHARE, "{ordinary} ordinary writes");
+        assert!(last <= SHARE, "{last} final writes");
         assert!(call.reads <= SHARE, "{} reads", call.reads);
         assert!(
             call.input_vain <= steps * (SHARE + 1),

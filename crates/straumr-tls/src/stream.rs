@@ -84,6 +84,14 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// The kind of a TLS error is that of [`tls::Error::into_io`](crate::tls::Error::into_io), which
 /// keeps what this side could not do apart from what did not work out with the peer.
 ///
+/// When TLS rejects input and queues a fatal alert while output still works,
+/// the stream tries once to send it behind any unsent bytes. Failure to send
+/// it does not replace the TLS error. An asynchronous poll allows up to 32
+/// successful transport writes for ordinary output and another 32 for this
+/// final attempt, including any earlier bytes still owed. If the transport
+/// stalls or short writes exhaust that allowance, the peer may never see
+/// the alert. No later poll resumes the attempt.
+///
 /// Apart from deferral, a blocking read that can be made again gives `WouldBlock` or `TimedOut`, whichever
 /// the transport said. An asynchronous one waits instead, so a timeout of its
 /// transport has ended that, and is `ConnectionAborted` as for a write. A read sends what is owed before it waits for input. If a

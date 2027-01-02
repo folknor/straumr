@@ -38,6 +38,16 @@ pub fn pattern(input: bool, at: usize) -> u8 {
     a.wrapping_mul(167) ^ b.wrapping_mul(59) ^ c ^ salt
 }
 
+/// Output since the last successful read. Only when that input proves
+/// fatal do these calls belong to the final attempt.
+#[derive(Default)]
+pub struct Reply {
+    pub attempted_write: bool,
+    pub writes: usize,
+    pub interrupted: usize,
+    pub stalled: bool,
+}
+
 /// What was asked of the transport in one call or poll of the stream.
 #[derive(Default)]
 pub struct Call {
@@ -56,6 +66,7 @@ pub struct Call {
     pub last_look: Option<Look>,
     pub flushes: usize,
     pub writes: usize,
+    pub reply: Reply,
     /// Output found no room before the first flush that succeeded.
     pub stuck_first: bool,
     /// How much the peer had by that flush.
@@ -66,8 +77,6 @@ pub struct Call {
     pub barred: Option<bool>,
     /// Something was read after the output was lost.
     pub read_after_loss: bool,
-    /// Calls for output behind the last input, and those of them that came to nothing.
-    pub answers: [usize; 2],
     /// Input was looked for while nothing may wait.
     pub suspended: bool,
     /// The last call that a blocking stream was told to make again.
@@ -477,7 +486,7 @@ impl World {
                 // This orders events within the driver call. A timestamp
                 // on the wire cannot order two operations at the same time.
                 self.call.read_after_loss = self.lost.is_some();
-                self.call.answers = [0; 2];
+                self.call.reply = Reply::default();
                 self.search = [0; 2];
                 Look::Something
             }
@@ -510,7 +519,6 @@ impl World {
     fn output<T>(&mut self, call: impl FnOnce(&mut Self) -> Answer<T>) -> Answer<T> {
         assert!(!self.over, "output after the end");
         self.call.output_calls += 1;
-        self.call.answers[0] += 1;
         let waits = self.blocking.is_some() && self.may_wait();
         assert!(
             !(waits && self.call.barred.is_some()),
@@ -524,11 +532,11 @@ impl World {
             Answer::Failed(error) => self.lose(error.kind()),
             Answer::Interrupted => {
                 self.call.output_vain += 1;
-                self.call.answers[1] += 1;
+                self.call.reply.interrupted += 1;
             }
             _ => {
                 self.call.output_vain += 1;
-                self.call.answers[1] += 1;
+                self.call.reply.stalled = true;
                 self.call.stuck_first |= self.call.flushes == 0;
                 if waits {
                     self.call.barred = Some(false);
@@ -555,9 +563,11 @@ impl World {
     fn write(&mut self, bytes: &[u8]) -> Answer<usize> {
         assert!(!bytes.is_empty(), "a write of nothing");
         assert!(self.closed.is_none(), "a write after the close");
+        self.call.reply.attempted_write = true;
         let answer = self.output(|world| world.wire.write(NOW, bytes));
         if let Answer::Ready(n) = answer {
             self.call.writes += 1;
+            self.call.reply.writes += 1;
             self.unflushed = true;
             if n == 0 {
                 self.lose(ErrorKind::WriteZero);

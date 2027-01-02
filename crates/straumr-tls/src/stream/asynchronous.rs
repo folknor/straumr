@@ -270,7 +270,8 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
 
     fn last_words(&mut self) {
         self.alone();
-
+        // No later poll can finish the queued suffix and the fatal alert.
+        self.writes = Budget::default();
         self.writing = Budget::default();
         self.output = OutputContext::Final;
     }

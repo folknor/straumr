@@ -280,6 +280,7 @@ impl Tasks<'_> {
         let mut doing = self.halves[half].now.take().expect("it is polled");
         let waker = Waker::from(Arc::clone(&self.halves[half].flag));
         let mut cx = Context::from_waker(&waker);
+        let failed_before = self.run.witness.error.is_some();
         let (pending, changed) = self.once(&mut cx, &doing);
         if pending && half == WRITER && self.run.world.borrow().call.output_vain == 0 {
             assert!(
@@ -290,7 +291,14 @@ impl Tasks<'_> {
         }
         self.run.owes(self.stream.output_owed());
         if !self.run.world.borrow().panicked {
-            self.run.poll_limits(false, false);
+            let failed = !failed_before
+                && self
+                    .run
+                    .witness
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.peer_alert().is_none());
+            self.run.poll_limits(false, failed);
         }
         self.halves[half].wants_room = self.run.world.borrow().call.waits_for_room;
         if changed {
