@@ -9,7 +9,7 @@ use std::{
 };
 use straumr_server::{
     BodyLimit, Cancelled, FailureCause, FinalStatus, ListenerEvent, Method, Phase, Response,
-    web::{App, Concurrency, NoPlace, Refusal, Request, blocking::Server},
+    web::{App, Concurrency, ManualQueueClock, NoPlace, Refusal, Request, blocking::Server},
 };
 use straumr_test_host::{Peer, read_head};
 use straumr_test_support::HandClock;
@@ -62,11 +62,55 @@ fn nothing_more<T: std::fmt::Debug + PartialEq>(seen: &Receiver<T>) {
     let last = seen.recv_timeout(patience());
     assert_eq!(last, Err(RecvTimeoutError::Disconnected));
 }
-/// Whether another one that wants to wait for this is turned away.
-fn is_full(limit: &Concurrency) -> bool {
-    let turn = futures_lite::future::poll_once(limit.acquire());
-    let turn = futures_lite::future::block_on(turn);
-    matches!(turn, Some(Err(NoPlace::Full)))
+
+/// Polling acquire even once can take the last slot from a concurrent request.
+/// Count registered waits instead. Each limit has its own clock, which never
+/// advances, so the waits cannot expire.
+fn observed_queue(capacity: usize) -> (Concurrency, ManualQueueClock) {
+    let clock = ManualQueueClock::new(Instant::now());
+    let limit = Concurrency::new(1).queue_clock(
+        clock.clone(),
+        capacity,
+        straumr_base::time::Timeout::After(BEYOND),
+    );
+    (limit, clock)
+}
+
+#[test]
+fn observing_the_last_slot_leaves_it_for_the_upload() {
+    let (limit, clock) = observed_queue(1);
+    let place = limit.acquire_blocking().unwrap();
+    let mut app = App::default();
+    app.routes.add(
+        Method::POST,
+        "/",
+        BodyLimit(3),
+        straumr_server::web::Handler::collected_bytes(&limit, |_, body| {
+            Response::new(FinalStatus::OK).body(body)
+        }),
+    );
+    let server = crate::start(Server::new(app));
+    let whole = post("/", "Expect: 100-continue\r\n", "abc");
+    let (head, body) = whole.split_at(whole.len() - 3);
+
+    // Stop a poll-once probe between joining the queue and dropping the
+    // future. The upload loses its only slot even though the probe never runs.
+    let mut probe = Box::pin(limit.acquire());
+    assert!(futures_lite::future::block_on(futures_lite::future::poll_once(&mut probe)).is_none());
+    assert_eq!(clock.pending(), 1);
+    status(&mut server.send(head), 503);
+    drop(probe);
+
+    assert_eq!(clock.pending(), 0);
+    let mut peer = server.send(head);
+    let reply = read_head(&mut peer);
+    assert!(reply.starts_with("HTTP/1.1 100"), "{reply}");
+    assert_eq!(clock.pending(), 0, "the upload has yet to join the queue");
+    peer.write_all(body.as_bytes()).unwrap();
+    eventually("the uploaded body to wait", || clock.pending() == 1);
+    drop(place);
+    assert!(status(&mut peer, 200).ends_with(body));
+    server.finish();
 }
 
 // They share the places of one limit, and have no thread while they wait. No
@@ -75,7 +119,7 @@ straumr_test_wait::isolated_test!(routes_share_a_limit_and_wait_without_a_thread
 
 fn shared_limit() {
     const WAITING: usize = 24;
-    let limit = Concurrency::new(1).queue(WAITING, straumr_base::time::Timeout::Off);
+    let (limit, clock) = observed_queue(WAITING);
     let (hold, seen, release) = held();
     let mut app = App::default();
     app.max_workers(0);
@@ -116,8 +160,7 @@ fn shared_limit() {
             })
         })
         .collect();
-    // The queue is full once all of them are in it.
-    eventually("all of them to wait", || is_full(&limit));
+    eventually("all of them to wait", || clock.pending() == WAITING);
     // This process has only this pool, with one handler still running.
     eventually("the threads to go", || {
         straumr_test_host::live_threads(straumr_test_host::ThreadRole::Worker)
@@ -154,7 +197,7 @@ impl Over for Request {
 #[test]
 fn a_wait_that_takes_too_long_is_a_503() {
     let start = Instant::now();
-    let clock = straumr_server::web::ManualQueueClock::new(start);
+    let clock = ManualQueueClock::new(start);
     let limit = Concurrency::new(1).queue_clock(
         clock.clone(),
         9,
@@ -277,7 +320,7 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
 #[test]
 fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     use straumr_server::web::OnDisconnect;
-    let limit = Concurrency::new(1).queue(1, straumr_base::time::Timeout::Off);
+    let (limit, clock) = observed_queue(1);
     let place = limit.acquire_blocking().unwrap();
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
@@ -303,17 +346,17 @@ fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     let mut server = Server::new(app);
     server.config.on_disconnect = OnDisconnect::EndRequest;
     let server = crate::start(server);
-    let waits_for = |full: bool| {
-        eventually(&format!("full: {full}"), || is_full(&limit) == full);
+    let waits_for = |count| {
+        eventually(&format!("{count} queued"), || clock.pending() == count);
     };
     for request in [get("/"), post("/", "", "abc"), get("/")] {
         let peer = server.send(&request);
-        waits_for(true);
+        waits_for(1);
         drop(peer);
-        waits_for(false);
+        waits_for(0);
     }
     let mut last = server.send(post("/", "", "abc"));
-    waits_for(true);
+    waits_for(1);
     drop(place);
     status(&mut last, 204);
     assert_eq!(seen.recv_timeout(patience()).unwrap(), "collected");
