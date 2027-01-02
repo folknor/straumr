@@ -16,3 +16,9 @@ pub use peer::{Peer, accept_until};
 pub use roles::{LiveThreads, current_thread_is, live_threads};
 pub use server::{Expecting, Server};
 pub use straumr_host::ThreadRole;
+
+/// Inject the system's socket abort, distinct from a local cancellation
+/// with the same I/O kind. On Windows this is WSAECONNABORTED.
+pub fn socket_abort() -> std::io::Error {
+    rustix::io::Errno::CONNABORTED.into()
+}
