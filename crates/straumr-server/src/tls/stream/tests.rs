@@ -53,6 +53,34 @@ fn accepted_over(
     (stream, connecting.join().unwrap())
 }
 
+/// Both Close frames are through when TLS tries to send close_notify.
+/// Only an abort from the system means that the peer has left.
+#[test]
+fn a_socket_abort_during_tls_goodbye_reaches_websocket_shutdown() {
+    use straumr_ws::{Connection, blocking::WebSocket};
+    for (failure, departed) in [
+        (io::Error::from(rustix::io::Errno::CONNABORTED), true),
+        (ErrorKind::ConnectionAborted.into(), false),
+        (ErrorKind::TimedOut.into(), false),
+    ] {
+        let (stream, _peer) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+        let close = [0x88, 0x80, 0, 0, 0, 0];
+        let mut ws = WebSocket::from_upgraded(stream, &close, Connection::server());
+        ws.finish().unwrap();
+        ws.get_mut().channel.tls.get_mut().fail_send = Some(failure);
+        let result = ws.shutdown();
+        assert!(ws.get_ref().channel.tls.get_ref().fail_send.is_none());
+        if departed {
+            result.unwrap();
+        } else {
+            let Err(straumr_ws::Error::Io(error)) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+        }
+    }
+}
+
 #[test]
 fn paced_channel_returns_the_remainder_of_the_wire_block() {
     use crate::{blocking::Stream as _, exchange::BLOCK};
@@ -218,6 +246,7 @@ fn wire_to<P>(
     let acceptor = crate::tls::Acceptor::new(identity).unwrap();
     let inbound = blocking::source::Inbound::Tls(Arc::clone(&socket), acceptor);
     let wire = Wire {
+        fail_send: None,
         opening: None,
         clock: system(),
         socket,

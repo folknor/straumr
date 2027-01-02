@@ -295,7 +295,7 @@ impl Write for Stream {
 
 impl straumr_host::stream::Punctual for Stream {
     fn say_goodbye(&mut self, _: straumr_host::stream::Confirmation) -> io::Result<()> {
-        self.close()
+        self.close().map_err(crate::goodbye::socket_abort)
     }
     fn shut_output(&self) -> io::Result<straumr_host::stream::WriteEnd> {
         Ok(straumr_host::stream::WriteEnd::Sent)

@@ -33,6 +33,8 @@ use straumr_tls::{Attempt as Call, Awaited, Needs, SignerInput, SignerWait, TlsS
 /// TLS stream goes on from. So output has a deadline of its own, and nothing
 /// that merely wants to look up ends it.
 struct Wire {
+    #[cfg(test)]
+    fail_send: Option<io::Error>,
     /// The TLS constructor consumes its transport on failure. Only this handshake
     /// shares the reason with the caller. Never infer it from a TLS error payload.
     opening: Option<Arc<std::sync::OnceLock<Halt<()>>>>,
@@ -295,6 +297,10 @@ impl Read for Wire {
 
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_send.take() {
+            return Err(error);
+        }
         let n = self.put(buf)?;
         if let Some((pace, end)) = &mut self.pace {
             if pace.moved(n) {
@@ -451,6 +457,8 @@ impl Channel {
         let signer_clock = clock.clone();
         let opening = Arc::new(std::sync::OnceLock::new());
         let wire = Wire {
+            #[cfg(test)]
+            fail_send: None,
             opening: Some(Arc::clone(&opening)),
             clock,
             socket: std::sync::Arc::<_>::clone(&socket),
@@ -781,7 +789,7 @@ mod tests;
 
 impl straumr_host::stream::Punctual for Stream {
     fn say_goodbye(&mut self, _: straumr_host::stream::Confirmation) -> io::Result<()> {
-        self.close()
+        self.close().map_err(crate::goodbye::socket_abort)
     }
     fn shut_output(&self) -> io::Result<straumr_host::stream::WriteEnd> {
         Ok(straumr_host::stream::WriteEnd::Sent)
