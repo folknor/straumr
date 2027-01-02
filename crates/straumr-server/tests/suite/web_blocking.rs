@@ -989,12 +989,15 @@ fn fixed_writer_cannot_flush_the_last_block_on_an_empty_write() {
 #[test]
 fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     use straumr_server::{Cancelled, FailureCause};
+    let clock = HandClock::new();
+    let (entered, reading) = mpsc::channel();
     let mut app = App::default();
     app.routes.add(
         straumr_server::Method::POST,
         "/",
         BodyLimit(1),
-        straumr_server::web::Handler::blocking(|req| {
+        straumr_server::web::Handler::blocking(move |req| {
+            entered.send(()).unwrap();
             let error = req.body().blocking().collect(BodyLimit(1)).unwrap_err();
             assert_eq!(error.io_kind(), ErrorKind::TimedOut);
             Response::new(straumr_server::FinalStatus::BAD_REQUEST)
@@ -1003,10 +1006,13 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     let (tx, events) = mpsc::sync_channel(4);
     let mut server = Server::new(app).with_events(tx);
     server.config.transport.connection_timeout = straumr_base::time::Timeout::After(SHORT);
+    server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = crate::start(server);
     let mut peer = server.connect();
     peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
         .unwrap();
+    reading.recv_timeout(patience()).unwrap();
+    clock.advance(SHORT);
     assert!(matches!(
         support::next(&events),
         ListenerEvent::Failure {

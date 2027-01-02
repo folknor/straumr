@@ -556,7 +556,7 @@ impl Row {
             }
         };
         let interactive = self.end != End::Eof || self.send.len() > 1;
-        // A stall costs its budget in real time. Fragments are not its subject.
+        // A stall can cost its budget in real time. Fragments are not its subject.
         let slow = matches!(self.end, End::Stall(_)) && delivery == Drip;
         able && !slow && !(driver == Memory && interactive)
     }
@@ -615,11 +615,11 @@ impl Row {
             ..usual
         }
     }
-    fn callback(&self) -> blocking::Config {
+    fn callback(&self, transport: TransportConfig) -> blocking::Config {
         let usual = blocking::Config::default();
         blocking::Config {
             admission: self.admission(usual.admission),
-            transport: transport(self),
+            transport,
             exchange: self.exchange(),
             collection_limit: BodyLimit(LIMIT),
             body_timeout: self
@@ -629,9 +629,9 @@ impl Row {
             ..usual
         }
     }
-    fn web(&self) -> web::Config {
+    fn web(&self, transport: TransportConfig) -> web::Config {
         web::Config {
-            transport: transport(self),
+            transport,
             exchange: self.exchange(),
             upload_timeout: self
                 .budgets
@@ -1216,7 +1216,7 @@ impl crate::script::Script for Script {
             if self.end == End::Eof || self.finished {
                 return Ok(0);
             }
-            // real-time: the peer is silent, and the driver's clock goes on as the system's does.
+            // real-time: model a socket that waits for the read slice before returning.
             thread::sleep(wait);
             return Err(ErrorKind::WouldBlock.into());
         };
@@ -1318,6 +1318,10 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
         End::Stall(_) => {}
         End::Reset => return out,
     }
+    receive(peer, out)
+}
+
+fn receive(mut peer: Peer, mut out: Vec<u8>) -> Vec<u8> {
     if let Err(error) = peer.read_to_end(&mut out) {
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);
     }
@@ -1394,6 +1398,32 @@ fn split<T>(
 fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome {
     let segments = row.segments();
     let out = Arc::new(Mutex::new(Vec::new()));
+    // A partial head must arrive before expiry or the server sees an idle connection.
+    let partial =
+        row.end == End::Stall(Phase::Head) && row.send.iter().any(|part| !part.trim().is_empty());
+    let mut transport = transport(row);
+    if partial && !matches!(driver, Tokio | TokioServer) {
+        let tick = Duration::from_millis(1);
+        transport.clocks.monotonic = Some(HandClock::ticking(tick).handle());
+        transport.read_slice = straumr_server::NonZeroDuration::new(tick).unwrap();
+    }
+    // A blocking driver has the bytes before its first budget begins. It
+    // checks the time again between read slices, including on a silent peer.
+    let listener = || {
+        let segments = &segments;
+        let listener = TcpListener::loopback();
+        let addr = listener.local_addr().unwrap();
+        let sent = partial.then(|| {
+            assert_eq!(segments.len(), 1);
+            let mut peer = Peer::loopback(addr);
+            peer.write_all(&segments[0]).unwrap();
+            peer
+        });
+        (listener, move || match sent {
+            Some(peer) => receive(peer, Vec::new()),
+            None => talk(addr, segments, row.end, row.queued),
+        })
+    };
     let script = || Script {
         segments: segments.clone().into(),
         drip: delivery == Drip,
@@ -1414,7 +1444,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let handler = callback(Arc::clone(calls));
             let result = blocking::serve_connection(
                 script::Wire(script()),
-                row.callback(),
+                row.callback(transport),
                 straumr_server::ConnectionInfo::default(),
                 sink(),
                 handler,
@@ -1430,7 +1460,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let result = web::serve_connection(
                 script::Wire(script()),
                 &app,
-                row.web(),
+                row.web(transport),
                 ContextInfo::default(),
                 sink().into(),
             );
@@ -1446,9 +1476,9 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let (app, input) = (app(row, calls), segments.concat());
             // It needs a runtime only as far as the application does.
             let result = if row.needs == Needs::Runtime {
-                rt().block_on(app.exchange(&input, row.web()))
+                rt().block_on(app.exchange(&input, row.web(transport)))
             } else {
-                block_on(app.exchange(&input, row.web()))
+                block_on(app.exchange(&input, row.web(transport)))
             };
             // The bytes before the error are not returned.
             let (result, out) = match result {
@@ -1461,13 +1491,14 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             }
         }
         CallbackServer => {
-            let server = blocking::Server::bind("127.0.0.1:0", row.callback())
+            let (listener, client) = listener();
+            let server = blocking::Server::from_listener(listener, row.callback(transport))
                 .unwrap()
                 .with_events(tx);
-            let (addr, stop) = (server.local_addr().unwrap(), server.shutdown_handle());
+            let stop = server.shutdown_handle();
             let handler = callback(Arc::clone(calls));
             let task = thread::spawn(move || server.serve(handler));
-            let out = talk(addr, &segments, row.end, row.queued);
+            let out = client();
             stop.shutdown();
             assert_eq!(
                 straumr_test_wait::joined("task", patience(), task)
@@ -1478,12 +1509,11 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             Outcome::new(out, Some(events))
         }
         WebServer => {
-            let listener = TcpListener::loopback();
-            let addr = listener.local_addr().unwrap();
+            let (listener, client) = listener();
             let mut server = web::blocking::Server::new(app(row, calls))
                 .tcp(listener)
                 .with_events(tx);
-            server.config = row.web();
+            server.config = row.web(transport);
             server.admission = row.admission(server.admission);
             if let Some(all) = row.budgets {
                 server.worker_idle_timeout = all;
@@ -1491,7 +1521,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             }
             let stop = server.shutdown_handle();
             let task = thread::spawn(move || server.serve());
-            let out = talk(addr, &segments, row.end, row.queued);
+            let out = client();
             stop.shutdown();
             assert_eq!(
                 straumr_test_wait::joined("task", patience(), task)
@@ -1506,7 +1536,9 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let incomplete = row.failures.iter().any(|f| f.0 == Phase::Body);
             let times = row.calls - usize::from(incomplete);
             let counter = Arc::clone(calls);
-            let stub = Stub::start_with_config(
+            let (listener, client) = listener();
+            let stub = Stub::from_listener(
+                listener,
                 vec![Rule::scripted(
                     times,
                     |_| true,
@@ -1515,10 +1547,11 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                         scripted(call)
                     },
                 )],
-                row.callback(),
+                row.callback(transport),
+                stub::DEFAULT_RETAINED_CALLS,
             )
             .unwrap();
-            let out = talk(stub.addr, &segments, row.end, row.queued);
+            let out = client();
             let verified = stub.verified();
             assert_eq!(verified, !incomplete, "{}", row.name);
             // An unfinished call stays an error of the test that caused it.
@@ -1531,10 +1564,16 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         }
         Tokio => {
             let app = app(row, calls);
-            let config = row.web();
+            let mut config = row.web(transport);
+            if partial {
+                config.transport.clocks.monotonic = None;
+            }
             let end = row.end;
             let (result, leftover, out) = rt().block_on(async {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if partial {
+                    tokio::time::pause();
+                }
                 let (stream, mut peer) = tokio::io::duplex(1 << 16);
                 let client = async {
                     let mut out = Vec::new();
@@ -1588,7 +1627,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         }
         TokioServer => {
             let mut server = runtime::Server::new(app(row, calls)).with_events(tx);
-            server.config = row.web();
+            server.config = row.web(transport);
             server.admission = row.admission(server.admission);
             if let Some(all) = row.budgets {
                 server.worker_idle_timeout = all;
@@ -1600,10 +1639,23 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                 let client =
                     tokio::task::spawn_blocking(move || talk(addr, &segments, end, queued));
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                server
-                    .tcp(listener, async { tx.send(client.await.unwrap()).unwrap() })
-                    .await
-                    .unwrap();
+                let stop = async { tx.send(client.await.unwrap()).unwrap() };
+                if partial {
+                    // Wait for real readability before the driver's first poll.
+                    // Only a read that still needs more may spend the budget.
+                    let clock = HandClock::new();
+                    server.config.transport.clocks.monotonic = Some(clock.handle());
+                    let _timer = clock.run_out(straumr_test_support::Wait::One(SHORT), || true);
+                    server
+                        .tcp_with(listener, stop, move |socket, opening| async move {
+                            socket.readable().await?;
+                            Ok(opening.cleartext(socket))
+                        })
+                        .await
+                        .unwrap();
+                } else {
+                    server.tcp(listener, stop).await.unwrap();
+                }
                 rx.await.unwrap()
             });
             Outcome::new(out, Some(events))

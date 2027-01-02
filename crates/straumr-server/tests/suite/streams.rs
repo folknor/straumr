@@ -244,11 +244,15 @@ fn led_by_heartbeats(
 #[test]
 fn a_quiet_event_stream_goes_on_with_heartbeats() {
     for &driver in Driver::ALL {
-        for config in [
-            config(straumr_base::time::Timeout::After(BEYOND), SHORT),
-            // Half of the silence comes first.
-            config(straumr_base::time::Timeout::After(SHORT * 10), BEYOND),
-        ] {
+        for (silence, heartbeat, interval) in
+            [(BEYOND, SHORT, SHORT), (SHORT * 10, BEYOND, SHORT * 5)]
+        {
+            let mut config = config(straumr_base::time::Timeout::After(silence), heartbeat);
+            // Let each heartbeat wake the source before silence expires,
+            // even if the server thread gets no time on the machine.
+            let clock = straumr_test_support::HandClock::new();
+            config.transport.clocks.monotonic = Some(clock.handle());
+            let _beats = clock.run_out(straumr_test_support::Wait::Each(interval), || true);
             let body = led_by_heartbeats(driver, config, |rx| Reply::sse_chunks(rx.map(Ok)));
             assert!(beaten(&body, &EVENTS), "{driver:?} {body:?}");
         }

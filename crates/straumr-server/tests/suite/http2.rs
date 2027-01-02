@@ -750,15 +750,30 @@ fn endless() -> (App, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 #[test]
 fn a_late_head_ends_no_other_request() {
     everywhere(|at| {
+        let clock = HandClock::new();
         let server = start_with(at, app(), |setup| {
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
             setup.config.exchange.head_timeouts.head = straumr_base::time::Timeout::After(MOMENT);
         });
         let mut client = server.client();
-        let call = client.post("/collect");
+        let call = client.ask(
+            Method::POST,
+            "/collect",
+            &[("expect", "100-continue")],
+            false,
+        );
+        client.until(|client| client.on(call).interim == [100]);
+        // A timer for the first head can still be armed. Give the next
+        // head a distinct deadline once the server is reading the body.
+        clock.advance(MOMENT);
         client.send(call, b"he", false);
         let (begun, last, late) = client.head_without_end("/");
         client.io.write_all(&begun).unwrap();
         client.io.flush().unwrap();
+        eventually("the unfinished head", || {
+            clock.waiting(straumr_test_support::Wait::One(MOMENT))
+        });
+        clock.advance(MOMENT);
         let event = server.event();
         assert_eq!(failures(&[event]), [(Phase::Head, FailureCause::Timeout)]);
 
@@ -1101,7 +1116,11 @@ fn a_quiet_event_stream_has_heartbeats_and_a_silent_source_ends() {
                 Reply::stream(FinalStatus::OK, None, Never)
             }),
         );
+        // The silent stream spends its budget one heartbeat at a time.
+        let clock = HandClock::new();
+        let _beats = clock.run_out(straumr_test_support::Wait::Each(MOMENT / 4), || true);
         let server = start_with(at, app, |setup| {
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
             setup.config.silence = straumr_base::time::Timeout::After(MOMENT * 2);
             setup.config.heartbeat = straumr_base::time::Timeout::After(
                 straumr_server::NonZeroDuration::new(MOMENT / 4).unwrap(),

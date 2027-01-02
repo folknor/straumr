@@ -368,23 +368,28 @@ fn a_late_timeout_and_a_failed_upload_are_both_known() {
             reply
         }
     });
+    let clock = HandClock::new();
+    let mut config = Config::default();
+    config.transport.clocks.monotonic = Some(clock.handle());
     app.request_timeout(straumr_base::time::Timeout::After(SHORT));
     app.routes.add(
         Method::POST,
         "/",
         BodyLimit(9),
-        straumr_server::web::Handler::future(|req| async {
-            assert!(req.body().collect(BodyLimit(9)).await.is_err());
-            std::future::pending::<Response>().await
+        straumr_server::web::Handler::future(move |req| {
+            let clock = Arc::clone(&clock);
+            async move {
+                assert!(req.body().collect(BodyLimit(9)).await.is_err());
+                clock.advance(SHORT);
+                std::future::pending::<Response>().await
+            }
         }),
     );
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let out = rt
-        .block_on(app.exchange(TOO_MUCH, Config::default()))
-        .unwrap();
+    let out = rt.block_on(app.exchange(TOO_MUCH, config)).unwrap();
     assert!(out.starts_with(b"HTTP/1.1 503 "));
     assert_eq!(seen.recv().unwrap(), (true, true, 503));
 }

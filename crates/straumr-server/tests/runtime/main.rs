@@ -810,7 +810,7 @@ async fn zero_linger_still_finishes_the_response() {
     assert!(response.starts_with(b"HTTP/1.1 403 "));
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn partial_head_timeout_uses_configured_presentation() {
     use straumr_server::{HeadErrors, HeadTimeouts};
     let mut app = App::default();

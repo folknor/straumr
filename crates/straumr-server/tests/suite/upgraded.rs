@@ -74,7 +74,10 @@ impl Sessions {
     ) -> Self {
         let session = Arc::new(session);
         let (tell, done) = mpsc::channel();
-        let mut app = App::default();
+        let mut server = Server::new(App::default());
+        set(&mut server);
+        let clock = server.config.transport.clocks.clock().clone();
+        let app = Arc::get_mut(&mut server.app).unwrap();
         app.routes.add(
             Method::GET,
             "/ws",
@@ -89,9 +92,14 @@ impl Sessions {
                     .upgrade(&req.http1().unwrap(), req.info().connection.id)
                     .unwrap();
                 let (session, tell) = (Arc::clone(&session), tell.clone());
+                let clock = straumr_host::BlockingClock::new(clock.clone()).unwrap();
                 Reply::takeover(upgrade.into_parts().0, move |up: Upgraded<Stream>| {
-                    let ws =
-                        WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+                    let ws = WebSocket::from_upgraded_with_clock(
+                        up.stream,
+                        &up.leftover,
+                        Connection::server(),
+                        clock,
+                    );
                     session(ws, Connection::server());
                     tell.send(()).unwrap();
                     Ok(())
@@ -99,8 +107,6 @@ impl Sessions {
             }),
         );
         let (listener, addr) = support::loopback();
-        let mut server = Server::new(app);
-        set(&mut server);
         let (server, tls) = with_security(server, listener, tls);
         Self {
             running: crate::serving(addr, server),
@@ -195,13 +201,18 @@ fn next<T>(heard: &Receiver<T>) -> T {
 fn a_keepalive_runs_while_a_session_waits() {
     for tls in kinds() {
         let (ended, end) = mpsc::channel();
-        let server = Sessions::start(tls, move |mut ws, _| {
+        let clock = HandClock::new();
+        let (ready, turns) = mpsc::channel();
+        let set =
+            |server: &mut Server| server.config.transport.clocks.monotonic = Some(clock.handle());
+        let server = Sessions::start_with(tls, set, move |mut ws, _| {
             ws.set_keepalive(
                 Keepalive::new()
                     .with_ping_interval(NonZeroDuration::new(SHORT).unwrap())
                     .with_idle_timeout(SHORT * 20),
             );
             loop {
+                ready.send(()).unwrap();
                 match ws.read() {
                     Ok(Message::Pong(_)) => {}
                     other => break ended.send(other).unwrap(),
@@ -211,9 +222,13 @@ fn a_keepalive_runs_while_a_session_waits() {
         let mut client = server.connect();
         // Each is answered, so there is another.
         for _ in 0..3 {
+            next(&turns);
+            clock.advance(SHORT);
             assert!(matches!(client.read(), Ok(Message::Ping(_))));
         }
-        // From here on nobody answers.
+        // From here on nobody answers. Let the third Pong arrive first.
+        next(&turns);
+        clock.advance(SHORT * 20);
         assert!(matches!(
             next(&end),
             Err(Error::Protocol(WsError::IdleTimeout))

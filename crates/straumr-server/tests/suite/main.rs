@@ -49,3 +49,21 @@ fn serving(
         server.serve().unwrap().survivors()
     })
 }
+
+/// Queue the bytes before the first head budget starts. The blocking reader
+/// checks its clock between slices. Let those checks spend the budget even
+/// when the peer has no more bytes, but charge nothing for being descheduled.
+fn queued_head(
+    config: &mut straumr_server::blocking::Config,
+    input: &[u8],
+) -> (std::net::TcpListener, straumr_test_host::Peer) {
+    use std::{io::Write, time::Duration};
+    let (listener, addr) = support::loopback();
+    let mut peer = support::connect(addr);
+    peer.write_all(input).unwrap();
+    let tick = Duration::from_millis(1);
+    config.transport.clocks.monotonic =
+        Some(straumr_test_support::HandClock::ticking(tick).handle());
+    config.transport.read_slice = straumr_server::NonZeroDuration::new(tick).unwrap();
+    (listener, peer)
+}

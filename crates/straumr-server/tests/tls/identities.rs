@@ -196,7 +196,12 @@ fn a_device_that_does_not_sign_holds_no_listener() {
                     Over::Time => Duration::from_millis(300),
                     _ => BEYOND,
                 };
-                let server = start(kind, acceptor, budget, 1);
+                let clock = HandClock::new();
+                let server = if over == Over::Time {
+                    timed(Some(&clock), kind, acceptor, budget, 1).0
+                } else {
+                    start(kind, acceptor, budget, 1)
+                };
                 let mut peer = tcp(server.addr);
                 let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
                 peer.write_all(&client.pop()).unwrap();
@@ -209,7 +214,7 @@ fn a_device_that_does_not_sign_holds_no_listener() {
                 match over {
                     Over::Fin => peer.shutdown(std::net::Shutdown::Write).unwrap(),
                     Over::Alert => peer.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap(),
-                    Over::Time => {}
+                    Over::Time => clock.advance(budget),
                     Over::Stop => server.as_ref().unwrap().stop(),
                 }
                 let what = format!("{kind:?} {descriptor} {over:?}");

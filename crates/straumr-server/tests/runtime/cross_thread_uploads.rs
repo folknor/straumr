@@ -13,6 +13,13 @@ struct Moved {
 }
 impl Moved {
     fn start(upload: Duration, app: impl FnOnce(tokio::runtime::Handle) -> App) -> Self {
+        Self::with_clock(upload, None, app)
+    }
+    fn with_clock(
+        upload: Duration,
+        clock: Option<&std::sync::Arc<HandClock>>,
+        app: impl FnOnce(tokio::runtime::Handle) -> App,
+    ) -> Self {
         let own = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -27,6 +34,7 @@ impl Moved {
         let app = app(runtime.clone());
         let mut server = blocking::Server::new(app).tcp(listener);
         server.config.upload_timeout = straumr_base::time::Timeout::After(upload);
+        server.config.transport.clocks.monotonic = clock.map(HandClock::handle);
         let stop = server.shutdown_handle();
         let serving = std::thread::spawn(move || server.serve());
         Self {
@@ -63,6 +71,8 @@ impl Moved {
     }
     fn finish(self) {
         self.stop.shutdown();
+        // The clock may stand still during linger on an unfinished upload.
+        drop(self.peer);
         assert_eq!(
             straumr_test_wait::joined("server", patience(), self.serving)
                 .unwrap()
@@ -174,13 +184,16 @@ fn a_synchronous_handler_can_wait_for_a_body_read_elsewhere() {
 /// Its silence is the peer's fault only while somebody wants the rest.
 #[test]
 fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
-    let mut moved = Moved::start(SHORT * 4, |handle| {
+    let clock = HandClock::new();
+    let mut moved = Moved::with_clock(SHORT * 4, Some(&clock), |handle| {
+        let clock = std::sync::Arc::clone(&clock);
         let mut app = App::default();
         app.routes.add(
             straumr_server::Method::POST,
             "/",
             BodyLimit(6),
             straumr_server::web::Handler::future(move |req| {
+                let clock = std::sync::Arc::clone(&clock);
                 let task = handle.spawn(async move {
                     let mut body = req.body();
                     let mut buf = [0; 6];
@@ -189,9 +202,9 @@ fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
                     // real-time: nothing tells when one does.
                     assert!(tokio::time::timeout(SHORT, read).await.is_err());
                     drop(body);
-                    // Past the time for an upload, which a thread would spend at the socket.
-                    // real-time: nothing tells that none does.
-                    tokio::time::sleep(SHORT * 6).await;
+                    // The runtime can take any time to give up. Only now may
+                    // the blocking driver's upload budget run out.
+                    clock.advance(SHORT * 6);
                 });
                 async {
                     task.await.unwrap();
@@ -448,7 +461,9 @@ fn a_refused_body_is_no_longer_waited_for() {
     a_refused_body_ends_the_wait(true);
 }
 fn a_refused_body_ends_the_wait(routed: bool) {
-    let mut moved = Moved::start(SHORT * 4, move |_| {
+    let clock = HandClock::new();
+    let mut moved = Moved::with_clock(SHORT * 4, Some(&clock), |_| {
+        let clock = std::sync::Arc::clone(&clock);
         let mut inner = App::default();
         if routed {
             inner.routes.add(
@@ -458,13 +473,15 @@ fn a_refused_body_ends_the_wait(routed: bool) {
                 straumr_server::web::Handler::future(|_| async { panic!("refused") as Response }),
             );
         }
-        inner.routes.layer(|mut req, _| async move {
-            // Past the time for an upload, which a thread would spend at the socket.
-            // real-time: nothing tells that none does.
-            std::thread::sleep(SHORT * 6);
-            let read = futures_lite::AsyncReadExt::read(req.reader(), &mut [0; 6]).await;
-            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-            Response::text(straumr_server::FinalStatus::OK, "fallback")
+        inner.routes.layer(move |mut req, _| {
+            let clock = std::sync::Arc::clone(&clock);
+            async move {
+                // Refusal has taken the body away. Pass its entire upload budget.
+                clock.advance(SHORT * 6);
+                let read = futures_lite::AsyncReadExt::read(req.reader(), &mut [0; 6]).await;
+                assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                Response::text(straumr_server::FinalStatus::OK, "fallback")
+            }
         });
         let inner = std::sync::Arc::new(inner);
         let mut app = App::default();

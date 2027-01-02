@@ -1043,14 +1043,14 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
     cfg.exchange.head_errors = HeadErrors::Empty;
     cfg.exchange.head_timeouts.head =
         straumr_base::time::Timeout::After(Duration::from_millis(100));
-    let (tx, rx) = mpsc::sync_channel(4);
-    let server = Server::bind("127.0.0.1:0", cfg).unwrap().with_events(tx);
-    let addr = server.local_addr().unwrap();
-    let stop = server.shutdown_handle();
-    let join = thread::spawn(move || server.serve(echo).unwrap());
     for (request, partial) in [("GET / HTTP/1.1\r\n\r\n", false), ("GET /", true)] {
-        let mut peer = connect(addr);
-        peer.write_all(request.as_bytes()).unwrap();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (listener, mut peer) = crate::queued_head(&mut cfg, request.as_bytes());
+        let server = Server::from_listener(listener, cfg.clone())
+            .unwrap()
+            .with_events(tx);
+        let stop = server.shutdown_handle();
+        let join = thread::spawn(move || server.serve(echo).unwrap());
         if !partial {
             peer.shutdown(Shutdown::Write).unwrap();
             let mut response = Vec::new();
@@ -1073,9 +1073,9 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
                 matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)))
             );
         }
+        stop.shutdown();
+        straumr_test_wait::joined("server", patience(), join);
     }
-    stop.shutdown();
-    straumr_test_wait::joined("server", patience(), join);
 }
 
 /// The system waits for the peer, and no clock can end that. So the driver looks at it.

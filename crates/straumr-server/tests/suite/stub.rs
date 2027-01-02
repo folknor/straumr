@@ -194,7 +194,7 @@ fn configured_head_errors_apply_before_fixture_matching() {
     use straumr_server::{HeadErrors, blocking::Config};
     for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
         let ask = |input: &[u8]| {
-            let config = Config {
+            let mut config = Config {
                 exchange: straumr_server::ExchangeConfig {
                     head_errors,
                     head_timeouts: straumr_server::HeadTimeouts {
@@ -205,9 +205,14 @@ fn configured_head_errors_apply_before_fixture_matching() {
                 },
                 ..Config::default()
             };
-            let stub = Stub::start_with_config(vec![], config).unwrap();
-            let mut client = connect(stub.addr);
-            client.write_all(input).unwrap();
+            let (listener, mut client) = crate::queued_head(&mut config, input);
+            let stub = Stub::from_listener(
+                listener,
+                vec![],
+                config,
+                straumr_server::stub::DEFAULT_RETAINED_CALLS,
+            )
+            .unwrap();
             let mut out = String::new();
             client.read_to_string(&mut out).unwrap();
             assert!(stub.calls().is_empty());
