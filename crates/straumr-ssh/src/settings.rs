@@ -21,6 +21,7 @@ pub struct Settings<Trust, Identity> {
     pub login: Login<Identity>,
 }
 
+/// Application-prepared UTF-8. Sent verbatim, without normalization.
 pub struct Password(pub Zeroizing<String>);
 pub struct Passphrase(pub Zeroizing<Vec<u8>>);
 
@@ -43,6 +44,7 @@ pub enum LoginError {
 }
 
 impl<I> Login<I> {
+    /// The application supplies the exact UTF-8 username for every attempt.
     pub fn new(user: String, attempts: Vec<Credential<I>>) -> Result<Self, LoginError> {
         if user.is_empty() {
             return Err(LoginError::MissingUser);
@@ -186,6 +188,7 @@ mod tests {
         };
         assert!(matches!(plan(0), Err(LoginError::MissingCredential)));
         assert!(matches!(plan(7), Err(LoginError::TooManyAttempts)));
+        assert!(plan(5).is_ok());
         let login = plan(6).unwrap();
         assert_eq!(login.user(), "user");
         assert!(matches!(

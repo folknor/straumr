@@ -114,6 +114,11 @@ mod tests {
             .finish(Sha256::new(), b"key", &[9; 1120])
             .unwrap();
         let mut d = Direction::new(Cipher::Aes256, &agreement, &agreement.h, *b"AC").unwrap();
+        d.sequence = u32::MAX - limits::REKEY_RESERVE - 1;
+        assert!(!d.due());
+        d.next(36).unwrap();
+        assert!(d.due());
+        d.sequence = 0;
         d.invocation = Some(u64::MAX - u64::from(limits::REKEY_RESERVE) - 1);
         assert!(!d.due());
         d.next(36).unwrap();

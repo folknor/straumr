@@ -105,7 +105,8 @@ types. No custom trust implementation, command template, implicit migration or f
 requests that method. Each credential consumes one of six slots, including that one. Reject an overlong
 plan instead of truncating. Password becomes one `Credential::Password` with the chosen user. For Key the
 application reads and decodes the named key first, supplying a local `Passphrase` if needed. A helper path
-has no meaning for either answer. The application obtains the secret or supplies a signer. Password text and
+has no meaning for either answer. The application obtains the secret or supplies a signer.
+It prepares username and password text. SSH sends the supplied UTF-8 verbatim. Password text and
 passphrase bytes have separate wiping owners. Drop askpass line and environment restrictions. Check the
 complete encoded request against packet limits before signing or queuing.
 
@@ -319,7 +320,8 @@ After either driver's `handshake`, call `login(plan)` once. Drive `maintain` unt
 the driver returns the error. During transfers alternate `send` and `maintain`,
 draining `channel().data()` with `consume_data`. Use `send_eof` for a half-close,
 `close` for local close and drive through `Client::finished` for both closes and
-the final flush. Inspect exit, stderr and peer EOF separately on the channel.
+the final flush. Inspect exit, stderr and peer EOF separately on the channel. Both drivers offer
+`take_debug` for the latest requested display with control characters escaped.
 `renew` schedules a local key change and `renewals` counts completed renewals.
 The driver connection budget runs through subsystem acceptance. Step 7 must
 keep that same absolute deadline through SFTP VERSION.
@@ -452,9 +454,9 @@ server wire input through the same core.
 OpenSSH session replays in devtools/live now include P-384 and RSA login,
 both ciphers, client and server renewals, SFTP write and readback and a
 refused login. See [the requirement matrix](ssh-conformance.md) for coverage.
-Live none and password attempts on the local peer were refused. Successful
-none and password logins still need a peer provisioned for those methods.
-Step 8 also retains the Go and OpenSSH 10.7 cases.
+The encrypted test peer accepts explicit NoCredentials and password logins.
+Step 8 retains successful live cases on a peer provisioned for those methods,
+plus the Go and OpenSSH 10.7 cases.
 
 ## Order of work
 

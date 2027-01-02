@@ -361,6 +361,13 @@ impl<'a, M: Clone> Exchange<'a, M> {
             4 + clear::Length::parse(prefix)?.body_len()
         };
         let more = (len - self.buffer.len()).min(bytes.len() - n);
+        // Grow with actual input. Cap the last geometric growth at the
+        // validated frame length, even if the tag arrives one byte at a time.
+        let used = self.buffer.len();
+        let capacity = self.buffer.capacity();
+        if used + more > capacity && capacity > len / 2 {
+            self.buffer.reserve_exact(len - used);
+        }
         self.buffer.extend_from_slice(&bytes[n..n + more]);
         if self.buffer.len() == len {
             let mut packet = std::mem::replace(&mut self.buffer, Zeroizing::new(Vec::new()));

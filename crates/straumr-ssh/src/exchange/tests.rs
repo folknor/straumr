@@ -40,6 +40,13 @@ fn directional_selection_and_both_guesses() {
             "ext-info-s,kex-strict-s-v00@openssh.com",
             Error::NoMethod,
         ),
+        (
+            0,
+            "diffie-hellman-group14-sha1,kex-strict-s-v00@openssh.com",
+            Error::NoMethod,
+        ),
+        (1, "ssh-dss", Error::NoHostScheme),
+        (2, "3des-cbc", Error::NoCipher),
         (1, "ssh-rsa", Error::NoHostScheme),
         (2, "aes128-ctr", Error::NoCipher),
         (3, "aes128-ctr", Error::NoCipher),
@@ -303,10 +310,19 @@ fn authenticated_before_dispatch() {
         let make = || Direction::new(cipher, &agreement(), &agreement().h, *b"BD").unwrap();
         let mut sender = make();
         let mut receiver = make();
-        for len in (1..=32).chain([32768, limits::PACKET - 5]) {
-            let mut wire = sender.seal(&vec![7; len], &mut rng).unwrap();
+        use straumr_crypto::rng::RngCore;
+        let mut expected = drbg(b"padding", b"");
+        let mut actual = drbg(b"padding", b"");
+        for len in (1..=32).chain([32768, 34990, limits::PACKET - 6, limits::PACKET - 5]) {
+            let mut wire = sender.seal(&vec![7; len], &mut actual).unwrap();
+            let body = (len + 5).next_multiple_of(16);
+            assert_eq!(wire.len(), body + 20);
+            assert_eq!(wire[..4], u32::try_from(body).unwrap().to_be_bytes());
+            let mut padding = vec![0; body - 1 - len];
+            expected.try_fill_bytes(&mut padding).unwrap();
             assert_eq!((wire.len() - 20) % 16, 0);
             assert_eq!(receiver.open(&mut wire).unwrap(), vec![7; len]);
+            assert_eq!(&wire[5 + len..4 + body], padding);
         }
         assert!(sender.seal(&vec![7; limits::PACKET - 4], &mut rng).is_err());
         let good = make()
@@ -430,3 +446,156 @@ fn exact_initial_offer_and_no_initial_wrap() {
 }
 
 mod renewal;
+
+#[test]
+fn exact_identification_hash_prefix() {
+    let t = trust(b"host");
+    for ending in ["\n", "\r\n"] {
+        let mut x = start(&t);
+        let mut rng = drbg(b"transcript", b"");
+        drain(&mut x);
+        let line = format!("skip me\r\nSSH-1.99-peer comment  {ending}");
+        x.input(&Marked::new(line.as_bytes(), ()).unwrap(), &mut rng)
+            .unwrap();
+        let frame = drain(&mut x);
+        let ours = &frame[5..frame.len() - usize::from(frame[4])];
+        let peer = proposal(LISTS, false);
+        let packet = clear::encode(&peer, &mut rng).unwrap();
+        x.input(&Marked::new(&packet, ()).unwrap(), &mut rng)
+            .unwrap();
+        let Client::Initial(Kex::AwaitReply(reply)) = x.state else {
+            panic!()
+        };
+        let mut expected = Vec::new();
+        for s in [
+            b"SSH-2.0-straumr".as_slice(),
+            b"SSH-1.99-peer comment  ",
+            ours,
+            &peer,
+        ] {
+            expected.extend(u32::try_from(s.len()).unwrap().to_be_bytes());
+            expected.extend(s);
+        }
+        assert_eq!(
+            reply.prefix.finalize(),
+            straumr_crypto::hash::sha256(&expected)
+        );
+    }
+}
+
+#[test]
+fn extension_slots_agree() {
+    for values in [vec!["rsa-sha2-256"], vec![""], vec!["a,"], vec!["a", "b"]] {
+        let mut w = Writer::new(256).unwrap();
+        w.byte(7).unwrap();
+        w.uint32(u32::try_from(values.len()).unwrap()).unwrap();
+        for value in &values {
+            w.name("server-sig-algs").unwrap();
+            w.string(value.as_bytes()).unwrap();
+        }
+        let packet = w.finish();
+        let initial = extensions(&packet[1..]);
+        let late =
+            login::decode(&packet, login::Expect::Response(login::Method::Password)).map(|reply| {
+                let login::Reply::Extensions(names) = reply else {
+                    panic!()
+                };
+                names.map(str::to_owned)
+            });
+        assert_eq!(initial, late);
+        assert_eq!(initial.is_ok(), values.len() == 1 && values[0] != "a,");
+    }
+}
+
+#[test]
+fn framing_at_every_cut_and_eof() {
+    let t = trust(b"host");
+    let mut rng = drbg(b"cuts", b"");
+    let a = agreement();
+    for cipher in [None, Some(Cipher::Aes128), Some(Cipher::Aes256)] {
+        let packet = if let Some(cipher) = cipher {
+            let mut tx = Direction::new(cipher, &a, &a.h, *b"BD").unwrap();
+            tx.seal(&[2, 0, 0, 0, 0], &mut rng).unwrap()
+        } else {
+            // A clear DISCONNECT with two empty strings and fourteen padding bytes.
+            let mut packet = vec![0, 0, 0, 28, 14, 1, 0, 0, 0, 2];
+            packet.resize(32, 0);
+            packet
+        };
+        let body = usize::try_from(u32::from_be_bytes(packet[..4].try_into().unwrap())).unwrap();
+        assert_eq!(
+            packet.len(),
+            4 + body + if cipher.is_some() { 16 } else { 0 }
+        );
+        for cut in 0..=packet.len() {
+            let mut x = start(&t);
+            drain(&mut x);
+            x.state = if let Some(cipher) = cipher {
+                let mut v = verified();
+                v.receive = Direction::new(cipher, &a, &a.h, *b"BD").unwrap();
+                running(v, true)
+            } else {
+                Client::Initial(Kex::AwaitOffer(vec![]))
+            };
+            if cut == packet.len() {
+                let result = x.input(&Marked::new(&packet, ()).unwrap(), &mut rng);
+                if cipher.is_some() {
+                    assert_eq!(result, Ok(cut));
+                    assert!(x.at_boundary());
+                } else {
+                    assert_eq!(result, Err(Error::Disconnected(2)));
+                }
+                continue;
+            }
+            if cut != 0 {
+                assert_eq!(
+                    x.input(&Marked::new(&packet[..cut], ()).unwrap(), &mut rng),
+                    Ok(cut)
+                );
+                assert!(!x.at_boundary());
+            }
+            assert_eq!(x.buffer.len(), cut);
+            assert_eq!(x.input_ended(), Err(Error::Truncated));
+            assert_eq!(
+                x.input(&Marked::new(&packet[cut..], ()).unwrap(), &mut rng),
+                Err(Error::Closed)
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_packet_capacity() {
+    let t = trust(b"host");
+    let mut rng = drbg(b"capacity", b"");
+    for encrypted in [false, true] {
+        for n in [34996u32, 35008, 262140, 262144, 262160, u32::MAX] {
+            let mut x = start(&t);
+            drain(&mut x);
+            x.state = if encrypted {
+                running(verified(), true)
+            } else {
+                Client::Initial(Kex::AwaitOffer(vec![]))
+            };
+            let prefix = n.to_be_bytes();
+            let result = x.input(&Marked::new(&prefix, ()).unwrap(), &mut rng);
+            assert!(x.buffer.capacity() <= 8);
+            if n > 262144 || if encrypted { n % 16 != 0 } else { n % 8 != 4 } {
+                assert!(result.is_err());
+                continue;
+            }
+            assert_eq!(result, Ok(4));
+            let total = 4 + usize::try_from(n).unwrap() + if encrypted { 16 } else { 0 };
+            let bytes = [0; 8192];
+            while x.buffer.len() < total - 1 {
+                let count = bytes.len().min(total - 1 - x.buffer.len());
+                assert_eq!(
+                    x.input(&Marked::new(&bytes[..count], ()).unwrap(), &mut rng),
+                    Ok(count)
+                );
+                assert!(x.buffer.capacity() <= total);
+            }
+            assert_eq!(x.input_ended(), Err(Error::Truncated));
+        }
+    }
+}

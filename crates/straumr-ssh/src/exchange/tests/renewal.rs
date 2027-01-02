@@ -574,3 +574,253 @@ fn late_extensions_exclude_transport_and_login_expiry_survives_rekey() {
         assert!(matches!(x.state, Client::Closed));
     }
 }
+
+fn displays(x: &mut Exchange<'_>, tx: &mut Direction) {
+    feed(x, tx, b"\x02\0\0\0\x03\0\xff\n").unwrap();
+    feed(x, tx, b"\x04\0\0\0\0\x01x\0\0\0\0").unwrap();
+    assert_eq!(x.take_debug(), None);
+    feed(x, tx, b"\x04\x01\0\0\0\x02\x1b\n\0\0\0\x02en").unwrap();
+    assert_eq!(x.take_debug().as_deref(), Some("\\u{1b}\\n"));
+    assert_eq!(x.take_debug(), None);
+}
+
+#[test]
+fn unilateral_extensions_and_service_controls() {
+    use crate::{
+        packet::Accepted,
+        settings::{Credential, Login, Password},
+    };
+    use std::task::{Context, Waker};
+    let t = trust(b"host");
+    let a = agreement();
+    for credential in [
+        Credential::NoCredentials,
+        Credential::Password(Password(Zeroizing::new("fixture".into()))),
+    ] {
+        let mut x = active(&t);
+        x.state.sender().unwrap().service = Service::AwaitAccept { extensions: true };
+        let mut tx = Direction::new(Cipher::Aes128, &a, &a.h, *b"BD").unwrap();
+        let mut rx = Direction::new(Cipher::Aes256, &a, &a.h, *b"AC").unwrap();
+        let mut rng = drbg(b"controls", b"");
+        let mut ext = Writer::new(256).unwrap();
+        ext.byte(7).unwrap();
+        ext.uint32(3).unwrap();
+        for (name, value) in [
+            (
+                "delay-compression",
+                b"\0\0\0\x04zlib\0\0\0\x04zlib".as_slice(),
+            ),
+            ("no-flow-control", b"p"),
+            ("global-requests-ok", b""),
+        ] {
+            ext.name(name).unwrap();
+            ext.string(value).unwrap();
+        }
+        feed(&mut x, &mut tx, &ext.finish()).unwrap();
+        displays(&mut x, &mut tx);
+        feed(&mut x, &mut tx, b"\x06\0\0\0\x0cssh-userauth").unwrap();
+        assert_eq!(x.evidence().unwrap().server_sig_algs, None);
+        displays(&mut x, &mut tx);
+        x.login(Login::new("user".into(), vec![credential]).unwrap())
+            .unwrap();
+        x.poll_session(x.now, &mut Context::from_waker(Waker::noop()), &mut rng)
+            .unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 50);
+        displays(&mut x, &mut tx);
+        feed(&mut x, &mut tx, &[52]).unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 90);
+        displays(&mut x, &mut tx);
+        feed(&mut x, &mut tx, b"\x5b\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\x80\0").unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 98);
+        displays(&mut x, &mut tx);
+        feed(&mut x, &mut tx, &[99, 0, 0, 0, 0]).unwrap();
+        assert_eq!(x.send(b"data", &mut rng), Ok(Accepted::Blocked));
+        displays(&mut x, &mut tx);
+        feed(&mut x, &mut tx, &[3, 0, 0, 0, 1]).unwrap();
+        assert!(x.output.is_none());
+        let sequence = tx.sequence;
+        feed(&mut x, &mut tx, &[200]).unwrap();
+        assert_eq!(
+            take(&mut x, &mut rx),
+            [&[3][..], &sequence.to_be_bytes()].concat()
+        );
+        cross(
+            &mut x,
+            &mut tx,
+            &mut rx,
+            &[
+                b"\x50\0\0\0\x15keepalive@openssh.com\x01",
+                b"\x62\0\0\0\0\0\0\0\x01q\x01",
+                b"\x50\0\0\0\x17hostkeys-00@openssh.com\0opaque",
+                b"\x50\0\0\0\x01q\x01",
+            ],
+        );
+        assert_eq!(take(&mut x, &mut rx), [82]);
+        assert_eq!(take(&mut x, &mut rx), [100, 0, 0, 0, 9]);
+        assert_eq!(take(&mut x, &mut rx), [82]);
+        assert_eq!(x.send(b"data", &mut rng), Ok(Accepted::Blocked));
+        feed(&mut x, &mut tx, &[93, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+        assert_eq!(
+            x.send(b"data", &mut rng),
+            Ok(Accepted::Queued(NonZeroUsize::MIN))
+        );
+        let Turn::Write(offer) = x.turn(NonZeroUsize::MAX).unwrap() else {
+            panic!()
+        };
+        let mut data = offer.wire().to_vec();
+        assert_eq!(offer.settle(data.len()), Ok(1));
+        assert_eq!(rx.open(&mut data).unwrap(), b"\x5e\0\0\0\x09\0\0\0\x01d");
+        x.advance(x.now, &mut rng).unwrap();
+        x.send_eof().unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 96);
+        displays(&mut x, &mut tx);
+        x.close_channel().unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 97);
+        displays(&mut x, &mut tx);
+        x.renew().unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 20);
+        displays(&mut x, &mut tx);
+    }
+}
+
+#[test]
+fn disconnect_cancels_signing_and_stops_at_packet_end() {
+    use crate::settings::{Credential, Login, LoginSigner, SignError, SignOp, SignRequest};
+    use std::{
+        sync::Arc,
+        task::{Context, Waker},
+    };
+    struct Pending(Arc<()>);
+    impl LoginSigner for Pending {
+        fn start_sign(&self, _: SignRequest<'_>) -> std::result::Result<SignOp, SignError> {
+            let held = Arc::clone(&self.0);
+            Ok(SignOp::new(async move {
+                std::future::pending::<()>().await;
+                drop(held);
+                Err(SignError::Failed)
+            }))
+        }
+    }
+    let t = trust(b"host");
+    let mut rng = drbg(b"end", b"");
+    let a = agreement();
+    for stage in 0..=6 {
+        let mut x = active(&t);
+        let mut tx = Direction::new(Cipher::Aes128, &a, &a.h, *b"BD").unwrap();
+        let op = Arc::new(());
+        let r = x.state.sender().unwrap();
+        r.keys.algorithms = None;
+        r.service = match stage {
+            0 => Service::AwaitAccept { extensions: true },
+            1..=4 => Service::Accepted,
+            _ => Service::Channel(Box::default()),
+        };
+        if matches!(stage, 2..=4) {
+            let id = login::Identity::external(
+                key(b"user"),
+                &[Scheme::P384],
+                Box::new(Pending(Arc::clone(&op))),
+            )
+            .unwrap();
+            x.login(Login::new("user".into(), vec![Credential::PublicKey(id)]).unwrap())
+                .unwrap();
+            assert!(
+                x.poll_session(x.now, &mut Context::from_waker(Waker::noop()), &mut rng)
+                    .unwrap()
+            );
+            assert_eq!(Arc::strong_count(&op), 2);
+            displays(&mut x, &mut tx);
+        }
+        if matches!(stage, 3 | 4 | 6) {
+            x.renew().unwrap();
+        }
+        x.advance(x.now, &mut rng).unwrap();
+        if stage == 4 {
+            drain(&mut x);
+            feed(&mut x, &mut tx, &proposal(LISTS, false)).unwrap();
+            drain(&mut x);
+        }
+        let mut wire = tx
+            .seal(b"\x01\0\0\0\x0b\0\0\0\x01x\0\0\0\x02en", &mut rng)
+            .unwrap();
+        wire.extend(tx.seal(&[52], &mut rng).unwrap());
+        let read = Marked::new(&wire, ()).unwrap();
+        assert_eq!(x.input(&read, &mut rng), Err(Error::Disconnected(11)));
+        assert_eq!(Arc::strong_count(&op), 1);
+        assert!(x.output.is_none() && x.channel().is_none());
+        assert_eq!(x.input(&read, &mut rng), Err(Error::Closed));
+        assert!(matches!(x.turn(NonZeroUsize::MAX), Err(Error::Closed)));
+    }
+}
+
+#[test]
+fn stalled_consumer_keeps_one_packet_and_renewal_deadline() {
+    use crate::pump::{Core, Session, Work};
+    use std::task::{Context, Waker};
+    let t = trust(b"host");
+    let a = agreement();
+    for size in [32767u32, 32768, 32769] {
+        let mut x = active(&t);
+        let mut tx = Direction::new(Cipher::Aes128, &a, &a.h, *b"BD").unwrap();
+        let mut rx = Direction::new(Cipher::Aes256, &a, &a.h, *b"AC").unwrap();
+        x.state.sender().unwrap().service = Service::Channel(Box::default());
+        assert_eq!(take(&mut x, &mut rx)[0], 90);
+        feed(&mut x, &mut tx, b"\x5b\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\x80\0").unwrap();
+        assert_eq!(take(&mut x, &mut rx)[0], 98);
+        feed(&mut x, &mut tx, &[99, 0, 0, 0, 0]).unwrap();
+        let mut rng = drbg(b"stall", b"");
+        let mut payload = vec![94, 0, 0, 0, 0];
+        payload.extend(size.to_be_bytes());
+        let n = usize::try_from(size).unwrap();
+        payload.resize(9 + n, 42);
+        let mut wire = tx.seal(&payload, &mut rng).unwrap();
+        let end = wire.len();
+        wire.extend(tx.seal(&[96, 0, 0, 0, 0], &mut rng).unwrap());
+        let result = x.input(&Marked::new(&wire, ()).unwrap(), &mut rng);
+        if size > 32768 {
+            assert_eq!(result, Err(Error::Channel(channel::Error::PacketSize)));
+            continue;
+        }
+        assert_eq!(result, Ok(end));
+        let mut session = Session {
+            exchange: x,
+            read: Default::default(),
+            retry: Deadline::Never,
+            blocking: true,
+            rng,
+            connection: Deadline::Never,
+        };
+        let now = session.exchange.now;
+        let mut cx = Context::from_waker(Waker::noop());
+        for count in [0, n - 1] {
+            if count != 0 {
+                session.exchange.consume_data(count).unwrap();
+            }
+            session.advance(now, &mut cx).unwrap();
+            assert!(!session.duplex());
+            assert!(matches!(session.work(), Ok(Work::Ready)));
+            let c = session.exchange.channel().unwrap();
+            assert!(!c.peer_eof());
+            assert_eq!(c.data().unwrap().bytes(), &payload[9 + count..]);
+        }
+        if size == 32767 {
+            session.exchange.consume_data(1).unwrap();
+            assert!(session.duplex());
+            session
+                .input(&Marked::new(&wire[end..], ()).unwrap())
+                .unwrap();
+            assert!(session.exchange.channel().unwrap().peer_eof());
+        } else {
+            session.exchange.renew().unwrap();
+            session.advance(now, &mut cx).unwrap();
+            assert_eq!(
+                session.deadlines().phase,
+                Deadline::after(now, limits::REKEY)
+            );
+            assert!(matches!(
+                session.advance(now + limits::REKEY + Duration::from_nanos(1), &mut cx),
+                Err(crate::pump::Error::Protocol(Error::Timeout))
+            ));
+        }
+    }
+}

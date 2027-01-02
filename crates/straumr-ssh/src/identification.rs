@@ -165,6 +165,22 @@ mod tests {
                 Err(Error::Limit)
             );
         }
+        for prefix in [
+            b"\n".repeat(1022),
+            [vec![b'a'; 8190], vec![b'\n']].concat(),
+            format!("{}\n", "a".repeat(8191))
+                .repeat(7)
+                .into_bytes()
+                .into_iter()
+                .chain([b'a'; 8190])
+                .chain(std::iter::once(b'\n'))
+                .collect(),
+        ] {
+            assert_eq!(
+                read(&[prefix.as_slice(), GREETING].concat()).unwrap(),
+                CLIENT
+            );
+        }
         for n in [254, 255, 256] {
             assert_eq!(
                 read(format!("SSH-2.0-{}\r\n", "a".repeat(n - 10)).as_bytes()).is_ok(),

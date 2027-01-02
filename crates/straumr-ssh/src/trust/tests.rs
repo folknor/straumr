@@ -374,3 +374,42 @@ fn unknown_plain_and_revoked_keys() {
         assert!(HostStore::new().import_known_hosts(bad.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn import_limits_count_across_files() {
+    for extra in 0..=2 {
+        let allowed = extra <= 1;
+        let check = |text: &[u8]| {
+            assert_eq!(HostStore::new().import_known_hosts(text).is_ok(), allowed);
+        };
+        check(&vec![b' '; limits::HOST_LINE - 1 + extra]);
+        check(&vec![b'\n'; limits::HOST_LINES - 1 + extra]);
+        let block = [b' '; 1023];
+        let mut file = [block.as_slice(), b"\n"]
+            .concat()
+            .repeat(limits::HOST_FILE / 1024);
+        file.pop();
+        let store = HostStore::new().import_known_hosts(&file).unwrap();
+        assert_eq!(
+            store.import_known_hosts(&[b' '; 2][..extra]).is_ok(),
+            allowed
+        );
+        let name = "a".repeat(limits::HOST_NAME - 1 + extra);
+        assert_eq!(Scope::exact(&server(&name, 22)).is_ok(), allowed);
+        let pattern = "*".repeat(limits::HOST_TOKEN - 1 + extra);
+        check(line(&pattern, "ssh-ed25519", &ed()).as_bytes());
+        let mut blob = b"\0\0\0\x06opaque".to_vec();
+        blob.resize(limits::HOST_BLOB - 1 + extra, 0);
+        check(line("h", "opaque", &blob).as_bytes());
+        let first = line(&format!("{}a", "a,".repeat(32767)), "ssh-ed25519", &ed());
+        let second = line(
+            &format!("{}a", "b,".repeat(32766 + extra)),
+            "ssh-ed25519",
+            &ed(),
+        );
+        let store = HostStore::new()
+            .import_known_hosts(first.as_bytes())
+            .unwrap();
+        assert_eq!(store.import_known_hosts(second.as_bytes()).is_ok(), allowed);
+    }
+}

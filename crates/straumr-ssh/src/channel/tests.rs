@@ -400,3 +400,124 @@ fn exit_fields_require_one_exact_report_after_startup() {
         );
     }
 }
+
+#[test]
+fn packet_and_window_product() {
+    let sizes = [0, 1, 17, 32767, 32768, 32769, u32::MAX];
+    let input: Vec<_> = (0..=255u8).cycle().take(65539).collect();
+    for credit in sizes {
+        for maximum in sizes {
+            let mut c = state(1);
+            let open = c.input(&fields(91, &[0, 42, credit, maximum], &[]), 0);
+            if maximum == 0 {
+                assert_eq!(open, Err(Error::PacketSize));
+                continue;
+            }
+            assert_eq!(open, Ok(Event::None));
+            expect(&mut c, REQUEST);
+            assert_eq!(c.input(SUCCESS, 0), Ok(Event::Ready));
+            let mut remaining = u64::from(credit);
+            let mut offset = 0;
+            for length in [0, 1, 32767, 32768, 32769, 65539] {
+                let bytes = &input[offset..length];
+                let count = remaining.min(u64::from(maximum)).min(32768);
+                let n = bytes.len().min(usize::try_from(count).unwrap());
+                let packet = c.send(bytes).unwrap();
+                if n == 0 {
+                    assert!(packet.is_none());
+                    continue;
+                }
+                let packet = packet.unwrap();
+                assert_eq!(packet.accepted.get(), n);
+                assert_eq!(
+                    &**packet.payload,
+                    fields(94, &[42, small(n).unwrap()], &bytes[..n])
+                );
+                assert!((packet.payload.len() + 5).next_multiple_of(16) <= limits::PACKET);
+                assert!(c.send(bytes).unwrap().is_none());
+                c.written().unwrap();
+                offset += n;
+                remaining -= u64::try_from(n).unwrap();
+            }
+            let fill = u32::try_from(u64::from(u32::MAX) - remaining).unwrap();
+            assert_eq!(c.input(&fields(93, &[0, fill], &[]), 0), Ok(Event::None));
+            for i in 0..256 {
+                let n = (i % maximum) + 1;
+                assert_eq!(c.input(&fields(93, &[0, 0], &[]), 0), Ok(Event::None));
+                assert_eq!(
+                    c.send(&input[..usize::try_from(n).unwrap()])
+                        .unwrap()
+                        .unwrap()
+                        .accepted
+                        .get(),
+                    usize::try_from(n).unwrap()
+                );
+                assert_eq!(c.input(&fields(93, &[0, n], &[]), 0), Ok(Event::None));
+                c.written().unwrap();
+            }
+            assert_eq!(c.input(&message(93), 0), Err(Error::Window));
+        }
+    }
+}
+
+#[test]
+fn stalled_tail_and_control_at_zero_in_both_directions() {
+    for n in [16383, 16384, 16385, 32767, 32768, 32769] {
+        let mut c = state(4);
+        let bytes: Vec<_> = (0..=255u8).cycle().take(n).collect();
+        let event = c.input(&fields(95, &[0, 1, small(n).unwrap()], &bytes), 0);
+        if n > limits::CHANNEL_DATA {
+            assert_eq!(event, Err(Error::PacketSize));
+        } else {
+            assert_eq!(event, Ok(Event::None));
+            let (a, b) = c.stderr();
+            assert_eq!([a, b].concat(), bytes[n.saturating_sub(16384)..]);
+        }
+    }
+    let mut c = full_window();
+    assert!(c.send(b"x").unwrap().is_none());
+    assert_eq!(
+        c.input(&message(98), 0),
+        Ok(Event::Reply(vec![100, 0, 0, 0, 42]))
+    );
+    assert_eq!(c.input(&message(93), 0), Ok(Event::None));
+    assert_eq!(c.send(b"xy").unwrap().unwrap().accepted.get(), 1);
+    c.written().unwrap();
+    assert_eq!(c.input(EOF, 0), Ok(Event::Eof));
+    assert_eq!(c.input(CLOSE, 0), Ok(Event::Close));
+    expect(&mut c, &[97, 0, 0, 0, 42]);
+    assert!(!c.finished());
+    assert_eq!(*c.data().unwrap().mark(), 123);
+    c.consume_data(32768).unwrap();
+    assert!(c.finished());
+}
+
+#[test]
+fn diagnostic_and_last_window_byte() {
+    for n in [4095, 4096, 4097] {
+        let mut failure = fields(92, &[0, 1, small(n).unwrap()], &vec![42; n]);
+        failure.extend([0; 4]);
+        assert_eq!(
+            state(1).input(&failure, 0),
+            Err(Error::OpenFailed {
+                reason: 1,
+                description: vec![42; n.min(4096)]
+            })
+        );
+    }
+    for kind in [1, 99] {
+        let mut c = state(4);
+        let block = fields(95, &[0, kind, 32768], &[0; 32768]);
+        for _ in 0..63 {
+            assert_eq!(c.input(&block, 0), Ok(Event::None));
+        }
+        assert_eq!(
+            c.input(&fields(95, &[0, kind, 32767], &[0; 32767]), 0),
+            Ok(Event::None)
+        );
+        assert_eq!(c.receive.remaining, 1);
+        assert_eq!(c.input(&message(94), 1), Ok(Event::Data));
+        assert_eq!(c.receive.remaining, 0);
+        assert_eq!(c.input(&message(95), 2), Err(Error::Window));
+    }
+}

@@ -148,6 +148,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<'a, 
     pub fn close(&mut self) -> Result<()> {
         Ok(self.exchange_mut()?.close_channel()?)
     }
+    /// Take the latest server-requested DEBUG display with control characters escaped.
+    pub fn take_debug(&mut self) -> Result<Option<String>> {
+        Ok(self.exchange_mut()?.take_debug())
+    }
     pub fn take_banners(&mut self) -> Result<Vec<(String, String)>> {
         Ok(self.exchange_mut()?.take_banners())
     }

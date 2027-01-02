@@ -510,3 +510,75 @@ fn changing_lists_filter_credentials_and_preserve_last_partial() {
     assert_eq!(r.completed, [r.last]);
     assert_eq!(r.methods(), "");
 }
+
+#[test]
+fn application_prepares_utf8_and_change_is_terminal() {
+    for text in ["é", "e\u{301}"] {
+        let secret = Password(Zeroizing::new(text.to_owned()));
+        let plan = Login::new(
+            text.to_owned(),
+            vec![Credential::Password(secret), password()],
+        )
+        .unwrap();
+        let mut m = Machine::start(plan, dest(None));
+        wire::decode(&send(&mut m), |r| {
+            assert_eq!(r.byte()?, 50);
+            assert_eq!(r.string()?, text.as_bytes());
+            assert_eq!(r.name()?, "ssh-connection");
+            assert_eq!(r.name()?, "password");
+            assert_eq!(r.byte()?, 0);
+            assert_eq!(r.string()?, text.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let mut prompt = Writer::new(128).unwrap();
+        prompt.byte(60).unwrap();
+        prompt.string("Mot de passe expiré".as_bytes()).unwrap();
+        prompt.string(b"fr-CA").unwrap();
+        assert!(matches!(
+            m.input(&prompt.finish(), m.read_mark()),
+            Err(Error::PasswordChangeRequired)
+        ));
+        assert_eq!(advance(&mut m), Err(Error::Closed));
+        assert!(m.take_payload().is_none());
+    }
+}
+
+#[test]
+fn banner_and_signature_boundaries() {
+    for n in [
+        limits::BANNER_BYTES - 1,
+        limits::BANNER_BYTES,
+        limits::BANNER_BYTES + 1,
+    ] {
+        let mut m = machine(vec![password()], None);
+        send(&mut m);
+        let mut banner = Writer::new(n).unwrap();
+        banner.byte(53).unwrap();
+        banner.string(&vec![b'x'; n - 9]).unwrap();
+        banner.string(b"").unwrap();
+        let banner = banner.finish();
+        let result = m.input(&banner, m.read_mark());
+        if n > limits::BANNER_BYTES {
+            assert!(matches!(result, Err(Error::BannerLimit)));
+        } else {
+            assert!(matches!(result, Ok(Event::Banner(_))));
+            assert!(matches!(
+                m.input(&[52], m.read_mark()),
+                Ok(Event::Authenticated { .. })
+            ));
+        }
+    }
+    // Include the largest possible P-384 signature, even for a pending device.
+    let overhead = 1 + 12 + 14 + 9 + 1 + 8 + 19 + 136 + 12 + 19 + 106;
+    for size in [MAX_PAYLOAD - 1, MAX_PAYLOAD, MAX_PAYLOAD + 1] {
+        let plan = Login::new("u".repeat(size - overhead), vec![fixed(None)]).unwrap();
+        let mut m = Machine::start(plan, dest(None));
+        if size > MAX_PAYLOAD {
+            assert_eq!(advance(&mut m), Err(Error::TooLong));
+        } else {
+            advance(&mut m).unwrap();
+            assert!(m.signing());
+        }
+    }
+}

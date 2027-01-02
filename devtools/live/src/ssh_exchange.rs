@@ -435,3 +435,84 @@ mod asynchronous {
         }
     }
 }
+
+#[test]
+fn openssh_through_connect() -> io::Result<()> {
+    use straumr_proxy::{Handshake, Progress, Proxy, Target};
+    struct Tunnel<'a, 'b> {
+        response: &'static [u8],
+        request: Vec<u8>,
+        ssh: Fragments<'a, 'b>,
+    }
+    impl Read for Tunnel<'_, '_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.response.is_empty() {
+                self.ssh.read(buf)
+            } else {
+                self.response.read(buf)
+            }
+        }
+    }
+    impl Write for Tunnel<'_, '_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.response.is_empty() {
+                self.ssh.write(bytes)
+            } else {
+                self.request.write(bytes)
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl straumr_host::stream::BoundedIo for Tunnel<'_, '_> {
+        fn bounded(&self) -> bool {
+            true
+        }
+    }
+    let case = CASES_DATA[2];
+    let proxy = Proxy::parse("http://jump.example:8080").map_err(failed)?;
+    for port in [22, 2222] {
+        let server = Server {
+            host: "fixture".into(),
+            port: port.try_into().map_err(failed)?,
+        };
+        let mut store = HostStore::new();
+        store
+            .pin(Scope::exact(&server).map_err(failed)?, case.pin()?)
+            .map_err(failed)?;
+        let trust = store.freeze().map_err(failed)?;
+        let target = Target::new("ssh", &server.host, port).map_err(failed)?;
+        let mut handshake = Handshake::new(&proxy, &target).map_err(failed)?;
+        let (fixture, mut stream) =
+            ssh::replay(case.0, include_bytes!("../testdata/sshp384.wire"))?;
+        let mut pending = std::collections::VecDeque::new();
+        let mut tunnel = Tunnel {
+            response: b"HTTP/1.1 200 OK\r\n\r\n",
+            request: Vec::new(),
+            ssh: Fragments {
+                stream: &mut stream,
+                fragment: 7,
+                pending: &mut pending,
+            },
+        };
+        assert!(matches!(
+            straumr_proxy::drive(&mut tunnel, &mut handshake).map_err(failed)?,
+            Progress::Open
+        ));
+        assert!(
+            tunnel
+                .request
+                .starts_with(format!("CONNECT fixture:{port} HTTP/1.1\r\n").as_bytes())
+        );
+        assert!(tunnel.response.is_empty());
+        let io = Blocking::new(tunnel, BlockingClock::system()).map_err(failed)?;
+        let mut client = Client::with_rng(io, &trust, &server, Deadline::Never, fixture.entropy)
+            .map_err(failed)?;
+        verify(case, &client.handshake().map_err(failed)?)?;
+        drop(client);
+        stream.finish()?;
+        assert!(pending.is_empty());
+    }
+    Ok(())
+}
