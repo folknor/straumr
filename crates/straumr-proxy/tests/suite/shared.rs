@@ -160,7 +160,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
         let server = serve(move |s| {
             let server = straumr_tls::tls::Connection::server(&config);
             if let Ok(mut s) = straumr_dial::TlsStream::new(s, server) {
-                head_so_far(&mut s);
+                straumr_test_tls::head_so_far(&mut s);
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let body = "function FindProxyForURL() { return 'PROXY office:1'; }";
                 let length = body.len();

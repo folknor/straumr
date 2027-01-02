@@ -22,6 +22,7 @@ pub(crate) use straumr_proxy::{
 pub(crate) use straumr_test_host::{ClosedPort, Peer};
 pub(crate) use straumr_test_proxy::*;
 pub(crate) use straumr_test_support::HandClock;
+pub(crate) use straumr_test_tls::head_so_far;
 pub(crate) use straumr_test_wait::eventually;
 
 pub(crate) fn resolver(routes: &[&str]) -> Resolver {

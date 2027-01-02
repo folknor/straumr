@@ -16,7 +16,8 @@ use straumr_proxy::telemetry::Event;
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
 use straumr_test_events::process_events;
 use straumr_test_host::Peer;
-use straumr_test_proxy::{head_so_far, serve};
+use straumr_test_proxy::serve;
+use straumr_test_tls::head_so_far;
 use straumr_test_wait::patience;
 use straumr_tls::model::{TlsCause, TlsFailure};
 

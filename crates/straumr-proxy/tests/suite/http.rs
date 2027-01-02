@@ -7,6 +7,7 @@ pub(crate) use straumr_proxy::{
     ConnectError, HttpConnector, ProxyConfig, ProxyConnector, Resolver, straumr_tls,
 };
 pub(crate) use straumr_test_proxy::*;
+pub(crate) use straumr_test_tls::head_so_far;
 
 pub(crate) fn client(c: ProxyConnector) -> BlockingClient {
     BlockingClient::try_new(Config {

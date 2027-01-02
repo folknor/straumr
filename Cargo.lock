@@ -1442,9 +1442,11 @@ version = "0.0.2"
 dependencies = [
  "straumr-base",
  "straumr-crypto",
+ "straumr-host",
  "straumr-pki",
  "straumr-test-base",
  "straumr-test-crypto",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-wire",
  "straumr-tls",

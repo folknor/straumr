@@ -10,7 +10,7 @@ mod roles;
 mod server;
 
 pub use clock::{AskedClock, SkewedClock};
-pub use head::{Head, head_so_far, next_head, read_head, read_head_async, receive_head};
+pub use head::{Head, next_head, read_head, read_head_async, receive_head};
 pub use net::ClosedPort;
 pub use peer::{Peer, accept_until};
 pub use roles::{LiveThreads, current_thread_is, live_threads};

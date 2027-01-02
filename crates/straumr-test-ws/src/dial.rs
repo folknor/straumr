@@ -9,7 +9,7 @@ use straumr_base::time::Timeout;
 use straumr_dial::{HttpProtocol, TlsPeer, TlsPolicy};
 use straumr_test_host::{Peer, Server, read_head};
 use straumr_test_support::HandClock;
-use straumr_test_tls::ServerCertificate;
+use straumr_test_tls::{ServerCertificate, departed};
 use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
@@ -23,14 +23,10 @@ pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
     Server::concurrent(TcpListener::bind("127.0.0.1:0").unwrap(), f)
 }
 
-pub fn disconnected(e: &io::Error) -> bool {
-    straumr_host::failure::departed(e)
-}
-
 /// Once the answer is out, a client may leave without reading the rest.
 pub fn until_disconnect<T>(result: io::Result<T>) {
     if let Err(e) = result {
-        assert!(disconnected(&e), "unexpected server error: {e:?}");
+        assert!(departed(&e), "unexpected server error: {e:?}");
     }
 }
 
@@ -77,7 +73,7 @@ pub fn secure_echo() -> (Server, TlsPolicy) {
             Ok(s) => s,
             // The certificate tests refuse the server, with or without an alert.
             Err(e)
-                if disconnected(&e)
+                if departed(&e)
                     || matches!(
                         TlsError::of(&e),
                         Some(TlsError::AlertReceived(_) | TlsError::Truncated)
@@ -257,4 +253,33 @@ pub fn unusable_policy(dial: impl Fn(TlsPolicy) -> Dialer) {
     };
     let dialer = dial(at_odds());
     assert!(matches!(dialer.check(), Err(DialError::TlsSetup(_))));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_abort_during_the_tls_handshake_is_a_departure() {
+        struct Aborted;
+        impl Read for Aborted {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(straumr_test_host::socket_abort())
+            }
+        }
+        impl io::Write for Aborted {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("no ClientHello")
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (config, _) = identity(&[]);
+        let Err(error) = TlsStream::new(Aborted, Connection::server(&config)) else {
+            panic!("handshake succeeded without a ClientHello")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        until_disconnect::<()>(Err(error.into()));
+    }
 }

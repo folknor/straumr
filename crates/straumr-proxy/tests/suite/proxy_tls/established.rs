@@ -32,6 +32,7 @@ use straumr_test_events::{observe, observed};
 use straumr_test_host::Peer;
 use straumr_test_proxy::*;
 use straumr_test_support::HandClock;
+use straumr_test_tls::head_so_far;
 use straumr_test_wait::patience;
 use straumr_tls::tls::Negotiated;
 

@@ -126,7 +126,7 @@ fn test_interim_responses_precede_the_answer() {
         read_head(&mut s);
         loop {
             if let Err(e) = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n") {
-                assert!(disconnected(&e), "{e:?}");
+                assert!(straumr_test_tls::departed(&e), "{e:?}");
                 break;
             }
         }

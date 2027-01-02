@@ -14,6 +14,7 @@ use straumr_proxy::{
 };
 use straumr_test_host::Peer;
 use straumr_test_proxy::*;
+use straumr_test_tls::head_so_far;
 use straumr_test_wait::patience;
 
 fn through(url: &str) -> ProxyConnector {

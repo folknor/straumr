@@ -14,7 +14,7 @@ use std::{
 use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
 use straumr_dial::TlsPolicy;
 use straumr_test_host::{Peer, Server};
-use straumr_test_tls::ServerCertificate;
+use straumr_test_tls::{ServerCertificate, eof_or_departed, head_so_far};
 use straumr_tls::{
     TlsStream,
     tls::{Connection, ServerConfig, ServerPolicy},
@@ -99,23 +99,6 @@ pub fn greeter() -> Server {
     })
 }
 
-/// TLS keeps the system code on the transport error. Only a socket abort
-/// with that evidence is a departure. A cancellation or a terminal timeout
-/// can have the same outer kind.
-fn disconnected(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::UnexpectedEof
-        || straumr_host::failure::departed(straumr_tls::transport_error(error).unwrap_or(error))
-}
-
-/// Keep the prefix if the client leaves, on either a plain or a TLS connection.
-pub fn head_so_far(stream: &mut impl Read) -> Vec<u8> {
-    let head = straumr_test_host::receive_head(stream);
-    if head.error.as_ref().is_some_and(disconnected) {
-        return head.bytes;
-    }
-    head.complete().unwrap()
-}
-
 fn http(io: &mut (impl Read + Write), log: &Log) {
     loop {
         let request = head_so_far(io);
@@ -183,7 +166,7 @@ struct Peers {
 
 impl Peers {
     fn record(&self, operation: &'static str, error: &io::Error) {
-        if disconnected(error) {
+        if eof_or_departed(error) {
             return;
         }
         // Never include the handshake bytes or credentials in a failure.

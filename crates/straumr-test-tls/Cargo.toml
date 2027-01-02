@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+straumr-host.workspace = true
+straumr-test-host.workspace = true
 straumr-test-crypto.workspace = true
 straumr-test-wire.workspace = true
 straumr-pki.workspace = true

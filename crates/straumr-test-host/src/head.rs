@@ -85,18 +85,6 @@ pub fn next_head(stream: &mut impl Read) -> Option<String> {
     Some(head.text())
 }
 
-/// Return a complete head or the prefix before a disconnect.
-/// A deadline or any other read failure still fails the test.
-pub fn head_so_far(stream: &mut impl Read) -> Vec<u8> {
-    let head = receive_head(stream);
-    if head.error.as_ref().is_some_and(|error| {
-        error.kind() == io::ErrorKind::UnexpectedEof || straumr_host::failure::departed(error)
-    }) {
-        return head.bytes;
-    }
-    head.complete().unwrap()
-}
-
 /// Like read_head for a byte reader that can wait asynchronously.
 pub async fn read_head_async(mut read: impl AsyncFnMut(&mut [u8]) -> io::Result<usize>) -> Vec<u8> {
     let mut head = Head::default();

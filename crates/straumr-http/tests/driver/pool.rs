@@ -325,7 +325,8 @@ impl Connector for ByPath {
 /// connections in common. A question that fails costs nothing but its own request.
 #[test]
 fn driver_shares_connections_between_paths_that_go_the_same_way() {
-    use straumr_test_host::{Server, head_so_far};
+    use straumr_test_host::Server;
+    use straumr_test_tls::head_so_far;
     let connections = Arc::new(AtomicUsize::new(0));
     let accepted = Arc::<_>::clone(&connections);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

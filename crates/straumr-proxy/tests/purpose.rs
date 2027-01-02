@@ -23,6 +23,7 @@ use straumr_proxy::{
 };
 use straumr_test_events::process_events;
 use straumr_test_proxy::*;
+use straumr_test_tls::head_so_far;
 use straumr_test_wait::patience;
 
 const SCRIPT: &str = "function FindProxyForURL() { return 'DIRECT'; }";

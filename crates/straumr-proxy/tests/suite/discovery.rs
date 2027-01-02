@@ -6,6 +6,7 @@ use straumr_http::Request;
 use straumr_proxy::{LookupError as Error, Origin, PacFailure, Route, SystemRules, Target};
 use straumr_proxy::{ProxyConnector, Resolver, straumr_tls};
 use straumr_test_proxy::*;
+use straumr_test_tls::head_so_far;
 
 pub(crate) fn script_server(reply: String) -> (straumr_test_host::Server, String) {
     let addr = serve(move |mut s| {

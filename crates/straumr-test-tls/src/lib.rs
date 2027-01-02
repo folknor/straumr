@@ -1,4 +1,4 @@
-//! Certificates for loopback servers and TLS integration tests.
+//! Peer helpers and certificates for loopback servers and TLS integration tests.
 #![forbid(unsafe_code)]
 
 pub mod party;
@@ -16,6 +16,30 @@ use straumr_pki::{
 };
 use straumr_test_support::{FIXTURE, UnixValidity};
 use straumr_tls::tls::{Identity, SigningKey, Trust};
+
+/// TLS keeps the socket code on its transport error. A local cancellation
+/// or terminal timeout can have the same outer kind as a socket abort.
+/// Only follow wrappers belonging to TLS, including TLS inside a tunnel.
+pub fn departed(mut error: &std::io::Error) -> bool {
+    while let Some(cause) = straumr_tls::transport_error(error) {
+        error = cause;
+    }
+    straumr_host::failure::departed(error)
+}
+
+/// Peers that also allow a truncated stream or an incomplete request.
+pub fn eof_or_departed(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof || departed(error)
+}
+
+/// Keep the prefix if the client leaves, on either a plain or a TLS connection.
+pub fn head_so_far(stream: &mut impl std::io::Read) -> Vec<u8> {
+    let head = straumr_test_host::receive_head(stream);
+    if head.error.as_ref().is_some_and(eof_or_departed) {
+        return head.bytes;
+    }
+    head.complete().unwrap()
+}
 
 // Only the calling test knows whether system-trust is enabled. Enabling
 // it on this fixture would change the feature sets under test.
