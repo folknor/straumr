@@ -1,0 +1,7 @@
+# Generated text and embedded examples must have the same bytes on every host.
+* text=auto eol=lf
+
+# Preserve arbitrary bytes, including CRLF, even when a sample looks like text.
+**/testdata/** -text
+/devtools/*/fixtures/** -text
+**/regressions/** -text
