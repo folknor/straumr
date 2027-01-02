@@ -170,9 +170,10 @@ limits.
 
 The application connects the transport, including any tunnel, and supplies
 the intended server separately. SSH reads no default files, configuration,
-agent or credentials, runs no command and asks no questions. The server
-name is an ASCII name folded to lowercase or a canonical IP literal.
-Outer brackets on the supplied host are removed. The lookup token is
+agent or credentials, runs no command and asks no questions. SSH removes one pair
+of outer brackets if present. The resulting host must be 1 to 253 bytes long.
+It formats IP literals canonically and lowercases names made of ASCII letters, digits, dots,
+hyphens and underscores. The lookup token is
 `name` for port 22 and `[name]:port` otherwise. **Another port never
 falls back to the bare name**, including for revocations. List each port
 or revoke a key everywhere with `Scope::any()`.
@@ -205,8 +206,9 @@ The client implements a narrower suite than RFC 4253 requires. There is
 no switch to accept a server missing either strict key exchange
 (`kex-strict-s-v00@openssh.com`) or `mlkem768x25519-sha256`. The hybrid
 protects the key exchange. Authentication remains classical. Both host
-and login keys are plain ECDSA P-384 or RSA (3072-16384 bits). Preference
-is P-384, RSA with SHA-512, then RSA with SHA-256. No Ed25519, P-256,
+and login keys are plain ECDSA P-384 or RSA (3072-16384 bits). Host key preference
+is P-384, RSA with SHA-512, then RSA with SHA-256. Login follows the
+credential order, preferring SHA-512 to SHA-256 for each RSA identity. No Ed25519, P-256,
 SHA-1 signatures, composite signatures or host certificates. The key blob
 for both RSA schemes uses `ssh-rsa`. Each direction independently selects
 OpenSSH AES-128-GCM then AES-256-GCM, without compression or a separate MAC.
@@ -250,8 +252,8 @@ OpenSSH AES-128-GCM then AES-256-GCM, without compression or a separate MAC.
 
 ### SSH progress and SFTP delivery
 
-Neither driver works in the background. Nothing progresses while a
-blocking application makes no call. Advance the same clock across both
+Neither SSH driver works in the background. A blocking application
+must call the driver to advance the connection. Advance the same clock across both
 protocols. A parked exchange can expire. An overdue renewal begins before
 new application output on resumption. The blocking transport must honor
 its bounded I/O contract. A signer must progress independently of a blocked
@@ -634,7 +636,9 @@ These stay as they are:
   RSA key, plain or bcrypt with AES-256-CTR. Limits are 256 KiB, 256 rounds
   and 64 salt bytes. CTR does not authenticate the file. Protect it against
   replacement and wipe the original bytes and any copies made by your signer.
-  A wrong passphrase and corrupt protected contents give the same error.
+  A wrong passphrase and a failed check of the decrypted key both give
+  `WrongPassphraseOrCorruptKey`. A malformed file can fail before decryption,
+  and changes to the discarded comment can go undetected.
   **Opening a protected file can be observed through the machine's cache.**
   bcrypt uses secret-dependent table lookups. If local observers are a
   concern, keep the key on an isolated signer and use `Identity::external`.

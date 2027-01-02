@@ -97,7 +97,8 @@ the SSH method `none`. It never bypasses host verification.
 
 ## If opening fails
 
-Inspect the driver's `Error::Protocol` for the following exchange errors.
+Import and freeze errors come from `HostStore`. The driver wraps exchange
+errors in `Error::Protocol` and reports `Error::ConnectionTimeout` directly.
 
 | Result | What to do |
 |---|---|
@@ -109,7 +110,7 @@ Inspect the driver's `Error::Protocol` for the following exchange errors.
 | Login `Refused` | Inspect `completed`, `last` (zero-based slots) and `methods()`. Check the account, authorized keys and any additional factor. The reply cannot distinguish a wrong user from a bad password. Keyboard-interactive is unsupported. |
 | `NoCommonSignature`, `Signer`, `InvalidSignature` | Check the allowed signing schemes, signer availability and public key. A failed signer ends login. |
 | `PasswordChangeRequired` | Change the password separately, then reconnect. |
-| Channel `OpenFailed` or `SubsystemRefused` | Ask whether the account may open a session and run the SFTP subsystem. |
+| `Channel(OpenFailed { .. })` or `SubsystemRefused` | Ask whether the account may open a session and run the SFTP subsystem. |
 | `ConnectionTimeout`, `Timeout`, disconnect or truncation | Check the dial and setup budgets, server logs and how often you drive the client. Reconnect with a fresh stream. |
 | `Authentication` at the exchange layer, malformed packets or unexpected messages | Packet protection or protocol checks failed. Stop and investigate the peer and route before retrying. |
 
@@ -124,7 +125,7 @@ if that exposure matters.
 
 ## Driving the connection
 
-Nothing progresses while a blocking application makes no call. There is no
+Call the blocking driver to advance the connection. There is no
 background worker. Even with `Deadline::Never`, SSH caps handshake at 30 s,
 login through subsystem acceptance at 60 s and each renewal at 30 s. Budget
 the dial separately. Use `next_deadline` to schedule a wake and `maintain`
