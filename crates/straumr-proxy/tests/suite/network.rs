@@ -30,6 +30,14 @@ pub(crate) const REFUSED: &[u8] = b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Ba
 
 pub(crate) type Heard = Arc<Mutex<Vec<u8>>>;
 
+pub(crate) enum AfterReply {
+    Close,
+    Stall,
+    /// Hold EOF until the sender goes away.
+    #[cfg(feature = "tokio")]
+    Wait(Pin<Box<async_channel::Receiver<()>>>),
+}
+
 /// A peer that answers once it has heard a whole head, or `takes` bytes.
 pub(crate) struct Peer {
     pub(crate) heard: Heard,
@@ -41,8 +49,7 @@ pub(crate) struct Peer {
     /// It has hung up.
     pub(crate) gone: bool,
     pub(crate) reply: io::Cursor<Vec<u8>>,
-    /// Nothing follows the reply, not even the end.
-    pub(crate) stalls: bool,
+    pub(crate) after: AfterReply,
     /// What reads fail with first.
     pub(crate) trouble: Vec<io::ErrorKind>,
     pub(crate) reader: Option<Waker>,
@@ -56,7 +63,7 @@ impl Peer {
             mute: false,
             gone: false,
             reply: io::Cursor::new(reply.to_vec()),
-            stalls: false,
+            after: AfterReply::Close,
             trouble: Vec::new(),
             reader: None,
         }
@@ -80,7 +87,15 @@ impl AsyncRead for Peer {
             return Poll::Ready(Err(kind.into()));
         }
         match io::Read::read(&mut self.reply, buf) {
-            Ok(0) if self.stalls => Poll::Pending,
+            Ok(0) => match &mut self.after {
+                AfterReply::Close => Poll::Ready(Ok(0)),
+                AfterReply::Stall => Poll::Pending,
+                #[cfg(feature = "tokio")]
+                AfterReply::Wait(gate) => {
+                    use futures_lite::Stream;
+                    gate.as_mut().poll_next(cx).map(|_| Ok(0))
+                }
+            },
             read => Poll::Ready(read),
         }
     }

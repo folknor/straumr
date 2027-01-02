@@ -84,7 +84,7 @@ impl Two {
                     ask,
                     millis,
                     Peer {
-                        stalls: true,
+                        after: AfterReply::Stall,
                         ..Peer::new(b"HTTP/1.1 200")
                     },
                 ),

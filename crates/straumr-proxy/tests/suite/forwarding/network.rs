@@ -22,11 +22,71 @@ fn authorize(mut request: Box<dyn ForwardRequest>) -> straumr_dial::ConnectResul
     request.authorize(&straumr_http::Method::GET, "http://o.test/")
 }
 
+// This peer answers once. Announce the close so the pool cannot lend the
+// connection again between the end of the page and the read that finds EOF.
+const LAST_REFUSAL: &[u8] = b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\n\
+    X-Why: this\r\nConnection: close\r\nContent-Length: 4\r\n\r\npage";
+
+fn assert_remembered(error: &straumr_http::Error) {
+    assert!(matches!(
+        own(error),
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+        )
+    ));
+}
+
+/// Hold the first connection open until the second GET has asked the pool for a
+/// connection. A silent hangup then wins the read before the next login check.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_forwarded_refusal_before_eof() {
+    for (reply, announced) in [(REFUSED, false), (LAST_REFUSAL, true)] {
+        let (close, gate) = async_channel::bounded(1);
+        let (fake, heard) = Fake::peers(move || Peer {
+            after: AfterReply::Wait(Box::pin(gate.clone())),
+            ..Peer::new(reply)
+        });
+        let routes = through(&["http://u:p@proxy.test:8080"], &fake);
+        let connector = HttpConnector::new(routes)
+            .forward_http()
+            .refusals_as_responses();
+        let c = straumr_http::Client::try_tokio(Config {
+            connector: straumr_base::Shared::new(Arc::new(connector)),
+            ..Config::default()
+        })
+        .unwrap();
+        let response = c.send(get("http://o.test/a?b")).await.unwrap();
+        assert_eq!(response.status, 407);
+        assert_eq!(response.text().await.unwrap(), "page");
+        let first = heard.lock().unwrap().clone();
+        let mut next = Box::pin(c.send(get("http://o.test/")));
+        let result = poll_once(&mut next).await;
+        drop(close);
+        let error = match result {
+            Some(result) => result,
+            None => next.await,
+        }
+        .unwrap_err();
+        if announced {
+            assert_remembered(&error);
+        } else {
+            assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
+            assert!(error.connection().is_some());
+            assert_eq!(error.connection_reused(), None);
+            assert_eq!(error.dispatch(), Some(straumr_dial::Dispatch::NotSent));
+            assert!(error.unprocessed());
+        }
+        assert_eq!(fake.dialled(), ["proxy.test:8080"]);
+        assert_eq!(*heard.lock().unwrap(), first);
+    }
+}
+
 /// All of a configured connector under a client: what the proxy hears, the response, and
 /// what is remembered of the login.
 #[test]
 fn a_forwarded_refusal_without_a_socket() {
-    let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
+    let (fake, heard) = Fake::peers(|| Peer::new(LAST_REFUSAL));
     let told = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&told);
     let routes = through(&["http://u:p@proxy.test:8080"], &fake).on_failure(move |_, e| {
@@ -52,12 +112,7 @@ fn a_forwarded_refusal_without_a_socket() {
     assert_eq!(*told.lock().unwrap(), [fresh]);
 
     let error = c.send(get("http://o.test/")).err().unwrap();
-    assert!(matches!(
-        own(&error),
-        straumr_proxy::RouteError::Handshake(
-            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
-        )
-    ));
+    assert_remembered(&error);
     assert!(fake.dialled().is_empty());
 
     // Without the option the same reply is an error.
