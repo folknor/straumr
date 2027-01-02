@@ -30,13 +30,20 @@ pub fn end_of<T: Send + 'static>(
     worker: JoinHandle<T>,
     limit: Duration,
 ) -> Result<thread::Result<T>, Unfinished> {
+    joining(worker)(limit)
+}
+
+/// Start the joiner separately so it can be in place before a worker starts tearing down.
+fn joining<T: Send + 'static>(
+    worker: JoinHandle<T>,
+) -> impl FnOnce(Duration) -> Result<thread::Result<T>, Unfinished> {
     let (told, end) = mpsc::channel();
     // Its own end cannot hang: it has no values but those of the standard library.
     let joiner = thread::spawn(move || {
         let _sent = told.send(worker.join());
     });
     // real-time: it is a guard against hanging.
-    match end.recv_timeout(limit) {
+    move |limit| match end.recv_timeout(limit) {
         Ok(ended) => {
             let _joined = joiner.join();
             Ok(ended)
@@ -62,6 +69,15 @@ pub fn joined<T: Send + 'static>(what: &str, limit: Duration, worker: JoinHandle
 /// thread that takes longer.
 #[track_caller]
 pub fn watched<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> T {
+    watch(limit, work, end_of)
+}
+
+#[track_caller]
+fn watch<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+    wait: impl FnOnce(JoinHandle<T>, Duration) -> Result<thread::Result<T>, Unfinished>,
+) -> T {
     /// Says that the work is over, also if it panics.
     struct Over(Arc<AtomicBool>);
     impl Drop for Over {
@@ -75,7 +91,7 @@ pub fn watched<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Se
         let _says = says;
         work()
     });
-    match end_of(worker, limit) {
+    match wait(worker, limit) {
         Ok(ended) => ended.unwrap_or_else(|payload| resume_unwind(payload)),
         Err(Unfinished) if over.load(SeqCst) => panic!(
             "waiting for test worker ({limit:?}): its work is over, and the end of its thread was not seen"
@@ -118,10 +134,14 @@ mod tests {
     }
 
     /// Waits as it is dropped.
-    struct Stuck(mpsc::Receiver<()>);
+    struct Stuck {
+        entered: mpsc::Sender<()>,
+        gate: mpsc::Receiver<()>,
+    }
     impl Drop for Stuck {
         fn drop(&mut self) {
-            let _released = self.0.recv();
+            let _entered = self.entered.send(());
+            let _released = self.gate.recv();
         }
     }
     thread_local! {
@@ -131,17 +151,34 @@ mod tests {
     #[test]
     fn a_thread_that_hangs_behind_its_work_fails_the_test() {
         for panics in [false, true] {
-            let (release, gate) = mpsc::channel::<()>();
+            let (start, ready) = mpsc::channel();
+            let (entered, dropping) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
             let said = panic_text(|| {
-                watched(SHORT, move || {
-                    LAST.set(Some(Stuck(gate)));
-                    if panics {
-                        panic!("nobody hears of this");
-                    }
-                });
+                watch(
+                    SHORT,
+                    move || {
+                        ready.recv().unwrap();
+                        LAST.set(Some(Stuck { entered, gate }));
+                        if panics {
+                            panic!("nobody hears of this");
+                        }
+                    },
+                    |worker, limit| {
+                        // Windows holds the loader lock during thread-local destruction.
+                        // Start the joiner before that and release the destructor before
+                        // reporting a panic, whose backtrace can need the same lock.
+                        let wait = joining(worker);
+                        start.send(()).unwrap();
+                        // real-time: bound setup separately from the timeout under test.
+                        let started = dropping.recv_timeout(patience());
+                        let result = wait(limit);
+                        drop(release);
+                        started.unwrap();
+                        result
+                    },
+                );
             });
-            // Soon: on Windows no thread begins or ends meanwhile.
-            drop(release);
             assert!(
                 said.ends_with("the end of its thread was not seen"),
                 "{said}"
