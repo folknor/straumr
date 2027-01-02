@@ -118,23 +118,26 @@ resolves the outstanding write and drops any pending signature before reporting 
 
 ## Connection
 
-One enum holds the state, and each state owns what only it needs. A message that is not allowed in a state has no decoder there.
+The private `Client` enum owns the connection state. Its action table selects the decoder before reading message fields.
+The shape below omits boxes and type parameters for read marks.
 
 ```rust
 enum Client {
     Identification(Identification),
-    Initial(Exchange<Initial>),
-    Running(Service),
-    Rekey(Exchange<Resume>),   // the service waits inside
+    Initial(Kex<(Verified, Deadline)>),
+    Running(Running),
+    Rekey(Running, Kex<Direction>, Deadline),
     Closed,
 }
 
-enum Exchange<R> {
-    AwaitOffer(AwaitOffer<R>),
-    DiscardGuess(DiscardGuess<R>),
-    AwaitReply(AwaitReply<R>),
-    WriteNewKeys(WriteNewKeys<R>),
-    AwaitNewKeys(AwaitNewKeys<R>),
+enum Kex<T> {
+    Start(Vec<u8>, Option<Reply>),
+    AwaitOffer(Vec<u8>),
+    Init(Reply),
+    DiscardGuess(Reply),
+    AwaitReply(Reply),
+    WriteNewKeys(Verified),
+    AwaitNewKeys(T),
 }
 ```
 
@@ -148,7 +151,7 @@ enum Exchange<R> {
   own. After our `NEWKEYS` we may send again while the peer's is still to come. Either side can start, both at once too, and it can
   happen during login, while a signature is pending, and while the channel closes.
 - **Strict key exchange**: the first offer carries `kex-strict-c-v00@openssh.com`, and the server's has to carry `kex-strict-s-v00@openssh.com`.
-  Whether the server's `KEXINIT` was its very first packet is checked once that is known. During the first exchange nothing else is taken,
+  The first binary packet must already be `KEXINIT` or a terminal disconnect. Apart from disconnect and the one discarded guess, only the expected exchange messages are taken,
   not even `IGNORE` or `DEBUG`. Each direction's sequence number starts over after its `NEWKEYS`, every time.
 - `ext-info-c` stands in the first offer too. `EXT_INFO` is taken in the two places that RFC 8308 allows, and nowhere else.
   None of these markers can be chosen as an exchange.
@@ -158,14 +161,15 @@ enum Exchange<R> {
 - We introduce ourselves as `SSH-2.0-straumr`, without a version. It tells a server less, and recordings outlive a release.
 - `SSH-1.99` is read as 2.0, as RFC 4253 asks, also with a line that ends in LF alone.
   In the first exchange strictness wins: there an unknown message ends the connection too.
-- The suite is narrower than what RFC 4253 makes mandatory. The README says so.
+- The suite is narrower than what RFC 4253 makes mandatory. Step 8 must say so in the README.
 
 Rules on the wire that an implementer would otherwise have to guess:
 
 - **The secret of the hybrid** (RFC 10042): we send 1,216 bytes and get 1,120, the ML-KEM part first in both. The secret is the SHA-256 of the two secrets,
   ML-KEM first, and goes as an SSH *string* into the exchange hash and the keys. Neither TLS's construction nor SSH's usual `mpint` will do.
   The length is checked first, and an X25519 result of zero is refused.
-- **Three counters for each direction**: bytes sent for the renewal, the packet sequence, and GCM's own invocation counter. Only the second starts over.
+- **Three counters for each direction**: wire bytes under this key, packet sequence and GCM invocation.
+  On each directional switch the byte count and sequence start at zero. The invocation starts at the low 64 bits of the new IV.
 - **GCM**: the length is clear and authenticated, the encrypted part alone is padded to 16, the tag has 16 bytes.
 - **The server's reply and its `NEWKEYS` can come together**, before ours has left. What is not yet due stays in the input. A packet gets its keys
   and number when it is built, and is never changed afterwards.
@@ -184,7 +188,7 @@ Rules on the wire that an implementer would otherwise have to guess:
 | | In this order |
 |---|---|
 | Key exchange | `mlkem768x25519-sha256` and nothing else, so that recorded traffic is never protected by a curve alone. A server without it is refused |
-| Cipher | `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`. No ChaCha20, since OpenSSH offers both of these. To be confirmed with 10.6 on nas |
+| Cipher | `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`. The OpenSSH 10.6p2 recordings exercise both |
 | MAC | `hmac-sha2-256`, for form's sake. These ciphers need none, and none is built |
 | Compression | `none` |
 
@@ -209,7 +213,7 @@ on exhaustion even during renewal.
 
 ## Trust
 
-The application fills a store before anything is sent. There is no callback that says yes, no "accept any", and no "accept new".
+The application fills a store before anything is sent. The example takes known_hosts bytes and parsed public keys. There is no callback that says yes, no "accept any", and no "accept new".
 
 ```rust
 let mut hosts = HostStore::new();
@@ -240,20 +244,24 @@ let trust: HostTrust = hosts.freeze()?;
   including `ssh-mldsa87-p384`. A revoked key of a kind we never grant may remain reporting metadata alone.
   If the line holds a certificate, revoke the key inside it, as with OpenSSH. Refuse the text if that key
   cannot be read. Whenever the fields are parsed, nothing may follow them.
-- Names match as in OpenSSH: lists with commas, `*`, `?`, `!` before a name, which wins within its line, `[host]:port`, and hashed names.
+- The supported known_hosts syntax includes lists with commas, `*`, `?`, `!` before a name, which wins within its line, `[host]:port`, and hashed names.
   The last need HMAC-SHA1, for this alone. A hashed line that we could not match might be a revocation, so they are not optional.
 - A failed import uses up the store. Else a program that ignores the error would go on without the revocations of that text.
 - Keys are compared as keys, whatever the spelling or the signature's hash. A revoked RSA key is revoked for both.
 - Usable entries are counted after the revocations, before a byte is sent.
-- A host name has one form everywhere: pins, patterns, hashes and revocations. Case, literal addresses, brackets and port 22 are settled there.
+- A host name has one form everywhere: pins, patterns, hashes and revocations. Strip the server name's outer brackets, format literal IP addresses canonically,
+  lowercase ASCII names and use the bare name at port 22 or `[name]:port` otherwise. Match globs and hashes against that token.
+  An explicit `[pattern]:22` is confined to port 22. Hashes and individual list patterns share the import budget.
 - All this holds for the store as it was when the connection began. Later revocations need a new connection.
 - If only keys of other kinds are known for a server, `start` says so, and not that the server is unknown.
 - Another port never falls back to the bare name. That differs from `ssh`, and the README has to say so.
 - On new keys the server has to show the same host key again, with a fresh signature that is checked.
 - OpenSSH announces its other host keys after the login. That changes nothing here.
-- `HostEvidence` tells afterwards which entry matched and the fingerprint.
+- At service acceptance, `exchange::Evidence` lends the host key and reports the matching entry and SHA-256 fingerprint of the canonical key blob.
+  Both drivers lend it through `handshake` and `evidence` before login. Copy what the application needs later.
 
-**Accepted**, in this order: `ssh-mldsa87-p384`, `ecdsa-sha2-nistp384`, `rsa-sha2-512`, `rsa-sha2-256` with at least 3072 bits.
+**Current offer order** is `ecdsa-sha2-nistp384`, `rsa-sha2-512`, `rsa-sha2-256`. RSA requires at least 3072 bits.
+The separate composite work in Order of work must land before `ssh-mldsa87-p384` can head the list.
 No P-256 and no Ed25519, alone or in a composite. nas is reached by its RSA key of 3072 bits. Its OpenSSH does not have
 `ssh-mldsa87-p384` yet, so until then the proof of who the server is stays classical. We log in there with a P-384 key of our own.
 
@@ -279,12 +287,14 @@ enum Credential<I> {
   ask without credentials on our own. A server that is sent a signature and does not check it looks like one that did: nobody can tell.
 - "Sent" and "prepared" are told apart. A signature still pending, a request still in our queue, or an attempt that failed cannot be what the server
   says yes to.
-- A pending signature belongs to one attempt. It is dropped when the connection ends, and waits while keys are renewed.
+- A pending signature belongs to one attempt. It is dropped when the connection ends.
+  Keep polling it during renewal. A completed answer waits for the send gate.
 - A refused login says which steps succeeded, what was tried last and what the server still offers. It never guesses whether the
   password or the user was wrong, since the server does not say.
 - The server's banner is untrusted text, limited, and shown only when asked for.
 - A password that has to be changed is an error of its own. Nothing is changed.
-- Passwords, keys and answers are wiped, with the packets that carried them.
+- Wipe owned passwords, passphrases, decoded private key material, signer answers and plaintext packets on drop.
+  The application owns the original key file bytes and any copies its signer makes.
 
 After encrypted service acceptance the connection supplies its own `login::Destination`
 to `login::Machine::start`. Use `Identity::local` with the decoded key or `Identity::external`
@@ -296,7 +306,7 @@ zero-based plan slots and exposes the latest methods separately from Debug.
 Call `advance` before taking output and while `signing`. Take each payload once with the
 send gate open and call `sent` only when the whole packet settles. Capture `read_mark`
 at each raw read (default before login), then pass the first byte's mark to `input`.
-A banner borrows its text for that event. Its whole payload counts toward the budget.
+A banner borrows its text for that event. The connection copies it for `take_banners`, which drains the untrusted message and language pairs. Its whole payload counts toward the budget.
 While `requires_success` holds, dispatch the next packet to login before ordinary transport
 handling or terminate. Only `Event::Authenticated` starts the channel, with the final
 extension list replacing the earlier one. Drop the machine on cancellation.
@@ -310,20 +320,20 @@ One `session` channel, one request for `sftp`, and data only after the server ag
 
 - 2 MiB receive window and 32 KiB packets, as OpenSSH has. Credit goes back as SFTP takes the bytes, never twice.
 - A server that opens a channel always gets a refusal. Requests other than the exit status and the exit signal are refused, in order, with a
-  reply only where one is asked for.
+  reply only where one is asked for. Once our close is committed, crossing channel requests get no reply.
 - Half-closes, the exit status and the close are recorded apart. A peer may send them in several orders.
 - The server's error output goes into a limited tail and takes part in the same window.
 - Reading goes on while a write waits. Control messages move without credit.
 
 After either driver's `handshake`, call `login(plan)` once. Drive `maintain` until
-`channel().is_some_and(Channel::ready)`. A refused subsystem sends close before
-the driver returns the error. During transfers alternate `send` and `maintain`,
+`channel().is_some_and(Channel::ready)`. A subsystem failure or a peer close before acceptance schedules a close.
+Both drivers flush that close before returning `SubsystemRefused` if the transport remains usable. During transfers alternate `send` and `maintain`,
 draining `channel().data()` with `consume_data`. Use `send_eof` for a half-close,
 `close` for local close and drive through `Client::finished` for both closes and
-the final flush. Inspect exit, stderr and peer EOF separately on the channel. Both drivers offer
+the final flush. Driver completion requires successful setup and drained mandatory replies. Inspect exit, stderr and peer EOF separately on the channel. Both drivers offer
 `take_debug` for the latest requested display with control characters escaped.
 `renew` schedules a local key change and `renewals` counts completed renewals.
-The driver connection budget runs through subsystem acceptance. Step 7 must
+The driver connection budget remains visible through `next_deadline` at the handshake handoff and runs through subsystem acceptance. Step 7 must
 keep that same absolute deadline through SFTP VERSION.
 
 In the core, call `Exchange::poll_session` with a current context. Capture
@@ -336,7 +346,7 @@ Batch released credit once the receive deficit exceeds three maximum data packet
 Keep up to 4 KiB of the open failure description or exit signal message.
 `Event::Refused` schedules close. `finished` requires both closes and drained input.
 
-**What straumr-sftp needs beyond a stream.** After a lost connection it says whether a change may have reached the server. Its
+**Step 7 adapter requirements for straumr-sftp.** After a lost connection it says whether a change may have reached the server. Its
 `OutputLog` and `Arrival` do that today and keep their meaning:
 
 - **Before a write**, the driver has to know which of the SFTP bytes could become readable for the server by it. Those are the bytes of each
@@ -355,7 +365,7 @@ Keep up to 4 KiB of the open failure description or exit signal message.
 `Accepted::Queued` advances Link consumption once. Blocked consumes nothing. Keep one owned
 `Outgoing` in the core. The adapter calls `offer(cap)` and publishes `Offer::possible()` to OutputLog
 before writing exactly `Offer::wire()`. Settle the log with the return of `Offer::settle(actual)`,
-including zero for a known no-write. Dropping an unresolved offer or returning an impossible count
+including zero for a known no-write. Abandoning an offer or returning an impossible count
 seals the packet. Call `lose` on the log in either case, including unwind. Freeze with
 `end_logged_output` before reporting failure. A retry is a fresh offer on the same immutable suffix.
 Preserve stop_output, look_ahead and take_end, draining received replies before terminal failure.
@@ -364,9 +374,9 @@ Take `OutputLog::arrival` at the raw read. Give each packet a `PacketMark` from 
 piece, even if the header spans reads. A shared read can start several packets. After authentication,
 `data` carries that mark to the channel. Consume only the prefix accepted into SFTP storage, retaining
 the suffix and its mark ahead of later data. Return credit only for that prefix. Session still judges a
-fragmented SFTP reply by its own first byte. Raw EOF is announced once after buffered input, never as
-channel EOF. Truncation is terminal. When input stalls retain the unconsumed marked suffix and report
-what must move (output, channel consumption or signer) before asking for more input.
+fragmented SFTP reply by its own first byte. Raw EOF after buffered input ends the transport with `Truncated`, distinct from channel EOF.
+The pump retains the marked suffix across blocked output. It returns `Progress::Ready` for data awaiting consumption.
+While signing it keeps reading, using the signer wake or retry time.
 
 Both drivers' `tracked` constructors take an RNG and a `packet::Ledger`.
 The adapter supplies `arrival`, `offer` and `settle`. A pending write settles
@@ -406,6 +416,43 @@ Keep the numbers in straumr-ssh/src/limits.rs. The phase caps bound a silent pee
 an outer timeout. Login allows extra time for device interaction. Renewal replaces the key-age wake
 while in progress. Rekey never extends a phase. Bound the retained banner bytes even when ignored.
 Coalesce window adjustments and keep close and credit state separate from the reply queue.
+
+### Where the client promises are checked
+
+Paths below start at `crates/straumr-ssh/src`. The two public clients use the same `pump::Session`
+and `exchange::Exchange`. The driver tests in `exchange/tests/drivers.rs` run the same script through
+blocking and Tokio. The OpenSSH recordings in `devtools/live/src/ssh_exchange` exercise both and the core.
+Step 7 owns the SFTP side of the ledger, VERSION, idle accounting and the process removal.
+
+| Connection and limits | Code | Tests |
+|---|---|---|
+| Greeting, compatibility line, prelines, terminators and limits | `identification.rs`, `Exchange::receive` | `every_split`, `inclusive_limits`, `first_version_is_final`, `exact_identification_hash_prefix` |
+| Initial suite, markers, guesses, no fallback | `exchange/offer.rs`, `Kex::initiated` | `exact_initial_offer_and_no_initial_wrap`, `directional_selection_and_both_guesses`, `exact_one_discard_and_strict_sequence_switches` |
+| State ownership, strict first packet, wrong state, disconnect, unknown numbers and replies | `client.rs`, `Exchange::{dispatch,service}` | `every_message_in_every_state`, `every_message_during_renewal`, `unilateral_extensions_and_service_controls`, `message_matrix_through_the_machine` |
+| Hybrid lengths, order, zero result, secret encoding and derivation | `exchange/hybrid.rs`, `Direction::new` | `foreign_exchanges`, `openssh_p384`, `openssh_rsa_sha512`, `openssh_rsa_sha256` |
+| Alignment, authentication, packet storage, splits and EOF | `wire/clear.rs`, `exchange/gcm.rs`, `Exchange::receive` | `lengths_and_padding`, `authenticated_before_dispatch`, `retained_packet_capacity`, `framing_at_every_cut_and_eof` |
+| Coalesced keys, switches, first hash, crossed offers, service gates and immutability | `Exchange::{method,settled,dispatch,prepare}`, `Client::{action,sender}` | `three_renewals_keep_service_and_first_hash_across_both_switches`, `peer_offer_does_not_replace_a_partially_written_packet`, `signing_login_open_subsystem_data_and_close_cross_renewals` |
+| Directional counters, renewal reserve, age and phase deadlines | `Direction::{due,next}`, `Exchange::{tick,deadline,prepare}`, `Session::advance` | `invocation_is_not_the_packet_sequence`, `age_and_both_byte_limits_start_one_bounded_exchange`, `renewal_preserves_the_earlier_phase_and_closes_extension_window`, `both_drivers_preserve_read_marks_and_loss` |
+| Both extension slots, replacement and immediate success | `Reader::extensions`, `Client::action`, `Machine::input` | `extension_slots_agree`, `service_requires_exact_accept_and_immediate_extensions`, `extensions_replace_and_require_immediate_success`, `late_extensions_exclude_transport_and_login_expiry_survives_rekey` |
+
+| Trust and login | Code | Tests |
+|---|---|---|
+| Intended endpoint, immutable snapshot, usable pins, provenance, evidence | `HostStore::{freeze,records}`, `HostTrust::resolve`, `Exchange::start`, `Verified::evidence` | `both_drivers_preserve_read_marks_and_loss`, `openssh_through_connect`, `unsupported_is_reported_and_grants_nothing` |
+| Name lists, negation, wildcards, port isolation and hashes | `trust/scope.rs` | `scoped_names_hashes_and_ports`, `default_port_wildcard_stays_on_port_22`, `hashed_and_plain_entries_share_one_pattern_limit` |
+| All-or-nothing imports, unsupported and unknown kinds, authorities and certificates | `HostStore::{import_known_hosts,line}`, `trust/key.rs` | `invalid_file_never_returns_a_store`, `known_unsupported_plain_and_revoked_keys`, `unknown_plain_and_revoked_keys`, `unimplemented_composite_plain_and_revoked`, `import_limits_count_across_files` |
+| Canonical subjects, revocation priority, scheme order, proof and continuity | `Candidates::{schemes,source}`, `Reply::verify`, `exchange/offer.rs` | `expired_certificate_revokes_subject_across_files_in_both_orders`, `p384_point_identity_and_exact_pins`, `possession_and_pin_are_both_required`, `mixed_pins_narrow_to_the_original_key_on_renewal`, `renewal_rechecks_the_signature_and_rejects_a_second_trusted_key` |
+| Ordered explicit attempts, filtering, partial factors and refusal detail | `Login::new`, `Active::choose`, `Machine::input` | `no_implicit_login_or_silent_truncation`, `partial_success_survives_rejection_and_skips_completed_subject`, `changing_lists_filter_credentials_and_preserve_last_partial`, `password_refusal` |
+| Verified destination, direct signing, scheme names, signature format and cancellation | `Exchange::login`, `login/{identity,request}.rs`, `PublicKey::verify` | `pending_is_one_attempt_and_the_answer_is_checked`, `rsa_request_and_signature_names_follow_advertisement`, `disconnect_cancels_signing_and_stops_at_packet_end`, `signer_failure_never_falls_back` |
+| Answer eligibility, banners, change refusal and input budgets | `login/reply.rs`, `Machine::{sent,input}`, `Exchange::deliver` | `delayed_read_and_failed_attempt_cannot_authorize_a_write`, `a_buffered_answer_cannot_overtake_login_open_or_subsystem`, `banner_budget_is_cumulative_even_when_ignored`, `banner_and_signature_boundaries`, `password_and_none_exact_bytes_and_change` |
+| Key files, opaque errors, wiping through encryption and verification | `key_file.rs`, `settings.rs`, `Writer`, `Pending::resume`, `PublicKey::verify`, `Direction::seal` | `openssh_fingerprints`, `protected_failures_are_opaque`, `login_secrets_are_wiped_before_free` |
+
+| Channel and driver boundary | Code | Tests |
+|---|---|---|
+| Single session, immediate subsystem request, no second service, zero window and refusal | `Exchange::deliver`, `Channel::{control,written,send}`, `Session::work` | `openssh_zero_window_and_packet_commitment`, `unilateral_extensions_and_service_controls`, `both_drivers_flush_before_reporting_subsystem_refusal` |
+| Control FIFO, mandatory replies, limits and shutdown ordering | `Replies`, `Exchange::{prepare,finished}`, `channel/input.rs` | `ordered_refusals_even_at_zero_credit`, `full_queue_keeps_reading_until_another_reply_is_required`, `closing_does_not_strand_mandatory_replies` |
+| Shared credit, batching, packet size, stderr tail and diagnostics | `Receive`, `Channel::{consume_data,written}`, `diagnostic` | `shared_credit_only_for_consumed_bytes_and_only_once`, `packet_and_window_product`, `stalled_tail_and_control_at_zero_in_both_directions`, `adjustment_threshold_and_signal_diagnostic`, `diagnostic_and_last_window_byte` |
+| Half-closes, exit and final flush | `Shutdown`, `Channel::dispatch`, both clients' `finished` | `independent_halves_and_exit_evidence`, `close_crossings_preserve_unread_input_and_finish_once`, `p384_login_file_and_close`, `rsa_login_file_and_close` |
+| Offer publication, short writes, pending polls, loss, read marks, suffixes, DEBUG and banners | `packet.rs`, `Pump::{step,read,consume}`, both `Socket` implementations, `Exchange::{receive,service}` | `every_tag_cut_and_retry_keeps_the_first_offer`, `only_the_offered_end_counts_and_loss_is_final`, `pending_releases_the_offer_and_a_busy_writer_preserves_input_and_wakes`, `both_drivers_preserve_read_marks_and_loss`, `stalled_consumer_keeps_one_packet_and_renewal_deadline` |
 
 ## Tests
 

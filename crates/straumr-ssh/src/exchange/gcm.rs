@@ -125,6 +125,9 @@ mod tests {
         assert!(d.due());
         d.sequence = 0;
         d.bytes = 0;
+        d.sequence = u32::MAX;
+        assert_eq!(d.next(36), Err(Error::Exhausted));
+        d.sequence = 0;
         d.invocation = Some(u64::MAX - 1);
         let first = d.next(36).unwrap();
         let last = d.next(52).unwrap();

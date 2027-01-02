@@ -1324,8 +1324,10 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-host",
+ "straumr-test-base",
  "straumr-test-crypto",
  "straumr-test-support",
+ "straumr-test-wait",
  "tokio",
 ]
 

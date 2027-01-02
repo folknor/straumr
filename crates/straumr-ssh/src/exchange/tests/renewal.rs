@@ -824,3 +824,71 @@ fn stalled_consumer_keeps_one_packet_and_renewal_deadline() {
         }
     }
 }
+
+#[test]
+fn mixed_pins_narrow_to_the_original_key_on_renewal() {
+    let rsa = login::Identity::local(
+        crate::key_file::decode(include_bytes!("../../../testdata/rsa"), None).unwrap(),
+    )
+    .unwrap();
+    let mut store = HostStore::new();
+    store.pin(Scope::any(), rsa.public_key().clone()).unwrap();
+    store.pin(Scope::any(), key(b"host")).unwrap();
+    let t = store.freeze().unwrap();
+    let x = active(&t);
+    let mut rng = drbg(b"schemes", b"");
+    for (prior, expected) in [
+        (None, "ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256"),
+        (Some(&*x.state.running().unwrap().keys), EC),
+    ] {
+        let ours = offer::encode(&x.hosts, prior, &mut rng).unwrap();
+        wire::decode(&ours[17..], |r| {
+            r.names()?;
+            assert_eq!(r.names()?, expected);
+            r.rest();
+            Ok(())
+        })
+        .unwrap();
+        let mut lists = LISTS;
+        lists[1] = "rsa-sha2-512";
+        let selected = offer::negotiate(&x.hosts, prior, &proposal(lists, false));
+        if prior.is_some() {
+            assert_eq!(selected, Err(Error::NoHostScheme));
+        } else {
+            assert_eq!(selected.unwrap().scheme, Scheme::RsaSha512);
+        }
+    }
+}
+
+#[test]
+fn closing_does_not_strand_mandatory_replies() {
+    let t = trust(b"host");
+    let mut x = active(&t);
+    let a = agreement();
+    let mut tx = Direction::new(Cipher::Aes128, &a, &a.h, *b"BD").unwrap();
+    let mut rx = Direction::new(Cipher::Aes256, &a, &a.h, *b"AC").unwrap();
+    x.state.sender().unwrap().service = Service::Channel(Box::default());
+    assert_eq!(take(&mut x, &mut rx)[0], 90);
+    feed(&mut x, &mut tx, b"\x5b\0\0\0\0\0\0\0\x09\0\0\0\0\0\0\x80\0").unwrap();
+    assert_eq!(take(&mut x, &mut rx)[0], 98);
+    feed(&mut x, &mut tx, &[99, 0, 0, 0, 0]).unwrap();
+    x.close_channel().unwrap();
+    assert_eq!(take(&mut x, &mut rx)[0], 97);
+    cross(
+        &mut x,
+        &mut tx,
+        &mut rx,
+        &[
+            b"\x50\0\0\0\x01a\x01",
+            b"\x50\0\0\0\x01b\x01",
+            &[97, 0, 0, 0, 0],
+        ],
+    );
+    assert!(x.channel().unwrap().finished());
+    for _ in 0..2 {
+        assert!(!x.stalled());
+        assert!(!x.finished());
+        assert_eq!(take(&mut x, &mut rx), [82]);
+    }
+    assert!(x.finished());
+}

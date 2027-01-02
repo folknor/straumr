@@ -256,7 +256,7 @@ impl PublicKey {
                     if payload.is_empty() || payload.len() > n.len() {
                         return Err(Error::Length);
                     }
-                    let mut padded = vec![0; n.len()];
+                    let mut padded = straumr_base::wipe::Zeroizing::new(vec![0; n.len()]);
                     padded[n.len() - payload.len()..].copy_from_slice(payload);
                     let sig = Signature(&padded);
                     if scheme == Scheme::RsaSha512 {

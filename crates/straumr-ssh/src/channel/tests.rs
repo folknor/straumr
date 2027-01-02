@@ -521,3 +521,29 @@ fn diagnostic_and_last_window_byte() {
         assert_eq!(c.input(&message(95), 2), Err(Error::Window));
     }
 }
+
+#[test]
+fn adjustment_threshold_and_signal_diagnostic() {
+    let mut c = state(4);
+    for _ in 0..3 {
+        assert_eq!(
+            c.input(&fields(95, &[0, 1, 32768], &[0; 32768]), 0),
+            Ok(Event::None)
+        );
+        assert!(c.control().unwrap().is_none());
+    }
+    assert_eq!(c.input(&message(95), 0), Ok(Event::None));
+    expect(&mut c, &fields(93, &[42, 98305], &[]));
+    for n in [4095, 4096, 4097] {
+        let mut c = state(4);
+        let mut signal = fields(98, &[0, 11], b"exit-signal\0\0\0\0\x04TERM\0");
+        signal.extend(small(n).unwrap().to_be_bytes());
+        signal.extend(vec![21; n]);
+        signal.extend([0; 4]);
+        assert_eq!(c.input(&signal, 0), Ok(Event::Exit));
+        let Some(Exit::Signal { message, .. }) = c.exit() else {
+            panic!()
+        };
+        assert_eq!(message, &vec![21; n.min(4096)]);
+    }
+}

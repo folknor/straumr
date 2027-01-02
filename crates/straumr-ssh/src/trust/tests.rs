@@ -413,3 +413,29 @@ fn import_limits_count_across_files() {
         assert_eq!(store.import_known_hosts(second.as_bytes()).is_ok(), allowed);
     }
 }
+
+#[test]
+fn hashed_and_plain_entries_share_one_pattern_limit() {
+    let hashed = line(
+        "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|IZ1zV0swCfFUvwvqRtiJbYJ0/LA=",
+        "ssh-ed25519",
+        &ed(),
+    );
+    let plain = line("a,b", "ssh-ed25519", &ed());
+    for (first, last) in [(&hashed, &plain), (&plain, &hashed)] {
+        let mut store = HostStore::new();
+        store.patterns = limits::HOST_PATTERNS - 3;
+        let store = store
+            .import_known_hosts(first.as_bytes())
+            .unwrap()
+            .import_known_hosts(last.as_bytes())
+            .unwrap();
+        assert_eq!(
+            store.import_known_hosts(first.as_bytes()).err(),
+            Some(ImportError {
+                line: 1,
+                reason: TrustError::Limit
+            })
+        );
+    }
+}

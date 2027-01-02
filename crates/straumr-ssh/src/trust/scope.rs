@@ -102,8 +102,13 @@ impl Scope {
         Ok(Self(Filter::Exact(endpoint(server)?)))
     }
     pub(super) fn parse(bytes: &[u8], remaining: &mut usize) -> Result<Self, TrustError> {
+        let mut charge = || {
+            *remaining = remaining.checked_sub(1).ok_or(TrustError::Limit)?;
+            Ok::<_, TrustError>(())
+        };
         let s = str::from_utf8(bytes).map_err(|_| TrustError::Name)?;
         if let Some(pair) = s.strip_prefix("|1|") {
+            charge()?;
             let (salt, digest) = pair.split_once('|').ok_or(TrustError::Name)?;
             let field = |s: &str| {
                 decode64(s.as_bytes())?
@@ -114,7 +119,7 @@ impl Scope {
         }
         let mut list = Vec::new();
         for item in s.split(',') {
-            *remaining = remaining.checked_sub(1).ok_or(TrustError::Limit)?;
+            charge()?;
             let positive = !item.starts_with('!');
             list.push((positive, pattern(item.strip_prefix('!').unwrap_or(item))?));
         }

@@ -38,6 +38,9 @@ pub(super) struct Replies {
 }
 
 impl Replies {
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
     pub(super) fn push(&mut self, payload: Vec<u8>) -> Result<()> {
         if self.queue.len() >= limits::CONTROL_REPLIES
             || payload.len() > limits::CONTROL_BYTES - self.bytes

@@ -103,11 +103,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<'a, 
         Ok(&mut self.pump.as_mut().ok_or(Error::Closed)?.core.exchange)
     }
 
-    /// Both closes, drained channel data and the final transport flush.
+    /// Successful setup, both closes, drained channel data and the final transport flush.
     pub fn finished(&self) -> bool {
-        self.pump.as_ref().is_some_and(|pump| {
-            pump.flushed() && pump.core.exchange.channel().is_some_and(Channel::finished)
-        })
+        self.pump
+            .as_ref()
+            .is_some_and(|pump| pump.flushed() && pump.core.exchange.finished())
     }
 
     /// Begin login on this connection after handshake. Drive until channel().ready().
@@ -163,7 +163,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<'a, 
     pub fn next_deadline(&self) -> Result<Deadline> {
         let pump = self.pump.as_ref().ok_or(Error::Closed)?;
         if self.evidence().is_some() {
-            return Ok(Deadline::Never);
+            return Ok(pump.core.connection);
         }
         pump.next(time::now(self.clock.as_ref()))
     }

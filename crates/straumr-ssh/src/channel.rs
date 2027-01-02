@@ -188,7 +188,10 @@ impl<M> Channel<M> {
         matches!(&self.phase, Phase::Session(s) if s.subsystem == Subsystem::Running)
     }
     pub(crate) fn refused(&self) -> bool {
-        matches!(&self.phase, Phase::Session(s) if s.subsystem == Subsystem::Refused)
+        // A close instead of a subsystem answer also ends setup. No
+        // further channel reply can arrive once the peer has closed.
+        (self.end.peer_close && !self.ready())
+            || matches!(&self.phase, Phase::Session(s) if s.subsystem == Subsystem::Refused)
     }
     pub fn exit(&self) -> Option<&Exit> {
         self.end.exit.as_ref()

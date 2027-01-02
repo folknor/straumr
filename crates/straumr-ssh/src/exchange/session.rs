@@ -70,9 +70,17 @@ impl<M: Clone> Exchange<'_, M> {
     pub fn close_channel(&mut self) -> Result<()> {
         self.channel_mut()?.close().map_err(Error::Channel)
     }
+    // Do not report a failed setup as successful shutdown, or lose a
+    // mandatory reply already sealed when the peer closed.
+    pub(crate) fn finished(&self) -> bool {
+        self.output.is_none()
+            && self.state.running().is_some_and(|r| r.replies.is_empty())
+            && self.channel().is_some_and(|c| c.ready() && c.finished())
+    }
     pub(crate) fn stalled(&self) -> bool {
-        self.channel()
-            .is_some_and(|c| c.data().is_some() || c.finished() || (c.refused() && c.sent_close()))
+        self.channel().is_some_and(|c| {
+            c.data().is_some() || self.finished() || (c.refused() && c.sent_close())
+        })
     }
 
     /// Advance time first. One accepted prefix owns one immutable wire packet.
