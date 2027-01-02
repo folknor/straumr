@@ -562,22 +562,24 @@ fn an_answer_that_comes_after_an_abort_is_too_late() {
 fn a_client_that_sends_on_keeps_no_answer_back() {
     let waits = Waits::start(Config::default(), watching(true), support::BEYOND);
     let (mut peer, reply) = waits.enter();
-    let sender = peer.try_clone().unwrap();
+    let mut sender = peer.try_clone().unwrap();
+    let (started, sending_now) = mpsc::channel();
     let sending = thread::spawn(move || {
-        let mut sender = sender;
+        sender.write_all(&[1; 1024]).unwrap();
+        started.send(()).unwrap();
         while sender.write_all(&[1; 1024]).is_ok() {}
     });
-    // real-time: it may wait or not by then, and the answer is there in either case.
-    thread::sleep(Duration::from_millis(50));
+    sending_now.recv_timeout(patience()).unwrap();
     assert!(waits.waited.try_recv().is_err());
     reply.send(()).unwrap();
     waits.ends_with(Ok(Wait::Ready(())));
     let mut head = [0; 12];
     peer.read_exact(&mut head).unwrap();
     assert_eq!(&head, b"HTTP/1.1 200");
-    peer.shutdown(Shutdown::Both).unwrap();
-    straumr_test_wait::joined("sending", patience(), sending);
+    // The server can already have reset the connection while discarding
+    // the extra input. Let it close the socket and release the writer.
     waits.server.finish();
+    straumr_test_wait::joined("sending", patience(), sending);
 }
 
 /// More handlers than there are spare bells, round after round, so that each gets one that

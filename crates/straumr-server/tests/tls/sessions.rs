@@ -236,16 +236,20 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
                     ))
                     .unwrap();
                 Ok(move |_: Event| -> io::Result<Next> {
-                    // It is no more than the server keeps for the peer. It fails here, before TLS is
-                    // asked, or later.
                     let block = vec![7; 1 << 16];
-                    while stream.write_all(&block).is_ok() {}
-                    let mut failed = None;
-                    eventually("the end of the time that the peer has", || {
-                        failed = stream.flush().err();
-                        failed.is_some()
-                    });
-                    let error = failed.unwrap();
+                    let write = loop {
+                        if let Err(error) = stream.write_all(&block) {
+                            break error;
+                        }
+                    };
+                    assert_eq!(write.kind(), ErrorKind::ConnectionAborted);
+                    // Waiting for room may have spent the entire write budget.
+                    // Let flush reach TLS even then. The outbox has already
+                    // failed and must still tell TLS why.
+                    stream
+                        .try_set_write_timeout(straumr_base::time::Timeout::Off)
+                        .unwrap();
+                    let error = stream.flush().unwrap_err();
                     assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
                     let said = straumr_tls::transport_error(&error);
                     assert_eq!(said.unwrap().kind(), ErrorKind::TimedOut);
