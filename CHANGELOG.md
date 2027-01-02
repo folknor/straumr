@@ -4,10 +4,12 @@ Crates published together share one version. A release can omit straumr-sftp. As
 the version is 0.0.x, any release may change the public API, and Cargo treats every one as
 breaking: raise the requirements on all straumr crates together.
 
-## Unreleased
+## 0.0.3 - 2027-01-02
 
-Nearly every caller has to change something. Behaviour that changes without a word from the
-compiler comes first. After that each crate has what replaces what, and what else is different.
+**Breaking changes across the family.** This release includes all 14 crates,
+including straumr-sftp and the new straumr-ssh. The migration tables below
+list breaking API changes and their replacements. Check the behaviour changes
+first, even if your application still compiles.
 
 ### Behaviour to look at first
 
@@ -376,6 +378,11 @@ These have changed as well:
 
 | Before | Now |
 |---|---|
+| DER `Reader::read_any()` | `read_element()?` gives a `DerElement` with `tag()` and `body()`. Use `read_unknown()` for values that may have long tags |
+| `read_integer_bytes()`, `read_unsigned_integer_bytes()` | `read_integer_body()`, `read_unsigned_integer()?.body()`. Use `magnitude()` for the unsigned value without sign padding |
+| `KdfChoice` in PBES2 writer settings | `Pbes2Params::new(prf, iterations, cipher, salt_len)?` validates the settings. Use `Prf::Sha256` or `Prf::Sha512` |
+| `try_hkdf_expand` and infallible `hkdf_expand` | `hkdf_expand(..)?` reports excessive output length |
+| Salt bytes in `hkdf_extract` and `pbkdf2` | Pass `kdf::Salt(bytes)` and use `NonZeroU32` for PBKDF2 iterations |
 | `pbes2::Password` or password bytes | `kdf::Password(bytes)` for PBKDF2, PBES2, private key readers and encrypted PKCS#8 writers |
 | `byte_limits(input, decoded)` | `byte_limits(KeyBudget { input, decoded })` |
 | `Pbes2Limits::new(salt, min, max, allow_cbc)` | `Pbes2Limits::new(salt, min..=max, policy)` with `CipherPolicy::GcmOnly` or `GcmAndCbc` |
@@ -422,6 +429,17 @@ These have changed as well:
 - `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
 
 ### straumr-pki
+
+- macOS now reports recognised certificate policy failures, including key
+  usage, path length, name constraints and validity limits, as
+  `VerifierError::Refused`. The report retains the OS status. Unknown codes
+  and service failures still give `VerifierError::Unavailable`.
+- TLS data review on 2027-01-02 found both sources current. The bundled
+  [Public Suffix List](https://github.com/publicsuffix/list/commit/fb7b2f6c14cfb03225337305b59adbc9a0fadc1e)
+  and upstream HEAD both used `fb7b2f6c14cfb03225337305b59adbc9a0fadc1e`
+  (2026-12-23 UTC). The locked [webpki-root-certs](https://crates.io/crates/webpki-root-certs/1.0.12)
+  and the latest non-yanked release were both 1.0.12 (published 2026-11-10 UTC).
+  Neither needed an update. Applications resolve their own lockfiles.
 
 - On Unix the direct dependency on `rustix` now requires `native-roots` or
   `system-trust`. On Windows the bindings in `windows-sys` require `system-trust`.
@@ -500,6 +518,11 @@ These have changed as well:
 
 ### straumr-tls
 
+- After short writes, an asynchronous TLS stream gets up to 32 more successful
+  writes to send any remaining output and a fatal alert, even if ordinary
+  output used all 32 writes in the poll. The original TLS error survives
+  a stalled or failed attempt. No later poll retries the alert.
+
 - Replace `HandshakeSigner::public_key_spki` with `public_key`, returning
   `Result<Option<AnyPublicKey>, SignerFailure>`. A device without key readback can use the
   default `Ok(None)`. A failed read or parse reaches `IdentityError::SignerKey` with its cause.
@@ -518,6 +541,8 @@ These have changed as well:
 
 | Before | Now |
 |---|---|
+| `PeerCertificates::peer_is_server()` | Inspect `kind()` for the `PeerKind` |
+| `verify_server_with` and `verify_client_with` on peer certificates | `verify_with(&policy)` checks the peer in its actual role and returns `Result<VerifiedPath, PeerCheckError>` |
 | `Connection::client(&ClientConfig)` | It takes a `ClientTarget`: from `build()` of a builder with a `server_name`, from `config.with_server_name(name)`, or from `config.unnamed()?` |
 | `ClientAuth::new(roots, true)` | `ClientAuth::new(roots, ClientAuthMode::Required)` |
 | `TlsStream::new`, `new_async` and `new_futures` failing with an `io::Error` | With a `StreamError`. It becomes an `io::Error` with `into_io` |
@@ -559,6 +584,7 @@ These have changed as well:
 | `ServerConn`, `ServerEvent`, `PreparedResponse`, `Progress`, `ResponseHeadRef`, `BodyPlan`, `BodyToken`, `ClientConn`, `ClientEvent`, `Request`, `RequestHead`, `ResponseHead`, `OwnedResponseHead`, `RawHead`, `Parsed`, `ParsedRequest`, `ParsedResponse`, `parse_request_head`, `parse_response_head`, `UpgradeHeadScan`, `ChunkedDecoder`, `ChunkStep`, `BodyFraming`, `Persistence`, `CloseReason`, `Version` and `ParseError` at the root | The same in `h1` |
 | `client` among the features | Gone: the client is always there. Remove it from your manifest |
 | `try_with_pipeline_depth` of `Limits`, and `can_send` and `outstanding` of `ClientConn` | Gone. A client sends one request at a time, and the next one after `ClientEvent::Idle` |
+| `is_h2_preface(input)` returning `Option<bool>` | Match `h2_preface(input)` against `PrefaceMatch::{Matches, Differs, Undecided}` |
 | `ClientLeniency` | Gone. A response with a folded line is refused, as a request is |
 | `with_buffer` and `into_buffer` of both connections, `ServerConn::requests_served`, `response_body_length` and `length_reached`, `ClientConn::progress` | Gone. `reset` keeps the buffers of a connection for the next one |
 | `ServerConn::would_hand_off(..)` before a response is prepared | `PreparedResponse::hand_off()` |
@@ -700,6 +726,11 @@ These have changed as well:
 
 ### straumr-server
 
+- After a TLS takeover, both blocking and Tokio applications can read the
+  original socket abort code with `io::Error::raw_os_error()` on reads,
+  writes, flushes and shutdown. This distinguishes a peer abort during
+  WebSocket close from local cancellation or a terminal timeout.
+
 - Compression leaves replies with pending trailers intact. Session cookie names
   beginning with `__Http-` in any letter case require `Secure`.
 - Each listener and poll loop backs off independently on repeated resource
@@ -744,7 +775,7 @@ These have changed as well:
 | Media types as text in file serving and compression | `web::MediaType::new(..)?` for `Embedded::new` and `Directory::serve`. The compression predicate receives a reference to one, with original case and parameters. Use `is(kind, subtype)` to compare. Invalid or repeated types skip compression if identity is acceptable |
 | Head and time for `conditional::plan` and serving files | Pass `req.conditions()` to all three, including `Embedded::serve`. For a standalone head use `conditional::Conditions::new(head, &clocks)` |
 | `Directory::open` and `open_at` failing with an `io::Error` | `files::RootError`, convertible to `io::Error` |
-| `route`, `blocking_route`, `sync_route`, `collected_route` | `app.routes.add(method, path, limit, handler)` with `web::Handler::future(f)`, `blocking(f)`, `limited(&limit, f)` or `collected_bytes(&limit, f)`. Use `try_add` for fallible registration. Layers and mounts also go on `app.routes` |
+| `route`, `try_route`, `blocking_route`, `sync_route`, `collected_route` | `app.routes.add(method, path, limit, handler)` with `web::Handler::future(f)`, `blocking(f)`, `limited(&limit, f)` or `collected_bytes(&limit, f)`. Use `try_add` for fallible registration. Layers and mounts also go on `app.routes` |
 | A collected route with a typed blocking handler | `Handler::collected(&limit, typed_blocking(&state, f))` restores the remaining bytes as a new body with the same coding and collection caps. The async extractor trait is now `extract::TypedHandler` |
 | `files::Asset::etag` as text | A `StrongTag` of straumr-http-core, as in `StrongTag::parse(b"\"v1\"")`, also in a constant. An `Asset` is no longer `Copy` |
 | `conditional::Selected::tag` as an `EntityTag` | A reference to one |
@@ -782,6 +813,8 @@ These have changed as well:
 
 ### straumr-ws
 
+- Idle connections use less memory for deadlines and deferred sends.
+
 - Mark private request fields with `ClientRequest::with_sensitive_header`.
   Blocking handshakes reject executor-dependent clocks before I/O.
   Upgraded blocking connections take a validated `BlockingClock`.
@@ -802,6 +835,8 @@ These have changed as well:
 | Public `FrameHeader` fields and fallible `encode` | Construct with `FrameHeader::try_new`, set extensions with `try_with_rsv`, inspect with getters and encode directly |
 | `ClientHandshake::template()` as a `ClientHandshake` | `ClientOptions`, the reusable settings. `ClientHandshake::try_new()` makes a single challenge |
 | `Dialer::with_tls(policy)` | `with_connector(Arc::new(Direct(policy)))`, or `with_direct_tls(policy)?`, which checks it |
+| `blocking::WebSocket::with_bounded_reads()` | Pass a `BoundedIo` stream directly to `from_upgraded`. Wrap a stream without timeouts in `blocking::Untimed` |
+| `ClientHandshake::connection_with_entropy` | Use `ClientHandshake::try_with_entropy(source)?` for the nonce and masking keys, then `connection()?` |
 | `blocking::Stream` | `blocking::Blocking<blocking::Dialled>`. It has the timeouts, and its `get_ref()` has `tls_peer()` and `handshake()` |
 | `blocking::connect_over(stream, .., deadline)` | `connect_until` over `blocking::Untimed(stream)`, with a `Cutoff` |
 | A `Deadline` for `accept_until` and `connect_until` | A `&Cutoff` in both drivers, whose clock they keep |
@@ -849,12 +884,15 @@ These have changed as well:
 
 ### straumr-proxy
 
-- **Breaking.** The portable PAC interpreter replaces Boa with a JavaScript
-  subset and a 32 MiB script heap per worker. Check scripts against the
+- **Breaking.** The portable PAC engine replaces Boa with straumr-proxy's
+  own parser and interpreter for a subset of JavaScript. A script that
+  worked before can now fail to load with `ScriptFailure::DoesNotLoad`.
+  Each worker has a 32 MiB script heap. Check scripts against the
   [supported language](crates/straumr-proxy/README.md). Windows and macOS
   keep their native engines. Script dates use a separate clock from lookup
   deadlines, and cached scripts are compared in full.
-- `ProxyHelperSelected` reports the helper, PID and `HelperDirectoryIndex`
+- Desktop helpers are looked up at launch in the absolute directories
+  captured from `PATH` when building the resolver. `ProxyHelperSelected` reports the helper, PID and `HelperDirectoryIndex`
   so observers can identify the selected search entry without logging paths.
 
 | Before | Now |
@@ -895,18 +933,22 @@ These have changed as well:
 
 ### straumr-ssh
 
-The package includes both workspace licences. Test keys and recorded sessions
-stay in the repository.
+New SSH client for a single authenticated SFTP subsystem on a connected
+stream. Use [`blocking::Client` or `tokio::Client`](crates/straumr-ssh/README.md)
+to drive the channel directly. Both support key renewal, host key pinning,
+`known_hosts` import and ordered login attempts. Use straumr-sftp for file
+operations.
 
 ### straumr-sftp
 
 **Breaking since 0.0.2.** Both drivers use the new `straumr-ssh` client.
-There is no system `ssh` fallback. Servers must support strict key exchange,
+Neither driver starts a program. Servers must support strict key exchange,
 `mlkem768x25519-sha256`, OpenSSH AES-GCM and a plain P-384 or RSA host key
 (3072-16384 bits, SHA-2). This loses host certificates, Ed25519, P-256 and
 other suites accepted by the installed client.
 
-- Replace `connect`, `connect_validated`, `from_command` and `from_io` with
+- Replace `connect`, `connect_validated`, `from_command`,
+  `from_command_with_stderr` and `from_io` with
   [`over_ssh`](crates/straumr-sftp/README.md#connecting). Dial first and
   establish any proxy or jump route yourself. Use a bounded blocking stream
   such as `TimedSocket` or a Tokio stream. For another SFTP transport drive

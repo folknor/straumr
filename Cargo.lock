@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-base"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64",
  "futures-lite",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-crypto"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-base",
  "straumr-diagnostics",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-diagnostics"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "log",
  "straumr-base",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-dial"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-channel",
  "async-io",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-family-tests"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "futures-lite",
  "libc",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-host"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-io",
  "errno",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-http"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-channel",
  "brotli-decompressor",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-http-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bytes",
  "http",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-pki"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-proxy"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-server"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-channel",
  "crc32fast",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-sftp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "proptest",
  "rustix",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-ssh"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-base",
  "straumr-crypto",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-base"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rustix",
  "straumr-test-wait",
@@ -1336,11 +1336,11 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-compiler"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "straumr-test-crypto"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-crypto",
  "straumr-test-base",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-events"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-diagnostics",
  "straumr-host",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-host"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rustix",
  "socket2",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-http1"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-http-core",
  "straumr-test-wire",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-pki"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-crypto",
  "straumr-pki",
@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-proxy"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-base",
  "straumr-dial",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-server"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "futures-lite",
  "straumr-base",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-sftp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-base",
  "straumr-host",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-support"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rustix",
  "straumr-base",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-tls"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "straumr-base",
  "straumr-crypto",
@@ -1454,14 +1454,14 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-wait"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "straumr-test-wire"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "crc32fast",
  "mbrotli",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-ws"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "futures-lite",
  "straumr-base",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-tls"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "futures-io",
  "rustix",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-ws"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "futures-core",
  "futures-lite",

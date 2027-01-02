@@ -58,10 +58,10 @@ features enable `h2`, `blocking`, `webpki-roots`, and
 
 ```toml
 # Blocking client (default features)
-straumr-http = "0.0.2"
+straumr-http = "0.0.3"
 
 # Tokio client for HTTP/1.1 only (add "h2" for HTTP/2)
-straumr-http = { version = "0.0.2", default-features = false, features = ["tokio", "webpki-roots", "public-suffix"] }
+straumr-http = { version = "0.0.3", default-features = false, features = ["tokio", "webpki-roots", "public-suffix"] }
 ```
 
 See the [straumr-http README](crates/straumr-http/README.md),
@@ -75,10 +75,10 @@ HTTP). Enable `web` for routes, streaming, middleware, SSE, and upgrades; add
 
 ```toml
 # Plain HTTP/1.1 web server on threads
-straumr-server = { version = "0.0.2", features = ["web"] }
+straumr-server = { version = "0.0.3", features = ["web"] }
 
 # With TLS and HTTP/2 (add "tokio" for Tokio listeners; "json", "files", "compression", etc. as needed)
-straumr-server = { version = "0.0.2", features = ["h2", "tls"] }
+straumr-server = { version = "0.0.3", features = ["h2", "tls"] }
 ```
 
 See the [straumr-server README](crates/straumr-server/README.md),
@@ -92,17 +92,22 @@ See the [straumr-server README](crates/straumr-server/README.md),
 
 ```toml
 # Blocking client for ws:// and wss:// (add "tokio" for `tokio::dial`)
-straumr-ws = { version = "0.0.2", features = ["dial", "webpki-roots"] }
+straumr-ws = { version = "0.0.3", features = ["dial", "webpki-roots"] }
 
 # Standalone blocking server (add "tokio" for `straumr_ws::tokio::WebSocket`, or pair with `straumr-server`)
-straumr-ws = "0.0.2"
+straumr-ws = "0.0.3"
 ```
 
 See the [straumr-ws README](crates/straumr-ws/README.md),
 [ws_client.rs](crates/straumr-ws/examples/ws_client.rs), and
 [async_server.rs](crates/straumr-server/examples/async_server.rs).
 
-**SFTP** uses a connected stream and explicit SSH trust and credentials in this checkout. The published 0.0.2 client still launches ssh.
+**SFTP** uses `straumr-ssh` over a stream you connect. Supply SSH trust and credentials explicitly. It starts no programs.
+
+```toml
+straumr-sftp = "0.0.3"
+straumr-ssh = "0.0.3"
+```
 
 See the [straumr-sftp README](crates/straumr-sftp/README.md) and
 [sftp_upload.rs](crates/straumr-sftp/examples/sftp_upload.rs).
@@ -112,7 +117,7 @@ events from all networking crates (`observer` for `set_observer`, or `log` to
 forward to the `log` crate under target `straumr`):
 
 ```toml
-straumr-diagnostics = { version = "0.0.2", features = ["observer"] }
+straumr-diagnostics = { version = "0.0.3", features = ["observer"] }
 # or features = ["log"]
 ```
 

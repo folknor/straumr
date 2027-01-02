@@ -1157,7 +1157,7 @@ application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-straumr-diagnostics = { version = "0.0.2", features = ["observer"] }
+straumr-diagnostics = { version = "0.0.3", features = ["observer"] }
 ```
 
 - `observer` enables `set_observer`, which takes a function or a closure. Install it once, before
