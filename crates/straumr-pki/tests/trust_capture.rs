@@ -21,7 +21,13 @@ fn main() {
     let name = "locations_survive_process_changes";
     let flag = |name: &str| env::args_os().any(|arg| arg == name);
     if flag("--list") {
-        if flag("--ignored") {
+        // Nextest parses every terse line as a case, including on its
+        // second pass for ignored tests, where the list must be empty.
+        if flag("terse") || flag("--format=terse") {
+            if !flag("--ignored") {
+                println!("{name}: test");
+            }
+        } else if flag("--ignored") {
             println!("0 tests, 0 benchmarks");
         } else {
             println!("{name}: test\n\n1 test, 0 benchmarks");

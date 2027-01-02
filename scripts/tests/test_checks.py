@@ -820,6 +820,24 @@ class Checks(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertTrue(list(workspace.stage_errors(label, source.replace(token, ""))))
 
+    def test_discovery_diagnostics_reach_job_and_artifact(self):
+        with tempfile.TemporaryDirectory(dir=scratch()) as name, patch.object(subprocess, "Popen") as spawn:
+            root = Path(name)
+            child = spawn.return_value.__enter__.return_value
+            message = "error: failed to list tests\n  caused by: invalid line\n"
+            child.stderr = StringIO(message)
+            child.wait.return_value = 104
+            with redirect_stderr(StringIO()) as job:
+                self.assertNotEqual(required.run_stage("workspace", root, root), 0)
+            self.assertIn(message, job.getvalue())
+            self.assertIn("no fresh report", job.getvalue())
+            self.assertEqual((root / "workspace.txt").read_text(encoding="utf-8"),
+                             message + "nextest exit 104\n")
+            self.assertIs(spawn.call_args.kwargs["stderr"], subprocess.PIPE)
+            args = spawn.call_args.args[0]
+            for flag in ("--failure-output", "--success-output"):
+                self.assertEqual(args[args.index(flag) + 1], "never")
+
     def test_stage_never_reuses_a_report(self):
         with tempfile.TemporaryDirectory(dir=scratch()) as name, patch.object(subprocess, "Popen") as spawn, \
                 patch.object(required, "validate", return_value=0) as validate:
@@ -837,7 +855,11 @@ class Checks(unittest.TestCase):
                                    b'<system-err>private</system-err></testcase></testsuite>')
                 return 7
             child.wait.side_effect = finish
-            self.assertEqual(required.run_stage("probe", root, root), 7)
+            child.stderr = StringIO("FAIL probe\n")
+            with redirect_stderr(StringIO()) as job:
+                self.assertEqual(required.run_stage("probe", root, root), 7)
+            self.assertIn("FAIL probe", job.getvalue())
+            self.assertEqual((root / "probe.txt").read_text(encoding="utf-8"), "FAIL probe\nnextest exit 7\n")
             validate.assert_called_once_with("probe", report)
             archived = (root / "probe-junit.xml").read_bytes()
             self.assertIn(b"fresh", archived)

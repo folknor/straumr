@@ -258,12 +258,18 @@ def run_stage(kind, logs, root=Path(".")):
     else:
         args.extend(["--workspace", "--all-features"])
     log = logs / f"{kind}.txt"
-    log.unlink(missing_ok=True)
-    # Never copy arbitrary test stderr into the workflow log or its artifacts.
-    with subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.STDOUT) as child:
+    # Keep nextest's own diagnostics, even if discovery fails before JUnit
+    # starts. Captured test output stays in the private report for validate.
+    args.extend(["--failure-output", "never", "--success-output", "never",
+                 "--status-level", "fail"])
+    with log.open("w", encoding="utf-8") as output, subprocess.Popen(
+            args, cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace") as child:
+        for line in child.stderr:
+            print(line, file=sys.stderr, end="", flush=True)
+            print(line, file=output, end="", flush=True)
         status = child.wait()
-    log.write_text(f"nextest exit {status}\n", encoding="utf-8")
+        print(f"nextest exit {status}", file=output)
     if not report.is_file():
         print(f"{kind}: nextest left no fresh report", file=sys.stderr)
         return 1
