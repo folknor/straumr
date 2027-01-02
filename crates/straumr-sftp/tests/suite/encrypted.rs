@@ -1,7 +1,10 @@
 //! The public drivers over a real encrypted packet stream, with the same
 //! short writes and the same clock in both cases.
 use std::sync::atomic::Ordering;
-use straumr_sftp::{Error, Expired, RemotePath, SessionOptions, Sftp, tokio::Sftp as Async};
+use straumr_sftp::{
+    Error, Expired, RemotePath, SessionEnd, SessionOptions, Sftp, telemetry::Event,
+    tokio::Sftp as Async,
+};
 use straumr_test_sftp::encrypted::{Case, pair};
 use straumr_test_support::HandClock;
 
@@ -12,6 +15,7 @@ enum Test {
     Lost,
     Eof,
     Idle,
+    Handshake,
     Late,
     Short,
     Transfer,
@@ -25,6 +29,7 @@ async fn check(test: Test, tail: usize, asynchronous: bool) {
         Test::Lost => Case::Lost,
         Test::Eof => Case::Eof,
         Test::Idle => Case::Idle,
+        Test::Handshake => Case::LateHandshake,
         Test::Late => Case::LateVersion,
         Test::Short => Case::ShortVersion,
         Test::Transfer => Case::Normal,
@@ -39,6 +44,12 @@ async fn check(test: Test, tail: usize, asynchronous: bool) {
         ($client:ty, $($wait:tt)*) => {{
             let result = <$client>::over_ssh(stream, settings, options) $($wait)*;
             match test {
+                Test::Handshake => {
+                    let Error::TimedOut { limit: Expired::Connect(_), failure } = result.unwrap_err() else {
+                        panic!("expected setup timeout");
+                    };
+                    assert!(matches!(failure.subsystem.unwrap().error.as_deref(), Some(straumr_ssh::blocking::Error::ConnectionTimeout)));
+                }
                 Test::Late => assert!(matches!(result, Err(Error::TimedOut {
                     limit: Expired::Connect(_), ..
                 })), "{result:?}"),
@@ -106,7 +117,13 @@ fn check_reply(test: Test, reply: Result<(), Error>) {
 #[tokio::test]
 async fn encrypted_setup_idle_eof_and_transfer() {
     for asynchronous in [false, true] {
-        for test in [Test::Late, Test::Short, Test::Idle, Test::Transfer] {
+        for test in [
+            Test::Handshake,
+            Test::Late,
+            Test::Short,
+            Test::Idle,
+            Test::Transfer,
+        ] {
             check(test, usize::from(matches!(test, Test::Idle)), asynchronous).await;
         }
     }
@@ -167,24 +184,107 @@ async fn encrypted_cancellation_and_unwind() {
     }
 }
 
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 #[test]
 fn encrypted_opening_checks_endpoint_and_login_before_sftp() {
-    use straumr_sftp::{SessionEnd, telemetry::Event};
-    for reason in [SessionEnd::HostKey, SessionEnd::Authentication] {
-        let (stream, mut settings, trace) = pair(Case::Denied, 0, None);
-        if reason == SessionEnd::HostKey {
-            settings.server.host = "other.test".into();
+    let rt = runtime();
+    for asynchronous in [false, true] {
+        for reason in [SessionEnd::HostKey, SessionEnd::Authentication] {
+            let (stream, mut settings, trace) = pair(Case::Denied, 0, None);
+            if reason == SessionEnd::HostKey {
+                settings.server.host = "other.test".into();
+            }
+            let (error, events) = straumr_test_events::observed_as::<Event, _>(|| {
+                let options = SessionOptions::default();
+                if asynchronous {
+                    rt.block_on(Async::over_ssh(stream, settings, options))
+                        .unwrap_err()
+                } else {
+                    Sftp::over_ssh(stream, settings, options).unwrap_err()
+                }
+            });
+            let session = error.session().unwrap();
+            assert_eq!(events, [Event::SftpEnded { session, reason }]);
+            assert!(matches!(
+                (reason, error),
+                (SessionEnd::HostKey, Error::HostKey(_))
+                    | (SessionEnd::Authentication, Error::Authentication(_))
+            ));
+            assert!(trace.dropped.load(Ordering::Acquire));
         }
-        let (error, events) = straumr_test_events::observed_as::<Event, _>(|| {
-            Sftp::over_ssh(stream, settings, SessionOptions::default()).unwrap_err()
-        });
-        let session = error.session().unwrap();
-        assert_eq!(events, [Event::SftpEnded { session, reason }]);
-        assert!(matches!(
-            (reason, error),
-            (SessionEnd::HostKey, Error::HostKey(_))
-                | (SessionEnd::Authentication, Error::Authentication(_))
-        ));
-        assert!(trace.dropped.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn encrypted_shutdown_evidence() {
+    use straumr_ssh::channel::Exit;
+    let rt = runtime();
+    for asynchronous in [false, true] {
+        for (case, expected) in [
+            (Case::NoStatus, None),
+            (Case::Nonzero, Some(Exit::Status(7))),
+            (
+                Case::Signal,
+                Some(Exit::Signal {
+                    name: "TERM".into(),
+                    core_dumped: false,
+                    message: b"bye".to_vec(),
+                }),
+            ),
+        ] {
+            let (stream, settings, trace) = pair(case, 0, None);
+            let options = SessionOptions::default();
+            let (failure, events) = straumr_test_events::observed_as::<Event, _>(|| {
+                rt.block_on(async {
+                    if asynchronous {
+                        Async::over_ssh(stream, settings, options)
+                            .await
+                            .unwrap()
+                            .close_with_report()
+                            .await
+                    } else {
+                        Sftp::over_ssh(stream, settings, options)
+                            .unwrap()
+                            .close_with_report()
+                    }
+                    .unwrap()
+                    .unwrap()
+                })
+            });
+            let session = failure.session().unwrap();
+            let mut wanted = vec![Event::SftpStarted { session }];
+            if let Some(exit) = &expected {
+                let code = match exit {
+                    Exit::Status(n) => Some(*n),
+                    Exit::Signal { .. } => None,
+                };
+                wanted.push(Event::SftpUnsuccessfulExit { session, code });
+            }
+            wanted.push(Event::SftpEnded {
+                session,
+                reason: SessionEnd::Closed,
+            });
+            assert_eq!(events, wanted);
+            let report = failure.subsystem.as_ref().unwrap();
+            assert!(report.finished && report.error.is_none());
+            assert_eq!(report.exit, expected);
+            assert!(trace.closed.load(Ordering::Acquire));
+            let mut bytes = Vec::new();
+            failure.write_diagnostics(&mut bytes).unwrap();
+            assert_eq!(bytes, report.stderr.as_bytes());
+            if matches!(expected, Some(Exit::Signal { .. })) {
+                let mut tail = vec![b'x'; straumr_ssh::limits::STDERR_TAIL - 4];
+                tail.extend(b"end\n");
+                assert_eq!(bytes, tail);
+            } else {
+                assert!(bytes.is_empty());
+            }
+        }
     }
 }

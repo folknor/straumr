@@ -41,7 +41,8 @@ use crate::local::LocalFault;
 use crate::model::PipeOp;
 use crate::text::ForeignText;
 
-/// What is known about a connection that failed.
+/// Observations from a failed connection or a successful
+/// [shutdown](crate::Sftp::close_with_report).
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Failure {
@@ -203,7 +204,7 @@ impl Failure {
         }
     }
 
-    /// The number of the session that failed, as the diagnostic events about it have it.
+    /// The session number used by diagnostic events for this connection.
     pub fn session(&self) -> Option<straumr_base::ids::SessionId> {
         self.session
     }

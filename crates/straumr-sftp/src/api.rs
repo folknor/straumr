@@ -47,8 +47,8 @@ macro_rules! shared_methods {
 
         /// What holds for each transfer, after applying the server's limits.
         pub fn transfer_limits(&self) -> crate::TransferLimits {
-self.client.transfer
-}
+            self.client.transfer
+        }
         /// End the session if it still has something to send, or to wait for,
         /// when `timeout` from now has passed on its clock. This replaces the
         /// deadline set before, and `straumr_base::time::Timeout::Off` removes it. It holds on top
@@ -460,8 +460,10 @@ self.client.transfer
         /// Close with the same settlement rules as [`Sftp::close`], retaining
         /// the final subsystem observations even on success. Returns None for a
         /// session that has already ended. An unsuccessful subsystem
-        /// exit does not invalidate confirmed replies. Stderr collection waits
-        /// at most the last words timeout within the remaining shutdown budget.
+        /// exit does not invalidate confirmed replies. After channel EOF, the
+        /// last words timeout caps the remaining wait for exit and close within
+        /// the shutdown budget. Check [`Subsystem::finished`](crate::Subsystem::finished)
+        /// to tell whether both closes and the final flush completed.
         pub $($async)? fn close_with_report(mut self) -> Result<Option<$crate::Failure>> {
             $run!(self.client, close())
         }

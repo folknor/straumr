@@ -10,8 +10,9 @@ Both drivers offer `Sftp::over_ssh(stream, settings, options)`. Connect the
 socket yourself and supply `straumr_ssh::settings::Settings` with the intended
 server name and port, host trust and login identity. This path runs SSH in
 Rust. The blocking driver takes a bounded stream such as a timed socket.
-The Tokio driver takes an asynchronous stream. On close or failure,
-`Failure::subsystem` carries the observed SSH error, exit and stderr tail.
+The Tokio driver takes an asynchronous stream. Use `close_with_report` to
+retain SSH observations on successful shutdown. When available,
+`Failure::subsystem` carries the SSH error, exit and stderr tail.
 
 ## Connecting
 
@@ -165,8 +166,10 @@ See [straumr-ssh](https://docs.rs/straumr-ssh) for the full opening sequence.
   gives `Error::Changed`. A required field disappearing gives
   `Error::Unsupported`. Without an initial size, or with `Length::UntilEof`,
   the client reads to EOF and skips the final comparison. A transfer returns a
-  `Transferred`: `end` is the size of the file, and `evidence` what the server
-  said of it, so you can tell whether anybody has verified that. When resuming at a
+  `Transferred` value. Its `end` is the offset reached, including any resumed
+  prefix. Its `evidence` records the server's answer before a download or
+  after an upload. The reported size can differ from `end`, for example
+  when reading a virtual file with `Length::UntilEof`. When resuming at a
   nonzero offset it checks the fields saved in `DownloadCheckpoint` before
   reading. Its `size()` and `mtime()` show the evidence available. Times have
   whole-second resolution, so edits of equal size within a second can pass.
@@ -233,10 +236,11 @@ for timeout, transfer, listing and clock defaults. Each `SessionTimeout` must be
 positive and at most one day. `set_deadline` bounds all subsequent work on a
 session.
 
-Host verification and login failures are classified by SSH as Error::HostKey
-and Error::Authentication. Other opening failures can give Error::Connect.
-Failure::subsystem holds the SSH error and any remote exit or diagnostic
-evidence. Remote diagnostics are untrusted. Use close_with_report to inspect
+SFTP maps SSH host verification and login failures to `Error::HostKey`
+and `Error::Authentication`. Other opening failures can give `Error::Connect`.
+If the connection budget expires during SSH setup, `Error::TimedOut`
+carries `Expired::Connect` and the SSH driver's `ConnectionTimeout` in
+`failure.subsystem`. Remote diagnostics are untrusted. Use `close_with_report` to inspect
 shutdown even after all SFTP replies succeeded. An absent exit status,
 a remote signal and a nonzero exit are distinct from an SSH transport fault.
 After the first session-ending error later calls return Error::Disconnected.

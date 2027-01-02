@@ -138,13 +138,19 @@ fn a_file_without_a_meaningful_size_is_read_to_its_end_on_request(driver: Driver
             ..DownloadOptions::default()
         };
         let mut got = Vec::new();
-        sftp.download_with(
-            common::remote("/a"),
-            &mut got,
-            &options,
-            &mut DownloadCheckpoint::default(),
-        )
-        .unwrap();
+        let receipt = sftp
+            .download_with(
+                common::remote("/a"),
+                &mut got,
+                &options,
+                &mut DownloadCheckpoint::default(),
+            )
+            .unwrap();
+        assert_eq!(receipt.end.get(), got.len() as u64);
+        let straumr_sftp::FileEvidence::Reported(snapshot) = receipt.evidence else {
+            panic!("missing initial attributes");
+        };
+        assert_eq!(snapshot.size.unwrap().get(), 0);
         got
     };
     assert_eq!(download(Length::Stat), b"");

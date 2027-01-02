@@ -25,7 +25,11 @@ pub enum Case {
     Denied,
     Eof,
     StallClose,
+    LateHandshake,
     LateVersion,
+    NoStatus,
+    Nonzero,
+    Signal,
     ShortVersion,
     Idle,
     Early,
@@ -185,7 +189,9 @@ impl Stream {
         for (byte, input) in buf.iter_mut().zip(self.input.drain(..n)) {
             *byte = input;
         }
-        if self.ready && matches!(self.case, Case::LateVersion) {
+        if matches!(self.case, Case::LateHandshake)
+            || (self.ready && matches!(self.case, Case::LateVersion))
+        {
             self.advance();
         }
         if self.ready && matches!(self.case, Case::Idle) && self.trace.cut.load(Ordering::Acquire) {
@@ -278,9 +284,20 @@ impl Write for Stream {
                     }
                 }
                 96 => {
+                    if matches!(self.case, Case::Signal) {
+                        let mut stderr = vec![95, 0, 0, 0, 0, 0, 0, 0, 1];
+                        stderr.extend(field(&vec![b'x'; straumr_ssh::limits::STDERR_TAIL]));
+                        self.message(&stderr);
+                        self.message(b"\x5f\0\0\0\0\0\0\0\x01\0\0\0\x04end\n");
+                    }
                     self.message(&[96, 0, 0, 0, 0]);
                     if !matches!(self.case, Case::StallClose) {
-                        self.message(b"\x62\0\0\0\0\0\0\0\x0bexit-status\0\0\0\0\0");
+                        match self.case {
+                            Case::NoStatus => {}
+                            Case::Signal => self.message(b"\x62\0\0\0\0\0\0\0\x0bexit-signal\0\0\0\0\x04TERM\0\0\0\0\x03bye\0\0\0\0"),
+                            Case::Nonzero => self.message(b"\x62\0\0\0\0\0\0\0\x0bexit-status\0\0\0\0\x07"),
+                            _ => self.message(b"\x62\0\0\0\0\0\0\0\x0bexit-status\0\0\0\0\0"),
+                        }
                         self.message(&[97, 0, 0, 0, 0]);
                     }
                 }

@@ -32,6 +32,8 @@ impl From<wire::Error> for Error {
     }
 }
 
+/// How the remote process ended, if the peer sent an exit request.
+/// Channel EOF and close can arrive separately without any exit request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exit {
     Status(u32),
@@ -196,6 +198,8 @@ impl<M> Channel<M> {
     pub fn exit(&self) -> Option<&Exit> {
         self.end.exit.as_ref()
     }
+    /// The last [`limits::STDERR_TAIL`] bytes of remote stderr, in order
+    /// across the two slices. Either slice may be empty.
     pub fn stderr(&self) -> (&[u8], &[u8]) {
         self.receive.stderr.as_slices()
     }

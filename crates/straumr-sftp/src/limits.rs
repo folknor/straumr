@@ -17,7 +17,7 @@ pub(crate) const RECEIVE_BUFFER: usize = 1024 * 1024;
 /// behind.
 pub(crate) const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
-pub(crate) const STDERR_TAIL: usize = 16 * 1024;
+pub(crate) use straumr_ssh::limits::STDERR_TAIL;
 
 /// How many ended changes, and how many atomic uploads, are kept for a caller
 /// that does not ask.

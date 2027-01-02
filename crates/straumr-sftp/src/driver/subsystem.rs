@@ -22,23 +22,23 @@ use straumr_ssh::{
 type Result<T> = std::result::Result<T, Fault>;
 
 pub(super) fn opening(error: Fault, id: SessionId, timeout: SessionTimeout) -> Error {
-    let kind = match &error {
-        Fault::ConnectionTimeout => return Expired::Connect(timeout).error(Failure::of(id)),
+    let error = std::sync::Arc::new(error);
+    let mut failure = Failure::of(id);
+    failure.subsystem = Some(Box::new(Subsystem {
+        error: Some(std::sync::Arc::clone(&error)),
+        ..Default::default()
+    }));
+    match &*error {
+        Fault::ConnectionTimeout => Expired::Connect(timeout).error(failure),
         Fault::Protocol(
             exchange::Error::Trust(_)
             | exchange::Error::Signature
             | exchange::Error::ChangedHost
             | exchange::Error::NoHostScheme,
-        ) => Error::HostKey,
-        Fault::Protocol(exchange::Error::Login(_)) => Error::Authentication,
-        _ => Error::Connect,
-    };
-    let mut failure = Failure::of(id);
-    failure.subsystem = Some(Box::new(Subsystem {
-        error: Some(error.into()),
-        ..Default::default()
-    }));
-    kind(failure)
+        ) => Error::HostKey(failure),
+        Fault::Protocol(exchange::Error::Login(_)) => Error::Authentication(failure),
+        _ => Error::Connect(failure),
+    }
 }
 
 #[derive(Clone, Copy)]

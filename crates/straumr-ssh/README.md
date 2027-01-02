@@ -135,7 +135,9 @@ Advance outgoing SFTP bytes only by the count in `Accepted::Queued` from
 `send`. On backpressure keep driving and draining `channel().data()`.
 Return credit with `consume_data` for exactly the bytes consumed. Use
 `send_eof` for a half-close, `close` for local close and drive through
-`finished`. Check exit, peer EOF and stderr separately. Treat banners,
+`finished`. Check exit, peer EOF and stderr separately. A peer can close
+without reporting an exit. Read both slices from `Channel::stderr` in order
+for the last 16 KiB of remote stderr. Treat banners,
 diagnostics and server text as untrusted before display.
 
 ## Custom transports and signers
