@@ -1310,6 +1310,7 @@ dependencies = [
  "straumr-base",
  "straumr-diagnostics",
  "straumr-host",
+ "straumr-ssh",
  "straumr-test-base",
  "straumr-test-events",
  "straumr-test-support",

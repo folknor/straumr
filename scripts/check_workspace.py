@@ -158,6 +158,26 @@ def entropy_errors(pkg):
             yield f"{pkg['name']}: draw from straumr_base::entropy::OsRng, not from getrandom"
 
 
+def sftp_crypto_errors(inventory):
+    """Follow every workspace route except through the SSH implementation."""
+    root = "straumr-sftp"
+    pending = [root]
+    seen = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name == "straumr-ssh":
+            continue
+        seen.add(name)
+        for dep in inventory[name]["dependencies"]:
+            if dep["kind"] == "dev" and name != root:
+                continue
+            child = dep["name"]
+            if child == "straumr-crypto":
+                yield f"{root}: crypto dependency through {name} outside straumr-ssh"
+            elif child in inventory:
+                pending.append(child)
+
+
 def engine_errors(inventory):
     # Check even optional, renamed and target-specific edges before feature selection.
     for name, allowed in (("straumr-http-core", {"straumr-base"}), ("straumr-base", set()),
@@ -561,6 +581,7 @@ def main():
     errors.extend(owner_errors(config, lambda path: (ROOT / path).read_text(encoding="utf-8")))
     errors.extend(leaf_errors(inventory))
     errors.extend(engine_errors(inventory))
+    errors.extend(sftp_crypto_errors(inventory))
     errors.extend(patience_errors(os.environ.get("STRAUMR_TEST_PATIENCE")))
     errors.extend(example_errors(markdown_pages(), crate_roots(paths)))
     for filename in LICENSES:

@@ -190,11 +190,8 @@ class Checks(unittest.TestCase):
                 ([(crypto, "normal"), (crypto, "straumr-host", "normal")], True),
                 ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], True),
             ]),
-            ("sftp-without-crypto", "straumr-sftp", [
+            ("sftp-without-direct-crypto", "straumr-sftp", [
                 ([(crypto, "normal")], True), ([(crypto, "dev")], True), ([(crypto, "build")], True),
-                ([("straumr-host", "normal"), ("straumr-host", crypto, "normal")], True),
-                ([("straumr-test-support", "dev"), ("straumr-test-support", crypto, "normal")], True),
-                ([("straumr-host", "normal"), ("straumr-host", crypto, "dev")], False),
                 ([("straumr-base", "normal")], False),
             ]),
             ("dial-without-http", "straumr-dial", [
@@ -219,6 +216,22 @@ class Checks(unittest.TestCase):
                 with self.subTest(rule=name, edges=edges):
                     edges = [edge if len(edge) == 3 else (crate, *edge) for edge in edges]
                     self.assertEqual(rejected(rules[name], edges), wrong)
+
+    def test_sftp_crypto_only_through_ssh(self):
+        crypto = "straumr-crypto"
+        for edges, wrong in [
+                ([("straumr-host", "normal"), ("straumr-host", crypto, "normal")], True),
+                ([("straumr-test-support", "dev"), ("straumr-test-support", crypto, "normal")], True),
+                ([("straumr-host", "normal"), ("straumr-host", crypto, "dev")], False),
+                ([("straumr-ssh", "normal"), ("straumr-ssh", crypto, "normal")], False),
+        ]:
+            inventory = {"straumr-sftp": {"dependencies": []}}
+            for edge in edges:
+                parent, child, kind = edge if len(edge) == 3 else ("straumr-sftp", *edge)
+                inventory.setdefault(parent, {"dependencies": []})["dependencies"].append(
+                    dict(name=child, kind=kind))
+            with self.subTest(edges=edges):
+                self.assertEqual(bool(list(workspace.sftp_crypto_errors(inventory))), wrong)
 
     def test_http_client_is_only_for_pac(self):
         http = dict(name="straumr-http", dependencies=[], features={})

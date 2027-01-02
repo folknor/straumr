@@ -379,9 +379,9 @@ The pump retains the marked suffix across blocked output. It returns `Progress::
 While signing it keeps reading, using the signer wake or retry time.
 
 Both drivers' `tracked` constructors take an RNG and a `packet::Ledger`.
-The adapter supplies `arrival`, `offer` and `settle`. A pending write settles
-zero. On failure or unwind with an outstanding offer, the adapter records
-loss. The ledger remains accessible through `ledger()` after driver failure.
+The adapter supplies `arrival`, `offer`, `settle` and `lose`. A pending write settles
+zero. On failure or unwind with an outstanding offer, the pump calls `lose`
+before returning control to the caller. The ledger remains accessible through `ledger()` after driver failure.
 The default unit ledger ignores counts and uses unit marks.
 
 The case that decides it: a read races a write that returns short, and a later write finishes the request before the read is looked at. That read still
@@ -511,7 +511,14 @@ Step 1 is the contract in crates/straumr-ssh and above. Keep the crate unpublish
 construction and in all four workspace sweeps. Switch to the published library lanes with the
 family integration. Remaining steps keep their numbers. Each is done when its tests pass.
 
-7. straumr-sftp over it. The process code goes in the same change.
+7. The SSH clients own their resolved public keys. Blocking has a zero-wait
+   `probe` and Tokio has `poll_maintain` with a caller-owned Alarm from the same
+   clock. SFTP OutputLog implements the SSH Ledger. The tests in driver/packet.rs
+   cover the two boundary cases above through Outgoing and PacketMark.
+   Remaining work is to drive Link over SSH in both SFTP clients, test through
+   both encrypted transports including VERSION, idle and EOF, add the workloads
+   and live cases in hygiene.md, switch the family and library lanes, then
+   remove the process and direct constructors and their callers together.
 8. Live runs, README, `docs/security.md`, CHANGELOG.
 
 On its own, whenever a server has such a key: a context for ML-DSA in straumr-crypto (`representative` takes one already, the public

@@ -89,8 +89,8 @@ pub struct Evidence<'a> {
 /// Each call to input stops at one identification or binary packet.
 /// Retain its unread suffix until the next Input turn. No credential
 /// material enters the transport during this exchange.
-pub struct Exchange<'a, M = ()> {
-    hosts: Candidates<'a>,
+pub struct Exchange<M = ()> {
+    hosts: Candidates,
     now: Reading,
     deadline: Deadline,
     display: Option<String>,
@@ -120,8 +120,8 @@ pub enum Turn<'a> {
     Input,
     Accepted(Evidence<'a>),
 }
-impl<'a, M: Clone> Exchange<'a, M> {
-    pub fn start(trust: &'a HostTrust, server: &Server, now: Reading) -> Result<Self> {
+impl<M: Clone> Exchange<M> {
+    pub fn start(trust: &HostTrust, server: &Server, now: Reading) -> Result<Self> {
         let hosts = trust.resolve(server).map_err(Error::Trust)?;
         Ok(Self {
             hosts,

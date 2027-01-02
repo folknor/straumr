@@ -149,8 +149,8 @@ impl Offer<'_> {
 }
 
 /// Driver callbacks. Publish before every offer, including retries.
-/// Pending settles zero. An error or unwind without settlement means
-/// unknown delivery. Keep the published bound until the caller records loss.
+/// Pending settles zero. An error or unwind without settlement calls
+/// `lose` while the published bound still includes the outstanding offer.
 pub trait Ledger {
     type Mark: Clone;
     /// One identification or packet completed in either direction.
@@ -158,12 +158,16 @@ pub trait Ledger {
     fn arrival(&mut self) -> Self::Mark;
     fn offer(&mut self, possible: usize);
     fn settle(&mut self, complete: usize);
+    /// Delivery is unknown. Resolve any racing reads without confirming the
+    /// offer. Also called during unwinding, so this must never panic.
+    fn lose(&mut self);
 }
 impl Ledger for () {
     type Mark = ();
     fn arrival(&mut self) {}
     fn offer(&mut self, _: usize) {}
     fn settle(&mut self, _: usize) {}
+    fn lose(&mut self) {}
 }
 
 #[cfg(test)]

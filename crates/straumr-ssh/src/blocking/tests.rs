@@ -336,3 +336,25 @@ fn setup_rejects_a_foreign_or_elapsed_budget_before_io() {
         Err(Error::Wait(WaitError::ForeignClock))
     ));
 }
+
+#[test]
+fn probing_never_spends_a_wait_or_requires_a_borrowed_store() {
+    for stall in [Stall::Silent, Stall::Write, Stall::Flush] {
+        let script = Script::new(stall);
+        let clock = Arc::clone(&script.clock);
+        let now = clock.time();
+        let mut client =
+            Client::start(script.stream(), &trust(), &server(), Deadline::Never).unwrap();
+        for _ in 0..4 {
+            if client.probe(Deadline::Never).unwrap().is_pending() {
+                break;
+            }
+        }
+        assert!(client.probe(Deadline::Never).unwrap().is_pending());
+        assert_eq!(clock.time(), now);
+        assert_eq!(
+            client.probe(Deadline::At(now)).unwrap(),
+            Poll::Ready(Progress::Deadline)
+        );
+    }
+}

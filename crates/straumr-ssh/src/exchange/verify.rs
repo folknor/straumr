@@ -18,7 +18,7 @@ struct HostMatch {
 impl Reply {
     pub(super) fn verify(
         self,
-        hosts: &Candidates<'_>,
+        hosts: &Candidates,
         payload: &[u8],
         prior: Option<&Verified>,
     ) -> Result<Box<Verified>> {

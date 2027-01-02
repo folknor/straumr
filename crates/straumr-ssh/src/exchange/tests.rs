@@ -89,7 +89,7 @@ fn trust(label: &[u8]) -> HostTrust {
     store.pin(Scope::any(), key(label)).unwrap();
     store.freeze().unwrap()
 }
-fn start(t: &HostTrust) -> Exchange<'_> {
+fn start(t: &HostTrust) -> Exchange {
     Exchange::start(
         t,
         &Server {
@@ -101,7 +101,7 @@ fn start(t: &HostTrust) -> Exchange<'_> {
     .unwrap()
 }
 
-fn drain(x: &mut Exchange<'_>) -> Vec<u8> {
+fn drain(x: &mut Exchange) -> Vec<u8> {
     let mut bytes = Vec::new();
     while let Turn::Write(w) = x.turn(NonZeroUsize::new(7).unwrap()).unwrap() {
         bytes.extend(w.wire());
@@ -250,7 +250,7 @@ fn exact_one_discard_and_strict_sequence_switches() {
         .unwrap();
     let all = [&ignored[..], &reply, &new, &unknown, &accept].concat();
     let mut rest = &all[..];
-    let mut feed = |x: &mut Exchange<'_>, expected: usize| {
+    let mut feed = |x: &mut Exchange, expected: usize| {
         let n = x.input(&Marked::new(rest, ()).unwrap(), &mut rng).unwrap();
         assert_eq!(n, expected);
         rest = &rest[n..];

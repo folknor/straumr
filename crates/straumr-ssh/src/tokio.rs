@@ -32,19 +32,19 @@ use straumr_host::stream::Budget;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// One connected stream with one SFTP channel.
-pub struct Client<'a, S, R = OsRng, L: Ledger = ()> {
+pub struct Client<S, R = OsRng, L: Ledger = ()> {
     stream: S,
     clock: Shared<dyn Clock>,
     ledger: L,
-    pump: Connection<'a, R, L::Mark>,
+    pump: Connection<R, L::Mark>,
 }
 
-impl<'a, S: AsyncRead + AsyncWrite + Unpin> Client<'a, S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// Resolve trust before any I/O. Use operating system entropy.
     pub fn start(
         stream: S,
         clock: impl Into<Shared<dyn Clock>>,
-        trust: &'a HostTrust,
+        trust: &HostTrust,
         server: &Server,
         connection: Deadline,
     ) -> Result<Self> {
@@ -52,11 +52,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Client<'a, S> {
     }
 }
 
-impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<'a, S, R> {
+impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<S, R> {
     pub fn with_rng(
         stream: S,
         clock: impl Into<Shared<dyn Clock>>,
-        trust: &'a HostTrust,
+        trust: &HostTrust,
         server: &Server,
         connection: Deadline,
         rng: R,
@@ -64,11 +64,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng> Client<'a, S, R> {
         Self::tracked(stream, clock, trust, server, connection, rng, ())
     }
 }
-impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<'a, S, R, L> {
+impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L> {
     pub fn tracked(
         stream: S,
         clock: impl Into<Shared<dyn Clock>>,
-        trust: &'a HostTrust,
+        trust: &HostTrust,
         server: &Server,
         connection: Deadline,
         rng: R,
@@ -99,7 +99,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<'a, 
         self.pump.as_ref()?.core.exchange.evidence()
     }
 
-    fn exchange_mut(&mut self) -> Result<&mut Exchange<'a, L::Mark>> {
+    fn exchange_mut(&mut self) -> Result<&mut Exchange<L::Mark>> {
         Ok(&mut self.pump.as_mut().ok_or(Error::Closed)?.core.exchange)
     }
 
@@ -182,27 +182,49 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<'a, 
     async fn drive(&mut self, until: Deadline, handshake: bool) -> Result<Progress> {
         // The wait belongs to this future. Cancellation drops its timer too.
         let mut alarm = Alarm::off(self.clock.clone());
+        poll_fn(|cx| self.poll_drive(cx, &mut alarm, until, handshake)).await
+    }
+
+    /// Poll one maintenance turn with a caller-owned alarm on this client's
+    /// clock. Retain it across pending polls and disarm it on cancellation.
+    pub fn poll_maintain(
+        &mut self,
+        cx: &mut Context<'_>,
+        alarm: &mut Alarm,
+        until: Deadline,
+    ) -> Poll<Result<Progress>> {
+        self.poll_drive(cx, alarm, until, false)
+    }
+
+    fn poll_drive(
+        &mut self,
+        cx: &mut Context<'_>,
+        alarm: &mut Alarm,
+        until: Deadline,
+        handshake: bool,
+    ) -> Poll<Result<Progress>> {
+        if !Shared::ptr_eq(&self.clock, alarm.cutoff().clock()) {
+            return Poll::Ready(Err(WaitError::ForeignClock.into()));
+        }
         until
             .passed(alarm.reading())
             .ok_or(WaitError::ForeignClock)?;
         if self.evidence().is_some() {
-            return Ok(Progress::Ready);
+            return Poll::Ready(Ok(Progress::Ready));
         }
-        poll_fn(|cx| {
-            // Restore only after a successful poll. Unwinding through a
-            // transport with unknown delivery must never allow a retry.
-            let mut pump = self.pump.take().ok_or(Error::Closed)?;
-            let mut port = Socket {
-                stream: &mut self.stream,
-                ledger: &mut self.ledger,
-                alarm: &mut alarm,
-                cx: Context::from_waker(cx.waker()),
-            };
-            let result = port.drive(&mut pump, cx, until, handshake)?;
-            self.pump = Some(pump);
-            result.map(Ok)
-        })
-        .await
+
+        // Restore only after a successful poll. Unwinding through a
+        // transport with unknown delivery must never allow a retry.
+        let mut pump = self.pump.take().ok_or(Error::Closed)?;
+        let mut port = Socket {
+            stream: &mut self.stream,
+            ledger: &mut self.ledger,
+            alarm,
+            cx: Context::from_waker(cx.waker()),
+        };
+        let result = port.drive(&mut pump, cx, until, handshake)?;
+        self.pump = Some(pump);
+        result.map(Ok)
     }
 }
 
@@ -301,6 +323,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin, L: Ledger> Port<L::Mark> for Socket<'_, 
 
     fn packet(&mut self) {
         self.ledger.packet();
+    }
+    fn lost(&mut self) {
+        self.ledger.lose();
     }
     fn settled(&mut self, confirmed: usize) {
         self.ledger.settle(confirmed);

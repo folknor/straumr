@@ -339,3 +339,39 @@ fn unknown_delivery_or_invalid_count_closes_the_client() {
         assert_eq!(client.stream.calls, 1);
     }
 }
+
+#[test]
+fn caller_alarm_survives_pending_and_can_be_cancelled() {
+    let clock = HandClock::new();
+    let mut client = Client::start(
+        Script::default(),
+        clock.handle(),
+        &trust(),
+        &server(),
+        Deadline::Never,
+    )
+    .unwrap();
+    let bell = Arc::new(Bell::default());
+    let waker = Waker::from(Arc::clone(&bell));
+    let mut cx = Context::from_waker(&waker);
+    let mut alarm = Alarm::off(HandClock::new().handle());
+    assert!(matches!(
+        client.poll_maintain(&mut cx, &mut alarm, Deadline::Never),
+        Poll::Ready(Err(Error::Wait(WaitError::ForeignClock)))
+    ));
+    let mut alarm = Alarm::off(clock.handle());
+    let second = Duration::from_secs(1);
+    for cancel in [true, false] {
+        let end = Deadline::after(clock.time(), second);
+        assert!(client.poll_maintain(&mut cx, &mut alarm, end).is_pending());
+        if cancel {
+            alarm.disarm();
+        }
+        clock.advance(second);
+        assert_eq!(bell.rang(), !cancel);
+        assert!(matches!(
+            client.poll_maintain(&mut cx, &mut alarm, end),
+            Poll::Ready(Ok(Progress::Deadline))
+        ));
+    }
+}

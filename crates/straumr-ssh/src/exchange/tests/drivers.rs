@@ -40,6 +40,7 @@ enum Case {
 struct Trace {
     outstanding: Option<usize>,
     confirmed: usize,
+    lost: Option<usize>,
     flushed: usize,
     reads: usize,
     interrupted: bool,
@@ -57,6 +58,10 @@ impl Ledger for Log {
     }
     fn offer(&mut self, n: usize) {
         assert!(self.0.borrow_mut().outstanding.replace(n).is_none());
+    }
+    fn lose(&mut self) {
+        let mut t = self.0.borrow_mut();
+        t.lost = t.outstanding.take();
     }
     fn settle(&mut self, n: usize) {
         let mut t = self.0.borrow_mut();
@@ -385,7 +390,8 @@ macro_rules! exercise {
                 $wait(client.maintain(Deadline::Never))
             }));
             assert!(failed.is_err());
-            assert_eq!(client.ledger().0.borrow().outstanding, Some(3));
+            assert_eq!(client.ledger().0.borrow().lost, Some(3));
+            assert!(client.ledger().0.borrow().outstanding.is_none());
             assert!(matches!(
                 $wait(client.maintain(Deadline::Never)),
                 Err(DriverError::Closed)
@@ -397,7 +403,8 @@ macro_rules! exercise {
                 $wait(client.maintain(Deadline::Never)),
                 Err(DriverError::Io(_))
             ));
-            assert_eq!(client.ledger().0.borrow().outstanding, Some(3));
+            assert_eq!(client.ledger().0.borrow().lost, Some(3));
+            assert!(client.ledger().0.borrow().outstanding.is_none());
             assert!(matches!(
                 $wait(client.maintain(Deadline::Never)),
                 Err(DriverError::Closed)

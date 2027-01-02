@@ -56,7 +56,7 @@ pub struct Record {
 
 struct Entry {
     scope: Scope,
-    key: Option<PublicKey>,
+    key: Option<Arc<PublicKey>>,
     record: Record,
 }
 #[derive(Default)]
@@ -104,7 +104,7 @@ impl HostStore {
         };
         self.entries.push(Entry {
             scope,
-            key: Some(key),
+            key: Some(Arc::new(key)),
             record,
         });
         Ok(())
@@ -182,7 +182,7 @@ impl HostStore {
         };
         self.entries.push(Entry {
             scope,
-            key: parsed.key,
+            key: parsed.key.map(Arc::new),
             record,
         });
         Ok(())
@@ -199,12 +199,14 @@ impl HostStore {
     }
 }
 
-pub struct Candidates<'a> {
-    pins: BTreeMap<&'a PublicKey, Source>,
-    revoked: BTreeSet<&'a PublicKey>,
+/// Owned snapshot of the matching public keys. The connection keeps only
+/// these entries, including revocations, across key renewals.
+pub struct Candidates {
+    pins: BTreeMap<Arc<PublicKey>, Source>,
+    revoked: BTreeSet<Arc<PublicKey>>,
 }
 impl HostTrust {
-    pub fn resolve(&self, server: &Server) -> Result<Candidates<'_>, TrustError> {
+    pub fn resolve(&self, server: &Server) -> Result<Candidates, TrustError> {
         let name = scope::endpoint(server)?;
         let mut revoked = BTreeSet::new();
         let mut pins = BTreeMap::new();
@@ -216,17 +218,17 @@ impl HostTrust {
             known = true;
             match (entry.record.disposition, entry.key.as_ref()) {
                 (Disposition::Pin, Some(key)) => {
-                    pins.entry(key).or_insert(entry.record.source);
+                    pins.entry(Arc::clone(key)).or_insert(entry.record.source);
                 }
                 // A known kind we never grant can stay metadata alone. Every
                 // grantable kind must yield the same identity here as for a pin.
                 (Disposition::Revocation, Some(key)) => {
-                    revoked.insert(key);
+                    revoked.insert(Arc::clone(key));
                 }
                 _ => {}
             }
         }
-        pins.retain(|k, _| !revoked.contains(*k));
+        pins.retain(|k, _| !revoked.contains(k));
         if pins.is_empty() {
             return Err(if !revoked.is_empty() {
                 TrustError::Revoked
@@ -239,7 +241,7 @@ impl HostTrust {
         Ok(Candidates { pins, revoked })
     }
 }
-impl Candidates<'_> {
+impl Candidates {
     pub fn schemes(&self) -> impl Iterator<Item = Scheme> + '_ {
         [Scheme::P384, Scheme::RsaSha512, Scheme::RsaSha256]
             .into_iter()

@@ -66,8 +66,8 @@ pub(crate) trait Core<M: Clone> {
     fn input_ended(&mut self) -> Result<()>;
 }
 
-pub(crate) struct Session<'a, R, M> {
-    pub exchange: Exchange<'a, M>,
+pub(crate) struct Session<R, M> {
+    pub exchange: Exchange<M>,
     pub read: exchange::ReadState,
     pub retry: Deadline,
     pub blocking: bool,
@@ -75,7 +75,7 @@ pub(crate) struct Session<'a, R, M> {
     pub connection: Deadline,
 }
 
-impl<R: CryptoRng, M: Clone> Core<M> for Session<'_, R, M> {
+impl<R: CryptoRng, M: Clone> Core<M> for Session<R, M> {
     fn advance(&mut self, now: Reading, cx: &mut Context<'_>) -> Result<()> {
         if self.connection.passed(now).ok_or(WaitError::ForeignClock)? {
             return Err(Error::ConnectionTimeout);
@@ -137,7 +137,7 @@ impl<R: CryptoRng, M: Clone> Core<M> for Session<'_, R, M> {
     }
 }
 
-pub(crate) type Connection<'a, R, M> = Option<Pump<Session<'a, R, M>, M>>;
+pub(crate) type Connection<R, M> = Option<Pump<Session<R, M>, M>>;
 
 pub(crate) trait Port<M> {
     fn reading(&self) -> Reading;
@@ -155,6 +155,7 @@ pub(crate) trait Port<M> {
         probe: bool,
     ) -> Result<Poll<usize>>;
     fn settled(&mut self, confirmed: usize);
+    fn lost(&mut self);
     fn packet(&mut self) {}
     fn flush(&mut self, waits: &Deadlines, probe: bool) -> Result<Poll<()>>;
 }
@@ -164,6 +165,18 @@ pub enum Progress {
     Moved,
     Deadline,
     Ready,
+}
+
+// Install before entering foreign I/O. An impossible count is as uncertain
+// as a panic. Both paths abandon the packet and resolve the ledger together.
+struct Writing<'a, M>(&'a mut dyn Port<M>, bool);
+
+impl<M> Drop for Writing<'_, M> {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.lost();
+        }
+    }
 }
 
 pub(crate) struct Pump<C, M> {
@@ -274,12 +287,18 @@ impl<C: Core<M>, M: Clone> Pump<C, M> {
                 }
                 Work::Output(offer) => {
                     let len = offer.wire().len();
-                    let written = port.write(&waits, offer.wire(), offer.possible(), probe)?;
+                    let mut writing = Writing(port, false);
+                    let written = writing
+                        .0
+                        .write(&waits, offer.wire(), offer.possible(), probe)?;
                     let n = match written {
                         Poll::Pending => 0,
                         Poll::Ready(n) => n,
                     };
-                    port.settled(settle(offer, n)?);
+                    let confirmed = settle(offer, n)?;
+                    writing.1 = true;
+                    writing.0.settled(confirmed);
+                    drop(writing);
                     if written.is_ready() {
                         if n == 0 {
                             return Err(io::Error::from(io::ErrorKind::WriteZero).into());

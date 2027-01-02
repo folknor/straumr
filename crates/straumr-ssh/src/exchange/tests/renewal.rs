@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 use straumr_crypto::rng::RngCore;
 
-fn active(t: &HostTrust) -> Exchange<'_> {
+fn active(t: &HostTrust) -> Exchange {
     let mut x = start(t);
     drain(&mut x);
     x.deadline = Deadline::Never;
@@ -18,7 +18,7 @@ fn active(t: &HostTrust) -> Exchange<'_> {
     x
 }
 
-fn feed(x: &mut Exchange<'_>, peer: &mut Direction, payload: &[u8]) -> Result<()> {
+fn feed(x: &mut Exchange, peer: &mut Direction, payload: &[u8]) -> Result<()> {
     let mut rng = drbg(b"noise", b"");
     let wire = peer.seal(payload, &mut rng)?;
     for piece in wire.chunks(3) {
@@ -30,7 +30,7 @@ fn feed(x: &mut Exchange<'_>, peer: &mut Direction, payload: &[u8]) -> Result<()
     Ok(())
 }
 
-fn take(x: &mut Exchange<'_>, peer: &mut Direction) -> Vec<u8> {
+fn take(x: &mut Exchange, peer: &mut Direction) -> Vec<u8> {
     x.advance(x.now, &mut drbg(b"padding", b"")).unwrap();
     peer.open(&mut drain(x)).unwrap().to_vec()
 }
@@ -342,7 +342,7 @@ fn disconnect_destroys_pending_output_and_replies() {
 
 // All three directions of progress matter here. The old receive key is
 // still usable after our offer, and the send gate reopens before peer NEWKEYS.
-fn cross(x: &mut Exchange<'_>, tx: &mut Direction, rx: &mut Direction, traffic: &[&[u8]]) {
+fn cross(x: &mut Exchange, tx: &mut Direction, rx: &mut Direction, traffic: &[&[u8]]) {
     let round = x.renewals().to_be_bytes();
     x.renew().unwrap();
     let ours = take(x, rx);
@@ -575,7 +575,7 @@ fn late_extensions_exclude_transport_and_login_expiry_survives_rekey() {
     }
 }
 
-fn displays(x: &mut Exchange<'_>, tx: &mut Direction) {
+fn displays(x: &mut Exchange, tx: &mut Direction) {
     feed(x, tx, b"\x02\0\0\0\x03\0\xff\n").unwrap();
     feed(x, tx, b"\x04\0\0\0\0\x01x\0\0\0\0").unwrap();
     assert_eq!(x.take_debug(), None);

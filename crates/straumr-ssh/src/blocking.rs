@@ -28,15 +28,15 @@ use straumr_host::stream::{
 
 /// Owns the connected stream, authenticated transport and any read-ahead.
 /// Begin login after handshake, then drive with maintain.
-pub struct Client<'a, S, R = OsRng, L: Ledger = ()> {
+pub struct Client<S, R = OsRng, L: Ledger = ()> {
     port: Socket<S, L>,
-    pump: Connection<'a, R, L::Mark>,
+    pump: Connection<R, L::Mark>,
 }
 
-impl<'a, S: BoundedIo> Client<'a, S> {
+impl<S: BoundedIo> Client<S> {
     pub fn start(
         stream: Blocking<S>,
-        trust: &'a HostTrust,
+        trust: &HostTrust,
         server: &Server,
         connection: Deadline,
     ) -> Result<Self> {
@@ -44,10 +44,10 @@ impl<'a, S: BoundedIo> Client<'a, S> {
     }
 }
 
-impl<'a, S: BoundedIo, R: CryptoRng> Client<'a, S, R> {
+impl<S: BoundedIo, R: CryptoRng> Client<S, R> {
     pub fn with_rng(
         stream: Blocking<S>,
-        trust: &'a HostTrust,
+        trust: &HostTrust,
         server: &Server,
         connection: Deadline,
         rng: R,
@@ -55,10 +55,10 @@ impl<'a, S: BoundedIo, R: CryptoRng> Client<'a, S, R> {
         Self::tracked(stream, trust, server, connection, rng, ())
     }
 }
-impl<'a, S: BoundedIo, R: CryptoRng, L: Ledger> Client<'a, S, R, L> {
+impl<S: BoundedIo, R: CryptoRng, L: Ledger> Client<S, R, L> {
     pub fn tracked(
         stream: Blocking<S>,
-        trust: &'a HostTrust,
+        trust: &HostTrust,
         server: &Server,
         connection: Deadline,
         rng: R,
@@ -83,7 +83,7 @@ impl<'a, S: BoundedIo, R: CryptoRng, L: Ledger> Client<'a, S, R, L> {
         })
     }
 
-    fn exchange_mut(&mut self) -> Result<&mut Exchange<'a, L::Mark>> {
+    fn exchange_mut(&mut self) -> Result<&mut Exchange<L::Mark>> {
         Ok(&mut self.pump.as_mut().ok_or(Error::Closed)?.core.exchange)
     }
 
@@ -152,6 +152,25 @@ impl<'a, S: BoundedIo, R: CryptoRng, L: Ledger> Client<'a, S, R, L> {
         pump.next(self.port.reading())
     }
 
+    /// Try one turn without waiting, including when the only work is input.
+    /// Pending means the caller must drive again. No readiness watch is installed.
+    pub fn probe(&mut self, until: Deadline) -> Result<Poll<Progress>> {
+        if !self.port.stream.clock().accepts(until) {
+            return Err(WaitError::ForeignClock.into());
+        }
+        if self.evidence().is_some() {
+            return Ok(Poll::Ready(Progress::Ready));
+        }
+        let mut pump = self.pump.take().ok_or(Error::Closed)?;
+        self.port.mode = Mode::Probe;
+        let mut cx = Context::from_waker(Waker::noop());
+        let result = pump.step(&mut self.port, &mut cx, until, false)?;
+        self.port.blocked = None;
+        pump.core.advance(self.port.reading(), &mut cx)?;
+        self.pump = Some(pump);
+        Ok(result)
+    }
+
     /// Run until progress, service acceptance, or the caller's absolute end.
     /// A caller deadline leaves the connection resumable. Protocol and
     /// transport failures, including unwinding through a call, end it.
@@ -198,6 +217,7 @@ struct Socket<S, L> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
+    Probe,
     Exchange,
     Slice,
 }
@@ -271,6 +291,7 @@ impl<S: BoundedIo, L: Ledger> Socket<S, L> {
     ) -> Result<Poll<T>> {
         let (stream, hard) = self.stream.for_call(waits)?;
         let slice = match self.mode {
+            Mode::Probe => Some(Duration::ZERO),
             Mode::Normal if probe => Some(Duration::ZERO),
             Mode::Slice if probe => Some(Pacing::LAYERED.length()),
             _ => None,
@@ -293,7 +314,7 @@ impl<S: BoundedIo, L: Ledger> Socket<S, L> {
                                 // caller suspended it. Do not spin on an unmarked retry.
                                 return Err(e.into());
                             }
-                            if probe {
+                            if probe || self.mode == Mode::Probe {
                                 self.blocked = Some(e.into());
                             } else {
                                 return Err(e.into());
@@ -337,6 +358,7 @@ impl<S: BoundedIo, L: Ledger> Port<L::Mark> for Socket<S, L> {
         probe: bool,
     ) -> Result<Poll<(usize, L::Mark)>> {
         let (stream, hard) = self.stream.for_call(waits)?;
+        let probe = probe || self.mode == Mode::Probe;
         let slice = (probe && self.mode != Mode::Exchange).then_some(Duration::ZERO);
         let result = call(&mut self.read, &mut self.read_probe, hard, slice, || {
             stream.read(bytes)
@@ -373,6 +395,9 @@ impl<S: BoundedIo, L: Ledger> Port<L::Mark> for Socket<S, L> {
     }
     fn packet(&mut self) {
         self.ledger.packet();
+    }
+    fn lost(&mut self) {
+        self.ledger.lose();
     }
     fn settled(&mut self, confirmed: usize) {
         self.ledger.settle(confirmed);

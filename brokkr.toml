@@ -1092,8 +1092,7 @@ forbid = "straumr-proxy"
 # SSH handles the cryptography, including when all SFTP drivers are enabled. For this rule and the
 # next, `scripts/tests/test_checks.py` has dependencies that they must reject.
 [[dependency_rule]]
-name = "sftp-without-crypto"
-sweep = "all"
+name = "sftp-without-direct-crypto"
 from = "straumr-sftp"
 forbid = "straumr-crypto"
 

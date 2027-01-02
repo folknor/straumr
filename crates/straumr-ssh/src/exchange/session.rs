@@ -12,7 +12,7 @@ impl<M> Running<M> {
     }
 }
 
-impl<M: Clone> Exchange<'_, M> {
+impl<M: Clone> Exchange<M> {
     /// Continue this verified connection. The intended origin, host and
     /// original exchange hash come exclusively from the handshake.
     pub fn login(&mut self, plan: Login<login::Identity>) -> Result<()> {

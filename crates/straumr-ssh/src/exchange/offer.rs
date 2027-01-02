@@ -26,7 +26,7 @@ fn contains(list: &str, name: &str) -> bool {
 }
 
 fn schemes<'a>(
-    hosts: &'a Candidates<'_>,
+    hosts: &'a Candidates,
     prior: Option<&'a Verified>,
 ) -> impl Iterator<Item = Scheme> + 'a {
     hosts.schemes().filter(move |&scheme| {
@@ -34,7 +34,7 @@ fn schemes<'a>(
     })
 }
 pub(super) fn encode(
-    hosts: &Candidates<'_>,
+    hosts: &Candidates,
     prior: Option<&Verified>,
     rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>> {
@@ -74,7 +74,7 @@ pub(super) struct Choice {
 }
 
 pub(super) fn negotiate(
-    hosts: &Candidates<'_>,
+    hosts: &Candidates,
     prior: Option<&Verified>,
     bytes: &[u8],
 ) -> Result<Choice> {

@@ -18,6 +18,7 @@ default = []
 tokio = ["dep:tokio", "straumr-host/tokio-process"]
 
 [dependencies]
+straumr-ssh.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-diagnostics.workspace = true
 straumr-host = { workspace = true, features = ["process", "stream"] }

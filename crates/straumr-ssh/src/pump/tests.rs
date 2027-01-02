@@ -98,6 +98,9 @@ impl Port<usize> for Polling {
             _ => panic!("repeated packet"),
         }
     }
+    fn lost(&mut self) {
+        panic!("unexpected loss")
+    }
     fn settled(&mut self, n: usize) {
         self.confirmed.push(n);
     }

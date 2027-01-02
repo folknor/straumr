@@ -361,6 +361,9 @@ impl Ledger for Log {
     fn offer(&mut self, n: usize) {
         assert!(self.offer.replace(n).is_none());
     }
+    fn lose(&mut self) {
+        self.offer = None;
+    }
     fn settle(&mut self, n: usize) {
         let possible = self.offer.take().unwrap();
         assert!(n == 0 || n == possible);
