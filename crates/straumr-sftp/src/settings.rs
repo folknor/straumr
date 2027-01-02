@@ -159,6 +159,7 @@ pub struct SessionOptions {
     /// Time allowed to flush output and wait for the peer during close.
     /// Defaults to 5 seconds.
     pub shutdown_timeout: SessionTimeout,
+    /// During SSH shutdown this caps the wait after channel EOF.
     /// Time allowed to collect process status and stderr after a pipe closes. Of
     /// stderr that went to a file of yours there is nothing to collect.
     /// Defaults to 2 seconds.

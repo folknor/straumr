@@ -18,6 +18,32 @@ pub struct Failure {
     pub(crate) transport: Option<Box<PipeFailure>>,
     /// Evidence from a child, absent for a caller-supplied transport.
     pub process: Option<Box<ProcessReport>>,
+    /// Observations of a native SSH connection.
+    pub subsystem: Option<Box<Subsystem>>,
+}
+
+/// Evidence from the SSH transport and the server's SFTP subsystem.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct Subsystem {
+    /// Terminal SSH error, independent of channel exit status.
+    pub error: Option<std::sync::Arc<straumr_ssh::blocking::Error>>,
+    /// The remote exit request, when received.
+    pub exit: Option<straumr_ssh::channel::Exit>,
+    /// The bounded tail of the server's extended data.
+    pub stderr: ForeignText,
+    /// Both sides closed and the final reply was flushed.
+    pub finished: bool,
+}
+
+impl fmt::Debug for Subsystem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subsystem")
+            .field("failed", &self.error.is_some())
+            .field("exit_received", &self.exit.is_some())
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A step in ending the process that failed.
@@ -113,6 +139,9 @@ impl Failure {
 
     /// The retained stderr text, empty if no stream was collected.
     pub fn message(&self) -> &ForeignText {
+        if let Some(report) = &self.subsystem {
+            return &report.stderr;
+        }
         self.capture()
             .map_or(&crate::text::EMPTY, |capture| &capture.message)
     }
@@ -229,7 +258,8 @@ impl Failure {
     }
 
     pub(crate) fn is_silent(&self) -> bool {
-        self.exit_code().is_none()
+        self.subsystem.is_none()
+            && self.exit_code().is_none()
             && self.signal().is_none()
             && self.message().is_empty()
             && self.io().is_none()
@@ -246,12 +276,31 @@ impl Failure {
         if let Some(failure) = self.io() {
             return Some(failure.source.cause());
         }
+        if let Some(straumr_ssh::blocking::Error::Io(e)) =
+            self.subsystem.as_ref().and_then(|s| s.error.as_deref())
+        {
+            return Some(&**e);
+        }
         Some(&*self.cleanup()?.source)
     }
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(report) = &self.subsystem {
+            if report.error.is_some() {
+                return f.write_str("SSH connection failed");
+            }
+            return match &report.exit {
+                Some(straumr_ssh::channel::Exit::Status(code)) => {
+                    write!(f, "subsystem exited with status {code}")
+                }
+                Some(straumr_ssh::channel::Exit::Signal { .. }) => {
+                    f.write_str("subsystem terminated by signal")
+                }
+                None => f.write_str("subsystem ended without exit status"),
+            };
+        }
         let mut detail = false;
         if let Some(error) = self.io() {
             write!(f, "{} failed", error.operation)?;

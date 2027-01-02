@@ -124,7 +124,7 @@ impl Transport for Script {
 }
 
 /// Poll an opening once, and drop it if that was not enough.
-fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<Script>>> {
+fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client>> {
     if let Some(said) = ssh {
         let login = crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
             .bind(crate::process::ProcessId(7));
@@ -139,7 +139,7 @@ fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<
     let options = SessionOptions::default();
     let (attempt, log) = Opening::new(Deadline::Never, options.connect_timeout);
     script.log = Some(log);
-    let start = Client::start(script, options, attempt);
+    let start = Client::start(Box::new(script), options, attempt);
     match pin!(start).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Some(result),
         Poll::Pending => None,
@@ -173,7 +173,12 @@ fn a_drop_after_a_known_end_does_not_replace_it() {
         };
         let told = told(|| {
             let mut client = open(script, None).unwrap().unwrap();
-            client.connection.transport_mut().broken = broken;
+            client
+                .connection
+                .transport_mut()
+                .downcast_mut::<Script>()
+                .unwrap()
+                .broken = broken;
             drop(client);
         });
         assert_eq!(told, (true, vec![end]));

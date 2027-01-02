@@ -84,7 +84,7 @@ macro_rules! shared_methods {
             Self::from_process(launch, options, clock, deadline) $($await)*
         }
 
-        /// Snapshot the bounded tail of process stderr collected so far. It may
+        /// Snapshot the bounded tail of subsystem or process stderr collected so far. It may
         /// contain server-controlled text. An external stderr file yields empty text.
         pub fn messages(&self) -> $crate::ForeignText {
             self.client.messages()
@@ -527,7 +527,7 @@ self.client.transfer
         }
 
         /// Close with the same settlement rules as [`Sftp::close`], retaining
-        /// the final process observations even on success. Returns None for a
+        /// the final subsystem or process observations even on success. Returns None for a
         /// custom transport or an already ended session. An unsuccessful child
         /// exit does not invalidate confirmed replies. Stderr collection waits
         /// at most the last words timeout within the remaining shutdown budget.

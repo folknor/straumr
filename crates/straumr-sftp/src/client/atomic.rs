@@ -15,7 +15,7 @@ impl crate::client::Overwrite {
     }
 }
 
-impl<T: Transport> Client<T> {
+impl Client {
     pub(crate) async fn upload_atomic<S: Source>(
         &mut self,
         path: &RemotePath,

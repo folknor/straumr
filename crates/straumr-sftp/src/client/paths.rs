@@ -23,7 +23,7 @@ enum Directory {
     Other,
 }
 
-impl<T: Transport> Client<T> {
+impl Client {
     // Requests on paths.
 
     async fn simple(&mut self, prepared: Prepared<'_>) -> Res<()> {

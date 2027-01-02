@@ -155,6 +155,15 @@ impl<S: BoundedIo, R: CryptoRng, L: Ledger> Client<S, R, L> {
     /// Try one turn without waiting, including when the only work is input.
     /// Pending means the caller must drive again. No readiness watch is installed.
     pub fn probe(&mut self, until: Deadline) -> Result<Poll<Progress>> {
+        self.try_step(until, false)
+    }
+
+    /// Check for input without waiting, writing or flushing queued output.
+    pub fn probe_input(&mut self, until: Deadline) -> Result<Poll<Progress>> {
+        self.try_step(until, true)
+    }
+
+    fn try_step(&mut self, until: Deadline, read_only: bool) -> Result<Poll<Progress>> {
         if !self.port.stream.clock().accepts(until) {
             return Err(WaitError::ForeignClock.into());
         }
@@ -164,7 +173,7 @@ impl<S: BoundedIo, R: CryptoRng, L: Ledger> Client<S, R, L> {
         let mut pump = self.pump.take().ok_or(Error::Closed)?;
         self.port.mode = Mode::Probe;
         let mut cx = Context::from_waker(Waker::noop());
-        let result = pump.step(&mut self.port, &mut cx, until, false)?;
+        let result = pump.step(&mut self.port, &mut cx, until, read_only)?;
         self.port.blocked = None;
         pump.core.advance(self.port.reading(), &mut cx)?;
         self.pump = Some(pump);

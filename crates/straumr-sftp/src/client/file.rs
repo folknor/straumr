@@ -28,7 +28,7 @@ impl Drop for RemoteFile {
     }
 }
 
-impl<T: Transport> Client<T> {
+impl Client {
     // Even an OPEN without CREATE or TRUNCATE can return a writable
     // handle after its caller is gone. Its CLOSE still needs a receipt.
     pub(super) async fn open_existing(

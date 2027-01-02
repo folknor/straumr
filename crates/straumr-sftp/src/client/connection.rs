@@ -1,17 +1,17 @@
 //! Drive an attempt and settle every outstanding ticket before any wait for stderr.
 use super::*;
 
-pub(super) struct Connection<T: Transport> {
+pub(super) struct Connection {
     pub(super) session: Managed,
-    transport: T,
+    transport: Box<dyn Transport>,
     life: Attempt,
     /// The caller's hard limit also applies to local work after an end.
     deadline: Deadline,
     patience: Duration,
 }
-impl<T: Transport> Client<T> {
+impl Client {
     pub(crate) async fn start(
-        transport: T,
+        transport: Box<dyn Transport>,
         options: SessionOptions,
         Opening { life, session }: Opening,
     ) -> Result<Self> {
@@ -37,9 +37,19 @@ impl<T: Transport> Client<T> {
             }
             return Err(conn.deliver(fault));
         }
-        conn.notice(&mut client.changes, T::take_end);
+        conn.notice(&mut client.changes, Transport::take_end);
         if !conn.live() {
             let fault = conn.ended().await;
+            return Err(conn.deliver(fault));
+        }
+        // The final poll can return a complete VERSION or limits reply
+        // after spending the rest of the opening budget inside the stream.
+        let now = conn.transport.now();
+        let bound = conn.life.bound(now, conn.deadline);
+        if bound.until.passed(now).expect("session clock") {
+            let fault = conn
+                .fail(&mut client.changes, Reason::Timeout(bound.winner))
+                .await;
             return Err(conn.deliver(fault));
         }
         conn.life
@@ -64,14 +74,14 @@ impl<T: Transport> Client<T> {
 ///
 /// If the session has ended and its process is still being waited for, dropping
 /// the future ends that: what is known by then is kept, and the process stopped.
-struct Waiting<'a, T: Transport> {
-    client: &'a mut Connection<T>,
+struct Waiting<'a> {
+    client: &'a mut Connection,
     since: Option<straumr_base::time::Reading>,
     /// Whether the wait came to its own end.
     over: bool,
 }
 
-impl<T: Transport> Drop for Waiting<'_, T> {
+impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.client.transport.disarm();
         if let Some(since) = self.since {
@@ -133,17 +143,17 @@ impl Watch for Delivery {
     }
 }
 
-impl<T: Transport> Connection<T> {
+impl Connection {
     pub(super) fn messages(&self) -> ForeignText {
         self.transport.messages()
     }
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn transport(&self) -> &T {
-        &self.transport
+    pub(super) fn transport(&self) -> &dyn std::any::Any {
+        &*self.transport
     }
     #[cfg(test)]
-    pub(super) fn transport_mut(&mut self) -> &mut T {
-        &mut self.transport
+    pub(super) fn transport_mut(&mut self) -> &mut dyn std::any::Any {
+        &mut *self.transport
     }
     pub(super) fn set_deadline(&mut self, timeout: impl Into<straumr_base::time::Timeout>) {
         self.deadline = Deadline::after(self.transport.now(), timeout);
@@ -343,10 +353,10 @@ impl<T: Transport> Connection<T> {
     pub(super) fn notice(
         &mut self,
         changes: &mut Changes,
-        look: impl FnOnce(&mut T, &mut Link<'_>) -> Option<TransportEnd>,
+        look: impl FnOnce(&mut dyn Transport, &mut Link<'_>) -> Option<TransportEnd>,
     ) {
         if self.live()
-            && let Some(end) = look(&mut self.transport, &mut self.session.link())
+            && let Some(end) = look(&mut *self.transport, &mut self.session.link())
         {
             self.end_with(changes, Reason::Transport(end));
         }
@@ -430,7 +440,7 @@ impl<T: Transport> Connection<T> {
     }
 
     pub(super) fn abort(&mut self, changes: &mut Changes) {
-        self.notice(changes, T::take_end);
+        self.notice(changes, Transport::take_end);
         self.cut_words_short();
         if self.live() {
             self.freeze(changes);
@@ -468,7 +478,7 @@ impl<T: Transport> Connection<T> {
                     signal: snapshot.signal().map(crate::model::SignalNumber::get)
                 });
             }
-            if snapshot.process.is_some() {
+            if snapshot.process.is_some() || snapshot.subsystem.is_some() {
                 report = Some(snapshot);
             }
         }

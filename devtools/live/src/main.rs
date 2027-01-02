@@ -106,6 +106,11 @@ fn main() -> io::Result<()> {
                 execute(&cases, id, None)?;
             }
         }
+        [op, group] if op == "run" && group == "sftp" => {
+            for id in required::CASES.iter().filter(|id| id.starts_with("sftp.")) {
+                execute(&cases, id, None)?;
+            }
+        }
         [op, id] if op == "run" => execute(&cases, id, None)?,
         [op, id, path] if op == "record" => execute(&cases, id, Some(path))?,
         _ => {

@@ -32,7 +32,7 @@ impl From<wire::Error> for Error {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exit {
     Status(u32),
     Signal {

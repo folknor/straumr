@@ -47,6 +47,127 @@ fn run_session(_: &str) -> io::Result<Evidence> {
     Err(Error::other("requires Unix"))
 }
 pub const CASES: &[(&str, Run)] = &[
+    ("sftp.the_server_offers_what_we_use", || {
+        run_session("sftp.the_server_offers_what_we_use")
+    }),
+    (
+        "sftp.files_of_every_awkward_size_survive_the_round_trip",
+        || run_session("sftp.files_of_every_awkward_size_survive_the_round_trip"),
+    ),
+    (
+        "sftp.transfers_work_up_to_the_chunk_and_window_maxima",
+        || run_session("sftp.transfers_work_up_to_the_chunk_and_window_maxima"),
+    ),
+    ("sftp.files_without_a_meaningful_size_can_be_read", || {
+        run_session("sftp.files_without_a_meaningful_size_can_be_read")
+    }),
+    ("sftp.metadata_and_names", || {
+        run_session("sftp.metadata_and_names")
+    }),
+    ("sftp.directories_and_listings", || {
+        run_session("sftp.directories_and_listings")
+    }),
+    ("sftp.the_two_renames_differ_on_an_existing_target", || {
+        run_session("sftp.the_two_renames_differ_on_an_existing_target")
+    }),
+    ("sftp.open_files_are_read_and_written_in_place", || {
+        run_session("sftp.open_files_are_read_and_written_in_place")
+    }),
+    (
+        "sftp.an_atomic_upload_leaves_the_target_or_the_new_file",
+        || run_session("sftp.an_atomic_upload_leaves_the_target_or_the_new_file"),
+    ),
+    ("sftp.transfers_resume_after_the_server_is_killed", || {
+        run_session("sftp.transfers_resume_after_the_server_is_killed")
+    }),
+    (
+        "sftp.a_resume_drops_what_lies_beyond_the_checkpoint",
+        || run_session("sftp.a_resume_drops_what_lies_beyond_the_checkpoint"),
+    ),
+    (
+        "sftp.a_download_does_not_resume_onto_another_version",
+        || run_session("sftp.a_download_does_not_resume_onto_another_version"),
+    ),
+    (
+        "sftp.a_refused_download_leaves_the_local_file_alone",
+        || run_session("sftp.a_refused_download_leaves_the_local_file_alone"),
+    ),
+    (
+        "sftp.resume_respects_exclusive_creation_even_with_a_saved_offset",
+        || run_session("sftp.resume_respects_exclusive_creation_even_with_a_saved_offset"),
+    ),
+    (
+        "sftp.write_at_respects_append_even_at_the_largest_offset",
+        || run_session("sftp.write_at_respects_append_even_at_the_largest_offset"),
+    ),
+    (
+        "sftp.only_a_new_file_gets_the_bits_for_creation_and_the_umask_applies",
+        || run_session("sftp.only_a_new_file_gets_the_bits_for_creation_and_the_umask_applies"),
+    ),
+    (
+        "sftp.an_upload_that_got_nowhere_starts_over_if_its_file_can_be_written",
+        || run_session("sftp.an_upload_that_got_nowhere_starts_over_if_its_file_can_be_written"),
+    ),
+    (
+        "sftp.a_read_only_file_can_be_resumed_if_the_mode_is_set_at_the_end",
+        || run_session("sftp.a_read_only_file_can_be_resumed_if_the_mode_is_set_at_the_end"),
+    ),
+    ("sftp.tokio.futures_can_move_between_threads", || {
+        run_session("sftp.tokio.futures_can_move_between_threads")
+    }),
+    ("sftp.tokio.named_transfer_preflight_precedes_io", || {
+        run_session("sftp.tokio.named_transfer_preflight_precedes_io")
+    }),
+    (
+        "sftp.tokio.a_write_of_a_call_given_up_does_not_land_in_the_next_one",
+        || run_session("sftp.tokio.a_write_of_a_call_given_up_does_not_land_in_the_next_one"),
+    ),
+    (
+        "sftp.tokio.a_download_given_up_does_not_make_its_file_later",
+        || run_session("sftp.tokio.a_download_given_up_does_not_make_its_file_later"),
+    ),
+    (
+        "sftp.tokio.named_transfers_refuse_a_fifo_without_a_peer",
+        || run_session("sftp.tokio.named_transfers_refuse_a_fifo_without_a_peer"),
+    ),
+    (
+        "sftp.tokio.a_step_without_a_thread_is_not_waited_for",
+        || run_session("sftp.tokio.a_step_without_a_thread_is_not_waited_for"),
+    ),
+    ("sftp.tokio.a_local_path_is_opened_as_it_was_given", || {
+        run_session("sftp.tokio.a_local_path_is_opened_as_it_was_given")
+    }),
+    ("sftp.tokio.the_round_trip_works", || {
+        run_session("sftp.tokio.the_round_trip_works")
+    }),
+    ("sftp.tokio.any_stream_will_do", || {
+        run_session("sftp.tokio.any_stream_will_do")
+    }),
+    ("sftp.tokio.a_dropped_download_resumes_exactly", || {
+        run_session("sftp.tokio.a_dropped_download_resumes_exactly")
+    }),
+    ("sftp.tokio.a_dropped_upload_resumes_exactly", || {
+        run_session("sftp.tokio.a_dropped_upload_resumes_exactly")
+    }),
+    (
+        "sftp.tokio.a_dropped_atomic_upload_is_cleaned_up_and_accounted_for",
+        || run_session("sftp.tokio.a_dropped_atomic_upload_is_cleaned_up_and_accounted_for"),
+    ),
+    ("sftp.tokio.time_limits_hold", || {
+        run_session("sftp.tokio.time_limits_hold")
+    }),
+    (
+        "sftp.tokio.the_deadline_wakes_an_upload_that_waits_for_its_source",
+        || run_session("sftp.tokio.the_deadline_wakes_an_upload_that_waits_for_its_source"),
+    ),
+    (
+        "sftp.tokio.the_last_instant_of_the_clock_is_a_usable_deadline",
+        || run_session("sftp.tokio.the_last_instant_of_the_clock_is_a_usable_deadline"),
+    ),
+    (
+        "sftp.tokio.local_files_resume_and_preserve_unopened_destination",
+        || run_session("sftp.tokio.local_files_resume_and_preserve_unopened_destination"),
+    ),
     ("ssh.authentication", || run_session("ssh.authentication")),
     ("ssh.encrypted_key", || run_session("ssh.encrypted_key")),
     ("ssh.reconnect", || run_session("ssh.reconnect")),
@@ -99,9 +220,10 @@ impl Case {
 }
 #[cfg(any(unix, test))]
 fn destination(case: Case) -> io::Result<(Server, HostTrust)> {
+    let sftp = case.0.starts_with("sftp.");
     let server = Server {
         host: "fixture".into(),
-        port: 22.try_into().map_err(failed)?,
+        port: (if sftp { 2222 } else { 22 }).try_into().map_err(failed)?,
     };
     let mut store = HostStore::new();
     if case.0 == "ssh.known_hosts" {
@@ -116,6 +238,20 @@ fn destination(case: Case) -> io::Result<(Server, HostTrust)> {
             .map_err(failed)?;
     }
     let trust = store.freeze().map_err(failed)?;
+    if sftp {
+        let other = Server {
+            host: server.host.clone(),
+            port: 22.try_into().map_err(failed)?,
+        };
+        if !matches!(
+            trust.resolve(&other),
+            Err(straumr_ssh::trust::TrustError::Unknown)
+        ) {
+            return Err(io::Error::other(
+                "SFTP trust must be scoped to the named port",
+            ));
+        }
+    }
     Ok((server, trust))
 }
 #[cfg(any(unix, test))]

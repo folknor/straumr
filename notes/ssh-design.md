@@ -515,10 +515,13 @@ family integration. Remaining steps keep their numbers. Each is done when its te
    `probe` and Tokio has `poll_maintain` with a caller-owned Alarm from the same
    clock. SFTP OutputLog implements the SSH Ledger. The tests in driver/packet.rs
    cover the two boundary cases above through Outgoing and PacketMark.
-   Remaining work is to drive Link over SSH in both SFTP clients, test through
-   both encrypted transports including VERSION, idle and EOF, add the workloads
-   and live cases in hygiene.md, switch the family and library lanes, then
-   remove the process and direct constructors and their callers together.
+   Both SFTP drivers now have over_ssh, a shared Link adapter and read-only
+   lookahead. Manual clock tests cover late VERSION, partial VERSION at EOF
+   and idle expiry under extended data. All 34 manual SFTP cases ran on OpenSSH 10.6p2. Still needed
+   are deterministic encrypted driver tests combining the packet cases with
+   SFTP, including VERSION, idle and EOF, the 10.7 checks, SSH workloads,
+   the family and library lanes, then removal of the process and direct
+   constructors and their callers together.
 8. Live runs, README, `docs/security.md`, CHANGELOG.
 
 On its own, whenever a server has such a key: a context for ML-DSA in straumr-crypto (`representative` takes one already, the public

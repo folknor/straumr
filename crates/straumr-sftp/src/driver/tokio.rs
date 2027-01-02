@@ -592,10 +592,55 @@ pub async fn local_file_at_rest(path: &crate::local::LocalPath) {
 /// Dropping it ends the connection at once. Use [`Sftp::close`] to let the
 /// server finish.
 pub struct Sftp {
-    client: Client<Pipes>,
+    client: Client,
 }
 
 impl Sftp {
+    /// Authenticate the intended server over a connected duplex stream.
+    /// The connect budget includes SSH, subsystem acceptance and SFTP negotiation.
+    pub async fn over_ssh(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        settings: straumr_ssh::settings::Settings<
+            straumr_ssh::trust::HostTrust,
+            straumr_ssh::login::Identity,
+        >,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        let (timer, deadline) = begin(&options)?;
+        let (attempt, log) = Opening::new(deadline, options.connect_timeout);
+        let id = attempt.id();
+        let clock = timer.cutoff().clock().clone();
+        let setup = async move {
+            let mut ssh = straumr_ssh::tokio::Client::tracked(
+                stream,
+                clock,
+                &settings.trust,
+                &settings.server,
+                deadline,
+                straumr_base::entropy::OsRng,
+                log,
+            )?;
+            ssh.handshake().await?;
+            ssh.login(settings.login)?;
+            while !ssh
+                .channel()
+                .is_some_and(straumr_ssh::channel::Channel::ready)
+            {
+                ssh.maintain(Deadline::Never).await?;
+            }
+            Ok::<_, straumr_ssh::blocking::Error>(ssh)
+        };
+        let (port, attempt) = attempt.ready(
+            setup
+                .await
+                .map_err(|e| super::subsystem::opening(e, id, options.connect_timeout)),
+        )?;
+        let transport =
+            super::subsystem::Stream::new(port, timer, id, options.last_words_timeout.get());
+        let client = Client::start(Box::new(transport), options, attempt).await?;
+        Ok(Self { client })
+    }
+
     shared_methods! {
         run: wait,
         adapter: Async,
@@ -801,7 +846,7 @@ impl Sftp {
             failure: None,
             untold: None,
         };
-        let client = Client::start(pipes, options, attempt).await?;
+        let client = Client::start(Box::new(pipes), options, attempt).await?;
         Ok(Self { client })
     }
 

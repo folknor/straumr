@@ -5,10 +5,15 @@
 independently audited and never will be. We do rudimentary fuzzing with
 fuzzers in this repository.
 
-An SFTP version 3 client that runs over the system's `ssh` binary, with a
-sans-I/O core and blocking and Tokio drivers. The external `ssh` process performs
-SSH key exchange, authentication and encryption. This crate uses `straumr-base`
-for the random bytes in the names of temporary files. Requires OpenSSH 8.5 or later (8.7 or later to read SSH
+An SFTP version 3 client with a sans-I/O core and blocking and Tokio drivers.
+Both drivers offer `Sftp::over_ssh(stream, settings, options)`. Connect the
+socket yourself and supply `straumr_ssh::settings::Settings` with the intended
+server name and port, host trust and login identity. This path runs SSH in
+Rust. The blocking driver takes a bounded stream such as a timed socket.
+The Tokio driver takes an asynchronous stream. On close or failure,
+`Failure::subsystem` carries the observed SSH error, exit and stderr tail.
+
+The system `ssh` path below requires OpenSSH 8.5 or later (8.7 or later to read SSH
 configuration files or classify host-key and authentication failures).
 
 ## Quick start

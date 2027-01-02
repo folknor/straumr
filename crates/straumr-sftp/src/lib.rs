@@ -42,7 +42,7 @@ pub use local::{LocalFault, LocalOp, LocalPath, LocalPathFault};
 pub use model::*;
 pub use process::{
     Capture, Collection, Failure, PipeFailure, PipeStage, ProcessReport, Retention, StopFailure,
-    Stream, Termination,
+    Stream, Subsystem, Termination,
 };
 pub use proto::extension::{Extension, Extensions};
 pub use proto::operation::Op;

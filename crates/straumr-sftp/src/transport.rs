@@ -68,7 +68,7 @@ impl From<ReceiveError> for StepError {
 /// A wait is judged by a reading from before the server was asked, again after
 /// every wake. What is then there counts, however late that is noticed: a
 /// confirmed change reported as a timeout would tell the caller less.
-pub(crate) trait Transport {
+pub(crate) trait Transport: Send + std::any::Any {
     fn messages(&self) -> ForeignText;
 
     /// The time of the session. Nothing else says when a deadline has passed.

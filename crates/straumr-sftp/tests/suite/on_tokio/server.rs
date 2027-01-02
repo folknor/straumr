@@ -1,9 +1,5 @@
 //! Transfers over an in-memory stream and waits for a child process.
 
-use std::fs;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use super::deadlines::is_woken;
@@ -11,10 +7,9 @@ use super::run;
 use crate::common::{self, HandClock, Peer, Scratch, filesystem, on, pattern, quick, with_peers};
 use straumr_sftp::tokio::Sftp;
 use straumr_sftp::{
-    DownloadCheckpoint, DownloadOptions, Error, Leftover, Publication, SessionOptions, SshConfig,
-    UploadCheckpoint, UploadOptions,
+    DownloadCheckpoint, DownloadOptions, Error, SessionOptions, SshConfig, UploadOptions,
 };
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 pub(super) async fn connect() -> (Peer, Sftp) {
     filesystem::asynchronous(quick()).await
@@ -45,25 +40,8 @@ fn futures_can_move_between_threads() {
 #[test]
 fn the_round_trip_works() {
     run(async {
-        let dir = Scratch::new();
         let (_peer, mut sftp) = connect().await;
-        let content = pattern(10_000_000);
-        for size in [0, 1, 32_768, 10_000_000] {
-            let content = &content[..size];
-            sftp.upload(dir.remote("f"), content).await.unwrap();
-            assert!(
-                sftp.read(dir.remote("f"), straumr_sftp::ByteCount::new(u64::MAX))
-                    .await
-                    .unwrap()
-                    == content
-            );
-        }
-        let options = UploadOptions::default();
-        sftp.upload_atomic(dir.remote("g"), &content[..], &options)
-            .await
-            .unwrap();
-        assert_eq!(sftp.read_dir(dir.remote("")).await.unwrap().len(), 2);
-        assert!(sftp.stat(dir.remote("x")).await.unwrap_err().is_not_found());
+        straumr_test_sftp::asynchronous::the_round_trip_works(&mut sftp).await;
         sftp.close().await.unwrap();
     });
 }
@@ -94,94 +72,11 @@ fn any_stream_will_do() {
     });
 }
 
-/// Poll `future` until it has been pending `times` times, then drop it.
-/// Returns its output if it ended before that.
-async fn drop_after<T>(times: usize, future: impl Future<Output = T>) -> Option<T> {
-    let mut future = std::pin::pin!(future);
-    let mut left = times;
-    straumr_test_wait::woken_within(
-        straumr_test_wait::patience(),
-        std::future::poll_fn(|cx| {
-            if left == 0 {
-                return Poll::Ready(None);
-            }
-            match future.as_mut().poll(cx) {
-                Poll::Ready(value) => Poll::Ready(Some(value)),
-                Poll::Pending => {
-                    left -= 1;
-                    if left == 0 {
-                        Poll::Ready(None)
-                    } else {
-                        Poll::Pending
-                    }
-                }
-            }
-        }),
-    )
-    .await
-    .expect("transfer wakes after each pending poll")
-}
-
-/// Even a peer that keeps the pipe full must give the caller a chance
-/// to cancel. Accept at most 32 KiB between consecutive yields.
-struct Sink<'a> {
-    bytes: &'a mut Vec<u8>,
-    room: usize,
-}
-
-impl AsyncWrite for Sink<'_> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        input: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        if self.room == 0 {
-            self.room = 32 * 1024;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        let n = input.len().min(self.room);
-        self.bytes.extend_from_slice(&input[..n]);
-        self.room -= n;
-        Poll::Ready(Ok(n))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.poll_flush(cx)
-    }
-}
-
 #[test]
 fn a_dropped_download_resumes_exactly() {
     run(async {
-        let dir = Scratch::new();
-        let content = pattern(3_000_000);
-        fs::write(dir.path("f"), &content).unwrap();
-        let options = DownloadOptions::default();
         let (_peer, mut sftp) = connect().await;
-        for times in 0..40 {
-            let mut got = Vec::new();
-            let mut checkpoint = DownloadCheckpoint::default();
-            let path = dir.remote("f");
-            let sink = Sink {
-                bytes: &mut got,
-                room: 0,
-            };
-            let download = sftp.download_with(&path, sink, &options, &mut checkpoint);
-            assert!(
-                drop_after(times, download).await.is_none(),
-                "ended before poll {times}"
-            );
-            assert_eq!(got.len() as u64, checkpoint.offset().get());
-            sftp.download_with(&path, &mut got, &options, &mut checkpoint)
-                .await
-                .unwrap();
-            assert!(got == content, "dropped after {times}");
-        }
+        straumr_test_sftp::asynchronous::a_dropped_download_resumes_exactly(&mut sftp).await;
         sftp.close().await.unwrap();
     });
 }
@@ -189,27 +84,8 @@ fn a_dropped_download_resumes_exactly() {
 #[test]
 fn a_dropped_upload_resumes_exactly() {
     run(async {
-        let dir = Scratch::new();
-        let content = pattern(3_000_000);
-        let options = UploadOptions::default();
         let (_peer, mut sftp) = connect().await;
-        for times in 0..40 {
-            let name = format!("f{times}");
-            let path = dir.remote(&name);
-            let mut checkpoint = UploadCheckpoint::default();
-            let upload = sftp.upload_with(&path, &content[..], &options, &mut checkpoint);
-            if drop_after(times, upload).await.is_none() {
-                let rest = &content[usize::try_from(checkpoint.offset().get())
-                    .expect("the offset is within the content")..];
-                sftp.upload_with(&path, rest, &options, &mut checkpoint)
-                    .await
-                    .unwrap();
-            }
-            assert!(
-                fs::read(dir.path(&name)).unwrap() == content,
-                "dropped after {times}"
-            );
-        }
+        straumr_test_sftp::asynchronous::a_dropped_upload_resumes_exactly(&mut sftp).await;
         sftp.close().await.unwrap();
     });
 }
@@ -217,43 +93,11 @@ fn a_dropped_upload_resumes_exactly() {
 #[test]
 fn a_dropped_atomic_upload_is_cleaned_up_and_accounted_for() {
     run(async {
-        let dir = Scratch::new();
-        let new = pattern(200_000);
-        let options = UploadOptions::default();
         let (_peer, mut sftp) = connect().await;
-        let (mut published, mut not) = (0, 0);
-        for times in 1..60 {
-            fs::write(dir.path("f"), "old").unwrap();
-            let upload = sftp.upload_atomic(dir.remote("f"), &new[..], &options);
-            let ended = drop_after(times, upload).await;
-            // The next operation cleans up, and here it is dropped a few times
-            // itself.
-            for times in 0..3 {
-                drop_after(times, sftp.stat(dir.remote(""))).await;
-            }
-            let entries = sftp.read_dir(dir.remote("")).await.unwrap();
-            assert_eq!(entries.len(), 1, "dropped after {times}: {entries:?}");
-            let content = fs::read(dir.path("f")).unwrap();
-            if let Some(result) = ended {
-                result.unwrap();
-                assert!(content == new);
-                continue;
-            }
-            let record = sftp.interrupted_upload().unwrap();
-            assert_eq!(record.leftover(), Leftover::None);
-            match record.publication() {
-                Publication::Published => {
-                    published += 1;
-                    assert!(content == new);
-                }
-                Publication::NotPublished => {
-                    not += 1;
-                    assert!(content == b"old");
-                }
-                Publication::Unknown => panic!("dropped after {times}"),
-            }
-        }
-        assert!(not > 0, "{published} {not}");
+        straumr_test_sftp::asynchronous::a_dropped_atomic_upload_is_cleaned_up_and_accounted_for(
+            &mut sftp,
+        )
+        .await;
         sftp.close().await.unwrap();
     });
 }
@@ -338,32 +182,10 @@ fn the_deadline_wakes_an_upload_that_waits_for_its_source() {
 fn the_last_instant_of_the_clock_is_a_usable_deadline() {
     run(async {
         let (_peer, mut sftp) = connect().await;
-        let dir = Scratch::new();
-        sftp.set_deadline(Duration::MAX - Duration::from_nanos(1));
-        let content = pattern(1000);
-
-        let (source, mut writer) = tokio::io::duplex(10);
-        // The end of the source comes with the end of this.
-        let write = async {
-            let written = writer.write_all(&content).await;
-            drop(writer);
-            written
-        };
-        let upload = sftp.upload(dir.remote("f"), source);
-        let (sent, written) = straumr_test_wait::join_woken!(upload, write);
-        written.unwrap();
-        assert_eq!(sent.unwrap().end.get(), 1000);
-
-        let (sink, mut reader) = tokio::io::duplex(10);
-        let mut got = Vec::new();
-        let (options, mut checkpoint) = (DownloadOptions::default(), DownloadCheckpoint::default());
-        let (received, read) = straumr_test_wait::join_woken!(
-            sftp.download_with(dir.remote("f"), sink, &options, &mut checkpoint),
-            reader.read_to_end(&mut got)
-        );
-        received.unwrap();
-        read.unwrap();
-        assert!(got == content);
+        straumr_test_sftp::asynchronous::the_last_instant_of_the_clock_is_a_usable_deadline(
+            &mut sftp,
+        )
+        .await;
         sftp.close().await.unwrap();
     });
 }

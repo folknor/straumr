@@ -339,13 +339,10 @@ a pass, skip or failure. Include direct commands and on-disk scripts in the sear
 |---|---|---|
 | 10 | sftp and the family SFTP peer, with SSH 6 | Exercise both drivers over the SSH adapter. Repeat the lost final write and early first byte cases of `suite/wire/queue.rs` at every tag split with control traffic, short writes, retries, cancellation and EOF. Preserve the blocking state tests. Use `--cfg straumr_sftp_peer` and `straumr_sftp::test_peer::{blocking,tokio}` for direct streams. Coordinate the caller and gate switch with SSH 7, which removes the public constructors, process code, process tests and family binary. Keep the ordinary build absence test. |
 
-The live cases of 10 wait for our SSH client. Run all 34 `sftp.*` IDs in `devtools/live/src/required.rs`
-against OpenSSH through that client, including 10.7 (#245, procfs with `-O allow-procfs`, and test
-the new trust policy for nonstandard ports). The gate counterparts have the ID suffix in
-`suite/interop.rs`, `suite/upload_mode.rs` (module `filesystem_modes`), or `suite/on_tokio/{server,local_files}.rs`.
-The exception is `transfers_resume_after_the_server_is_killed`, split into
-`transfers_resume_after_the_peer_stops` (retain) and `a_killed_server_reports_its_signal` (process only).
-Keep the short final download case in `hostile/downloads.rs` when the process version goes.
+Repeat the 34 manual SFTP cases on OpenSSH 10.7 (#245, procfs with
+`-O allow-procfs` and bare-host revocation on other ports). At process removal
+retain `transfers_resume_after_the_peer_stops` and the short final download
+case in `hostile/downloads.rs`. Remove `a_killed_server_reports_its_signal` with the child.
 
 ### Remaining repository checks and documentation
 

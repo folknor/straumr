@@ -3,135 +3,25 @@ use super::*;
 use crate::common::{Peer, Scratch, filesystem};
 use std::fs;
 use straumr_sftp::tokio::local_file_at_rest;
-use straumr_sftp::{DownloadCheckpoint, DownloadOptions, UploadCheckpoint};
+use straumr_sftp::{DownloadCheckpoint, DownloadOptions};
 use straumr_test_wait::{WhenWoken, patience, when_woken, woken_within};
 
 #[test]
 fn named_transfer_preflight_precedes_io() {
     run(async {
-        let scratch = Scratch::new();
         let (_peer, mut sftp) = connect().await;
-        let remote = scratch.remote("remote");
-        let mut checkpoint = UploadCheckpoint::resume(
-            scratch.remote("other"),
-            straumr_sftp::Offset::new(1),
-            straumr_sftp::Provenance::Unknown,
-        );
-        let result = sftp
-            .upload_file(
-                &common::local(scratch.path("absent")),
-                &remote,
-                &UploadOptions::default(),
-                &mut checkpoint,
-            )
-            .await;
-        assert!(matches!(result, Err(Error::CheckpointMismatch)));
-        let local = common::local(scratch.path("missing/target"));
-        for content in [&b""[..], &b"x"[..]] {
-            sftp.upload(&remote, content).await.unwrap();
-            let error = sftp
-                .download_file(
-                    &remote,
-                    &local,
-                    &DownloadOptions::default(),
-                    &mut DownloadCheckpoint::default(),
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    Error::LocalFile {
-                        operation: straumr_sftp::LocalOp::OpenTarget,
-                        ..
-                    }
-                ),
-                "{error}"
-            );
-        }
+        straumr_test_sftp::asynchronous::named_transfer_preflight_precedes_io(&mut sftp).await;
     });
 }
 
 #[test]
 fn local_files_resume_and_preserve_unopened_destination() {
     run(async {
-        let scratch = Scratch::new();
         let (_peer, mut sftp) = connect().await;
-        let remote = scratch.remote("remote");
-        let source = scratch.path("source");
-        let target = scratch.path("target");
-        fs::write(&source, b"abcdef").unwrap();
-        sftp.upload(&remote, &b"abc"[..]).await.unwrap();
-        let mut upload = UploadCheckpoint::resume(
-            remote.clone(),
-            straumr_sftp::Offset::new(3),
-            straumr_sftp::Provenance::Unknown,
-        );
-        assert_eq!(
-            sftp.upload_file(
-                &common::local(&source),
-                &remote,
-                &UploadOptions::default(),
-                &mut upload
-            )
-            .await
-            .unwrap()
-            .end
-            .get(),
-            6
-        );
-        fs::write(&source, b"ab").unwrap();
-        let before = upload.clone();
-        let error = sftp
-            .upload_file(
-                &common::local(&source),
-                &remote,
-                &UploadOptions::default(),
-                &mut upload,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::LocalFile { source:straumr_sftp::LocalFault::ShortPrefix{required,actual}, .. } if required.get()>actual.get())
-        );
-        assert_eq!(upload, before);
-        fs::write(&target, b"abc stale bytes").unwrap();
-        let mut download = DownloadCheckpoint::default();
-        sftp.download_file(
-            &remote,
-            &common::local(&target),
-            &DownloadOptions::default(),
-            &mut download,
+        straumr_test_sftp::asynchronous::local_files_resume_and_preserve_unopened_destination(
+            &mut sftp,
         )
-        .await
-        .unwrap();
-        download = DownloadCheckpoint::resume(
-            remote.clone(),
-            straumr_sftp::Offset::new(3),
-            download.size(),
-            download.mtime(),
-        );
-        fs::write(&target, b"abc stale bytes").unwrap();
-        sftp.download_file(
-            &remote,
-            &common::local(&target),
-            &DownloadOptions::default(),
-            &mut download,
-        )
-        .await
-        .unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"abcdef");
-        assert!(
-            sftp.download_file(
-                scratch.remote("missing"),
-                &common::local(&target),
-                &DownloadOptions::default(),
-                &mut DownloadCheckpoint::default()
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(fs::read(&target).unwrap(), b"abcdef");
+        .await;
     });
 }
 
@@ -279,31 +169,10 @@ fn a_download_given_up_does_not_make_its_file_later() {
 
 #[test]
 fn named_transfers_refuse_a_fifo_without_a_peer() {
-    let dir = Scratch::new();
-    let path = dir.path("fifo");
-    fs::write(dir.path("remote"), "content").unwrap();
-    straumr_test_base::program::fifo(&path);
     run(async {
         let (_peer, mut sftp) = connect().await;
-        let upload = sftp
-            .upload_file(
-                &common::local(&path),
-                dir.remote("up"),
-                &UploadOptions::default(),
-                &mut UploadCheckpoint::default(),
-            )
+        straumr_test_sftp::asynchronous::named_transfers_refuse_a_fifo_without_a_peer(&mut sftp)
             .await;
-        assert!(matches!(upload, Err(Error::LocalFile { .. })));
-        assert!(!dir.path("up").exists());
-        let download = sftp
-            .download_file(
-                dir.remote("remote"),
-                &common::local(&path),
-                &DownloadOptions::default(),
-                &mut DownloadCheckpoint::default(),
-            )
-            .await;
-        assert!(matches!(download, Err(Error::LocalFile { .. })));
     });
 }
 
@@ -340,31 +209,8 @@ fn a_step_without_a_thread_is_not_waited_for() {
 
 #[test]
 fn a_local_path_is_opened_as_it_was_given() {
-    let dir = Scratch::new();
-    fs::write(dir.path("remote"), "content").unwrap();
-    fs::write(dir.path("precious"), "precious").unwrap();
     run(async {
         let (_peer, mut sftp) = connect().await;
-        // Nothing says beforehand that this is a file, so what is below it is only refused
-        // when it is opened.
-        let path = common::local(dir.path("precious/below"));
-        let options = DownloadOptions::default();
-        let mut checkpoint = DownloadCheckpoint::default();
-        let error = sftp
-            .download_file(dir.remote("remote"), &path, &options, &mut checkpoint)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::LocalFile { .. }), "{error}");
-        let (options, mut checkpoint) = (UploadOptions::default(), UploadCheckpoint::default());
-        let error = sftp
-            .upload_file(&path, dir.remote("up"), &options, &mut checkpoint)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::LocalFile { .. }), "{error}");
+        straumr_test_sftp::asynchronous::a_local_path_is_opened_as_it_was_given(&mut sftp).await;
     });
-    for path in [dir.path("precious/."), dir.path("precious/"), "".into()] {
-        assert!(straumr_sftp::LocalPath::resolve(path).is_err());
-    }
-    assert_eq!(fs::read(dir.path("precious")).unwrap(), b"precious");
-    assert!(!dir.path("up").exists());
 }

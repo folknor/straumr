@@ -92,6 +92,16 @@ acceptance, then complete OpenSSH and Go sessions and SFTP with both
 drivers. Check rekey counters in the core. Replaying a valid GCM stream
 cannot establish those counters or current peer acceptance.
 
+### SFTP over SSH
+
+Run `brokkr run --debug straumr-live -- run sftp` by hand on Unix with
+`/usr/sbin/sshd`. The 34 cases use both public `over_ssh` drivers against
+OpenSSH internal-sftp with umask 0027 and disposable keys. The connection
+uses a private socket pair. The trust lookup names fixture on port 2222
+and checks that the same pin cannot authorize port 22. The shared filesystem
+assertions live in `straumr-test-sftp`. The interrupted transfer closes the
+socket as well as stopping the parent, since a descendant can hold it open.
+
 ### SSH service recordings
 
 On Unix with /usr/sbin/sshd from OpenSSH 10.6p2, run these by hand from the

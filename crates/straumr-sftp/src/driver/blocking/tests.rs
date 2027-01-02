@@ -222,7 +222,14 @@ fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
             printf '\000\000\000\005\002\000\000\000\003'; exec sleep 30";
         command.args(["-c", version]);
         let sftp = Sftp::from_command(command, SessionOptions::default()).unwrap();
-        let shared = Arc::clone(&sftp.client.transport().shared);
+        let shared = Arc::clone(
+            &sftp
+                .client
+                .transport()
+                .downcast_ref::<Pipes>()
+                .unwrap()
+                .shared,
+        );
         shared.lock().close(&mut opened().0.link());
         shared.changed.notify_all();
         straumr_test_wait::eventually("the writer to wait", || shared.lock().end_is_told());

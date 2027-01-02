@@ -128,7 +128,7 @@ impl Watch for Writes<'_> {
     }
 }
 
-impl<T: Transport> Client<T> {
+impl Client {
     pub(in crate::client) async fn upload_inner<S: Source>(
         &mut self,
         path: &RemotePath,

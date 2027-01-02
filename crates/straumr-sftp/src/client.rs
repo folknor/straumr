@@ -111,27 +111,27 @@ struct Progress {
     written: crate::session::OutputPosition,
 }
 
-pub(crate) struct Client<T: Transport> {
-    connection: Connection<T>,
+pub(crate) struct Client {
+    connection: Connection,
     options: SessionOptions,
     pub(crate) transfer: crate::settings::TransferLimits,
     changes: Changes,
 }
 
 /// However it goes: an opened session, or an opening that failed or was given up.
-impl<T: Transport> Drop for Client<T> {
+impl Drop for Client {
     fn drop(&mut self) {
         self.connection.abort(&mut self.changes);
     }
 }
 
-impl<T: Transport> Client<T> {
+impl Client {
     pub(crate) fn messages(&self) -> ForeignText {
         self.connection.messages()
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn transport(&self) -> &T {
+    pub(crate) fn transport(&self) -> &dyn std::any::Any {
         self.connection.transport()
     }
 
@@ -175,22 +175,22 @@ impl<T: Transport> Client<T> {
     // The edge to the caller.
 
     /// A public call begins.
-    pub(crate) fn begin(&mut self) -> Operation<'_, T> {
+    pub(crate) fn begin(&mut self) -> Operation<'_> {
         // It can have ended since the last call.
-        self.begin_after(T::look_ahead)
+        self.begin_after(Transport::look_ahead)
     }
 
     /// The close of the session begins. A server that has closed its output already is no failure
     /// then: ours is still to be closed, and that says whether all of it was taken.
     #[cfg(feature = "tokio")]
-    pub(crate) fn begin_last(&mut self) -> Operation<'_, T> {
-        self.begin_after(T::take_end)
+    pub(crate) fn begin_last(&mut self) -> Operation<'_> {
+        self.begin_after(Transport::take_end)
     }
 
     fn begin_after(
         &mut self,
-        notice: impl FnOnce(&mut T, &mut Link<'_>) -> Option<TransportEnd>,
-    ) -> Operation<'_, T> {
+        notice: impl FnOnce(&mut dyn Transport, &mut Link<'_>) -> Option<TransportEnd>,
+    ) -> Operation<'_> {
         // First, so that they are closed before what this call asks for.
         self.changes.adopt(self.is_usable());
         let receipts = self.changes.begin();
@@ -339,7 +339,8 @@ impl<T: Transport> Client<T> {
             self.settle_changes().await?;
         }
         // All is answered, but nothing can be asked any more.
-        self.connection.notice(&mut self.changes, T::take_end);
+        self.connection
+            .notice(&mut self.changes, Transport::take_end);
         if !self.is_usable() {
             return Err(self.connection.ended().await);
         }
@@ -616,17 +617,17 @@ mod end_tests;
 
 /// The mutable borrow excludes settlement by another caller. Dropping it
 /// without delivery leaves the receipts in the ledger.
-pub(crate) struct Operation<'a, T: Transport> {
-    pub(crate) client: &'a mut Client<T>,
+pub(crate) struct Operation<'a> {
+    pub(crate) client: &'a mut Client,
     receipts: crate::client::ledger::Receipts,
 }
-impl<T: Transport> Operation<'_, T> {
+impl Operation<'_> {
     /// A public call returns, in this very poll. The caller has its result, so
     /// nothing more has to be kept for it.
     pub(crate) fn deliver<R>(self, result: Res<R>) -> Result<R> {
         self.client
             .connection
-            .notice(&mut self.client.changes, T::take_end);
+            .notice(&mut self.client.changes, Transport::take_end);
         self.client.changes.delivered(self.receipts);
         self.client.connection.cut_words_short();
         result.map_err(|fault| self.client.connection.deliver(fault))

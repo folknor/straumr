@@ -1,0 +1,16 @@
+[package]
+name = "straumr-test-sftp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+straumr-sftp = { workspace = true, features = ["tokio"] }
+straumr-test-base.workspace = true
+straumr-test-wait = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

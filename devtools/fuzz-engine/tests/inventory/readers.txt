@@ -205,7 +205,8 @@ straumr-sftp/src/text.rs
 = not: a hint on one line of ssh about our own command line, for the text of an error
 straumr-sftp/src/ssh/rejected.rs
 
-= not: moves the bytes of a pipe into a Session
+= not: moves pipe or authenticated SSH channel bytes into Session::receive_at
+straumr-sftp: driver/tokio.rs::Sftp::over_ssh
 straumr-sftp: driver/blocking.rs::Sftp::from_io driver/tokio.rs::Sftp::from_io
 straumr-sftp: test_peer.rs::blocking test_peer.rs::tokio
 straumr-sftp/src/driver/

@@ -338,6 +338,22 @@ fn setup_rejects_a_foreign_or_elapsed_budget_before_io() {
 }
 
 #[test]
+fn input_probe_leaves_the_greeting_queued() {
+    let mut client = Client::start(
+        Script::new(Stall::Silent).stream(),
+        &trust(),
+        &server(),
+        Deadline::Never,
+    )
+    .unwrap();
+    assert!(client.probe_input(Deadline::Never).unwrap().is_pending());
+    assert_eq!(
+        client.probe(Deadline::Never).unwrap(),
+        Poll::Ready(Progress::Moved)
+    );
+}
+
+#[test]
 fn probing_never_spends_a_wait_or_requires_a_borrowed_store() {
     for stall in [Stall::Silent, Stall::Write, Stall::Flush] {
         let script = Script::new(stall);

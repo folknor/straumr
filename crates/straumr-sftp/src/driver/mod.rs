@@ -17,6 +17,7 @@ fn opened() -> (crate::session::Session, crate::session::OutputLog) {
 
 pub(crate) mod blocking;
 mod packet;
+mod subsystem;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 

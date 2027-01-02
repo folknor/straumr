@@ -1192,6 +1192,7 @@ dependencies = [
  "straumr-http",
  "straumr-proxy",
  "straumr-server",
+ "straumr-sftp",
  "straumr-ssh",
  "straumr-test-base",
  "straumr-test-crypto",
@@ -1199,6 +1200,7 @@ dependencies = [
  "straumr-test-pki",
  "straumr-test-proxy",
  "straumr-test-server",
+ "straumr-test-sftp",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-test-wait",
@@ -1313,6 +1315,7 @@ dependencies = [
  "straumr-ssh",
  "straumr-test-base",
  "straumr-test-events",
+ "straumr-test-sftp",
  "straumr-test-support",
  "straumr-test-wait",
  "tokio",
@@ -1415,6 +1418,16 @@ dependencies = [
  "straumr-test-host",
  "straumr-test-wait",
  "straumr-tls",
+ "tokio",
+]
+
+[[package]]
+name = "straumr-test-sftp"
+version = "0.0.2"
+dependencies = [
+ "straumr-sftp",
+ "straumr-test-base",
+ "straumr-test-wait",
  "tokio",
 ]
 

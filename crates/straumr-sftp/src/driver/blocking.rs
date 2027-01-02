@@ -883,10 +883,52 @@ macro_rules! block {
 /// Dropping it ends the connection at once. Use [`Sftp::close`] to let the
 /// server finish.
 pub struct Sftp {
-    client: Client<Pipes>,
+    client: Client,
 }
 
 impl Sftp {
+    /// Authenticate the intended server over a connected duplex stream.
+    /// The connect budget includes SSH, subsystem acceptance and SFTP negotiation.
+    pub fn over_ssh(
+        stream: impl straumr_host::stream::BoundedIo + Send + 'static,
+        settings: straumr_ssh::settings::Settings<
+            straumr_ssh::trust::HostTrust,
+            straumr_ssh::login::Identity,
+        >,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        let (clock, deadline) = begin(&options)?;
+        let timer = straumr_base::time::Alarm::off(clock.clock().clone());
+        let (attempt, log) = Opening::new(deadline, options.connect_timeout);
+        let id = attempt.id();
+        let setup = || {
+            let mut ssh = straumr_ssh::blocking::Client::tracked(
+                straumr_ssh::wait::Blocking::new(stream, clock)?,
+                &settings.trust,
+                &settings.server,
+                deadline,
+                straumr_base::entropy::OsRng,
+                log,
+            )?;
+            ssh.handshake()?;
+            ssh.login(settings.login)?;
+            while !ssh
+                .channel()
+                .is_some_and(straumr_ssh::channel::Channel::ready)
+            {
+                ssh.maintain(Deadline::Never)?;
+            }
+            Ok::<_, straumr_ssh::blocking::Error>(ssh)
+        };
+        let (port, attempt) = attempt.ready(
+            setup().map_err(|e| super::subsystem::opening(e, id, options.connect_timeout)),
+        )?;
+        let transport =
+            super::subsystem::Stream::new(port, timer, id, options.last_words_timeout.get());
+        let client = run(Client::start(Box::new(transport), options, attempt))??;
+        Ok(Self { client })
+    }
+
     shared_methods! {
         run: block,
         adapter: Blocking,
@@ -1079,7 +1121,7 @@ impl Sftp {
     }
 
     fn start(pipes: Pipes, options: SessionOptions, attempt: Opening) -> Result<Self> {
-        run(Client::start(pipes, options, attempt))?.map(|client| Self { client })
+        run(Client::start(Box::new(pipes), options, attempt))?.map(|client| Self { client })
     }
 
     /// Close an open file. For a file that was written, an error here can

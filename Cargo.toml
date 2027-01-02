@@ -73,6 +73,7 @@ straumr-test-http1 = { path = "crates/straumr-test-http1" }
 straumr-test-pki = { path = "crates/straumr-test-pki" }
 straumr-test-proxy = { path = "crates/straumr-test-proxy" }
 straumr-test-server = { path = "crates/straumr-test-server" }
+straumr-test-sftp = { path = "crates/straumr-test-sftp" }
 straumr-test-tls = { path = "crates/straumr-test-tls" }
 straumr-test-wait = { path = "crates/straumr-test-wait" }
 straumr-test-ws = { path = "crates/straumr-test-ws" }

@@ -498,7 +498,9 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
         return Err(Error::other("unsupported fixture user"));
     }
     let mut recording = None;
-    let drivers = if id == "ssh.reconnect" {
+    let drivers = if id.starts_with("sftp.") {
+        &[None][..]
+    } else if id == "ssh.reconnect" {
         &[Some(false), Some(false), Some(true), Some(true), None][..]
     } else {
         &[Some(false), Some(true), None][..]
@@ -528,11 +530,6 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
             root.join("authorized"),
             format!("restrict {kind} {}\n", straumr_base::base64::encode(&key)),
         )?;
-        let (stream, peer) = UnixStream::pair()?;
-        let interrupt = stream.try_clone()?;
-        let guard = straumr_test_wait::Guard::new(patience(), move || {
-            let _closed = interrupt.shutdown(std::net::Shutdown::Both);
-        });
         let mut cmd = Command::new(path);
         let cipher = match case.2 {
             Cipher::Aes128 => "aes128-gcm@openssh.com",
@@ -584,9 +581,14 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
             cmd.args(["-o", &format!("HostKeyAlgorithms={}", case.1.name())]);
         }
         if id != "ssh.openssh.no_sftp" {
+            let mask = if id.starts_with("sftp.") {
+                "-u 0027 "
+            } else {
+                ""
+            };
             cmd.args([
                 "-o",
-                &format!("Subsystem=sftp internal-sftp -d {}", root.display()),
+                &format!("Subsystem=sftp internal-sftp {mask}-d {}", root.display()),
             ]);
         }
         if id == "ssh.openssh.no_hybrid" {
@@ -605,6 +607,15 @@ pub(super) fn run_session(id: &'static str) -> io::Result<Evidence> {
                 "PasswordAuthentication=no"
             },
         ]);
+        if id.starts_with("sftp.") {
+            sftp::run(case, user, cmd)?;
+            continue;
+        }
+        let (stream, peer) = UnixStream::pair()?;
+        let interrupt = stream.try_clone()?;
+        let guard = straumr_test_wait::Guard::new(patience(), move || {
+            let _closed = interrupt.shutdown(std::net::Shutdown::Both);
+        });
         cmd.stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(peer)));
         let (fixture, mut recorder) = ssh::capture(id, version, &cmd)?;
@@ -725,3 +736,6 @@ mod tests {
         )
     }
 }
+
+#[cfg(unix)]
+mod sftp;

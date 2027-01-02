@@ -469,6 +469,12 @@ are unavailable. This includes `WebSocket::from_upgraded`.
 | `shutdown_timeout` | 5 s | Flushing output and waiting for the peer or process to finish after settling outstanding requests in `close`. The session deadline can shorten this wait. On expiry the driver asks any remaining process to stop. That alone is no failure of `close`, since every request had its answer before. |
 | `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. A successful shutdown gives the collector at most this long within the remaining shutdown budget. |
 
+With `over_ssh`, the socket is already connected. The connect budget covers
+SSH setup through SFTP version and limits negotiation. Output progress counts
+when a whole SSH packet carrying SFTP data reaches the stream. SSH control
+traffic does not renew the idle budget. During close, channel EOF starts the
+last words timeout within the remaining shutdown budget.
+
 `Sftp::set_deadline(timeout)` sets a deadline from now on the session clock, in addition
 to `idle_timeout`. Time between calls counts, but an unused session only notices expiry
 when asked to do work. The deadline can wake a pending async transfer. It cannot

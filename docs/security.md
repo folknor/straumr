@@ -65,7 +65,8 @@ limits.
   SOCKS4/4a/5/5h, TLS to `https` proxies, Basic/Digest/NTLM/SSPI proxy
   authentication, and PAC evaluation (native on Windows/macOS, opt-in portable interpreter
   elsewhere).
-- **`straumr-sftp`:** SFTP version 3 client over the system `ssh` binary. The
+- **`straumr-sftp`:** SFTP version 3 client. `over_ssh` authenticates the named
+  server through `straumr-ssh` on a caller-connected stream. With `SshConfig` the
   external `ssh` process performs SSH key exchange, authentication and
   encryption. This crate uses `straumr-base` for the random bytes in the names
   of temporary files.

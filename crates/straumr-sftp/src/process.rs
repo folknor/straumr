@@ -22,7 +22,7 @@ use reports::Report;
 mod failure;
 mod launch;
 pub(crate) mod reports;
-pub use failure::{Failure, PipeFailure, StopFailure};
+pub use failure::{Failure, PipeFailure, StopFailure, Subsystem};
 pub(crate) use launch::{LaunchError, check_stderr, prepare_process, reaper, spawn_error, streams};
 pub use launch::{PipeStage, Stream};
 
@@ -556,6 +556,7 @@ impl ProcessRecord {
                 cleanup: None,
             })),
             transport: None,
+            subsystem: None,
         }
     }
 }

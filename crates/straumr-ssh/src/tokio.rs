@@ -182,7 +182,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
     async fn drive(&mut self, until: Deadline, handshake: bool) -> Result<Progress> {
         // The wait belongs to this future. Cancellation drops its timer too.
         let mut alarm = Alarm::off(self.clock.clone());
-        poll_fn(|cx| self.poll_drive(cx, &mut alarm, until, handshake)).await
+        poll_fn(|cx| self.poll_drive(cx, &mut alarm, until, Drive::Duplex { handshake })).await
     }
 
     /// Poll one maintenance turn with a caller-owned alarm on this client's
@@ -193,7 +193,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
         alarm: &mut Alarm,
         until: Deadline,
     ) -> Poll<Result<Progress>> {
-        self.poll_drive(cx, alarm, until, false)
+        self.poll_drive(cx, alarm, until, Drive::Duplex { handshake: false })
+    }
+
+    /// Try one input turn without writing or flushing queued output.
+    pub fn poll_input(
+        &mut self,
+        cx: &mut Context<'_>,
+        alarm: &mut Alarm,
+        until: Deadline,
+    ) -> Poll<Result<Progress>> {
+        self.poll_drive(cx, alarm, until, Drive::Input)
     }
 
     fn poll_drive(
@@ -201,7 +211,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
         cx: &mut Context<'_>,
         alarm: &mut Alarm,
         until: Deadline,
-        handshake: bool,
+        mode: Drive,
     ) -> Poll<Result<Progress>> {
         if !Shared::ptr_eq(&self.clock, alarm.cutoff().clock()) {
             return Poll::Ready(Err(WaitError::ForeignClock.into()));
@@ -222,10 +232,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin, R: CryptoRng, L: Ledger> Client<S, R, L>
             alarm,
             cx: Context::from_waker(cx.waker()),
         };
-        let result = port.drive(&mut pump, cx, until, handshake)?;
+        let result = match mode {
+            Drive::Duplex { handshake } => port.drive(&mut pump, cx, until, handshake)?,
+            Drive::Input => pump.step(&mut port, cx, until, true)?,
+        };
         self.pump = Some(pump);
         result.map(Ok)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Drive {
+    Input,
+    Duplex { handshake: bool },
 }
 
 struct Socket<'a, 'cx, S, L> {

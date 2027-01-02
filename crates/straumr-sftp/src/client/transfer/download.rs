@@ -62,7 +62,7 @@ impl Reads {
     }
 }
 
-impl<T: Transport> Client<T> {
+impl Client {
     pub(in crate::client) async fn download_inner<S: Sink>(
         &mut self,
         path: &RemotePath,
