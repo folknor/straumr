@@ -82,6 +82,8 @@ first, even if your application still compiles.
   the time for the whole response on `blocking::Server`, so a client that reads slowly is no longer cut off there, and a large
   reply can take longer. It begins anew once the client has taken everything there was.
 - **straumr-server**: TCP keepalive is on for `blocking::Server` too, after 60 s. `TcpOptions::keepalive: Timeout::Off` leaves it to the system.
+- **straumr-server**: When shutdown cuts off an upload on the blocking web server, the failure names
+  the pending body read or interim response even if its worker has yet to run.
 - **straumr-server**: A connection whose time is up while no head has begun ends without a `Failure`, also by `connection_timeout`.
 - **straumr-host**, **straumr-tls**, **straumr-ws**, **straumr-proxy**: On Unix a blocking read of a connection that the system has given up is the end of
   the stream, with `ConnectionAborted`. It passed for a timeout to go on from.

@@ -304,6 +304,8 @@ fn a_tokio_server_that_is_dropped_says_that_it_ends() {
 enum Mark {
     /// The request is there.
     Begun,
+    /// The async handler has polled the body and still needs it.
+    Pending,
     /// The server waits for more of the body, or is about to panic over it.
     Reads,
     /// It waits for the peer to take the interim response.
@@ -335,7 +337,7 @@ impl Marks {
         match mark {
             Mark::Begun => self.begun.store(true, Ordering::Relaxed),
             Mark::Reads => self.reads.notify_one(),
-            Mark::Writes | Mark::Handler => {}
+            Mark::Pending | Mark::Writes | Mark::Handler => {}
         }
     }
 }
@@ -401,12 +403,19 @@ fn waiting(marks: &Marks) -> App {
         begun.mark(Mark::Begun);
         next.run(req)
     });
+    let own = marks.clone();
     app.routes.add(
         Method::POST,
         "/async",
         BodyLimit(9),
-        straumr_server::web::Handler::future(|req| async {
-            req.body().collect(BodyLimit(9)).await.map(|_| ok())
+        straumr_server::web::Handler::future(move |req| {
+            let own = own.clone();
+            async move {
+                let mut read = std::pin::pin!(req.body().collect(BodyLimit(9)));
+                assert!(future::poll_once(read.as_mut()).await.is_none());
+                own.mark(Mark::Pending);
+                read.await.map(|_| ok())
+            }
         }),
     );
     app.routes.add(
@@ -589,8 +598,12 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
         let stop = server.shutdown_handle();
         let serving = thread::spawn(move || server.serve().unwrap());
         peer.write_all(head(path, "").as_bytes()).unwrap();
-        // A read that begins after the drain time fails like one that waits.
+        // The blocking read runs inline. For the async one, let the handler
+        // issue its demand. Its worker need not have started yet.
         assert_eq!(seen.blocking_recv(), Some(Mark::Begun));
+        if path == "/async" {
+            assert_eq!(seen.blocking_recv(), Some(Mark::Pending));
+        }
         stop.shutdown();
         straumr_test_wait::joined("server", patience(), serving);
         let failed = failures(without_the_end(events));

@@ -353,13 +353,16 @@ fn lend(upload: Option<Upload>, state: Arc<UploadState>) -> Arc<Lent> {
 }
 /// An upload of so many bytes, whose head has been read, with the one who sends it.
 fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_host::Peer) {
+    upload_with(length, cfg, "")
+}
+fn upload_with(length: u64, cfg: &Config, field: &str) -> (Borrowed, straumr_test_host::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let limit = straumr_test_wait::patience();
     let peer = straumr_test_host::Peer::connect(listener.local_addr().unwrap(), limit);
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
     let mut conn = ServerConn::new();
-    let head = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n");
+    let head = format!("POST / HTTP/1.1\r\nHost: a\r\n{field}Content-Length: {length}\r\n\r\n");
     assert_eq!(conn.feed(head.as_bytes()), head.len());
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
     let clock = cfg.transport.clocks.clock();
@@ -457,6 +460,27 @@ fn an_upload_that_makes_room_for_others_comes_before_a_look() {
             }
         };
         assert_eq!((read, ended), (3, whole));
+    }
+}
+
+/// The connection notices the cutoff before the reader gets a thread.
+#[test]
+fn a_pending_upload_names_its_wait_before_the_worker_runs() {
+    for (field, dropped, expected) in [
+        ("", false, Phase::Body),
+        ("Expect: 100-continue\r\n", false, Phase::Continue),
+        ("", true, Phase::Handler),
+    ] {
+        let (body, _peer) = upload_with(6, &Config::default(), field);
+        let state = &body.lent.state;
+        let mut held = body.lent.lock();
+        let upload = held.as_mut().unwrap();
+        assert!(matches!(upload.arrived(), Arrived::Nothing(_)));
+        if dropped {
+            state.close();
+        }
+        let failed = state.lose_blocking(crate::Cancelled::DrainExpired.into());
+        assert_eq!(failed.phase, Some(expected));
     }
 }
 

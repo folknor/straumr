@@ -100,7 +100,10 @@ impl Upload {
                 return Arrived::Something;
             }
             // There may be no room for it.
-            Ok(UploadNeed::Continue(_)) => return Arrived::Nothing(None),
+            Ok(UploadNeed::Continue(_)) => {
+                self.state.fetching(Some(Phase::Continue));
+                return Arrived::Nothing(None);
+            }
             Ok(UploadNeed::Read(end, limit)) => (end, limit),
         };
         let buf = self.conn.read_buf();
@@ -112,6 +115,7 @@ impl Upload {
                 .try_read(buf, Wait(end, Budget::Body(limit)), write)
             {
                 Ok(Probe::Interrupted | Probe::Blocked) => {
+                    self.state.fetching(Some(Phase::Body));
                     return Arrived::Nothing(Some(ReadWait { start, end, limit }));
                 }
                 Ok(Probe::Done(n)) => self.received(ReadOrigin::Probed, offered, Ok(n)),
@@ -126,6 +130,10 @@ impl Upload {
     /// finds that, or the failure. What this takes is counted from here, not
     /// from when it was found necessary, unless the wait has `begun` elsewhere.
     fn wait(&mut self, begun: Option<ReadWait>) {
+        self.wait_for_peer(begun);
+        self.state.fetching(None);
+    }
+    fn wait_for_peer(&mut self, begun: Option<ReadWait>) {
         while !self.state.closed() {
             if let Some(begun) = begun {
                 return self.receive(begun);
@@ -134,6 +142,7 @@ impl Upload {
             match self.pump.need(start, self.conn.continue_due()) {
                 Err(e) => drop(self.fail(e)),
                 Ok(UploadNeed::Continue(d)) => {
+                    self.state.fetching(Some(Phase::Continue));
                     let Some(sent) = self.state.interim(&mut self.pump, &mut self.conn) else {
                         return;
                     };
@@ -150,7 +159,10 @@ impl Upload {
                         continue;
                     }
                 }
-                Ok(UploadNeed::Read(end, limit)) => self.receive(ReadWait { start, end, limit }),
+                Ok(UploadNeed::Read(end, limit)) => {
+                    self.state.fetching(Some(Phase::Body));
+                    self.receive(ReadWait { start, end, limit });
+                }
             }
             return;
         }

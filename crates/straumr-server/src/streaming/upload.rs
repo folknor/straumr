@@ -57,6 +57,9 @@ struct UploadFlow {
     /// The connection is lost, so no answer goes out, whatever is made of the
     /// failure.
     lost: bool,
+    /// What the blocking driver has to get for a pending read, even while
+    /// the thread that will get it has yet to run.
+    fetching: Option<crate::Phase>,
     /// One per side to avoid allocating a channel per upload just for
     /// closure. Clone, drop and wake outside the lock since all three can
     /// run the executor's code.
@@ -272,6 +275,22 @@ impl UploadState {
         let wakers = std::mem::take(&mut flow.wakers);
         drop(flow);
         wake_all(wakers.into_iter().flatten());
+    }
+    pub(super) fn fetching(&self, phase: Option<crate::Phase>) {
+        self.flow().fetching = phase;
+    }
+    /// A dropped body withdraws the demand even if the reader still has the socket.
+    pub(super) fn lose_blocking(&self, failed: Failed) -> Failed {
+        self.lose_wire(self.blocking_phase(), failed)
+    }
+    fn blocking_phase(&self) -> crate::Phase {
+        let flow = self.flow();
+        if !self.takes_no_more(&flow)
+            && let Some(phase) = flow.fetching
+        {
+            return phase;
+        }
+        crate::Phase::Handler
     }
     /// Wait until the state is closed. Each side has one task that does.
     pub(super) fn poll_closed(&self, who: Waiting, cx: &Context<'_>) -> Poll<()> {

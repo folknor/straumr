@@ -233,7 +233,7 @@ impl<'a> Wire for Direct<'a> {
         // What a look has found says so already.
         let reply = reply.map_err(|failed| match failed.phase {
             Some(_) => failed,
-            None => state.lose_wire(Phase::Handler, failed),
+            None => state.lose_blocking(failed),
         });
         // Only now is it what ends the exchange, and `work` has yet to go, as has a reply that
         // does not count.
