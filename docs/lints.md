@@ -126,6 +126,15 @@ use `// path:` there and explain why ordinary module lookup will not do.
 Keep each exception on its own line. These source checks cannot see files
 read by an external procedural macro or at run time.
 
+## Test programs and scratch
+
+`no-host-peer` rejects literal program names and paths in `Command::new`,
+including in test helpers. The live runner and the manual Valgrind instrument
+are separate. Review indirect launches as well. Tests use the Rust child
+or re-enter their own executable, and compiler queries use the build compiler.
+`test-scratch-owner` reserves `temp_dir` for the implementation of
+`straumr_test_base::Scratch`. See [test environment](test-environment.md).
+
 ## Options of connected sockets
 
 macOS answers `EINVAL` to every `setsockopt` on a socket that is shut in both
@@ -519,7 +528,7 @@ of the scripts themselves.
 ## Other platforms
 
 `brokkr check` lints for the host only. Code for another platform is
-type-checked by hand when it changes, with `brokkr clippy --sweep NAME`:
+type-checked before every release and when it changes, with `brokkr clippy --sweep NAME`:
 
 - `windows` and `windows-all`, `aarch64`, `riscv64`: their targets have to be
   installed.
@@ -587,7 +596,7 @@ in each crate's `NOTICE`.
 
 A package holds what builds and documents the crate. Integration tests, test data
 and their tools stay in the repository, by `exclude` in the manifest: they need
-`straumr-test-support`, which is not published, and programs of the host. Unit tests
+`straumr-test-support`, which is not published, and other local test kits. Unit tests
 are in `src/` and so in the package, where most crates' do not compile. The fuzzers live
 outside every published crate, under `devtools/`.
 

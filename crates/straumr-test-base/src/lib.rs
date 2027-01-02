@@ -17,12 +17,10 @@ pub mod program;
 pub mod random;
 mod scratch;
 mod settings;
-mod tools;
 pub use full::{Connection, Room, arrived, fill};
 pub use hex::{from_hex, from_hex_vec};
 pub use scratch::Scratch;
 pub use settings::{Setting, fixtures, required_path};
-pub use tools::{HostProgram, HostTool, executable, lacking, test_peer};
 
 const SKIP_PREFIX: &str = "SKIPPED:";
 
@@ -32,7 +30,7 @@ pub fn skipped(reason: impl std::fmt::Display) {
     writeln!(std::io::stderr(), "{SKIP_PREFIX} {reason}").expect("record skipped test");
 }
 
-/// The Linux SFTP driver tests require the notification path even on hosts
+/// The Linux proxy helper tests require the notification path even on hosts
 /// where normal use could fall back to periodic checks.
 #[cfg(target_os = "linux")]
 pub fn require_process_descriptors() {

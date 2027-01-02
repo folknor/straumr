@@ -57,3 +57,16 @@ def published(packages):
     if not members:
         sys.exit("no publishable workspace members")
     return members
+
+
+def release_members(members, without_sftp):
+    if not without_sftp:
+        return members
+    omitted = "straumr-sftp"
+    selected = members.copy()
+    selected.pop(omitted)
+    # Cargo keeps even target-specific, optional and versioned dev edges.
+    for name, pkg in selected.items():
+        if any(dep["name"] == omitted for dep in pkg["dependencies"]):
+            sys.exit(f"cannot omit {omitted}: {name} depends on it")
+    return selected

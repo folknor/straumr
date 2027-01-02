@@ -30,7 +30,7 @@ INPUTS = {
 # Re-exec cases are passed as arguments by straumr-test-wait::child.
 PRIVATE = {
     "SSL_CERT_FILE": MACHINE, "SSL_CERT_DIR": MACHINE,
-    "PATH": "crates/straumr-test-base/src/tools.rs", "CARGO_TARGET_DIR": "crates/straumr-test-base/src/scratch.rs",
+    "CARGO_TARGET_DIR": "crates/straumr-test-base/src/scratch.rs",
     "OUT_DIR": "crates/straumr-test-compiler/build.rs",
     "GITHUB_ACTIONS": "crates/straumr-server/tests/suite/web/static_files.rs",
 }

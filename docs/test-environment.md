@@ -1,28 +1,17 @@
 # Test environment
 
-The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
-gzip and zstd. The curl has to speak
-HTTP/2, which its `Features:` line says. OpenSSL 3.6 is
-the first whose `s_server` staples for a whole chain (`-status_all`). `straumr-test-base`
-refuses an older one, or another project's `openssl`. Node.js has to
-be 22.15 or later for the HTTP zstd cases and live WebSocket clients. The CI workflows use the Node.js
-of the runner image and print its version with those of the other peers. The checks of `straumr-crypto` for
-secret-dependent work, which are started by hand, require Valgrind.
-Resolve host tools with `straumr_test_base` in unit tests, integration tests and benchmarks.
-The `test-peer-resolution` lint checks bare program literals in these trees. On Unix
-`host_peers_are_installed` in `straumr-test-base` looks for every peer in the full
-sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH.
+Gate tests start only programs built here and the compiler that built the tests.
+Use `straumr_test_base::program::install` for a child that takes product arguments
+and `straumr_test_wait::child` for test re-entry. Scratch must allow execution.
+Linux proxy helper tests need permission to open process descriptors.
+The build and CI runners use their own tools. Brokkr starts its Python
+script checks through `sh -c`. No Rust test needs a shell. Benchmarks,
+manual Valgrind checks and [live release comparisons](../reference/releasing.md#live-comparisons)
+are separate. A missing peer fails the live run on every platform.
+
 SFTP transfer tests use a Rust peer over pipes and in-memory streams. The
 `sftp-peer` sweep sets `--cfg straumr_sftp_peer` for the repository entry
 `straumr_sftp::test_peer`. The ordinary doctest build checks that it is absent.
-Use `straumr_test_base::test_peer` for cross-platform
-interop tests. A missing program fails even an individual test on Unix. On Windows
-the helper prints `SKIPPED` and returns `None`. A curl without HTTP/2, like the one that
-comes with Windows, is treated in the same way, by `straumr_test_base::lacking`: it fails
-the test on Unix, and on Windows the HTTP/2 part is skipped. A program that is there and does
-not work fails the test everywhere. A test that goes without a program keeps the checks that
-do not need it. Nextest can hide the output of
-passing tests. Windows CI checks the programs separately before testing.
 The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 
@@ -46,6 +35,8 @@ own directories in it and remove them on scope exit. The launcher removes
 its directory when brokkr returns, including files left by killed tests.
 A direct run uses the same setting and fallback without the outer cleanup.
 Nothing scans for old directories if the launcher itself dies.
+CI uses `test_scratch.py --ci` with a fresh directory under `RUNNER_TEMP` for
+each test invocation, including the doctest run.
 
 Choose a short writable path outside the checkout and Cargo's target and
 build directories. Unix socket paths have room for about 100 bytes including

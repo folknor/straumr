@@ -1,4 +1,4 @@
-"""Give one brokkr invocation its own scratch and collect even killed tests."""
+"""Give one brokkr or CI invocation its own scratch and collect even killed tests."""
 
 import os
 from pathlib import Path
@@ -26,8 +26,9 @@ def configured_builds(root, home):
                     yield directory.parent / build[key]
 
 
-def scratch():
-    raw = os.environ.get(SETTING)
+def scratch(raw=None):
+    if raw is None:
+        raw = os.environ.get(SETTING)
     # gettempdir probes candidates by writing. Validate an explicit TMPDIR
     # before tempfile has any opportunity to touch it.
     if raw is None:
@@ -46,15 +47,17 @@ def scratch():
     return directory
 
 
-def run_directory():
-    return tempfile.TemporaryDirectory(dir=scratch(), prefix="s-")
+def run_directory(parent=None):
+    return tempfile.TemporaryDirectory(dir=scratch(parent), prefix="s-")
 
 
 def main(args):
-    with run_directory() as directory:
+    ci = args[:1] == ["--ci"]
+    with run_directory(os.environ["RUNNER_TEMP"] if ci else None) as directory:
         # A run owns only this fresh directory. Never scan the parent for
         # stale names, even if a previous run's PID has been reused.
-        return subprocess.run(["brokkr", *args], env={**os.environ, SETTING: directory}).returncode
+        command = args[1:] if ci else ["brokkr", *args]
+        return subprocess.run(command, env={**os.environ, SETTING: directory}).returncode
 
 
 if __name__ == "__main__":

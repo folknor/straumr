@@ -10,6 +10,7 @@ other targets) and build the workspace documentation with warnings denied.
 See reference/releasing.md for the separate clean-tree and CI requirements.
 """
 
+import argparse
 from datetime import date, datetime, timezone
 from graphlib import TopologicalSorter
 import hashlib
@@ -27,7 +28,7 @@ import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_library_features
 from check_package_files import GENERATED, check_files
-from workspace import DEPENDENCY_TABLES, ROOT, cargo, published, read, run, workspace
+from workspace import DEPENDENCY_TABLES, ROOT, cargo, published, read, release_members, run, workspace
 
 # Not under target/, which cargo clean empties: the archives and the report are the
 # evidence of a release. Git ignores it.
@@ -198,7 +199,7 @@ def package_all(target, env, selection, warnings, *features):
     return archives
 
 
-def check(target, env, commit):
+def check(target, env, commit, without_sftp):
     dirty = bool(run("git", "--no-optional-locks", "status", "--porcelain"))
     config = read(ROOT / "Cargo.toml")["workspace"]
     lock = read(ROOT / "Cargo.lock")["package"]
@@ -208,6 +209,7 @@ def check(target, env, commit):
     errors = list(check_workspace(config, packages, members, graph))
     if errors:
         sys.exit("\n".join(errors))
+    members = release_members(members, without_sftp)
     report = [f"release: order: {', '.join(order(members))}"]
     [roots] = [p["version"] for p in lock if p["name"] == "webpki-root-certs"]
     report.append(f"release: compare with upstream, see reference/releasing.md: Public Suffix List "
@@ -250,17 +252,20 @@ def check(target, env, commit):
     return archives, warnings, dirty, report
 
 
-def main():
+def main(without_sftp=False):
     # Clippy takes the lock itself. Only take the archive lock after all
     # library checks have passed, and bind both phases to the same commit.
     commit = run("git", "rev-parse", "HEAD").decode().strip()
     check_library_features.main()
-    result = subprocess.run(["brokkr", "run", "release-archives", commit], cwd=ROOT)
+    command = ["brokkr", "run", "release-archives", commit]
+    if without_sftp:
+        command.append("--without-sftp")
+    result = subprocess.run(command, cwd=ROOT)
     if result.returncode:
         sys.exit(f"archive check exited with {result.returncode}")
 
 
-def archives_for(commit):
+def archives_for(commit, without_sftp=False):
     if run("git", "rev-parse", "HEAD").decode().strip() != commit:
         sys.exit("HEAD changed during the library feature check")
     OUTPUT.mkdir(exist_ok=True)
@@ -268,7 +273,7 @@ def archives_for(commit):
         target = Path(scratch)
         env = {**os.environ, "CARGO_TARGET_DIR": scratch, "CARGO_BUILD_BUILD_DIR": scratch,
                "CARGO_NET_OFFLINE": "true", "RUSTUP_AUTO_INSTALL": "0", "TMPDIR": scratch}
-        archives, warnings, dirty, report = check(target, env, commit)
+        archives, warnings, dirty, report = check(target, env, commit, without_sftp)
         # Retain only verified archives. Never clean or reuse a previous run.
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         state = "-dirty" if dirty else ""
@@ -293,11 +298,13 @@ def archives_for(commit):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 1:
-            main()
-        elif len(sys.argv) == 3 and sys.argv[1] == "--archives":
-            archives_for(sys.argv[2])
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--without-sftp", action="store_true")
+        parser.add_argument("--archives", metavar="COMMIT", help=argparse.SUPPRESS)
+        args = parser.parse_args()
+        if args.archives:
+            archives_for(args.archives, args.without_sftp)
         else:
-            sys.exit("usage: python3 -IB scripts/check_release.py")
+            main(args.without_sftp)
     except (OSError, ValueError, KeyError, tarfile.TarError) as error:
         sys.exit(f"release check failed: {error}")

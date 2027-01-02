@@ -161,7 +161,7 @@ pub(crate) fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
         beyond.is_empty(),
         "compiled with {beyond:?}: use --sweep crypto-baseline-cpu"
     );
-    let mut valgrind = straumr_test_base::HostTool::Valgrind.command();
+    let mut valgrind = std::process::Command::new("valgrind");
     // Valgrind 3.27 reports SHA and VAES as the CPU has them, and stops at the first
     // such instruction. Up to this level it has all of them.
     crate::cpu::process::hold_child(&mut valgrind, crate::cpu::levels::Level::HASWELL);

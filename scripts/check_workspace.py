@@ -271,6 +271,11 @@ def core_foundation_errors(crates):
 
 
 def stage_errors(label, source):
+    wrapper = r"^ +python3? -IB scripts/test_scratch\.py --ci "
+    tests = re.findall(r"^ +.*(?:scripts/ci_required_tests\.py --run|cargo (?:test --doc|nextest run)).*$", source, re.M)
+    if any(not re.match(wrapper, line) for line in tests):
+        yield f"{label}: test invocation without private scratch"
+    source = re.sub(wrapper, " ", source, flags=re.M)
     stages = re.findall(r"^ +python3? scripts/ci_required_tests.py --run (\w+) (\S+)$", source, re.M)
     platform = "linux" if label.startswith("rust-") else label.removesuffix(".yml")
     if stages != [(kind, f"{platform}-logs") for kind in ("workspace", "probe")]:

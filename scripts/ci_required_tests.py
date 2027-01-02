@@ -36,7 +36,11 @@ EVERYWHERE = [
     CAPTURE,
     "straumr-tls::system http::system_ureq",
     "straumr-tls::system system_handshakes",
-    # Only a recent enough OpenSSL can do this one.
+    "straumr-test-base program::tests::product_arguments_and_binary_pipes",
+    "straumr-sftp::suite encrypted::encrypted_setup_idle_eof_and_transfer",
+    "straumr-ssh trust::tests::scoped_names_hashes_and_ports",
+    "straumr-sftp::suite encrypted::encrypted_opening_checks_endpoint_and_login_before_sftp",
+    # Replay the recorded whole-chain response.
     "straumr-tls::openssl openssl_staples_for_the_whole_chain",
     # Socket options and pipes, which each system has in its own way.
     "straumr-dial::keepalive a_dialled_socket_has_the_keepalive_asked_for",
@@ -60,20 +64,16 @@ VERIFIERS = [
     "straumr-pki system::tests::system_stapled_response",
 ]
 
-# The one list of the programs that the tests run. The workflows install them and leave
-# it to this test to say what is missing. Windows has fewer.
-PEERS = ["straumr-test-base tools::tests::host_peers_are_installed"]
-
 # By `sys.platform`.
 REQUIRED = {
-    "linux": EVERYWHERE + PEERS + [
+    "linux": EVERYWHERE + [
         # The local gate builds for the CPU of its machine, which this leaves out.
         "straumr-crypto cpu::tests::build_stays_within_sandy_bridge",
         "straumr-tls::system http::system_ureq_hostname_exemption",
         # epoll here.
         "straumr-server blocking::park::tests::backends::native_backend",
     ],
-    "darwin": EVERYWHERE + PEERS + VERIFIERS + [
+    "darwin": EVERYWHERE + VERIFIERS + [
         "straumr-pki system::macos::decision::tests::trust_settings_stop_at_the_first_decisive_domain",
         # Only CFNetwork itself can say what an exception to the proxy covers.
         "straumr-proxy pac::engine::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
@@ -87,6 +87,13 @@ REQUIRED = {
         "straumr-crypto hash::sha512::tests::dispatched_digest_at_every_level",
         "straumr-server blocking::park::tests::backends::native_backend",
         "straumr-server blocking::park::tests::parks_expires_notifies_and_stops",
+        "straumr-server blocking::bell::tests::a_bell_is_rung_until_it_is_drained",
+        "straumr-server blocking::endpoint::tests::no_socket_lingers",
+        "straumr-server local::tests::a_path_without_a_lock_is_never_removed",
+        "straumr-server streaming::runtime::local::tests::a_locked_path_does_not_delay_the_stop",
+        "straumr-server::suite callback_cancellation::an_answer_or_the_end_of_the_job_wakes_the_handler",
+        "straumr-server streaming::blocking::tests::goodbye::the_close_timeout_ends_a_goodbye_without_room",
+        "straumr-server streaming::blocking::tests::goodbye::the_close_timeout_ends_a_goodbye_of_a_session_without_room",
     ],
     "win32": EVERYWHERE + VERIFIERS + [
         "straumr-pki system::tests::on_windows::system_many_checks",

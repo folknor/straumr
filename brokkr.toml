@@ -1547,6 +1547,15 @@ require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs", "scripts/tests/**/*.py"]
 message = "use the test support Scratch directory for test output"
 
+[[textlint]]
+name = "test-scratch-owner"
+pattern = '\btemp_dir\b'
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+exclude = ["crates/straumr-test-base/src/scratch.rs"]
+region = "code"
+require_live_paths = true
+message = "use straumr_test_base::Scratch for private test output"
+
 # An inner cfg leaves an empty binary that still rebuilds for every dev-dependency.
 # Cargo can express a feature or a conjunction, but not a choice of drivers.
 [[textlint]]
@@ -1573,11 +1582,13 @@ allow_marker = "// held-peer"
 message = "use straumr_test_host::Peer in tests and straumr_host::socket::TimedSocket elsewhere; docs/lints.md has the exceptions"
 
 [[textlint]]
-name = "test-peer-resolution"
-pattern = 'Command\s*::\s*new\s*\(\s*r?#*"[A-Za-z0-9_.+-]+"'
+name = "no-host-peer"
+pattern = 'Command\s*::\s*new\s*\(\s*r?#*"'
 require_live_paths = true
-paths = ["crates/*/tests/**/*.rs", "crates/*/src/**/*.rs", "devtools/bench/src/**/*.rs"]
-message = "resolve host programs through straumr_test_base"
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+exclude = ["devtools/live/**", "crates/straumr-crypto/src/memcheck.rs"]
+multiline = true
+message = "use a repository child for tests and put foreign peers in devtools/live"
 
 [[textlint]]
 name = "test-environment-owners"

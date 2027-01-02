@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Cargo's release file lists without building or publishing a crate."""
 
+import argparse
 import os
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ import sys
 
 # Brokkr runs Python isolated. Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from workspace import LICENSES, ROOT, cargo, published, report, run, workspace
+from workspace import LICENSES, ROOT, cargo, published, release_members, report, run, workspace
 
 GENERATED = {"Cargo.toml", "Cargo.lock", ".cargo_vcs_info.json"}
 # What belongs to the repository and not to a package.
@@ -54,8 +55,11 @@ def check_files(pkg, files):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--without-sftp", action="store_true")
+    args = parser.parse_args()
     errors = []
-    for name, pkg in published(workspace()).items():
+    for name, pkg in release_members(published(workspace()), args.without_sftp).items():
         listing = cargo("package", "--list", "--allow-dirty", "-p", name)
         files = dict.fromkeys(listing.decode().splitlines())
         errors.extend(check_files(pkg, files))

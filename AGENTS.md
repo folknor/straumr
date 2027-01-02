@@ -32,8 +32,8 @@ So do not be timid:
 ## Non-negotiable
 
 - **Pure Rust.** No C, no C++, no `-sys` crates wrapping C, no `cc`/`cmake`.
-  This includes dev-dependencies. Tests may run an installed `openssl` binary
-  as a peer.
+  This includes dev-dependencies. Gate tests start only workspace programs and the build compiler.
+  No shells. Foreign peers belong in `devtools/live` for release checks.
 - **Runs on Sandy Bridge.** The target has SSE4.2, AES-NI, PCLMULQDQ and AVX,
   but no AVX2, BMI1/2, ADX, MOVBE or SHA-NI. Fast paths are chosen at run time,
   with a portable fallback for everything.
@@ -62,7 +62,7 @@ So do not be timid:
 | `crates/straumr-diagnostics` | Common view and delivery of each crate's own structured reports to an observer or the application logger |
 | `crates/straumr-host` | System and Tokio clocks, timers, waits, sockets and TCP options, DNS, named threads, process supervision and reaping |
 | `crates/straumr-test-crypto` | Unpublished deterministic fixture streams, keys and raw PSS fields for tests, fuzzers and bench instruments |
-| `crates/straumr-test-base` | Unpublished host tools, scratch directories, test settings, shared PEM files, allocation probes, socket backpressure, hex and deterministic numbers |
+| `crates/straumr-test-base` | Unpublished Rust child program, scratch directories, test settings, shared PEM files, allocation probes, socket backpressure, hex and deterministic numbers |
 | `crates/straumr-test-compiler` | Unpublished compiler and target probes for the CPU tests of straumr-crypto |
 | `crates/straumr-test-events` | Unpublished observers for one thread or one process |
 | `crates/straumr-test-support` | Unpublished manual clock, test certificate dates and isolated machine trust |
@@ -73,6 +73,7 @@ So do not be timid:
 | `crates/straumr-test-pki` | Unpublished certificate chains and expected policy decisions for PKI tests and the live OpenSSL comparison |
 | `crates/straumr-test-proxy` | Unpublished loopback HTTP and SOCKS proxies, origins and relay fixtures for proxy tests and live comparisons |
 | `crates/straumr-test-server` | Unpublished listener and driver fixtures, scripted streams and compression checks for server tests and release peers |
+| `crates/straumr-test-sftp` | Unpublished encrypted peers and shared filesystem checks for SFTP |
 | `crates/straumr-test-tls` | Unpublished certificates of loopback servers, for the tests of the crates above straumr-tls |
 | `crates/straumr-test-wait` | Unpublished: how a test waits, with the one patience, guards against hanging, child processes, the peers of a Tokio test, wakes and Tokio time that stands still. Also wakers and payloads that panic in every way. It depends on no other crate here, so the tests of all of them can use it |
 | `devtools/` | Unpublished workspace members for working on the crates: the fuzzers `fuzz` and `fuzz-ws`, run from the root with `devtools/fuzz-runner/fuzz_runner.py`, their engine and their runner beside them, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |
@@ -150,6 +151,11 @@ line, what was changed. Upstream license texts go in the crate's `LICENSES/`.
 - Builds and tests go through `brokkr` (`brokkr man` lists the topics); raw
   cargo is blocked. Its lock queues concurrent runs, so wait, and do not kill
   other runs.
+- Run the full gate with `python3 -IB scripts/test_scratch.py check`. This runs
+  unscoped `brokkr check` and collects its scratch on exit. Set
+  `STRAUMR_TEST_SCRATCH` to a short absolute directory outside the checkout and
+  build trees. Package lists and release checks are separate, see
+  `reference/releasing.md`.
 - Test with `--release` only when absolutely necessary, which is almost never.
 - This machine is shared with agents in other projects, and the brokkr lock is
   what shares it. Anything heavy goes through `brokkr` so that it holds the

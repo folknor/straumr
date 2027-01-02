@@ -526,11 +526,23 @@ class Checks(unittest.TestCase):
             archive.return_value.returncode = 0
             release.main()
             self.assertEqual(archive.call_args.args[0], ["brokkr", "run", "release-archives", "abc"])
+            release.main(without_sftp=True)
+            self.assertEqual(archive.call_args.args[0],
+                             ["brokkr", "run", "release-archives", "abc", "--without-sftp"])
             with self.assertRaisesRegex(SystemExit, "HEAD changed"):
                 release.archives_for("def")
             archive.return_value.returncode = 1
             with self.assertRaisesRegex(SystemExit, "archive check"):
                 release.main()
+
+    def test_sftp_can_only_be_omitted_as_a_leaf(self):
+        ssh = {"dependencies": []}
+        members = {"straumr-ssh": ssh, "straumr-sftp": {"dependencies": [{"name": "straumr-ssh"}]}}
+        self.assertEqual(release.release_members(members, True), {"straumr-ssh": ssh})
+        self.assertEqual(len(release.release_members(members, False)), 2)
+        ssh["dependencies"].append({"name": "straumr-sftp", "kind": "dev", "rename": "client"})
+        with self.assertRaisesRegex(SystemExit, "straumr-ssh depends"):
+            release.release_members(members, True)
 
     def test_release_renamed_sibling(self):
         spec = {"package": "app", "path": "app", "version": "=0.1.2"}
@@ -667,6 +679,16 @@ class Checks(unittest.TestCase):
             self.assertFalse(Path(start.call_args.kwargs["env"][SETTING]).exists())
             self.assertTrue(neighbor.is_dir())
 
+    def test_ci_collects_failed_test_output(self):
+        with run_directory() as parent, patch.dict(workspace.os.environ, RUNNER_TEMP=parent), \
+                patch.object(subprocess, "run") as start:
+            start.return_value.returncode = 7
+            self.assertEqual(scratch_main(["--ci", "cargo", "test"]), 7)
+            self.assertEqual(start.call_args.args[0], ["cargo", "test"])
+            directory = Path(start.call_args.kwargs["env"][SETTING])
+            self.assertEqual(directory.parent, Path(parent).resolve())
+            self.assertFalse(directory.exists())
+
     def test_instrument_guards(self):
         for text in ("const PATIENCE: Duration = duration();", "command.spawn()", "#!/bin/sh", "ip link set lo up"):
             self.assertTrue(list(workspace.instrument_errors(Path("peer.rs"), text)))
@@ -784,7 +806,7 @@ class Checks(unittest.TestCase):
         label = "windows.yml"
         source = (release.ROOT / ".github/workflows" / label).read_text(encoding="utf-8")
         self.assertEqual(list(workspace.ci_errors(workspace.read(release.ROOT / "Cargo.toml")["workspace"]["package"]["rust-version"])), [])
-        for token in ("--run probe", "actions/checkout@", "SHA256:", "cargo test --doc"):
+        for token in ("python -IB scripts/test_scratch.py --ci ", "--run probe", "actions/checkout@", "SHA256:", "cargo test --doc"):
             with self.subTest(token=token):
                 self.assertTrue(list(workspace.stage_errors(label, source.replace(token, ""))))
 
@@ -1134,7 +1156,8 @@ crate::cpu::observed::kernel_suite! {
                 ('#[cfg(feature = "tls")]', 0),
             ]),
             (["no-kernel-timeouts"], [("socket.set_read_timeout(Some(limit))?;", 1)]),
-            (["test-peer-resolution"], [('Command::new("ssh")', 1)]),
+            (["no-host-peer"], [('Command::new("ssh")', 1), ('Command::new(\n r"/bin/sh")', 1)]),
+            (["test-scratch-owner"], [("std::env::temp_dir()", 1), ("use std::env::temp_dir as root;", 1)]),
             (["test-environment-owners"], [('env::var("STRAUMR_TEST")', 1)]),
             (["test-skip-owner"], [('eprintln!("SKIPPED: no peer");', 1)]),
             (["server-stub-peer", "server-web-test-sockets"], [("TcpStream::connect(addr)?", 1)]),

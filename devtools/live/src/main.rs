@@ -76,6 +76,21 @@ fn execute(cases: &Cases, name: &str, destination: Option<&str>) -> io::Result<(
     Ok(())
 }
 
+// Keep the evidence from independent peers even when one version is missing.
+fn compare(cases: &Cases, ids: impl Iterator<Item = &'static str>) -> io::Result<()> {
+    let mut failures = Vec::new();
+    for id in ids {
+        if let Err(error) = execute(cases, id, None) {
+            failures.push(format!("{id}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::other(failures.join("\n")))
+    }
+}
+
 #[expect(
     clippy::print_stdout,
     reason = "list available live cases for the operator"
@@ -102,14 +117,16 @@ fn main() -> io::Result<()> {
         [op] if op == "audit" => audit(&cases, required::CASES)?,
         [op] if op == "all" => {
             audit(&cases, required::CASES)?;
-            for id in cases.keys() {
-                execute(&cases, id, None)?;
-            }
+            compare(&cases, cases.keys().copied())?;
         }
         [op, group] if op == "run" && group == "sftp" => {
-            for id in required::CASES.iter().filter(|id| id.starts_with("sftp.")) {
-                execute(&cases, id, None)?;
-            }
+            compare(
+                &cases,
+                required::CASES
+                    .iter()
+                    .copied()
+                    .filter(|id| id.starts_with("sftp.")),
+            )?;
         }
         [op, id] if op == "run" => execute(&cases, id, None)?,
         [op, id, path] if op == "record" => execute(&cases, id, Some(path))?,
@@ -119,6 +136,17 @@ fn main() -> io::Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn independent_failures_are_all_reported() -> io::Result<()> {
+    let cases = registry(&[&[
+        ("first", || Err(Error::other("missing"))),
+        ("last", || Err(Error::other("refused"))),
+    ]])?;
+    let error = compare(&cases, cases.keys().copied()).unwrap_err();
+    assert_eq!(error.to_string(), "first: missing\nlast: refused");
     Ok(())
 }
 
